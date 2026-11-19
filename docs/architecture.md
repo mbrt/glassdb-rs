@@ -24,8 +24,10 @@ database in object storage. It has these hard constraints:
   the cache is current. It uses a slower algorithm only when it proves that the
   fast one cannot work.
 
-The trade-offs follow from object storage, where one operation takes 50–150 ms
-but the service scales almost without limit:
+The trade-offs follow from object storage, where one operation takes tens of
+milliseconds but the service scales almost without limit (`s3_delays` and
+`gcs_delays` in `glassdb-backend` hold the measured latency of each
+operation):
 
 - Correct and slow is better than fast and wrong when transactions race.
 - Throughput is more important than latency. Independent backend calls must run
