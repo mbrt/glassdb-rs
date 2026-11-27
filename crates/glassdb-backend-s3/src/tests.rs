@@ -629,6 +629,28 @@ async fn read_retries_through_slow_down() {
     assert_eq!(fake.slowdown_remaining(), 0);
 }
 
+// With the default retry policy, a throttled read retries after a short
+// backoff. The adaptive SDK retryer waited 8 to 20 s after one `503 SlowDown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_read_retries_promptly_after_slow_down() {
+    let fake = FakeS3::start_with(FakeS3Options {
+        latency: Some(ProviderLatencyProfile::zero()),
+        ..FakeS3Options::default()
+    })
+    .await;
+    let b = backend(&fake);
+    b.write_if_not_exists("k", b"v".to_vec()).await.unwrap();
+
+    fake.set_slowdown(1, Some(Method::GET));
+    let start = std::time::Instant::now();
+    assert_eq!(b.read("k").await.unwrap().contents, b"v");
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "read took {:?}",
+        start.elapsed()
+    );
+}
+
 // Transient read unavailability (ADR-009): a read is idempotent, so a transient
 // failure the SDK retryer does not ride over (here a `503 SlowDown` with retries
 // disabled) must surface as retryable `Unavailable`, letting the engine recover

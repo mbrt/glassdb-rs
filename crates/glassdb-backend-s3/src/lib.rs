@@ -46,6 +46,14 @@ const MAX_CONFLICT_RETRIES: u32 = 5;
 /// it reactively splits a partition, a window that can outlast a few attempts.
 const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 
+/// The first retry delay of a conditional mutation, and the upper bound of the
+/// first retry delay of an idempotent operation. Each later retry doubles it,
+/// up to [`MAX_BACKOFF`].
+const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+
+/// The longest retry delay of an S3 operation.
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Builds an [`S3Backend`], allowing the idempotent-operation retry strategy to
 /// be tuned independently of how the injected client was configured.
 pub struct Builder {
@@ -56,17 +64,25 @@ pub struct Builder {
 
 impl Builder {
     /// Starts building a backend over `client` and `bucket` with the default
-    /// adaptive retryer (max attempts [`DEFAULT_MAX_ATTEMPTS`]).
+    /// standard retryer: [`DEFAULT_MAX_ATTEMPTS`] attempts, with the initial
+    /// and the maximum backoff of the conditional mutations. The SDK adds
+    /// full jitter to each delay, so a read waits at most about 4.6 s, and
+    /// about half of that on average, before it returns `Unavailable`. The
+    /// adaptive retryer is not used: after a `503 SlowDown`, its client-side
+    /// rate limiter delayed reads by seconds.
     pub fn new(client: Client, bucket: impl Into<String>) -> Self {
         Builder {
             client,
             bucket: bucket.into(),
-            retry: RetryConfig::adaptive().with_max_attempts(DEFAULT_MAX_ATTEMPTS),
+            retry: RetryConfig::standard()
+                .with_max_attempts(DEFAULT_MAX_ATTEMPTS)
+                .with_initial_backoff(INITIAL_BACKOFF)
+                .with_max_backoff(MAX_BACKOFF),
         }
     }
 
     /// Sets the maximum number of attempts for idempotent S3 operations
-    /// (including the first), keeping the adaptive strategy. Conditional
+    /// (including the first), keeping the backoff. Conditional
     /// mutations own their retry and in-doubt classification.
     pub fn max_retry_attempts(mut self, n: u32) -> Self {
         self.retry = self.retry.with_max_attempts(n);
@@ -107,7 +123,7 @@ pub struct S3Backend {
 
 impl S3Backend {
     /// Creates a backend over the given S3 `client` and `bucket` with the
-    /// default adaptive retryer.
+    /// default retryer of [`Builder::new`].
     pub fn new(client: Client, bucket: impl Into<String>) -> Self {
         Builder::new(client, bucket).build()
     }
@@ -656,7 +672,9 @@ fn in_doubt(op: &str, path: &str) -> BackendError {
 }
 
 /// The delay before the given (zero-based) conflict retry: an exponential ramp
-/// from 25ms, capped at one second.
+/// from [`INITIAL_BACKOFF`], capped at [`MAX_BACKOFF`].
 fn conflict_backoff(attempt: u32) -> Duration {
-    Duration::from_millis(25u64.saturating_mul(1u64 << attempt)).min(Duration::from_secs(1))
+    INITIAL_BACKOFF
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(MAX_BACKOFF)
 }
