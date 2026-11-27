@@ -15,6 +15,7 @@ use glassdb_concurr::rt;
 use indexmap::IndexMap;
 use serde::Serialize;
 
+use super::super::attempts::AttemptCounter;
 use super::super::backend::{Factory, ForkableBackend};
 use super::model::{CellSpec, DatabaseOptions, PoolSpec, SeedSpec};
 
@@ -41,6 +42,8 @@ pub(crate) struct Storage {
     pub(crate) backend: Arc<dyn Backend>,
     /// Counts backend operations by object role.
     pub(crate) breakdown: BackendBreakdownHandle,
+    /// Counts the attempts of the S3 client, when the storage is S3.
+    pub(crate) attempts: Option<AttemptCounter>,
     pub(crate) database: String,
     /// The storage, when it can fork.
     forkable: Option<ForkableBackend>,
@@ -94,6 +97,7 @@ impl Storage {
             Storage {
                 backend,
                 breakdown,
+                attempts: self.attempts.clone(),
                 database: self.database.clone(),
                 forkable: Some(copy),
                 seed: self.seed,
@@ -142,6 +146,7 @@ impl<'a> Seeds<'a> {
         let storage = Storage {
             backend,
             breakdown,
+            attempts: self.factory.attempts(),
             database,
             forkable,
             seed: report,

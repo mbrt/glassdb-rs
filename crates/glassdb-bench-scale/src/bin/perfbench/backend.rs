@@ -9,6 +9,8 @@ use glassdb::middleware::{DelayBackend, DelayOptions, RateLimit, gcs_delays, s3_
 use glassdb::s3::{FakeS3, FakeS3Options, tuned_http_client};
 use glassdb_backend::Backend;
 
+use crate::attempts::AttemptCounter;
+
 #[derive(Clone, Args)]
 pub(super) struct Options {
     /// Storage backend. The cloud backends use the bucket named by $BUCKET.
@@ -40,6 +42,7 @@ pub(super) enum Factory {
     S3 {
         client: aws_sdk_s3::Client,
         bucket: String,
+        attempts: AttemptCounter,
         _fake: Option<FakeS3>,
     },
 }
@@ -57,12 +60,16 @@ impl Options {
                     loader = loader.http_client(tuned_http_client());
                 }
                 let config = loader.load().await;
+                let attempts = AttemptCounter::default();
                 let client = aws_sdk_s3::Client::from_conf(
-                    aws_sdk_s3::config::Builder::from(&config).build(),
+                    aws_sdk_s3::config::Builder::from(&config)
+                        .interceptor(attempts.clone())
+                        .build(),
                 );
                 Ok(Factory::S3 {
                     client,
                     bucket: required_env("BUCKET")?,
+                    attempts,
                     _fake: None,
                 })
             }
@@ -142,9 +149,11 @@ impl Options {
         if let Some(client) = fake_http_client(&self.http_pool) {
             config = config.http_client(client);
         }
+        let attempts = AttemptCounter::default();
         Ok(Factory::S3 {
-            client: aws_sdk_s3::Client::from_conf(config.build()),
+            client: aws_sdk_s3::Client::from_conf(config.interceptor(attempts.clone()).build()),
             bucket: "bench".to_string(),
+            attempts,
             _fake: Some(fake),
         })
     }
@@ -159,6 +168,15 @@ impl Factory {
             Factory::S3 { client, bucket, .. } => {
                 Arc::new(glassdb::s3::S3Backend::new(client.clone(), bucket.clone()))
             }
+        }
+    }
+
+    /// Returns the counter of the S3 client's attempts, or none when the
+    /// storage is not S3.
+    pub(super) fn attempts(&self) -> Option<AttemptCounter> {
+        match self {
+            Factory::S3 { attempts, .. } => Some(attempts.clone()),
+            Factory::Memory(_) | Factory::Gcs { .. } => None,
         }
     }
 
@@ -227,6 +245,7 @@ fn required_env(name: &str) -> Result<String, Box<dyn Error>> {
 mod tests {
     use super::*;
     use clap::Parser;
+    use glassdb_backend::BackendError;
 
     #[tokio::test(start_paused = true)]
     async fn fixed_latency_keeps_backend_waits_and_throttling() -> Result<(), Box<dyn Error>> {
@@ -252,6 +271,29 @@ mod tests {
         let start = tokio::time::Instant::now();
         backend.write_if("db/key", vec![10], &revision).await?;
         assert!(start.elapsed() >= Duration::from_millis(500));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fakes3_counts_the_attempts_of_its_client() -> Result<(), Box<dyn Error>> {
+        let cli = crate::Cli::try_parse_from(["perfbench", "--backend=fakes3"])?;
+        let factory = cli.backend.initialize().await?;
+        let counter = factory.attempts().expect("fakes3 counts its attempts");
+        let start = counter.snapshot();
+        let backend = factory.backend();
+        let revision = backend.write_if_not_exists("db/key", vec![7]).await?;
+        assert!(
+            backend
+                .write_if_not_exists("db/key", vec![8])
+                .await
+                .is_err()
+        );
+        let unchanged = backend.read_if_modified("db/key", &revision).await;
+        assert!(matches!(unchanged, Err(BackendError::Precondition)));
+
+        let counts = counter.snapshot() - start;
+        assert_eq!(counts.writes.attempts, 2);
+        assert_eq!(counts.reads.attempts, 1);
         Ok(())
     }
 }

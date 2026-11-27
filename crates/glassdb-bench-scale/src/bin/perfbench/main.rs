@@ -3,6 +3,7 @@
 //! One runner runs every experiment. An experiment is a TOML file over layers
 //! of shared configuration; the README of this crate explains it.
 
+mod attempts;
 mod backend;
 mod parallel;
 mod progress;

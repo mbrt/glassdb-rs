@@ -28,6 +28,7 @@ use glassdb_concurr::rt;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 
+use super::attempts::AttemptCounter;
 use super::backend::Factory;
 use super::{Execution, cooldown, progress, stall};
 use config::{CellPoint, Resolved, Start};
@@ -483,6 +484,7 @@ async fn run_cell(
     };
     let baselines: Vec<Stats> = databases.iter().map(Database::stats).collect();
     let breakdown_start = storage.breakdown.snapshot();
+    let attempts_start = storage.attempts.as_ref().map(AttemptCounter::snapshot);
     let measure_start = Instant::now();
     let measure_model_start = rt::Instant::now();
     measure_stage.started = measure_model_start;
@@ -530,6 +532,12 @@ async fn run_cell(
     }
     let mut measured: Vec<Stats> = databases.iter().map(Database::stats).collect();
     let mut breakdown_measured = storage.breakdown.snapshot();
+    // The attempts of the measurement and of the drain of its transactions.
+    let mut s3_attempts = storage
+        .attempts
+        .as_ref()
+        .zip(attempts_start)
+        .map(|(counter, start)| counter.snapshot() - start);
     // An end condition that leaves its last pass out ends the measurement at
     // the start of that pass. The cells with such a condition have one worker
     // on one instance, so the stats of that instance are the boundary.
@@ -540,6 +548,9 @@ async fn run_cell(
     {
         measured = vec![boundary.window.stats];
         breakdown_measured = boundary.window.breakdown;
+        // The attempts have no snapshot at the boundary, and they would
+        // count the pass that the measurement leaves out.
+        s3_attempts = None;
         measure_wall = boundary.wall.duration_since(measure_start);
         cut = Some(boundary);
     }
@@ -692,6 +703,7 @@ async fn run_cell(
         gc: total.gc.into(),
         timeline: timeline.entries,
         costs,
+        s3_attempts,
     };
     Ok((
         cell,

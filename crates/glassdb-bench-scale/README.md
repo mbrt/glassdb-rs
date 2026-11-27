@@ -504,7 +504,17 @@ the canonical plots and of the CI comparison reject them. Each entry has the `na
   reads and of attempted writes, without paths, headers, LIST responses, and
   transport;
 - `timeline`: the splits and merges of each instance in each second of model
-  time of the warm-up and the measurement.
+  time of the warm-up and the measurement;
+- `s3Attempts`, with `--backend=s3` and `--backend=fakes3` only: the HTTP
+  attempts of the S3 client in the measurement and the drain of its
+  transactions, the opens of the instances that workers open for single
+  transactions included. A cell whose end condition leaves its last pass out
+  has no `s3Attempts`. The attempts are for reads (`GetObject`, `HeadObject`, and `ListObjectsV2`) and
+  for writes. Each has all its attempts, and the attempts that got `503` or
+  `429` (`throttled`), `409` (`conflicts`), another `5xx` (`serverErrors`),
+  or no response (`noResponse`). The SDK retries reads, and the backend
+  retries conditional writes, so these attempts show the retries that the
+  backend operations do not.
 
 All database instances use the production pending timeout and no clock skew
 allowance, because they read one clock. Full GCs after a seed or a warm-up

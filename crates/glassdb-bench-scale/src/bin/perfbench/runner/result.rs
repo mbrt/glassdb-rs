@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::Window;
 use super::seed::{Collected, SeedReport};
+use crate::attempts::AttemptCounts;
 
 /// Number of equal windows that split each cell's measured interval. Their
 /// commit counts give each shape's throughput distribution. With 20 windows,
@@ -69,6 +70,10 @@ pub(crate) struct CellResult {
     /// The backend requests, body bytes, and coordinator counters of each
     /// transaction.
     pub(crate) costs: serde_json::Value,
+    /// The attempts of the S3 client in the measurement and its drain, when
+    /// the storage is S3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) s3_attempts: Option<AttemptCounts>,
 }
 
 /// The structural changes and wall time of a cell's warm-up.
