@@ -92,9 +92,11 @@ target/release/perfbench --config my.toml --experiment probe.toml \
   once for each axis. For example, `--only=phase=pressure` runs one phase of
   `inline-pressure`.
 
-If an experiment fails, the result has the experiments that completed before
-it, and perfbench exits with the error. If the first experiment fails, there is
-no result.
+If a cell fails, perfbench exits with the error, and the result has what
+completed before it. With one job (the default in real time), that is the
+cells that completed, because a run on real storage can take hours. With more
+jobs, it is the experiments that completed. If nothing completed, there is no
+result.
 
 The options that are the same for all experiments are command-line options:
 `--backend`, `--delays`, `--time`, `--prefix-depth`, `--latency-jitter`,

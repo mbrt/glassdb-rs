@@ -64,7 +64,8 @@ fn run_on(
         drain_timeout: Duration::from_secs(10),
         transaction_cpu: crate::time::TransactionCpu::ZERO,
     };
-    let runs: Vec<RunResult> = super::run(runtime, factory, resolved, execution)?;
+    let mut runs: Vec<RunResult> = Vec::new();
+    super::run(runtime, factory, resolved, execution, &mut runs)?;
     let json = serde_json::to_value(&runs)?;
     Ok(json[0]["cells"].as_array().cloned().unwrap_or_default())
 }
@@ -390,5 +391,54 @@ fn throttles_keep_the_warm_up_from_being_quiet() -> Result<(), Box<dyn Error>> {
     let throttled = &warmup["s3Attempts"];
     let count = |kind: &str| throttled[kind]["throttled"].as_u64().unwrap_or(0);
     assert!(count("reads") + count("writes") > 0, "{warmup}");
+    Ok(())
+}
+
+// A run on real storage can take hours, so a cell that fails keeps the cells
+// before it.
+#[test]
+fn a_failed_cell_keeps_the_cells_before_it() -> Result<(), Box<dyn Error>> {
+    // The seed of the second cell waits for a quiet period with no time for
+    // it, so it fails. The first seed does not wait.
+    let text = format!(
+        "include = [\"{}/../configs/workers.toml\"]\n\
+         [[axes]]\npath = \"seed.quiet-period\"\nvalues = [\"0s\", \"1s\"]\n",
+        super::config::REPOSITORY_EXPERIMENTS
+    );
+    let dir = super::config::tests::write(&[("fails.toml", &text)]);
+    // A value of `set` wins over the axis.
+    let mut set: Vec<&str> = SHORT
+        .iter()
+        .copied()
+        .filter(|value| !value.starts_with("seed.quiet-period"))
+        .collect();
+    set.extend([
+        "pools.wide.keys=100",
+        "cell.workers=1",
+        "seed.timeout=\"0s\"",
+    ]);
+    let resolved = Selection {
+        experiments: vec![dir.join("fails.toml")],
+        set: set.iter().map(|s| s.to_string()).collect(),
+        ..Selection::default()
+    }
+    .resolve()?;
+    let execution = Execution {
+        runs: 1,
+        run_cooldown: Duration::ZERO,
+        drain_timeout: Duration::from_secs(10),
+        transaction_cpu: crate::time::TransactionCpu::ZERO,
+    };
+    let mut runs = Vec::new();
+    let error =
+        super::run(&runtime()?, &factory(), &resolved[0], execution, &mut runs).unwrap_err();
+
+    assert!(
+        error.to_string().contains("seed.quiet-period=1s"),
+        "{error}"
+    );
+    let cells = &serde_json::to_value(&runs)?[0]["cells"];
+    assert_eq!(cells.as_array().map(Vec::len), Some(1), "{cells}");
+    assert_eq!(cells[0]["labels"]["seed.quiet-period"], "0s");
     Ok(())
 }

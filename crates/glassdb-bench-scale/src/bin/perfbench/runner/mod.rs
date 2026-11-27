@@ -115,17 +115,18 @@ pub(crate) fn chains(resolved: &Resolved, runs: usize) -> Result<Vec<Chain>, Box
         .collect())
 }
 
-/// Runs all cells of `resolved` for each run.
+/// Runs all cells of `resolved` for each run, and adds each run to `runs`
+/// with its cells as they complete. After an error, `runs` keeps the cells
+/// that completed, because a run on real storage can take hours.
 pub(crate) fn run(
     runtime: &tokio::runtime::Runtime,
     factory: &Factory,
     resolved: &Resolved,
     execution: Execution,
-) -> Result<Vec<RunResult>, Box<dyn Error>> {
-    let (points, specs) = plan(resolved)?;
+    runs: &mut Vec<RunResult>,
+) -> Result<(), Box<dyn Error>> {
     let invocation = SystemTime::UNIX_EPOCH.elapsed()?.as_millis();
     let chains = chains(resolved, execution.runs)?;
-    let mut runs: Vec<RunResult> = Vec::with_capacity(execution.runs);
     for run in 1..=execution.runs {
         runtime.block_on(cooldown(execution, run));
         // The chains of a run share the cached seeds.
@@ -134,15 +135,16 @@ pub(crate) fn run(
             seed_prefix(resolved, invocation, run),
             execution.drain_timeout,
         );
-        let mut cells = Vec::with_capacity(points.len());
+        runs.push(RunResult {
+            run,
+            cells: Vec::new(),
+        });
+        let cells = &mut runs.last_mut().expect("the run was added").cells;
         for chain in chains.iter().filter(|chain| chain.run == run) {
-            cells.extend(run_cells(
-                runtime, &mut seeds, resolved, &points, &specs, chain, execution,
-            )?);
+            run_cells(runtime, &mut seeds, resolved, chain, execution, cells)?;
         }
-        runs.push(RunResult { run, cells });
     }
-    Ok(runs)
+    Ok(())
 }
 
 /// Runs the cells of one chain of `resolved` on their own seeds. `id` is
@@ -155,16 +157,15 @@ pub(crate) fn run_chain(
     id: usize,
     execution: Execution,
 ) -> Result<Vec<CellResult>, Box<dyn Error>> {
-    let (points, specs) = plan(resolved)?;
     let invocation = SystemTime::UNIX_EPOCH.elapsed()?.as_millis();
     // The processes of two chains can start in the same millisecond, and two
     // experiment names can keep the same letters and digits, so the id keeps
     // their databases apart.
     let prefix = format!("{}c{id}", seed_prefix(resolved, invocation, chain.run));
     let mut seeds = Seeds::new(factory, prefix, execution.drain_timeout);
-    run_cells(
-        runtime, &mut seeds, resolved, &points, &specs, chain, execution,
-    )
+    let mut cells = Vec::with_capacity(chain.cells.len());
+    run_cells(runtime, &mut seeds, resolved, chain, execution, &mut cells)?;
+    Ok(cells)
 }
 
 /// Returns the prefix of the database names of one run.
@@ -178,19 +179,19 @@ fn seed_prefix(resolved: &Resolved, invocation: u128, run: usize) -> String {
     format!("perfbench{name}{invocation}r{run}")
 }
 
+/// Runs the cells of `chain`, and adds each to `cells` when it completes.
 fn run_cells(
     runtime: &tokio::runtime::Runtime,
     seeds: &mut Seeds<'_>,
     resolved: &Resolved,
-    points: &[CellPoint],
-    specs: &[CellSpec],
     chain: &Chain,
     execution: Execution,
-) -> Result<Vec<CellResult>, Box<dyn Error>> {
+    cells: &mut Vec<CellResult>,
+) -> Result<(), Box<dyn Error>> {
+    let (points, specs) = plan(resolved)?;
     let run = chain.run;
     let _watched = stall::watch_chain();
     let mut carry: Option<Carry> = None;
-    let mut cells = Vec::with_capacity(chain.cells.len());
     for index in chain.cells.clone() {
         let point = &points[index];
         progress::header(format_args!(
@@ -228,7 +229,7 @@ fn run_cells(
             execution.drain_timeout,
         ))?;
     }
-    Ok(cells)
+    Ok(())
 }
 
 /// Returns the cells of `resolved`, and checks that the chains can continue.
