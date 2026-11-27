@@ -334,6 +334,7 @@ def read_stale(
                         "mean_ms": mean_ms,
                         "p50_ms": p50_ms,
                         "p90_ms": p90_ms,
+                        "converged": shape.get("converged") is True,
                     }
                 )
     return meta, pd.DataFrame(rows)

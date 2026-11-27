@@ -21,7 +21,7 @@ from unittest import mock
 
 import perfbench_results
 import plot_results as plotter
-from perfbench_fixtures import conflict_cell, contention_cell, mixed_cell
+from perfbench_fixtures import conflict_cell, contention_cell, mixed_cell, stale_cell
 
 
 def read_canonical(path: Path):
@@ -120,25 +120,6 @@ def conflict_report() -> dict:
         ],
         "conflict-sweep",
     )
-
-
-def stale_cell(run: int, workers: int, shapes: list[str] | None = None) -> dict:
-    names = shapes or list(perfbench_results.STALE_READERS)
-    return {
-        "failures": 0,
-        "workload": "stale-reads",
-        "workersPerShape": workers,
-        "shapes": [
-            {
-                "shape": name,
-                "meanMs": float(run + workers + index) * 1.5,
-                "p50Ms": float(run + workers + index),
-                "p90Ms": float(2 * (run + workers + index)),
-                "converged": True,
-            }
-            for index, name in enumerate(names)
-        ],
-    }
 
 
 def stale_report() -> dict:

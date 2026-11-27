@@ -19,6 +19,8 @@ of the directory that has them:
 * `mixed`           -> current mixed-workload affinity grid;
 * `contention`      -> current overlapping-RMW contention matrix;
 * `inline-pressure` -> current saturation, pressure, and recovery phases;
+* `workers`, `conflict-sweep`, `stale-reads` -> the canonical sweeps, by cell
+  and shape (worker count, pool, or reader);
 
 Legacy `mixbench.json` plus `rtbench` throughput, sample, stats, deadlock,
 inline-pressure, and diagnostics CSVs remain readable for reference-to-reference
@@ -793,6 +795,86 @@ def mixed_aggregate_table(a: Any, b: Any) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# The canonical experiments: the columns that identify a row, the column that
+# groups the digest lines, the reader, and the throughput column. A reader of
+# `stale-reads` has one worker, so its throughput is the inverse of its mean
+# latency.
+CANONICAL = (
+    (
+        "workers",
+        ["run", "workers", "shape"],
+        "shape",
+        lambda path: perfbench_results.read_mixed(
+            path, require_converged=False, name="workers"
+        ),
+        "throughput",
+    ),
+    (
+        "conflict-sweep",
+        ["run", "databases", "tx_keys", "pool_keys"],
+        "tx_keys",
+        lambda path: perfbench_results.read_conflict_sweep(
+            path, require_converged=False
+        ),
+        "throughput",
+    ),
+    (
+        "stale-reads",
+        ["run", "workers", "keys", "read"],
+        "read",
+        lambda path: perfbench_results.read_stale(path, require_converged=False),
+        None,
+    ),
+)
+
+
+def canonical_frame(input_dir: Path, name: str, reader) -> pd.DataFrame | None:
+    """Load the rows of the canonical experiment `name` of a directory.
+
+    A single file keeps its own run ids. The runs of several files are
+    numbered in sequence, as `perfbench_results` numbers them, because each
+    file numbers its runs from 1.
+    """
+    paths = scenario_paths(input_dir, f"{name}.json")
+    if not paths:
+        return None
+    frames = []
+    offset = 0
+    for path in paths:
+        frame = reader(path)[1]
+        if len(paths) > 1 and not frame.empty:
+            ids = sorted(frame["run"].unique())
+            frame = frame.assign(
+                run=frame["run"].map({run: offset + i + 1 for i, run in enumerate(ids)})
+            )
+            offset += len(ids)
+        frames.append(frame)
+    return pd.concat(frames, ignore_index=True)
+
+
+def canonical_table(
+    a: pd.DataFrame, b: pd.DataFrame, keys: list[str], throughput: str | None
+) -> pd.DataFrame:
+    """Throughput and p50 latency ratios for each paired row of a canonical
+    experiment. A p50 of zero on side a gives no p50 ratio."""
+    merged = paired_merge(a, b, keys)
+    out = merged[keys].copy()
+    if throughput is None:
+        out["tps_a"] = 1000.0 / merged["mean_ms_a"]
+        out["tps_b"] = 1000.0 / merged["mean_ms_b"]
+    else:
+        out["tps_a"] = merged[f"{throughput}_a"]
+        out["tps_b"] = merged[f"{throughput}_b"]
+    out["tps-ratio"] = out["tps_b"] / out["tps_a"]
+    out["p50_a"] = merged["p50_ms_a"]
+    out["p50_b"] = merged["p50_ms_b"]
+    out["p50-ratio"] = (out["p50_b"] / out["p50_a"]).where(out["p50_a"] > 0)
+    out["converged"] = merged["converged_a"].astype(bool) & merged[
+        "converged_b"
+    ].astype(bool)
+    return out.sort_values(keys, ignore_index=True)
+
+
 # ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
@@ -1475,6 +1557,28 @@ def main() -> int:
                         f"mix-agg-replays/tx[{mode}/{layout}]",
                         grp["replays-ratio"],
                         lower_is_better=True,
+                    )
+                )
+
+    for name, keys, group, reader, throughput in CANONICAL:
+        fa = canonical_frame(args.a, name, reader)
+        fb = canonical_frame(args.b, name, reader)
+        if fa is None or fb is None:
+            continue
+        tbl = canonical_table(fa, fb, keys, throughput)
+        print_table(f"{name} per cell ({lb}/{la})", tbl)
+        # One line for the whole experiment, then one for each group.
+        groups = [("", tbl)] + [
+            (f"[{group}={value}]", grp) for value, grp in tbl.groupby(group)
+        ]
+        for label, grp in groups:
+            for metric, lower_is_better in [("tps", False), ("p50", True)]:
+                summaries.append(
+                    summarize(
+                        f"{name}-{metric}{label}",
+                        grp[f"{metric}-ratio"],
+                        lower_is_better=lower_is_better,
+                        converged=grp["converged"],
                     )
                 )
 

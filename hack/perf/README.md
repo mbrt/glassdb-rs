@@ -303,7 +303,8 @@ EXTENDED=1 hack/perf/compare_refs.sh
 
 To compare result files that already exist, such as a real S3 run against a
 local model run, call `compare.py` directly. It reads the `mixed`,
-`contention`, and `inline-pressure` experiments of each directory, from
+`contention`, `inline-pressure`, `workers`, `conflict-sweep`, and `stale-reads`
+experiments of each directory, from
 `<experiment>.json` or from any other result file of the directory that has the
 experiment, such as the result of `make bench-all`. It compares the experiments
 that both directories have.
@@ -313,9 +314,15 @@ hack/perf/compare.py --a hack/aws-bench/out --label-a s3 --b out-model --label-b
   --out /tmp/cmp-plots --summary-out /tmp/cmp-plots/summary.md
 ```
 
+Both directories must have the same runs, because the tables pair the cells
+by run. For a reader of `stale-reads`, which has one worker, the throughput is
+the inverse of its mean latency.
+
 It prints tables of the ratio b/a and a verdict for each metric, and draws one
-set of overlay figures per experiment: `cmp-mixed-*.png` and
-`cmp-contention-latency.png`. Draw the overlays alone with
+set of overlay figures for `mixed` and for `contention`: `cmp-mixed-*.png`
+and `cmp-contention-latency.png`. The other experiments get tables only, with
+one summary line for each experiment and one for each shape, count of keys, or
+read. Draw the overlays alone with
 `plot_results.py --out DIR --series s3=hack/aws-bench/out/mixed.json --series model=out-model/mixed.json`.
 
 ## CPU profiling

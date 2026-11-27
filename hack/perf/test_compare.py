@@ -31,7 +31,13 @@ def load_compare():
 
 compare = load_compare()
 pd = compare.pd
-from perfbench_fixtures import contention_cell, mixed_cell, report as envelope  # noqa: E402
+from perfbench_fixtures import (  # noqa: E402
+    conflict_cell,
+    contention_cell,
+    mixed_cell,
+    report as envelope,
+    stale_cell,
+)
 
 
 class CompareTest(unittest.TestCase):
@@ -288,6 +294,90 @@ class CompareTest(unittest.TestCase):
             stats = compare.perfbench_contention_frames(path)
 
         self.assertEqual(list(stats["count"]), [2])
+
+    def test_conflict_sweep_cells_pair_by_pool_and_instances(self) -> None:
+        def write(path: Path, value: float) -> None:
+            cells = [
+                conflict_cell(1, 100, databases=1, value=value),
+                conflict_cell(1, 100, databases=5, value=value * 2),
+            ]
+            report = envelope(
+                "conflict-sweep",
+                [{"run": 1, "cells": cells}],
+                backend="s3",
+                modelTimeSpeedup=1.0,
+            )
+            path.mkdir()
+            (path / "conflict-sweep.json").write_text(json.dumps(report))
+
+        name, keys, _, reader, throughput = compare.CANONICAL[1]
+        self.assertEqual(name, "conflict-sweep")
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            write(a, 100.0)
+            write(b, 50.0)
+            tbl = compare.canonical_table(
+                compare.canonical_frame(a, name, reader),
+                compare.canonical_frame(b, name, reader),
+                keys,
+                throughput,
+            )
+
+        self.assertEqual(list(tbl["databases"]), [1, 5])
+        self.assertEqual(list(tbl["tps-ratio"]), [0.5, 0.5])
+        self.assertEqual(list(tbl["p50-ratio"]), [0.5, 0.5])
+        self.assertTrue(tbl["converged"].all())
+
+    def test_stale_reader_throughput_is_the_inverse_of_its_mean(self) -> None:
+        def write(path: Path, run: int, converged: bool) -> None:
+            cell = stale_cell(run, 50, converged=converged)
+            report = envelope(
+                "stale-reads",
+                [{"run": 1, "cells": [cell]}],
+                backend="s3",
+                modelTimeSpeedup=1.0,
+            )
+            path.mkdir()
+            (path / "stale-reads.json").write_text(json.dumps(report))
+
+        name, keys, _, reader, throughput = compare.CANONICAL[2]
+        self.assertEqual(name, "stale-reads")
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            # The means of the readers of b are those of a, plus 1.5 ms.
+            write(a, 1, converged=False)
+            write(b, 2, converged=True)
+            tbl = compare.canonical_table(
+                compare.canonical_frame(a, name, reader),
+                compare.canonical_frame(b, name, reader),
+                keys,
+                throughput,
+            )
+
+        # `ro-single`, the first reader of the fixture.
+        strong = tbl[(tbl["keys"] == 1) & (tbl["read"] == "strong")].iloc[0]
+        self.assertEqual(strong["tps_a"], 1000.0 / ((1 + 50) * 1.5))
+        self.assertEqual(strong["tps_b"], 1000.0 / ((2 + 50) * 1.5))
+        # A side that did not converge leaves the row unconverged.
+        self.assertFalse(tbl["converged"].any())
+
+    def test_runs_of_several_files_are_numbered_in_sequence(self) -> None:
+        name, keys, _, reader, throughput = compare.CANONICAL[1]
+        report = envelope(
+            "conflict-sweep",
+            [{"run": 1, "cells": [conflict_cell(1, 100)]}],
+            backend="s3",
+            modelTimeSpeedup=1.0,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for run in ["1", "2"]:
+                (path / "runs" / run).mkdir(parents=True)
+                (path / "runs" / run / f"{name}.json").write_text(json.dumps(report))
+            frame = compare.canonical_frame(path, name, reader)
+            tbl = compare.canonical_table(frame, frame, keys, throughput)
+
+        self.assertEqual(list(tbl["run"]), [1, 2])
 
     def test_mixed_aggregate_table_accepts_legacy_replays_per_tx(self) -> None:
         def cells(replays_per_tx: float):
