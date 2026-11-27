@@ -216,6 +216,11 @@ def _geomean(s: pd.Series) -> float:
 # floor is not consulted for fresh results.
 LOW_SAMPLE_FLOOR = 1000
 
+# A cell where S3 throttled more than this part of the attempts measured the
+# capacity of an S3 partition, not the engine or the model. Its ratios stay in
+# the tables, and the digest leaves them out.
+THROTTLED_LIMIT = 0.01
+
 # Ratios within +/- this of 1.0 are called `~same` rather than better/worse, so
 # run-to-run jitter is not read as a real move.
 SAME_TOL = 0.02
@@ -729,6 +734,7 @@ def mixed_shape_table(a: Any, b: Any) -> pd.DataFrame:
                     # JSON, in which case the digest falls back to a sample floor.
                     "converged_a": x.get("converged"),
                     "converged_b": y.get("converged"),
+                    "throttled": _throttled(ca[key], cb[key]),
                     "relCi_b": y.get("relCi", float("nan")),
                     "tps_a": x.get("txPerSec", float("nan")),
                     "tps_b": y.get("txPerSec", float("nan")),
@@ -753,6 +759,22 @@ def mixed_shape_table(a: Any, b: Any) -> pd.DataFrame:
                 }
             )
     return pd.DataFrame(rows)
+
+
+def _throttled(*cells: dict) -> bool:
+    """Whether S3 throttled any of `cells` above [`THROTTLED_LIMIT`]."""
+    return any(
+        perfbench_results.throttled_fraction(cell) > THROTTLED_LIMIT for cell in cells
+    )
+
+
+def unthrottled(tbl: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Return the rows of `tbl` that S3 did not throttle, and a digest tag that
+    counts the rows left out."""
+    throttled = tbl["throttled"].astype(bool)
+    excluded = int(throttled.sum())
+    tag = f" [{excluded} throttled left out]" if excluded else ""
+    return tbl[~throttled], tag
 
 
 def _paired_converged(grp: pd.DataFrame) -> pd.Series | None:
@@ -854,10 +876,14 @@ def canonical_frame(input_dir: Path, name: str, reader) -> pd.DataFrame | None:
 
 def canonical_table(
     a: pd.DataFrame, b: pd.DataFrame, keys: list[str], throughput: str | None
-) -> pd.DataFrame:
-    """Throughput and p50 latency ratios for each paired row of a canonical
-    experiment. A p50 of zero on side a gives no p50 ratio."""
-    merged = paired_merge(a, b, keys)
+) -> tuple[pd.DataFrame, int]:
+    """Throughput and p50 latency ratios for each row of a canonical experiment
+    that both sides have, and the count of the rows of only one side. A run on
+    real storage that fails keeps only the cells before the failure, so the
+    rows pair on the cells of both sides. A p50 of zero on side a gives no p50
+    ratio."""
+    merged = a.merge(b, on=keys, suffixes=("_a", "_b"), validate="one_to_one")
+    unpaired = len(a) + len(b) - 2 * len(merged)
     out = merged[keys].copy()
     if throughput is None:
         out["tps_a"] = 1000.0 / merged["mean_ms_a"]
@@ -872,7 +898,10 @@ def canonical_table(
     out["converged"] = merged["converged_a"].astype(bool) & merged[
         "converged_b"
     ].astype(bool)
-    return out.sort_values(keys, ignore_index=True)
+    out["throttled"] = (merged["throttled_a"] > THROTTLED_LIMIT) | (
+        merged["throttled_b"] > THROTTLED_LIMIT
+    )
+    return out.sort_values(keys, ignore_index=True), unpaired
 
 
 # ---------------------------------------------------------------------------
@@ -1503,6 +1532,7 @@ def main() -> int:
                 "opsPerTx_b",
                 "ops-ratio",
                 "replays-ratio",
+                "throttled",
             ]
             print_table(f"Mixed workload per-shape ({lb}/{la})", tbl[cols])
             # Throughput ratio per shape (geomean aggregates mode/affinity cells).
@@ -1511,15 +1541,17 @@ def main() -> int:
             # cell that hit the time cap first is flagged [unconverged] (see
             # `_paired_converged`).
             for shape, grp in tbl.groupby("shape"):
-                summaries.append(
-                    summarize(
-                        f"mix-tps[{shape}]",
-                        grp["tps-ratio"],
-                        lower_is_better=False,
-                        samples=grp["committed_b"],
-                        converged=_paired_converged(grp),
+                kept, tag = unthrottled(grp)
+                for metric, lower_is_better in [("tps", False), ("p50", True)]:
+                    summaries.append(
+                        summarize(
+                            f"mix-{metric}[{shape}]{tag}",
+                            kept[f"{metric}-ratio"],
+                            lower_is_better=lower_is_better,
+                            samples=kept["committed_b"],
+                            converged=_paired_converged(kept),
+                        )
                     )
-                )
             # Retain per-shape op summaries for legacy per-shape topology JSON.
             ops = tbl.dropna(subset=["ops-ratio"])
             for (mode, shape), grp in ops.groupby(["mode", "shape"]):
@@ -1565,20 +1597,23 @@ def main() -> int:
         fb = canonical_frame(args.b, name, reader)
         if fa is None or fb is None:
             continue
-        tbl = canonical_table(fa, fb, keys, throughput)
+        tbl, unpaired = canonical_table(fa, fb, keys, throughput)
         print_table(f"{name} per cell ({lb}/{la})", tbl)
+        if unpaired:
+            summaries.append(f"{name}: {unpaired} rows of only one side left out")
         # One line for the whole experiment, then one for each group.
         groups = [("", tbl)] + [
             (f"[{group}={value}]", grp) for value, grp in tbl.groupby(group)
         ]
         for label, grp in groups:
+            kept, tag = unthrottled(grp)
             for metric, lower_is_better in [("tps", False), ("p50", True)]:
                 summaries.append(
                     summarize(
-                        f"{name}-{metric}{label}",
-                        grp[f"{metric}-ratio"],
+                        f"{name}-{metric}{label}{tag}",
+                        kept[f"{metric}-ratio"],
                         lower_is_better=lower_is_better,
-                        converged=grp["converged"],
+                        converged=kept["converged"],
                     )
                 )
 

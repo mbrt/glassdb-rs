@@ -62,6 +62,22 @@ class ReportMetadata:
     model_time_speedup: float
 
 
+def throttled_fraction(cell: dict) -> float:
+    """Return the part of the S3 attempts of a cell that S3 throttled, or NaN
+    when the cell has no `s3Attempts` (a storage other than S3)."""
+    attempts = cell.get("s3Attempts")
+    if not isinstance(attempts, dict):
+        return float("nan")
+    total = throttled = 0
+    for kind in ("reads", "writes"):
+        outcomes = _object(attempts.get(kind), f"s3Attempts.{kind}")
+        total += _integer(outcomes.get("attempts"), f"s3Attempts.{kind}.attempts")
+        throttled += _integer(
+            outcomes.get("throttled"), f"s3Attempts.{kind}.throttled"
+        )
+    return throttled / total if total else 0.0
+
+
 def body_replays(cell: dict) -> int:
     # Older perfbench JSON used ``retries`` for body replay counts.
     return cell.get("replays", cell.get("retries", 0))
@@ -267,6 +283,7 @@ def read_mixed(
                     "p50_ms": p50_ms,
                     "p90_ms": p90_ms,
                     "converged": shape.get("converged") is True,
+                    "throttled": throttled_fraction(cell),
                 }
             )
 
@@ -335,6 +352,7 @@ def read_stale(
                         "p50_ms": p50_ms,
                         "p90_ms": p90_ms,
                         "converged": shape.get("converged") is True,
+                        "throttled": throttled_fraction(cell),
                     }
                 )
     return meta, pd.DataFrame(rows)
@@ -434,6 +452,7 @@ def read_conflict_sweep(
                     "p50_ms": p50_ms,
                     "p90_ms": p90_ms,
                     "converged": shape.get("converged") is True,
+                    "throttled": throttled_fraction(cell),
                 }
             )
     if not rows:
