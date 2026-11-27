@@ -397,6 +397,7 @@ async fn run_cell(
     let warm_model_start = rt::Instant::now();
     let changes_start = topology_stats(&databases);
     let gc_start = gc_stats(&databases);
+    let warm_attempts_start = storage.attempts.as_ref().map(AttemptCounter::snapshot);
     let warm_up = &spec.params.warm_up;
     let (warm_stage, mut measure_stage) = Stage::split(
         warm_model_start,
@@ -419,8 +420,16 @@ async fn run_cell(
         let remaining = warm_up.timeout.saturating_sub(warm_model_start.elapsed());
         match warm_up.quiet {
             Some(quiet) => {
+                // S3 throttles a prefix until it has partitioned it for the
+                // load, so the warm-up also waits for the throttles to stop.
+                let throttles = || {
+                    storage.attempts.as_ref().map_or(0, |attempts| {
+                        let counts = attempts.snapshot();
+                        counts.reads.throttled + counts.writes.throttled
+                    })
+                };
                 let wait = seed::wait_for_quiet(
-                    || structural_changes(&databases),
+                    || structural_changes(&databases) + throttles(),
                     &shared.stop,
                     quiet,
                     warm_up.quiet_rate,
@@ -447,6 +456,11 @@ async fn run_cell(
         quiet,
         change_rate,
         gc: (gc_stats(&databases) - gc_start).into(),
+        s3_attempts: storage
+            .attempts
+            .as_ref()
+            .zip(warm_attempts_start)
+            .map(|(attempts, start)| attempts.snapshot() - start),
     };
     crate::progress::debug!(
         "  warm-up took {}ms: {} splits and {} merges{}{}",

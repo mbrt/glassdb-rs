@@ -308,9 +308,12 @@ each leaf.
 
 ## End conditions
 
-A warm-up ends when the splits and merges of all database instances in the last
-`quiet` window of model time are at most `quiet-rate` in each second of model
-time, or at its timeout. Under a constant load, the topology can keep changing
+A warm-up ends when the changes in the last `quiet` window of model time are at
+most `quiet-rate` in each second of model time, or at its timeout. The changes
+are the splits and merges of all database instances and, with `--backend=s3`
+and `--backend=fakes3`, the throttled S3 attempts. S3 throttles a prefix until
+it has partitioned the prefix for the load, so the measurement starts on a
+partitioned bucket. Under a constant load, the topology can keep changing
 slowly near its stable boundaries, so a warm-up does not wait for no change at
 all. A measurement ends on its end condition, or at `max-duration`:
 
@@ -318,7 +321,7 @@ all. A measurement ends on its end condition, or at `max-duration`:
 | --- | --- | --- |
 | `cell.warm-up.minimum` | `"5s"` | Minimum model time. |
 | `cell.warm-up.quiet` | `"10s"` | The model time window of the quiet check. `"never"` runs until `timeout`. |
-| `cell.warm-up.quiet-rate` | 0.2 | The splits and merges of all instances in each second of model time of a `quiet` window, at or below which the warm-up ends. 0 waits for a window without changes. |
+| `cell.warm-up.quiet-rate` | 0.2 | The changes (splits, merges, and S3 throttles) in each second of model time of a `quiet` window, at or below which the warm-up ends. 0 waits for a window without changes. |
 | `cell.warm-up.timeout` | `"60s"` | Maximum model time. `"0s"` is no warm-up. |
 | `cell.measure.until` | `"converged"` | The end condition. `"converged"`: every shape has `window-commits` commits in each throughput window on average. `"duration"`: exactly `duration`. `"passes"`: each worker makes one pass of its `sequence` source. `"no-locked-pass"`: each such worker makes passes until one pass takes no lock; that pass is not in the measurement. |
 | `cell.measure.duration` | `"2s"` | Minimum measurement for `converged`, the measurement for `duration`. |
@@ -485,14 +488,19 @@ the canonical plots and of the CI comparison reject them. Each entry has the `na
   `databaseLimit` and `workersPerShape` when the workload uses
   `cell.databases` and `cell.workers`;
 - `seed`: its splits, wall time, and its full GCs;
-- `warmup`: wall time, splits, merges, whether it became quiet, the splits
-  and merges in each second of model time of its last `quiet` window
-  (`changeRate`, null
-  with no full window), and its GC activity; `fullGc`: the full GCs after the warm-up;
+- `warmup`: wall time, splits, merges, whether it became quiet, the changes
+  (splits, merges, and S3 throttles) in each second of model time of its last
+  `quiet` window (`changeRate`, null
+  with no full window), its GC activity, and, with `--backend=s3` and
+  `--backend=fakes3`, the attempts of the S3 client in the warm-up
+  (`s3Attempts`, as below); `fullGc`: the full GCs after the warm-up;
 - `measure`: wall time, whether its end condition was met, its splits and
   merges, and the worker drain time after it;
 - `shapes`: for each shape of each group, its commits, whether it converged,
-  the throughput windows with their `relCi`, the mean latency with its
+  the throughput windows with their `relCi`, the retries of its transactions
+  in the measurement and the drain after the storage was unavailable
+  (`unavailableRetries`; a transaction is retried up to 10 times, and then the
+  run fails), the mean latency with its
   standard error, and the p50 and p90;
 - `groups`: the counters of each instance in the measurement, with its
   shutdown, unless the next cell continues on the same instances.
@@ -533,8 +541,8 @@ seed share one seed, and each cell gets its own copy. With other backends, each
 cell writes its keys again.
 
 Each cell then runs its load without measuring it. The warm-up lasts at least
-`cell.warm-up.minimum`, and then until the rate of splits and merges in a
-`cell.warm-up.quiet` window of model time is at most `cell.warm-up.quiet-rate`,
+`cell.warm-up.minimum`, and then until the rate of splits, merges, and S3
+throttles in a `cell.warm-up.quiet` window of model time is at most `cell.warm-up.quiet-rate`,
 or until `cell.warm-up.timeout`. Under load, the tree often keeps splitting, so
 a loaded cell usually measures after the timeout.
 `hack/perf/investigations.md` explains why the splits continue.

@@ -83,13 +83,16 @@ pub(crate) struct WarmupResult {
     pub(crate) split_completed: u64,
     pub(crate) merge_completed: u64,
     pub(crate) wall_ms: u64,
-    /// Whether the rate of splits and merges went down to the quiet rate
-    /// before the warm-up timeout.
+    /// Whether the rate of changes (splits, merges, and S3 throttles) went
+    /// down to the quiet rate before the warm-up timeout.
     pub(crate) quiet: bool,
-    /// The splits and merges in each second of model time of the last quiet
-    /// window, or none if the warm-up had no full window.
+    /// The changes in each second of model time of the last quiet window, or
+    /// none if the warm-up had no full window.
     pub(crate) change_rate: Option<f64>,
     pub(crate) gc: GcResult,
+    /// The attempts of the S3 client in the warm-up, with an S3 backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) s3_attempts: Option<AttemptCounts>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -208,6 +211,9 @@ pub(crate) struct ShapeResult {
     /// means the cell hit its maximum duration first, so read this shape's
     /// throughput as indicative and its distribution as noisier.
     pub(crate) converged: bool,
+    /// The retries of the committed transactions after the storage was
+    /// unavailable, for example throttled.
+    pub(crate) unavailable_retries: u64,
 }
 
 /// The structural changes of each instance in one second of model time.
@@ -346,6 +352,7 @@ impl ShapeResult {
             rel_ci: batch_means_rel_ci(&window_counts),
             window_ms: duration.as_secs_f64() * 1000.0 / THROUGHPUT_WINDOWS as f64,
             converged: target == 0 || windowed >= target,
+            unavailable_retries: results.unavailable_retries,
             window_counts,
         }
     }
@@ -456,6 +463,7 @@ mod tests {
             samples: vec![Duration::from_millis(10); 4],
             completions: (0..4).map(|i| Duration::from_millis(100 * i)).collect(),
             tot_duration: Duration::from_secs(1),
+            unavailable_retries: 0,
         };
         let shape = ShapeResult::summarize("s", "g", 1, &results, 4);
         assert!(shape.converged);

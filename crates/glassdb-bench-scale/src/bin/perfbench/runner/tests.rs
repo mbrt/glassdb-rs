@@ -1,6 +1,7 @@
 //! Runs of small experiments on the memory backend without delays.
 
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use glassdb::middleware::{DelayOptions, ProviderLatencyProfile, RateLimit, WriteRateLimits};
@@ -8,6 +9,7 @@ use glassdb::middleware::{DelayOptions, ProviderLatencyProfile, RateLimit, Write
 use super::config::{Resolved, Selection, repository_experiment};
 use super::result::RunResult;
 use crate::Execution;
+use crate::attempts::AttemptCounter;
 use crate::backend::Factory;
 
 fn factory() -> Factory {
@@ -41,16 +43,28 @@ fn run(experiment: &str, set: &[&str]) -> Result<Vec<serde_json::Value>, Box<dyn
 
 /// Runs `resolved`, and returns its cells as JSON.
 fn run_resolved(resolved: &Resolved) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    run_on(&runtime()?, &factory(), resolved)
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
+        .build()
+}
+
+/// Runs `resolved` on the storage of `factory`, and returns its cells as JSON.
+fn run_on(
+    runtime: &tokio::runtime::Runtime,
+    factory: &Factory,
+    resolved: &Resolved,
+) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
     let execution = Execution {
         runs: 1,
         run_cooldown: Duration::ZERO,
         drain_timeout: Duration::from_secs(10),
         transaction_cpu: crate::time::TransactionCpu::ZERO,
     };
-    let runs: Vec<RunResult> = super::run(&runtime, &factory(), resolved, execution)?;
+    let runs: Vec<RunResult> = super::run(runtime, factory, resolved, execution)?;
     let json = serde_json::to_value(&runs)?;
     Ok(json[0]["cells"].as_array().cloned().unwrap_or_default())
 }
@@ -326,5 +340,55 @@ fn convergence_does_not_wait_for_a_load_shape() -> Result<(), Box<dyn Error>> {
     assert_eq!(shape["shape"], "ro-single");
     assert_eq!(shape["converged"], true);
     assert_eq!(cells[0]["measure"]["met"], true);
+    Ok(())
+}
+
+// S3 throttles a prefix until it has partitioned it, so a warm-up that still
+// sees throttles does not end as quiet, even with a stable topology.
+#[test]
+fn throttles_keep_the_warm_up_from_being_quiet() -> Result<(), Box<dyn Error>> {
+    let runtime = runtime()?;
+    let fake = runtime.block_on(glassdb::s3::FakeS3::start());
+    let attempts = AttemptCounter::default();
+    let factory = Factory::S3 {
+        client: aws_sdk_s3::Client::from_conf(
+            fake.client_config().interceptor(attempts.clone()).build(),
+        ),
+        bucket: "bench".to_string(),
+        attempts,
+        _fake: None,
+    };
+    let mut set = SHORT.to_vec();
+    set.extend([
+        "pools.wide.keys=100",
+        "cell.databases=1",
+        "cell.collections=1",
+        "cell.workers=1",
+        "cell.warm-up.minimum=\"0s\"",
+        "cell.warm-up.quiet=\"1s\"",
+        "cell.warm-up.quiet-rate=0",
+        "cell.warm-up.timeout=\"2s\"",
+    ]);
+    let resolved = resolve("workers", &set)?;
+    let done = AtomicBool::new(false);
+    let cells = std::thread::scope(|scope| {
+        // Like S3 under load, the fake throttles a part of the requests, so
+        // that each retries through.
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                fake.set_slowdown(1, None);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let cells = run_on(&runtime, &factory, &resolved);
+        done.store(true, Ordering::Relaxed);
+        cells
+    })?;
+    let warmup = &cells[0]["warmup"];
+    assert_eq!(warmup["quiet"], false, "{warmup}");
+    assert!(warmup["changeRate"].as_f64() > Some(0.0), "{warmup}");
+    let throttled = &warmup["s3Attempts"];
+    let count = |kind: &str| throttled[kind]["throttled"].as_u64().unwrap_or(0);
+    assert!(count("reads") + count("writes") > 0, "{warmup}");
     Ok(())
 }
