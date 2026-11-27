@@ -218,6 +218,11 @@ impl S3Backend {
                 ConditionalPutAction::Retry(after) => glassdb_concurr::rt::sleep(after).await,
                 ConditionalPutAction::Precondition => return Err(BackendError::Precondition),
                 ConditionalPutAction::InDoubt => return Err(in_doubt("Write", path)),
+                ConditionalPutAction::Throttled => {
+                    return Err(BackendError::Unavailable(format!(
+                        "Write({path}): throttled until the retry budget ran out"
+                    )));
+                }
                 ConditionalPutAction::Terminal(failure) => {
                     return Err(annotate("Write", path, *failure));
                 }
@@ -239,6 +244,7 @@ enum ConditionalPutAction<E> {
     Retry(Duration),
     Precondition,
     InDoubt,
+    Throttled,
     Terminal(Box<ProviderFailure<E>>),
 }
 
@@ -284,6 +290,9 @@ impl ConditionalPutState {
             }
             _ if self.may_have_applied => ConditionalPutAction::InDoubt,
             ProviderFact::Conflict => ConditionalPutAction::Precondition,
+            // The last attempt of the budget was throttled, and no attempt
+            // may have applied: the storage is unavailable rather than failed.
+            ProviderFact::Throttle => ConditionalPutAction::Throttled,
             _ => ConditionalPutAction::Terminal(failure),
         }
     }

@@ -367,6 +367,7 @@ enum PutAction {
     Retry(Duration),
     Precondition,
     InDoubt,
+    Throttled,
     Terminal(ProviderFact),
 }
 
@@ -376,6 +377,7 @@ fn put_action(action: ConditionalPutAction<PutObjectError>) -> PutAction {
         ConditionalPutAction::Retry(after) => PutAction::Retry(after),
         ConditionalPutAction::Precondition => PutAction::Precondition,
         ConditionalPutAction::InDoubt => PutAction::InDoubt,
+        ConditionalPutAction::Throttled => PutAction::Throttled,
         ConditionalPutAction::Terminal(failure) => PutAction::Terminal(failure.fact),
     }
 }
@@ -464,7 +466,7 @@ fn conditional_put_retry_exhaustion_table() {
             "throttle",
             ProviderFact::Throttle,
             DEFAULT_MAX_ATTEMPTS,
-            PutAction::Terminal(ProviderFact::Throttle),
+            PutAction::Throttled,
             false,
         ),
         (
