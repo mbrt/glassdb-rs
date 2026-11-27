@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use glassdb_concurr::rt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
@@ -46,10 +47,15 @@ pub(super) async fn handle(
 
     let is_list = key.is_empty() && method == Method::GET && query.contains("list-type=2");
 
-    // Simulate the operation's wire latency before serving, so the client's
-    // connection pool sees realistic in-flight times.
-    if let Some(model) = &state.latency {
-        model.sleep_for(&method, is_list).await;
+    // Simulate the latency of the request around serving it, so the client's
+    // connection pool sees realistic in-flight times, and the request applies
+    // after its lead.
+    let latency = state
+        .latency
+        .as_ref()
+        .and_then(|model| Some((model, model.of_request(&method, is_list)?)));
+    if let Some((_, latency)) = latency {
+        rt::sleep(latency.lead()).await;
     }
 
     let response = if key.is_empty() {
@@ -69,6 +75,9 @@ pub(super) async fn handle(
             _ => xml_error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "nope"),
         }
     };
+    if let Some((model, latency)) = latency {
+        rt::sleep(model.rest(latency, response.status())).await;
+    }
     Ok(response)
 }
 

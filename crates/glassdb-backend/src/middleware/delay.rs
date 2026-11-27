@@ -16,14 +16,18 @@ use crate::{Backend, BackendError, ListCursor, ListLimit, ListPage, ReadReply, R
 
 use super::latency::{Lognormal, LognormalError};
 
-/// Typical latency values observed with Google Cloud Storage.
+/// Typical latency values observed with Google Cloud Storage. There is no
+/// measurement of unchanged reads and failed writes, so they take the latency
+/// of a read and of a write.
 pub fn gcs_delays() -> DelayOptions {
+    let read = Latency::new(57, 7);
+    let write = Latency::new(70, 15);
     DelayOptions {
         latency: ProviderLatencyProfile {
-            meta_read: Latency::new(22, 7),
-            meta_write: Latency::new(31, 8),
-            obj_read: Latency::new(57, 7),
-            obj_write: Latency::new(70, 15),
+            read,
+            read_unchanged: read,
+            write,
+            write_failed: write,
             list: Latency::new(10, 3),
         },
         rate_limits: WriteRateLimits {
@@ -38,9 +42,11 @@ pub fn gcs_delays() -> DelayOptions {
     }
 }
 
-/// Typical latency values for Amazon S3 Standard accessed in-region, derived
-/// from AWS guidance and public benchmarks (p50 GET ~30 ms, p50 PUT ~70 ms,
-/// with a long right tail captured by the lognormal model).
+/// Typical latency values for Amazon S3 Standard accessed in-region. Each
+/// lognormal has the p50 and the p90 of the requests of 1 KiB that
+/// `backendbench` measured from EC2 in us-east-1
+/// (`hack/aws-bench/out/backendbench.md`). Above the p90, the model is faster
+/// than S3: its p99 of a write is about 50 ms, and S3 measured 68 ms.
 ///
 /// Unlike GCS, S3 has no per-object write limit; throughput scales per prefix.
 /// `same_obj_write_ps` is therefore set high so the per-object limiter never
@@ -56,11 +62,11 @@ pub fn gcs_delays() -> DelayOptions {
 pub fn s3_delays() -> DelayOptions {
     DelayOptions {
         latency: ProviderLatencyProfile {
-            meta_read: Latency::new(21, 9),
-            meta_write: Latency::new(75, 19),
-            obj_read: Latency::new(22, 9),
-            obj_write: Latency::new(55, 18),
-            list: Latency::new(22, 8),
+            read: Latency::new(24, 5),
+            read_unchanged: Latency::new(10, 2),
+            write: Latency::new(41, 4),
+            write_failed: Latency::new(22, 3),
+            list: Latency::new(15, 2),
         },
         rate_limits: WriteRateLimits {
             same_obj_write_ps: RateLimit::PerSecond(NonZeroU32::new(3500).unwrap()),
@@ -79,13 +85,24 @@ pub struct Latency {
     pub std_dev: Duration,
 }
 
-/// Latencies observed for each type of provider operation.
+/// The latency of each outcome of a provider request.
+///
+/// The provider applies a request part of the way into its latency. A
+/// simulated request waits for a lead first: half the mean of the fast outcome
+/// of its kind (`read_unchanged` for a read, `write_failed` for a write, and
+/// `list` for a list). Then it runs, and it waits for the rest of the latency
+/// of its outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderLatencyProfile {
-    pub meta_read: Latency,
-    pub meta_write: Latency,
-    pub obj_read: Latency,
-    pub obj_write: Latency,
+    /// A read that returns an object, or that finds no object.
+    pub read: Latency,
+    /// A conditional read of an object that did not change (`304`).
+    pub read_unchanged: Latency,
+    /// A write or a delete that applies.
+    pub write: Latency,
+    /// A conditional write or delete whose precondition fails (`412`).
+    pub write_failed: Latency,
+    /// One page of a list.
     pub list: Latency,
 }
 
@@ -94,13 +111,97 @@ impl ProviderLatencyProfile {
     pub fn zero() -> Self {
         let zero = Latency::new(0, 0);
         Self {
-            meta_read: zero,
-            meta_write: zero,
-            obj_read: zero,
-            obj_write: zero,
+            read: zero,
+            read_unchanged: zero,
+            write: zero,
+            write_failed: zero,
             list: zero,
         }
     }
+
+    /// Returns the outcome latencies as one sampler for each kind of request.
+    pub fn samplers(&self) -> Result<RequestLatencies, LognormalError> {
+        Ok(RequestLatencies {
+            read: OutcomeLatency::new(self.read, self.read_unchanged)?,
+            write: OutcomeLatency::new(self.write, self.write_failed)?,
+            list: OutcomeLatency::new(self.list, self.list)?,
+        })
+    }
+
+    /// Returns each latency of the profile, for a change of all of them.
+    pub fn latencies_mut(&mut self) -> [&mut Latency; 5] {
+        [
+            &mut self.read,
+            &mut self.read_unchanged,
+            &mut self.write,
+            &mut self.write_failed,
+            &mut self.list,
+        ]
+    }
+}
+
+/// The latency samplers of each kind of provider request.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLatencies {
+    pub read: OutcomeLatency,
+    pub write: OutcomeLatency,
+    pub list: OutcomeLatency,
+}
+
+/// Which result of a provider request sets the rest of its latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// The request returned or changed an object, or found no object.
+    Served,
+    /// The precondition of the request was false: a conditional read of an
+    /// unchanged object, or a rejected mutation.
+    PreconditionFalse,
+}
+
+/// The latency of one kind of request: a fixed lead before the provider applies
+/// it, and the rest of the latency of its outcome after. The lead is half the
+/// mean of a request whose precondition is false, the fast outcome.
+#[derive(Debug, Clone, Copy)]
+pub struct OutcomeLatency {
+    lead: Duration,
+    served: Lognormal,
+    precondition_false: Lognormal,
+}
+
+impl OutcomeLatency {
+    fn new(served: Latency, precondition_false: Latency) -> Result<Self, LognormalError> {
+        Ok(Self {
+            lead: precondition_false.mean / 2,
+            served: lognormal(served)?,
+            precondition_false: lognormal(precondition_false)?,
+        })
+    }
+
+    /// Returns the wait before the provider applies the request.
+    pub fn lead(&self) -> Duration {
+        self.lead
+    }
+
+    /// Samples the latency of `outcome`, and returns the part that is left
+    /// after the lead.
+    pub fn rest<R: rand::Rng + ?Sized>(
+        &self,
+        outcome: RequestOutcome,
+        uniform: &mut R,
+    ) -> Duration {
+        let distribution = match outcome {
+            RequestOutcome::Served => &self.served,
+            RequestOutcome::PreconditionFalse => &self.precondition_false,
+        };
+        let total = secs_f64_or_zero(distribution.sample(uniform) / 1_000.0);
+        total.saturating_sub(self.lead)
+    }
+}
+
+fn lognormal(latency: Latency) -> Result<Lognormal, LognormalError> {
+    let mean_ms = latency.mean.as_secs_f64() * 1_000.0;
+    let standard_deviation_ms = latency.std_dev.as_secs_f64() * 1_000.0;
+    Lognormal::new(mean_ms, standard_deviation_ms)
 }
 
 impl Latency {
@@ -171,9 +272,7 @@ pub enum DelayOptionsError {
 /// to the inner backend.
 pub struct DelayBackend {
     inner: Arc<dyn Backend>,
-    obj_read: Lognormal,
-    obj_write: Lognormal,
-    list: Lognormal,
+    latency: RequestLatencies,
     rlimit: Option<RateLimiter>,
     prefix_reads: Option<PrefixLimiter>,
     prefix_writes: Option<PrefixLimiter>,
@@ -181,10 +280,6 @@ pub struct DelayBackend {
 
 impl DelayBackend {
     /// Wraps `inner`, simulating the latencies described by `opts`.
-    ///
-    /// The conditional-only trait (ADR-042) has no metadata-only operations, so
-    /// `opts.latency.meta_read` / `opts.latency.meta_write` are unused here;
-    /// fake provider servers consume them from the shared latency profile.
     pub fn new(inner: Arc<dyn Backend>, opts: DelayOptions) -> Result<Self, DelayOptionsError> {
         let DelayOptions {
             latency,
@@ -204,24 +299,32 @@ impl DelayBackend {
             PrefixLimiter::from_limit(rate_limits.prefix_read_ps, rate_limits.prefix_depth)?;
         let prefix_writes =
             PrefixLimiter::from_limit(rate_limits.prefix_write_ps, rate_limits.prefix_depth)?;
-        let obj_read = latency_distribution(latency.obj_read)?;
-        let obj_write = latency_distribution(latency.obj_write)?;
-        let list = latency_distribution(latency.list)?;
+        let latency = latency.samplers()?;
 
         Ok(DelayBackend {
             inner,
-            obj_read,
-            obj_write,
-            list,
+            latency,
             rlimit,
             prefix_reads,
             prefix_writes,
         })
     }
 
-    async fn delay(&self, distribution: &Lognormal) {
-        let ms = distribution.sample(&mut ActiveEntropy);
-        rt::sleep(secs_f64_or_zero(ms / 1_000.0)).await;
+    /// Runs `request` after the lead of `latency`, and waits for the rest of
+    /// the latency of its outcome after it.
+    async fn delayed<T>(
+        &self,
+        latency: &OutcomeLatency,
+        request: impl Future<Output = Result<T, BackendError>>,
+    ) -> Result<T, BackendError> {
+        rt::sleep(latency.lead()).await;
+        let result = request.await;
+        let outcome = match result {
+            Err(BackendError::Precondition) => RequestOutcome::PreconditionFalse,
+            _ => RequestOutcome::Served,
+        };
+        rt::sleep(latency.rest(outcome, &mut ActiveEntropy)).await;
+        result
     }
 
     /// Blocks on the read prefix limiter (a no-op when it is disabled).
@@ -250,8 +353,8 @@ impl DelayBackend {
 impl Backend for DelayBackend {
     async fn read(&self, path: &str) -> Result<ReadReply, BackendError> {
         self.prefix_read_wait(path).await;
-        self.delay(&self.obj_read).await;
-        self.inner.read(path).await
+        self.delayed(&self.latency.read, self.inner.read(path))
+            .await
     }
 
     async fn read_if_modified(
@@ -260,8 +363,11 @@ impl Backend for DelayBackend {
         expected: &Revision,
     ) -> Result<ReadReply, BackendError> {
         self.prefix_read_wait(path).await;
-        self.delay(&self.obj_read).await;
-        self.inner.read_if_modified(path, expected).await
+        self.delayed(
+            &self.latency.read,
+            self.inner.read_if_modified(path, expected),
+        )
+        .await
     }
 
     async fn write_if(
@@ -272,8 +378,11 @@ impl Backend for DelayBackend {
     ) -> Result<Revision, BackendError> {
         self.prefix_write_wait(path).await;
         self.object_write_wait(path).await;
-        self.delay(&self.obj_write).await;
-        self.inner.write_if(path, value, expected).await
+        self.delayed(
+            &self.latency.write,
+            self.inner.write_if(path, value, expected),
+        )
+        .await
     }
 
     async fn write_if_not_exists(
@@ -283,15 +392,18 @@ impl Backend for DelayBackend {
     ) -> Result<Revision, BackendError> {
         self.prefix_write_wait(path).await;
         self.object_write_wait(path).await;
-        self.delay(&self.obj_write).await;
-        self.inner.write_if_not_exists(path, value).await
+        self.delayed(
+            &self.latency.write,
+            self.inner.write_if_not_exists(path, value),
+        )
+        .await
     }
 
     async fn delete_if(&self, path: &str, expected: &Revision) -> Result<(), BackendError> {
         self.prefix_write_wait(path).await;
         self.object_write_wait(path).await;
-        self.delay(&self.obj_write).await;
-        self.inner.delete_if(path, expected).await
+        self.delayed(&self.latency.write, self.inner.delete_if(path, expected))
+            .await
     }
 
     async fn list(
@@ -301,15 +413,9 @@ impl Backend for DelayBackend {
         limit: ListLimit,
     ) -> Result<ListPage, BackendError> {
         self.prefix_read_wait(prefix).await;
-        self.delay(&self.list).await;
-        self.inner.list(prefix, cursor, limit).await
+        self.delayed(&self.latency.list, self.inner.list(prefix, cursor, limit))
+            .await
     }
-}
-
-fn latency_distribution(latency: Latency) -> Result<Lognormal, DelayOptionsError> {
-    let mean_ms = latency.mean.as_secs_f64() * 1_000.0;
-    let standard_deviation_ms = latency.std_dev.as_secs_f64() * 1_000.0;
-    Lognormal::new(mean_ms, standard_deviation_ms).map_err(DelayOptionsError::from)
 }
 
 struct ActiveEntropy;
@@ -515,6 +621,88 @@ fn secs_f64_or_zero(secs: f64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::MemoryBackend;
+
+    /// Fixed latencies, each a different value, with every limiter disabled.
+    fn outcome_options() -> DelayOptions {
+        DelayOptions {
+            latency: ProviderLatencyProfile {
+                read: Latency::new(30, 0),
+                read_unchanged: Latency::new(10, 0),
+                write: Latency::new(50, 0),
+                write_failed: Latency::new(20, 0),
+                list: Latency::new(16, 0),
+            },
+            rate_limits: WriteRateLimits {
+                same_obj_write_ps: RateLimit::Unlimited,
+                same_obj_write_retry_delay: Duration::ZERO,
+                prefix_read_ps: RateLimit::Unlimited,
+                prefix_write_ps: RateLimit::Unlimited,
+                prefix_depth: 0,
+            },
+        }
+    }
+
+    // Advances the paused clock, and lets the woken tasks run.
+    async fn settle_after(d: Duration) {
+        advance(d).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn timed<T>(request: impl Future<Output = T>) -> (T, Duration) {
+        let start = tokio::time::Instant::now();
+        let result = request.await;
+        (result, start.elapsed())
+    }
+
+    // Each request takes the latency of its outcome.
+    #[tokio::test(start_paused = true)]
+    async fn each_outcome_takes_its_latency() {
+        let backend = DelayBackend::new(Arc::new(MemoryBackend::new()), outcome_options()).unwrap();
+        let ms = Duration::from_millis;
+
+        let (written, elapsed) = timed(backend.write_if_not_exists("k", vec![1])).await;
+        let revision = written.unwrap();
+        assert_eq!(elapsed, ms(50));
+        let (failed, elapsed) = timed(backend.write_if_not_exists("k", vec![2])).await;
+        assert!(matches!(failed, Err(BackendError::Precondition)));
+        assert_eq!(elapsed, ms(20));
+        let (read, elapsed) = timed(backend.read("k")).await;
+        assert!(read.is_ok());
+        assert_eq!(elapsed, ms(30));
+        let (unchanged, elapsed) = timed(backend.read_if_modified("k", &revision)).await;
+        assert!(matches!(unchanged, Err(BackendError::Precondition)));
+        assert_eq!(elapsed, ms(10));
+        let (missing, elapsed) = timed(backend.read("missing")).await;
+        assert!(matches!(missing, Err(BackendError::NotFound)));
+        assert_eq!(elapsed, ms(30));
+        let (listed, elapsed) = timed(backend.list("", None, ListLimit::MAX)).await;
+        assert!(listed.is_ok());
+        assert_eq!(elapsed, ms(16));
+    }
+
+    // A write is visible after the lead, half the mean of a failed write, and
+    // before the request returns.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_is_visible_after_its_lead() {
+        let memory = Arc::new(MemoryBackend::new());
+        let backend = DelayBackend::new(memory.clone(), outcome_options()).unwrap();
+        let write = tokio::spawn(async move { backend.write_if_not_exists("k", vec![1]).await });
+        // The write starts its lead.
+        settle_after(Duration::ZERO).await;
+
+        settle_after(Duration::from_millis(9)).await;
+        assert!(matches!(
+            memory.read("k").await,
+            Err(BackendError::NotFound)
+        ));
+        settle_after(Duration::from_millis(2)).await;
+        assert_eq!(memory.read("k").await.unwrap().contents, vec![1]);
+        assert!(!write.is_finished());
+        write.await.unwrap().unwrap();
+    }
 
     // Advances tokio's (paused) virtual clock.
     async fn advance(d: Duration) {

@@ -17,7 +17,7 @@ mod sim_tests {
     fn replay(seed: u64) -> (Duration, [u8; 8]) {
         block_on_with(TapeScheduler::new(Vec::new()), seed, async {
             let mut options = gcs_delays();
-            options.latency.obj_read = Latency::new(57, 7);
+            options.latency.read = Latency::new(57, 7);
             let backend = DelayBackend::new(Arc::new(MemoryBackend::new()), options).unwrap();
             let start = rt::Instant::now();
             assert!(matches!(

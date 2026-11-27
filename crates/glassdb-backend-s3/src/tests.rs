@@ -11,7 +11,7 @@ use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_sdk_s3::primitives::SdkBody;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::http::StatusCode;
-use glassdb_backend::middleware::ProviderLatencyProfile;
+use glassdb_backend::middleware::{Latency, ProviderLatencyProfile};
 use glassdb_backend::{Backend, BackendError, ListLimit, Revision};
 use hyper::Method;
 
@@ -627,6 +627,34 @@ async fn read_retries_through_slow_down() {
     let r = b.read("k").await.unwrap();
     assert_eq!(r.contents, b"v");
     assert_eq!(fake.slowdown_remaining(), 0);
+}
+
+// The fake applies a write after its lead, half the mean of a rejected
+// mutation, and replies after the latency of the applied write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_applies_a_write_after_its_lead() {
+    let fake = FakeS3::start_with(FakeS3Options {
+        latency: Some(ProviderLatencyProfile {
+            write: Latency::new(300, 0),
+            write_failed: Latency::new(100, 0),
+            ..ProviderLatencyProfile::zero()
+        }),
+        ..FakeS3Options::default()
+    })
+    .await;
+    let b = std::sync::Arc::new(backend(&fake));
+    let start = std::time::Instant::now();
+    let writer = b.clone();
+    let write = tokio::spawn(async move { writer.write_if_not_exists("k", b"v".to_vec()).await });
+
+    // The lead is 50 ms.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(matches!(b.read("k").await, Err(BackendError::NotFound)));
+    tokio::time::sleep(Duration::from_millis(145)).await;
+    assert_eq!(b.read("k").await.unwrap().contents, b"v");
+    assert!(!write.is_finished(), "the write replied before its latency");
+    write.await.unwrap().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(300));
 }
 
 // With the default retry policy, a throttled read retries after a short

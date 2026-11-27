@@ -11,8 +11,8 @@ mod recording;
 mod scheduled;
 
 pub use delay::{
-    DelayBackend, DelayOptions, DelayOptionsError, Latency, ProviderLatencyProfile, RateLimit,
-    WriteRateLimits, gcs_delays, s3_delays,
+    DelayBackend, DelayOptions, DelayOptionsError, Latency, OutcomeLatency, ProviderLatencyProfile,
+    RateLimit, RequestLatencies, RequestOutcome, WriteRateLimits, gcs_delays, s3_delays,
 };
 pub use fault::{FaultBackend, FaultOptions};
 pub use hook::{BackendOp, HookBackend, HookFuture, HookOutcome};
@@ -32,14 +32,10 @@ mod tests {
     use crate::{Backend, ListCursor, StatsBackend};
 
     fn delay_options() -> DelayOptions {
-        let zero = Latency::new(0, 0);
         DelayOptions {
             latency: ProviderLatencyProfile {
-                meta_read: zero,
-                meta_write: zero,
-                obj_read: zero,
-                obj_write: zero,
                 list: Latency::new(2, 0),
+                ..ProviderLatencyProfile::zero()
             },
             rate_limits: WriteRateLimits {
                 same_obj_write_ps: RateLimit::Unlimited,

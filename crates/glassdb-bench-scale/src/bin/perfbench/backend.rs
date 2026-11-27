@@ -117,13 +117,7 @@ impl Options {
             other => return Err(format!("unknown delay profile {other:?}").into()),
         };
         if !self.latency_jitter {
-            for latency in [
-                &mut delays.latency.meta_read,
-                &mut delays.latency.meta_write,
-                &mut delays.latency.obj_read,
-                &mut delays.latency.obj_write,
-                &mut delays.latency.list,
-            ] {
+            for latency in delays.latency.latencies_mut() {
                 latency.std_dev = Duration::ZERO;
             }
         }
