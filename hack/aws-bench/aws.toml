@@ -1,14 +1,13 @@
 # The perfbench configuration of the real-S3 runner. Real S3 is slower than
 # the local model, so the cells run longer than the built-in defaults. An
 # experiment that sets these values itself keeps its own; run_benchmarks.sh
-# gives contention its real-S3 duration on the command line. A warm-up waits
-# until S3 stops throttling, and S3 can take minutes to partition a prefix.
+# gives contention its real-S3 duration on the command line.
 
 [seed]
 timeout = "120s"
 
 [cell.warm-up]
-timeout = "600s"
+timeout = "120s"
 
 [cell.measure]
 duration = "5s"
