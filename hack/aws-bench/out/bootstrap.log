@@ -1,41 +1,431 @@
-mixed: run=1 mode=lo affinity=0% databases=4/4 workers/shape=8
-  setup settled after 36.181431243s: 99 completed splits, 10s quiet
-mixed: run=1 mode=lo affinity=25% databases=4/4 workers/shape=8
-  setup settled after 40.693276834s: 108 completed splits, 10s quiet
-mixed: run=1 mode=lo affinity=50% databases=4/4 workers/shape=8
-  setup settled after 44.972830443s: 117 completed splits, 10s quiet
-mixed: run=1 mode=lo affinity=75% databases=4/4 workers/shape=8
-  setup settled after 36.174589046s: 97 completed splits, 10s quiet
-mixed: run=1 mode=lo affinity=100% databases=4/4 workers/shape=8
-  setup settled after 34.414391343s: 89 completed splits, 10s quiet
-mixed: run=1 mode=hi affinity=0% databases=4/4 workers/shape=8
-  setup settled after 10.048891726s: 0 completed splits, 10s quiet
-mixed: run=1 mode=hi affinity=25% databases=4/4 workers/shape=8
-  setup settled after 10.051319718s: 0 completed splits, 10s quiet
-mixed: run=1 mode=hi affinity=50% databases=4/4 workers/shape=8
-  setup settled after 10.048990047s: 0 completed splits, 10s quiet
-mixed: run=1 mode=hi affinity=75% databases=4/4 workers/shape=8
-  setup settled after 10.053811876s: 0 completed splits, 10s quiet
-mixed: run=1 mode=hi affinity=100% databases=4/4 workers/shape=8
-  setup settled after 10.048402537s: 0 completed splits, 10s quiet
-contention: run=1 keys=1 overlap=1
-contention: run=1 keys=2 overlap=1
-contention: run=1 keys=2 overlap=2
-contention: run=1 keys=3 overlap=1
-contention: run=1 keys=3 overlap=2
-contention: run=1 keys=3 overlap=3
-contention: run=1 keys=4 overlap=1
-contention: run=1 keys=4 overlap=2
-contention: run=1 keys=4 overlap=3
-contention: run=1 keys=4 overlap=4
-contention: run=1 keys=5 overlap=1
-contention: run=1 keys=5 overlap=2
-contention: run=1 keys=5 overlap=3
-contention: run=1 keys=5 overlap=4
-contention: run=1 keys=5 overlap=5
-contention: run=1 keys=6 overlap=1
-contention: run=1 keys=6 overlap=2
-contention: run=1 keys=6 overlap=3
-contention: run=1 keys=6 overlap=4
-contention: run=1 keys=6 overlap=5
-contention: run=1 keys=6 overlap=6
+mixed: run=1 cell.workload=low-conflict cell.affinity=0
+  seeding 20000 keys
+  full GC took 5306ms: 19 transaction records deleted
+  setup settled after 16082ms: 312 completed splits
+  warm-up took 53359ms: 308 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 16350ms: 257 transaction records deleted
+mixed: run=1 cell.workload=low-conflict cell.affinity=25
+  seeding 20000 keys
+  full GC took 5279ms: 15 transaction records deleted
+  setup settled after 16060ms: 312 completed splits
+  warm-up took 53361ms: 308 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 16341ms: 175 transaction records deleted
+mixed: run=1 cell.workload=low-conflict cell.affinity=50
+  seeding 20000 keys
+  full GC took 5118ms: 11 transaction records deleted
+  setup settled after 15898ms: 311 completed splits
+  warm-up took 53613ms: 309 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 16129ms: 136 transaction records deleted
+mixed: run=1 cell.workload=low-conflict cell.affinity=75
+  seeding 20000 keys
+  full GC took 5046ms: 19 transaction records deleted
+  setup settled after 16326ms: 310 completed splits
+  warm-up took 53361ms: 310 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 16224ms: 244 transaction records deleted
+mixed: run=1 cell.workload=low-conflict cell.affinity=100
+  seeding 20000 keys
+  full GC took 5107ms: 14 transaction records deleted
+  setup settled after 15884ms: 312 completed splits
+  warm-up took 53612ms: 308 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 15342ms: 616 transaction records deleted
+mixed: run=1 cell.workload=high-conflict cell.affinity=0
+  seeding 32 keys
+  full GC took 4919ms: 4 transaction records deleted
+  setup settled after 14947ms: 0 completed splits
+  warm-up took 15021ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 12ms: 0 transaction records deleted
+mixed: run=1 cell.workload=high-conflict cell.affinity=25
+  seeding 32 keys
+  full GC took 4932ms: 4 transaction records deleted
+  setup settled after 14958ms: 0 completed splits
+  warm-up took 15027ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 12ms: 0 transaction records deleted
+mixed: run=1 cell.workload=high-conflict cell.affinity=50
+  seeding 32 keys
+  full GC took 4919ms: 4 transaction records deleted
+  setup settled after 14947ms: 0 completed splits
+  warm-up took 15025ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 14ms: 0 transaction records deleted
+mixed: run=1 cell.workload=high-conflict cell.affinity=75
+  seeding 32 keys
+  full GC took 4922ms: 4 transaction records deleted
+  setup settled after 14950ms: 0 completed splits
+  warm-up took 15020ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 14ms: 0 transaction records deleted
+mixed: run=1 cell.workload=high-conflict cell.affinity=100
+  seeding 32 keys
+  full GC took 4937ms: 4 transaction records deleted
+  setup settled after 14962ms: 0 completed splits
+  warm-up took 15024ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 12ms: 0 transaction records deleted
+contention: run=1 overlap=keys1-shared1
+  seeding 1 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys2-shared1
+  seeding 6 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys2-shared2
+  seeding 2 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys3-shared1
+  seeding 11 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys3-shared2
+  seeding 7 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys3-shared3
+  seeding 3 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys4-shared1
+  seeding 16 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys4-shared2
+  seeding 12 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys4-shared3
+  seeding 8 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys4-shared4
+  seeding 4 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys5-shared1
+  seeding 21 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys5-shared2
+  seeding 17 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys5-shared3
+  seeding 13 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys5-shared4
+  seeding 9 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys5-shared5
+  seeding 5 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys6-shared1
+  seeding 26 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys6-shared2
+  seeding 22 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys6-shared3
+  seeding 18 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys6-shared4
+  seeding 14 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys6-shared5
+  seeding 10 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+contention: run=1 overlap=keys6-shared6
+  seeding 6 keys
+  setup settled after 0ms: 0 completed splits
+  warm-up took 0ms: 0 splits and 0 merges
+workers: run=1 cell.workers=1
+  seeding 100000 keys
+  full GC took 10396ms: 177 transaction records deleted
+  setup settled after 15660ms: 1569 completed splits
+  warm-up took 28565ms: 312 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 16433ms: 183 transaction records deleted
+workers: run=1 cell.workers=10
+  warm-up took 46098ms: 1248 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 25746ms: 2881 transaction records deleted
+workers: run=1 cell.workers=20
+  warm-up took 10011ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 21779ms: 881 transaction records deleted
+  note: the measurement reached its maximum duration before its end condition
+workers: run=1 cell.workers=30
+  warm-up took 10012ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 21450ms: 12759 transaction records deleted
+workers: run=1 cell.workers=40
+  warm-up took 10011ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 16621ms: 1121 transaction records deleted
+workers: run=1 cell.workers=50
+  warm-up took 10014ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 16412ms: 7059 transaction records deleted
+  note: the measurement reached its maximum duration before its end condition
+workers: run=1 cell.workers=60
+  warm-up took 10009ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 20951ms: 16994 transaction records deleted
+workers: run=1 cell.workers=70
+  warm-up took 10011ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 18343ms: 1558 transaction records deleted
+workers: run=1 cell.workers=80
+  warm-up took 10009ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 17140ms: 1557 transaction records deleted
+workers: run=1 cell.workers=90
+  warm-up took 10013ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 18720ms: 1556 transaction records deleted
+workers: run=1 cell.workers=100
+  warm-up took 10012ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 19164ms: 1816 transaction records deleted
+workers: run=1 cell.workers=110
+  warm-up took 10009ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 19323ms: 1865 transaction records deleted
+workers: run=1 cell.workers=120
+  warm-up took 10013ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 18920ms: 2386 transaction records deleted
+workers: run=1 cell.workers=130
+  warm-up took 10009ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 18622ms: 2241 transaction records deleted
+workers: run=1 cell.workers=140
+  warm-up took 10011ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 20482ms: 2427 transaction records deleted
+workers: run=1 cell.workers=150
+  warm-up took 10010ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 20962ms: 2508 transaction records deleted
+workers: run=1 cell.workers=160
+  warm-up took 10015ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 18760ms: 4139 transaction records deleted
+workers: run=1 cell.workers=170
+  warm-up took 10014ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 20670ms: 4970 transaction records deleted
+workers: run=1 cell.workers=180
+  warm-up took 10012ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 21530ms: 3833 transaction records deleted
+workers: run=1 cell.workers=190
+  warm-up took 10013ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 20916ms: 3935 transaction records deleted
+workers: run=1 cell.workers=200
+  warm-up took 10009ms: 0 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 21777ms: 3699 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool5000 cell.databases=1
+  seeding 5000 keys
+  full GC took 5184ms: 18 transaction records deleted
+  setup settled after 16217ms: 78 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 62ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool5000 cell.databases=5
+  seeding 5000 keys
+  full GC took 4988ms: 15 transaction records deleted
+  setup settled after 15012ms: 78 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 85ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool1000 cell.databases=1
+  seeding 1000 keys
+  full GC took 5238ms: 18 transaction records deleted
+  setup settled after 16015ms: 16 completed splits
+  warm-up took 10000ms: 10 splits and 0 merges (not quiet)
+  full GC took 15242ms: 42 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool1000 cell.databases=5
+  seeding 1000 keys
+  full GC took 5113ms: 18 transaction records deleted
+  setup settled after 15897ms: 16 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 40ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool500 cell.databases=1
+  seeding 500 keys
+  full GC took 5134ms: 10 transaction records deleted
+  setup settled after 16666ms: 8 completed splits
+  warm-up took 10001ms: 7 splits and 0 merges (not quiet)
+  full GC took 11799ms: 68 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool500 cell.databases=5
+  seeding 500 keys
+  full GC took 5123ms: 10 transaction records deleted
+  setup settled after 16655ms: 8 completed splits
+  warm-up took 10000ms: 3 splits and 0 merges (not quiet)
+  full GC took 15710ms: 17 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool200 cell.databases=1
+  seeding 200 keys
+  full GC took 5431ms: 6 transaction records deleted
+  setup settled after 15708ms: 3 completed splits
+  warm-up took 10001ms: 2 splits and 0 merges (not quiet)
+  full GC took 7666ms: 46 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool200 cell.databases=5
+  seeding 200 keys
+  full GC took 5448ms: 6 transaction records deleted
+  setup settled after 15722ms: 3 completed splits
+  warm-up took 10000ms: 2 splits and 0 merges (not quiet)
+  full GC took 15307ms: 21 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool100 cell.databases=1
+  seeding 100 keys
+  full GC took 5076ms: 3 transaction records deleted
+  setup settled after 15852ms: 2 completed splits
+  warm-up took 10000ms: 1 splits and 0 merges (not quiet)
+  full GC took 6826ms: 20 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool100 cell.databases=5
+  seeding 100 keys
+  full GC took 5023ms: 3 transaction records deleted
+  setup settled after 15803ms: 2 completed splits
+  warm-up took 10000ms: 1 splits and 0 merges (not quiet)
+  full GC took 9479ms: 15 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool50 cell.databases=1
+  seeding 50 keys
+  full GC took 4878ms: 2 transaction records deleted
+  setup settled after 15408ms: 1 completed splits
+  warm-up took 10001ms: 0 splits and 0 merges (not quiet)
+  full GC took 13ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool50 cell.databases=5
+  seeding 50 keys
+  full GC took 4927ms: 2 transaction records deleted
+  setup settled after 15454ms: 1 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 11ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool20 cell.databases=1
+  seeding 20 keys
+  full GC took 4952ms: 1 transaction records deleted
+  setup settled after 14976ms: 0 completed splits
+  warm-up took 10001ms: 0 splits and 0 merges (not quiet)
+  full GC took 14ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool20 cell.databases=5
+  seeding 20 keys
+  full GC took 4940ms: 1 transaction records deleted
+  setup settled after 14965ms: 0 completed splits
+  warm-up took 10001ms: 0 splits and 0 merges (not quiet)
+  full GC took 12ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool10 cell.databases=1
+  seeding 10 keys
+  full GC took 4943ms: 1 transaction records deleted
+  setup settled after 14969ms: 0 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 12ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool10 cell.databases=5
+  seeding 10 keys
+  full GC took 4952ms: 1 transaction records deleted
+  setup settled after 14977ms: 0 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 13ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool5 cell.databases=1
+  seeding 5 keys
+  full GC took 4948ms: 1 transaction records deleted
+  setup settled after 14973ms: 0 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 12ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys1-pool5 cell.databases=5
+  seeding 5 keys
+  full GC took 4945ms: 1 transaction records deleted
+  setup settled after 14970ms: 0 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15ms: 0 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool5000 cell.databases=1
+  seeding 5000 keys
+  full GC took 5195ms: 21 transaction records deleted
+  setup settled after 15975ms: 78 completed splits
+  warm-up took 10000ms: 1 splits and 0 merges (not quiet)
+  full GC took 16427ms: 287 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool5000 cell.databases=5
+  seeding 5000 keys
+  full GC took 5106ms: 21 transaction records deleted
+  setup settled after 16136ms: 78 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15072ms: 7 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool2000 cell.databases=1
+  seeding 2000 keys
+  full GC took 5131ms: 16 transaction records deleted
+  setup settled after 15913ms: 31 completed splits
+  warm-up took 10000ms: 17 splits and 0 merges (not quiet)
+  full GC took 15676ms: 689 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool2000 cell.databases=5
+  seeding 2000 keys
+  full GC took 5142ms: 21 transaction records deleted
+  setup settled after 15414ms: 31 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15055ms: 24 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool1000 cell.databases=1
+  seeding 1000 keys
+  full GC took 5148ms: 18 transaction records deleted
+  setup settled after 15928ms: 16 completed splits
+  warm-up took 10000ms: 9 splits and 0 merges (not quiet)
+  full GC took 15607ms: 696 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool1000 cell.databases=5
+  seeding 1000 keys
+  full GC took 4999ms: 16 transaction records deleted
+  setup settled after 16028ms: 16 completed splits
+  warm-up took 10001ms: 0 splits and 0 merges (not quiet)
+  full GC took 15028ms: 27 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool500 cell.databases=1
+  seeding 500 keys
+  full GC took 5077ms: 10 transaction records deleted
+  setup settled after 15858ms: 8 completed splits
+  warm-up took 10001ms: 5 splits and 0 merges (not quiet)
+  full GC took 15695ms: 699 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool500 cell.databases=5
+  seeding 500 keys
+  full GC took 5208ms: 10 transaction records deleted
+  setup settled after 15989ms: 8 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15023ms: 56 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool300 cell.databases=1
+  seeding 300 keys
+  full GC took 5042ms: 7 transaction records deleted
+  setup settled after 15821ms: 5 completed splits
+  warm-up took 10000ms: 1 splits and 0 merges (not quiet)
+  full GC took 14999ms: 643 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool300 cell.databases=5
+  seeding 300 keys
+  full GC took 5085ms: 7 transaction records deleted
+  setup settled after 15863ms: 5 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15016ms: 67 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool200 cell.databases=1
+  seeding 200 keys
+  full GC took 4975ms: 4 transaction records deleted
+  setup settled after 15003ms: 3 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15098ms: 561 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool200 cell.databases=5
+  seeding 200 keys
+  full GC took 4968ms: 5 transaction records deleted
+  setup settled after 14996ms: 3 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 14951ms: 84 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool100 cell.databases=1
+  seeding 100 keys
+  full GC took 5031ms: 3 transaction records deleted
+  setup settled after 15807ms: 2 completed splits
+  warm-up took 10001ms: 0 splits and 0 merges (not quiet)
+  full GC took 15008ms: 456 transaction records deleted
+conflict-sweep: run=1 conflict=keys4-pool100 cell.databases=5
+  seeding 100 keys
+  full GC took 5190ms: 3 transaction records deleted
+  setup settled after 15970ms: 2 completed splits
+  warm-up took 10000ms: 0 splits and 0 merges (not quiet)
+  full GC took 15036ms: 85 transaction records deleted
+stale-reads: run=1 cell.workers=1
+  seeding 20000 keys
+  full GC took 10256ms: 29 transaction records deleted
+  setup settled after 16520ms: 314 completed splits
+  warm-up took 54184ms: 311 splits and 0 merges, 0.19 changes/s at the end
+  full GC took 15133ms: 122 transaction records deleted
+stale-reads: run=1 cell.workers=50
+  seeding 20000 keys
+  full GC took 10142ms: 32 transaction records deleted
+  setup settled after 16407ms: 314 completed splits
+  warm-up took 42389ms: 183 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 30834ms: 1033 transaction records deleted
+  note: the measurement reached its maximum duration before its end condition
+stale-reads: run=1 cell.workers=100
+  seeding 20000 keys
+  full GC took 10319ms: 30 transaction records deleted
+  setup settled after 16835ms: 314 completed splits
+  warm-up took 10013ms: 32 splits and 0 merges, 0.00 changes/s at the end
+  full GC took 37614ms: 374 transaction records deleted
+  note: the measurement reached its maximum duration before its end condition
+stale-reads: run=1 cell.workers=200
+  seeding 20000 keys
+  full GC took 10248ms: 26 transaction records deleted
+  setup settled after 16010ms: 314 completed splits
+  warm-up took 18283ms: 47 splits and 0 merges, 0.20 changes/s at the end
+  full GC took 37533ms: 1158 transaction records deleted
+  note: the measurement reached its maximum duration before its end condition
