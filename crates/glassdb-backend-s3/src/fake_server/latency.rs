@@ -3,75 +3,55 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use glassdb_backend::middleware::{Latency, Lognormal, ProviderLatencyProfile};
-use glassdb_concurr::{Rng as DeterministicRng, rt};
-use hyper::Method;
+use glassdb_backend::middleware::{
+    OutcomeLatency, ProviderLatencyProfile, RequestLatencies, RequestOutcome,
+};
+use glassdb_concurr::Rng as DeterministicRng;
+use hyper::{Method, StatusCode};
 
-/// Per-operation lognormal latency, derived from a [`ProviderLatencyProfile`].
-/// HTTP methods are mapped to the backend operation they implement so the
-/// served latencies match the simulated `DelayBackend`.
+/// The latency of each outcome of each request, from a
+/// [`ProviderLatencyProfile`]. Each HTTP method maps to the backend operation
+/// that it implements, so the served latencies match the simulated
+/// `DelayBackend`.
 pub(super) struct LatencyModel {
-    get: Lognormal,
-    head: Lognormal,
-    put: Lognormal,
-    delete: Lognormal,
-    list: Lognormal,
+    latency: RequestLatencies,
     entropy: Mutex<DeterministicRng>,
 }
 
 impl LatencyModel {
     pub(super) fn from_profile(profile: ProviderLatencyProfile, entropy_seed: u64) -> Self {
         LatencyModel {
-            get: latency_distribution(profile.obj_read),
-            head: latency_distribution(profile.meta_read),
-            put: latency_distribution(profile.obj_write),
-            delete: latency_distribution(profile.obj_write),
-            list: latency_distribution(profile.list),
+            latency: profile
+                .samplers()
+                .expect("Duration-based fake S3 latency is representable"),
             entropy: Mutex::new(DeterministicRng::new(entropy_seed)),
         }
     }
 
-    pub(super) async fn sleep_for(&self, method: &Method, is_list: bool) {
-        let Some(millis) = self.sample_millis(method, is_list) else {
-            return;
-        };
-        let secs = millis / 1_000.0;
-        if secs.is_finite() && secs > 0.0 {
-            rt::sleep(Duration::from_secs_f64(secs)).await;
+    /// Returns the latency of a request, or none for a method without one.
+    pub(super) fn of_request(&self, method: &Method, is_list: bool) -> Option<&OutcomeLatency> {
+        if is_list {
+            return Some(&self.latency.list);
+        }
+        match *method {
+            Method::GET | Method::HEAD => Some(&self.latency.read),
+            Method::PUT | Method::DELETE => Some(&self.latency.write),
+            _ => None,
         }
     }
 
-    fn sample_millis(&self, method: &Method, is_list: bool) -> Option<f64> {
-        let distribution = if is_list {
-            &self.list
-        } else {
-            match *method {
-                Method::GET => &self.get,
-                Method::HEAD => &self.head,
-                Method::PUT => &self.put,
-                Method::DELETE => &self.delete,
-                _ => return None,
+    /// Samples the rest of the latency of a request after its lead, from the
+    /// status of its response.
+    pub(super) fn rest(&self, latency: &OutcomeLatency, status: StatusCode) -> Duration {
+        let outcome = match status {
+            StatusCode::NOT_MODIFIED | StatusCode::PRECONDITION_FAILED => {
+                RequestOutcome::PreconditionFalse
             }
+            _ => RequestOutcome::Served,
         };
-        Some({
-            let mut entropy = self.entropy.lock().unwrap();
-            distribution.sample(&mut *entropy)
-        })
+        let mut entropy = self.entropy.lock().unwrap();
+        latency.rest(outcome, &mut *entropy)
     }
-}
-
-fn latency_distribution(latency: Latency) -> Lognormal {
-    let mean_ms = latency.mean.as_secs_f64() * 1_000.0;
-    let standard_deviation_ms = if mean_ms == 0.0 {
-        // The former fake-server distribution treated every zero-mean profile
-        // as zero latency, even if its deviation was non-zero. Retain that
-        // behavior while sharing the validated distribution implementation.
-        0.0
-    } else {
-        latency.std_dev.as_secs_f64() * 1_000.0
-    };
-    Lognormal::new(mean_ms, standard_deviation_ms)
-        .expect("Duration-based fake S3 latency is representable")
 }
 
 #[cfg(test)]
@@ -80,17 +60,63 @@ mod tests {
 
     use super::*;
 
-    fn delay_sequence(seed: u64) -> [u64; 6] {
+    fn delay_sequence(seed: u64) -> [Duration; 6] {
         let model = LatencyModel::from_profile(s3_delays().latency, seed);
         let samples = [
-            (&Method::GET, false),
-            (&Method::HEAD, false),
-            (&Method::PUT, false),
-            (&Method::DELETE, false),
-            (&Method::GET, true),
-            (&Method::GET, false),
+            (Method::GET, false, StatusCode::OK),
+            (Method::GET, false, StatusCode::NOT_MODIFIED),
+            (Method::PUT, false, StatusCode::OK),
+            (Method::PUT, false, StatusCode::PRECONDITION_FAILED),
+            (Method::DELETE, false, StatusCode::NO_CONTENT),
+            (Method::GET, true, StatusCode::OK),
         ];
-        samples.map(|(method, is_list)| model.sample_millis(method, is_list).unwrap().to_bits())
+        samples.map(|(method, is_list, status)| {
+            let latency = *model.of_request(&method, is_list).unwrap();
+            model.rest(&latency, status)
+        })
+    }
+
+    // The status of the response selects the latency of the outcome.
+    #[test]
+    fn status_selects_the_outcome_latency() {
+        use glassdb_backend::middleware::Latency;
+
+        let profile = ProviderLatencyProfile {
+            read: Latency::new(30, 0),
+            read_unchanged: Latency::new(10, 0),
+            write: Latency::new(50, 0),
+            write_failed: Latency::new(20, 0),
+            list: Latency::new(16, 0),
+        };
+        let model = LatencyModel::from_profile(profile, 1);
+        let ms = Duration::from_millis;
+        let cases = [
+            (Method::GET, false, StatusCode::OK, ms(5), ms(25)),
+            (Method::GET, false, StatusCode::NOT_MODIFIED, ms(5), ms(5)),
+            (Method::GET, false, StatusCode::NOT_FOUND, ms(5), ms(25)),
+            (Method::PUT, false, StatusCode::OK, ms(10), ms(40)),
+            (
+                Method::PUT,
+                false,
+                StatusCode::PRECONDITION_FAILED,
+                ms(10),
+                ms(10),
+            ),
+            (
+                Method::DELETE,
+                false,
+                StatusCode::NO_CONTENT,
+                ms(10),
+                ms(40),
+            ),
+            (Method::GET, true, StatusCode::OK, ms(8), ms(8)),
+        ];
+        for (method, is_list, status, lead, rest) in cases {
+            let latency = *model.of_request(&method, is_list).unwrap();
+            assert_eq!(latency.lead(), lead, "{method} {status}");
+            assert_eq!(model.rest(&latency, status), rest, "{method} {status}");
+        }
+        assert!(model.of_request(&Method::POST, false).is_none());
     }
 
     #[test]

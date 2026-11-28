@@ -256,7 +256,7 @@ workers:
 
 Median throughput increases almost linearly for all shapes, although more slowly
 for multi-key read-write transactions. With 200 workers per shape (800 workers
-in total), the four shapes together reach about 14,000 transactions per second.
+in total), the four shapes together reach about 29,000 transactions per second.
 
 ### Latency
 
@@ -312,18 +312,15 @@ use views:
 The benchmark below reads 1 or 10 keys in each transaction, with `Database::tx`,
 an independent view, or an ordered view, all with a bound of 5 s.
 Read-modify-write transactions from 1 to 200 workers provide background changes
-on the same collection:
+on the same keys. Each transaction picks one of 5 collections:
 
 ![](docs/img/stale-latency.png)
 
-- With one key, an independent view reads from the cache almost always, at any
-  load.
-- An ordered view requires each transaction to see state not older than the
-  preceding ones. Under writes, about half of read transactions wait for a
-  check, which slows them down.
-- When touching 10 keys, the three workloads run about at the same speed. The
-  consistent point must follow the newest of the 10 states, and one of them
-  almost always changed a moment ago, so the others need a check as well.
+- Both kinds of view read from the cache almost always, at any load. A read with
+  `Database::tx` checks its keys with object storage.
+- Under writes, a few view transactions wait for a check of a changed state.
+- An ordered view waits more often than an independent one, because each of its
+  transactions must see state not older than the preceding ones.
 
 ## Development
 

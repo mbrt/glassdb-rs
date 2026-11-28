@@ -31,7 +31,13 @@ def load_compare():
 
 compare = load_compare()
 pd = compare.pd
-from perfbench_fixtures import contention_cell, mixed_cell, report as envelope  # noqa: E402
+from perfbench_fixtures import (  # noqa: E402
+    conflict_cell,
+    contention_cell,
+    mixed_cell,
+    report as envelope,
+    stale_cell,
+)
 
 
 class CompareTest(unittest.TestCase):
@@ -236,6 +242,53 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(table.loc[0, "layout"], "100%")
         self.assertEqual(table.loc[0, "shape"], "rwSingle")
 
+    def test_a_mixed_cell_that_s3_throttled_is_marked(self) -> None:
+        shape = {
+            "shape": "rwSingle",
+            "committed": 100,
+            "converged": True,
+            "txPerSec": 10,
+            "p50Ms": 1,
+            "p90Ms": 2,
+        }
+
+        def attempts(throttled: int) -> dict:
+            outcomes = {"attempts": 100, "throttled": throttled}
+            return {"reads": outcomes, "writes": outcomes}
+
+        # S3 throttled 1% of the attempts at affinity 0, and 2% at 100.
+        real = envelope(
+            "mixed",
+            [
+                {
+                    "run": 1,
+                    "cells": [
+                        mixed_cell(affinity=0, shapes=[shape], s3Attempts=attempts(1)),
+                        mixed_cell(affinity=100, shapes=[shape], s3Attempts=attempts(2)),
+                    ],
+                }
+            ],
+        )
+        # The model has no S3 attempts.
+        model = envelope(
+            "mixed",
+            [
+                {
+                    "run": 1,
+                    "cells": [
+                        mixed_cell(affinity=0, shapes=[shape]),
+                        mixed_cell(affinity=100, shapes=[shape]),
+                    ],
+                }
+            ],
+        )
+
+        table = compare.mixed_shape_table(real, model)
+        kept, tag = compare.unthrottled(table)
+
+        self.assertEqual(list(kept["layout"]), ["0%"])
+        self.assertEqual(tag, " [1 throttled left out]")
+
     def test_multidimensional_mixed_report_is_not_silently_collapsed(self) -> None:
         cells = [
             {
@@ -288,6 +341,132 @@ class CompareTest(unittest.TestCase):
             stats = compare.perfbench_contention_frames(path)
 
         self.assertEqual(list(stats["count"]), [2])
+
+    def test_conflict_sweep_cells_pair_by_pool_and_instances(self) -> None:
+        def write(path: Path, value: float) -> None:
+            cells = [
+                conflict_cell(1, 100, databases=1, value=value),
+                conflict_cell(1, 100, databases=5, value=value * 2),
+            ]
+            report = envelope(
+                "conflict-sweep",
+                [{"run": 1, "cells": cells}],
+                backend="s3",
+                modelTimeSpeedup=1.0,
+            )
+            path.mkdir()
+            (path / "conflict-sweep.json").write_text(json.dumps(report))
+
+        name, keys, _, reader, throughput = compare.CANONICAL[1]
+        self.assertEqual(name, "conflict-sweep")
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            write(a, 100.0)
+            write(b, 50.0)
+            tbl, _ = compare.canonical_table(
+                compare.canonical_frame(a, name, reader),
+                compare.canonical_frame(b, name, reader),
+                keys,
+                throughput,
+            )
+
+        self.assertEqual(list(tbl["databases"]), [1, 5])
+        self.assertEqual(list(tbl["tps-ratio"]), [0.5, 0.5])
+        self.assertEqual(list(tbl["p50-ratio"]), [0.5, 0.5])
+        self.assertTrue(tbl["converged"].all())
+
+    def test_stale_reader_throughput_is_the_inverse_of_its_mean(self) -> None:
+        def write(path: Path, run: int, converged: bool) -> None:
+            cell = stale_cell(run, 50, converged=converged)
+            report = envelope(
+                "stale-reads",
+                [{"run": 1, "cells": [cell]}],
+                backend="s3",
+                modelTimeSpeedup=1.0,
+            )
+            path.mkdir()
+            (path / "stale-reads.json").write_text(json.dumps(report))
+
+        name, keys, _, reader, throughput = compare.CANONICAL[2]
+        self.assertEqual(name, "stale-reads")
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            # The means of the readers of b are those of a, plus 1.5 ms.
+            write(a, 1, converged=False)
+            write(b, 2, converged=True)
+            tbl, _ = compare.canonical_table(
+                compare.canonical_frame(a, name, reader),
+                compare.canonical_frame(b, name, reader),
+                keys,
+                throughput,
+            )
+
+        # `ro-single`, the first reader of the fixture.
+        strong = tbl[(tbl["keys"] == 1) & (tbl["read"] == "strong")].iloc[0]
+        self.assertEqual(strong["tps_a"], 1000.0 / ((1 + 50) * 1.5))
+        self.assertEqual(strong["tps_b"], 1000.0 / ((2 + 50) * 1.5))
+        # A side that did not converge leaves the row unconverged.
+        self.assertFalse(tbl["converged"].any())
+
+    def test_the_digest_leaves_out_the_cells_that_s3_throttled(self) -> None:
+        def attempts(throttled: int) -> dict:
+            outcomes = {"attempts": 100, "throttled": throttled}
+            return {"reads": outcomes, "writes": outcomes}
+
+        def write(path: Path, cells: list[dict]) -> None:
+            report = envelope(
+                "stale-reads",
+                [{"run": 1, "cells": cells}],
+                backend="s3",
+                modelTimeSpeedup=1.0,
+            )
+            path.mkdir()
+            (path / "stale-reads.json").write_text(json.dumps(report))
+
+        name, keys, _, reader, throughput = compare.CANONICAL[2]
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            # S3 throttled 1% of the attempts at 50 workers, and 5% at 100.
+            write(
+                a,
+                [
+                    {**stale_cell(1, 50), "s3Attempts": attempts(1)},
+                    {**stale_cell(1, 100), "s3Attempts": attempts(5)},
+                ],
+            )
+            # The model has no S3 attempts, and one more cell.
+            write(b, [stale_cell(1, 50), stale_cell(1, 100), stale_cell(1, 200)])
+            tbl, unpaired = compare.canonical_table(
+                compare.canonical_frame(a, name, reader),
+                compare.canonical_frame(b, name, reader),
+                keys,
+                throughput,
+            )
+
+        # A cell of only one side is left out and counted.
+        self.assertEqual(unpaired, len(compare.perfbench_results.STALE_READERS))
+        kept, tag = compare.unthrottled(tbl)
+        self.assertEqual(set(kept["workers"]), {50})
+        self.assertEqual(len(tbl), 2 * len(kept))
+        self.assertEqual(tag, f" [{len(kept)} throttled left out]")
+
+    def test_runs_of_several_files_are_numbered_in_sequence(self) -> None:
+        name, keys, _, reader, throughput = compare.CANONICAL[1]
+        report = envelope(
+            "conflict-sweep",
+            [{"run": 1, "cells": [conflict_cell(1, 100)]}],
+            backend="s3",
+            modelTimeSpeedup=1.0,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for run in ["1", "2"]:
+                (path / "runs" / run).mkdir(parents=True)
+                (path / "runs" / run / f"{name}.json").write_text(json.dumps(report))
+            frame = compare.canonical_frame(path, name, reader)
+            tbl, _ = compare.canonical_table(frame, frame, keys, throughput)
+
+        self.assertEqual(list(tbl["run"]), [1, 2])
 
     def test_mixed_aggregate_table_accepts_legacy_replays_per_tx(self) -> None:
         def cells(replays_per_tx: float):

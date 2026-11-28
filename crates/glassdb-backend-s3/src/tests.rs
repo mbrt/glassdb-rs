@@ -11,15 +11,17 @@ use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_sdk_s3::primitives::SdkBody;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::http::StatusCode;
-use glassdb_backend::middleware::ProviderLatencyProfile;
+use glassdb_backend::middleware::{
+    ClientRetry, Latency, ProviderLatencyProfile, ThrottleRetries, s3_delays,
+};
 use glassdb_backend::{Backend, BackendError, ListLimit, Revision};
 use hyper::Method;
 
 use crate::fake_server::{FakeS3, FakeS3Options};
 use crate::{
     Builder, ConditionalPutAction, ConditionalPutEvent, ConditionalPutState, DEFAULT_MAX_ATTEMPTS,
-    MAX_CONFLICT_RETRIES, ProviderFact, ProviderFailure, S3Backend, annotate, annotate_list,
-    annotate_read, conflict_backoff,
+    INITIAL_BACKOFF, MAX_BACKOFF, MAX_CONFLICT_RETRIES, ProviderFact, ProviderFailure, S3Backend,
+    annotate, annotate_list, annotate_read, conflict_backoff,
 };
 
 // ---------------------------------------------------------------------------
@@ -367,6 +369,7 @@ enum PutAction {
     Retry(Duration),
     Precondition,
     InDoubt,
+    Throttled,
     Terminal(ProviderFact),
 }
 
@@ -376,6 +379,7 @@ fn put_action(action: ConditionalPutAction<PutObjectError>) -> PutAction {
         ConditionalPutAction::Retry(after) => PutAction::Retry(after),
         ConditionalPutAction::Precondition => PutAction::Precondition,
         ConditionalPutAction::InDoubt => PutAction::InDoubt,
+        ConditionalPutAction::Throttled => PutAction::Throttled,
         ConditionalPutAction::Terminal(failure) => PutAction::Terminal(failure.fact),
     }
 }
@@ -463,14 +467,14 @@ fn conditional_put_retry_exhaustion_table() {
         (
             "throttle",
             ProviderFact::Throttle,
-            DEFAULT_MAX_ATTEMPTS,
-            PutAction::Terminal(ProviderFact::Throttle),
+            DEFAULT_MAX_ATTEMPTS - 1,
+            PutAction::Throttled,
             false,
         ),
         (
             "in-doubt attempt",
             ProviderFact::InDoubt,
-            DEFAULT_MAX_ATTEMPTS,
+            DEFAULT_MAX_ATTEMPTS - 1,
             PutAction::InDoubt,
             true,
         ),
@@ -496,7 +500,7 @@ fn conditional_put_retry_exhaustion_table() {
 #[test]
 fn conditional_put_retry_budget_is_shared_across_provider_facts() {
     let mut state = ConditionalPutState::default();
-    for retry in 0..DEFAULT_MAX_ATTEMPTS {
+    for retry in 0..DEFAULT_MAX_ATTEMPTS - 1 {
         assert_eq!(
             put_action(state.transition(PutEvent::Failed(ProviderFact::Throttle).into_event())),
             PutAction::Retry(conflict_backoff(retry))
@@ -508,6 +512,31 @@ fn conditional_put_retry_budget_is_shared_across_provider_facts() {
         PutAction::Terminal(ProviderFact::InDoubt)
     );
     assert!(!state.may_have_applied);
+}
+
+// The throttle retries of the S3 delay model are the retries of this backend.
+#[test]
+fn delay_model_retries_as_the_backend() {
+    let retries = ThrottleRetries::s3_client();
+    let read = retries.read;
+    assert_eq!(read.max_attempts.get(), DEFAULT_MAX_ATTEMPTS);
+    assert_eq!(read.initial_backoff, INITIAL_BACKOFF);
+    assert_eq!(read.max_backoff, MAX_BACKOFF);
+    assert!(read.full_jitter, "the SDK retryer adds full jitter");
+    assert_eq!(
+        retries.write,
+        ClientRetry {
+            full_jitter: false,
+            ..read
+        },
+        "a conditional write retries without jitter"
+    );
+    assert_eq!(
+        retries.delete,
+        ClientRetry::none(),
+        "a delete does not retry"
+    );
+    assert_eq!(s3_delays().rate_limits.prefix_retries, retries);
 }
 
 // ---------------------------------------------------------------------------
@@ -627,6 +656,56 @@ async fn read_retries_through_slow_down() {
     let r = b.read("k").await.unwrap();
     assert_eq!(r.contents, b"v");
     assert_eq!(fake.slowdown_remaining(), 0);
+}
+
+// The fake applies a write after its lead, half the mean of a rejected
+// mutation, and replies after the latency of the applied write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_applies_a_write_after_its_lead() {
+    let fake = FakeS3::start_with(FakeS3Options {
+        latency: Some(ProviderLatencyProfile {
+            write: Latency::new(300, 0),
+            write_failed: Latency::new(100, 0),
+            ..ProviderLatencyProfile::zero()
+        }),
+        ..FakeS3Options::default()
+    })
+    .await;
+    let b = std::sync::Arc::new(backend(&fake));
+    let start = std::time::Instant::now();
+    let writer = b.clone();
+    let write = tokio::spawn(async move { writer.write_if_not_exists("k", b"v".to_vec()).await });
+
+    // The lead is 50 ms.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(matches!(b.read("k").await, Err(BackendError::NotFound)));
+    tokio::time::sleep(Duration::from_millis(145)).await;
+    assert_eq!(b.read("k").await.unwrap().contents, b"v");
+    assert!(!write.is_finished(), "the write replied before its latency");
+    write.await.unwrap().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(300));
+}
+
+// With the default retry policy, a throttled read retries after a short
+// backoff. The adaptive SDK retryer waited 8 to 20 s after one `503 SlowDown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_read_retries_promptly_after_slow_down() {
+    let fake = FakeS3::start_with(FakeS3Options {
+        latency: Some(ProviderLatencyProfile::zero()),
+        ..FakeS3Options::default()
+    })
+    .await;
+    let b = backend(&fake);
+    b.write_if_not_exists("k", b"v".to_vec()).await.unwrap();
+
+    fake.set_slowdown(1, Some(Method::GET));
+    let start = std::time::Instant::now();
+    assert_eq!(b.read("k").await.unwrap().contents, b"v");
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "read took {:?}",
+        start.elapsed()
+    );
 }
 
 // Transient read unavailability (ADR-009): a read is idempotent, so a transient

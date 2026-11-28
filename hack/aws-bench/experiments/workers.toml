@@ -1,6 +1,9 @@
 # The worker grid of the canonical plots on real S3. Real S3 cannot copy a
 # seed, so each worker count continues on the storage and the instances of
 # the count before it, and the grid seeds once.
+#
+# A new key range on S3 throttles writes from about 30 workers, until S3
+# partitions it. The comparison with the model leaves out the throttled cells.
 tags = ["cloud", "area/mixed"]
 include = ["../../perf/configs/workers.toml"]
 

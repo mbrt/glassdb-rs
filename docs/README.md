@@ -38,5 +38,8 @@ proposal is retired or work develops on another branch.
 - [`guides/interface-design.md`](guides/interface-design.md) describes how to
   design deep modules and where to put seams.
 - [`guides/perf.md`](guides/perf.md) records performance-affecting changes.
+- [`guides/s3-production-load.md`](guides/s3-production-load.md) records the
+  request rate, latency, and throttling of warmed S3 buckets under production
+  load, as a reference for the S3 model of the benchmarks.
 - [`guides/testing-dst.md`](guides/testing-dst.md) describes deterministic
   simulation testing and its trade-offs.

@@ -327,11 +327,14 @@ def _plot_conflict(data: pd.DataFrame, out_dir: Path, metric: str, name: str) ->
         )
         ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
         ax.set_title(f"{databases} DB instance" + ("" if databases == 1 else "s"))
-        ax.set_ylabel(
-            "Transactions / sec" if metric == "throughput" else "Latency (ms)"
-        )
+        ax.set_ylabel("Transactions / sec" if metric == "throughput" else "Latency")
     axes.flat[-1].set_xlabel("Probability of conflict")
     axes.flat[0].set_yscale("log")
+    axes.flat[0].yaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(
+            (lambda value, _: f"{value:g}") if metric == "throughput" else duration_label
+        )
+    )
     axes.flat[0].legend(title="Keys per transaction")
     fig.suptitle(_conflict_title(metric))
     fig.tight_layout()
@@ -346,15 +349,26 @@ def plot_conflict_latency(data: pd.DataFrame, out_dir: Path) -> Path:
     return _plot_conflict(data, out_dir, "latency", "conflict-latency.png")
 
 
+def duration_label(ms: float, _position: Any = None) -> str:
+    """Label a latency in milliseconds with the largest unit that keeps it at
+    least 1: `5 µs`, `100 µs`, `1 ms`, `10 ms`, or `1 s`."""
+    if ms < 1:
+        return f"{ms * 1000:g} µs"
+    if ms < 1000:
+        return f"{ms:g} ms"
+    return f"{ms / 1000:g} s"
+
+
 def plot_stale_latency(
     data: pd.DataFrame, out_dir: Path, name: str = "stale-latency.png"
 ) -> Path:
     """One panel for each number of keys, stacked and sharing both axes, with
     one line for each read.
 
-    The line is the mean, not the p50: a read through a view that a worker
-    keeps uses the cache for about half of its transactions, so its p50 jumps
-    between the two modes."""
+    The line is the mean, not the p50: a read through a view uses the cache for
+    most of its transactions and waits for a check for the others, so its p50
+    can jump between the two modes. The axis labels give the unit of each
+    decade, from microseconds to milliseconds."""
     medians = (
         data.groupby(["keys", "read", "workers"], as_index=False, sort=True)[
             ["mean_ms", "p50_ms", "p90_ms"]
@@ -398,9 +412,12 @@ def plot_stale_latency(
             )
         ax.set_title(f"{keys} key" + ("" if keys == 1 else "s") + " for each read")
         ax.set_xticks(STALE_WORKER_POINTS)
-        ax.set_ylabel("Latency (ms)")
+        ax.set_ylabel("Latency")
     axes.flat[-1].set_xlabel("Concurrent writers per shape")
     axes.flat[0].set_yscale("log")
+    axes.flat[0].yaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(duration_label)
+    )
     # The lines of the panel of ten keys are close together at the top.
     axes.flat[-1].legend(title="Read", loc="lower right")
     fig.suptitle(

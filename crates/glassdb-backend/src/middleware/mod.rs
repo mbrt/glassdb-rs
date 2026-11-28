@@ -11,7 +11,8 @@ mod recording;
 mod scheduled;
 
 pub use delay::{
-    DelayBackend, DelayOptions, DelayOptionsError, Latency, ProviderLatencyProfile, RateLimit,
+    ClientRetry, DelayBackend, DelayOptions, DelayOptionsError, Latency, OutcomeLatency,
+    ProviderLatencyProfile, RateLimit, RequestLatencies, RequestOutcome, ThrottleRetries,
     WriteRateLimits, gcs_delays, s3_delays,
 };
 pub use fault::{FaultBackend, FaultOptions};
@@ -32,14 +33,10 @@ mod tests {
     use crate::{Backend, ListCursor, StatsBackend};
 
     fn delay_options() -> DelayOptions {
-        let zero = Latency::new(0, 0);
         DelayOptions {
             latency: ProviderLatencyProfile {
-                meta_read: zero,
-                meta_write: zero,
-                obj_read: zero,
-                obj_write: zero,
                 list: Latency::new(2, 0),
+                ..ProviderLatencyProfile::zero()
             },
             rate_limits: WriteRateLimits {
                 same_obj_write_ps: RateLimit::Unlimited,
@@ -47,6 +44,7 @@ mod tests {
                 prefix_read_ps: RateLimit::Unlimited,
                 prefix_write_ps: RateLimit::Unlimited,
                 prefix_depth: 0,
+                prefix_retries: ThrottleRetries::none(),
             },
         }
     }

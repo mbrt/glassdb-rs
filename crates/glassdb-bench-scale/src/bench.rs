@@ -18,6 +18,10 @@ use glassdb_concurr::rt;
 
 const DEFAULT_DURATION: Duration = Duration::from_secs(10);
 const MIN_SAMPLES: usize = 10;
+/// The retries of one operation after the storage was unavailable. The engine
+/// has already retried the storage with backoff before each of them, so the
+/// operation waits minutes in all before the error ends the benchmark.
+const MAX_UNAVAILABLE_RETRIES: u32 = 10;
 
 /// Tracks timing samples over a configurable duration for benchmarking. Shared
 /// across concurrent workers, so all methods take `&self`.
@@ -31,6 +35,7 @@ struct Inner {
     tot_duration: Duration,
     samples: Vec<Duration>,
     completions: Vec<Duration>,
+    unavailable_retries: u64,
 }
 
 impl Bench {
@@ -49,6 +54,7 @@ impl Bench {
                 tot_duration: Duration::ZERO,
                 samples: Vec::new(),
                 completions: Vec::new(),
+                unavailable_retries: 0,
             }),
         }
     }
@@ -84,13 +90,17 @@ impl Bench {
     /// An in-doubt transaction outcome is retried as part of the same sample,
     /// so the latency includes every retry. This benchmark-only policy can
     /// double-apply a non-idempotent mutation and must not be copied into
-    /// application code. Every definitive error is propagated unchanged.
+    /// application code. An unavailable storage is retried in the same way, up
+    /// to [`MAX_UNAVAILABLE_RETRIES`] times, so that a throttled storage slows
+    /// the operation instead of ending the benchmark. The retries after the
+    /// start are counted. Every definitive error is propagated unchanged.
     pub async fn measure<F, Fut>(&self, mut f: F) -> Result<(), Error>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<(), Error>>,
     {
         let start = rt::Instant::now();
+        let mut unavailable = 0;
         loop {
             match f().await {
                 Ok(()) => {
@@ -102,6 +112,11 @@ impl Bench {
                         "WARNING: measured transaction outcome is in doubt; retrying: {reason}"
                     );
                     rt::yield_now().await;
+                }
+                Err(Error::Unavailable(reason)) if unavailable < MAX_UNAVAILABLE_RETRIES => {
+                    eprintln!("WARNING: storage is unavailable; retrying: {reason}");
+                    unavailable += 1;
+                    self.count_unavailable();
                 }
                 Err(err) => return Err(err),
             }
@@ -139,6 +154,7 @@ impl Bench {
             samples: g.samples.clone(),
             completions: g.completions.clone(),
             tot_duration: g.tot_duration,
+            unavailable_retries: g.unavailable_retries,
         }
     }
 
@@ -152,6 +168,15 @@ impl Bench {
             inner.completions.push(start.elapsed());
         }
     }
+
+    /// Counts one retry after the storage was unavailable, unless the
+    /// benchmark has not started.
+    fn count_unavailable(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.start.is_some() {
+            inner.unavailable_retries += 1;
+        }
+    }
 }
 
 /// The collected timing samples, completion times, and total duration of a
@@ -163,6 +188,8 @@ pub struct Results {
     /// completion order.
     pub completions: Vec<Duration>,
     pub tot_duration: Duration,
+    /// The retries after the start, when the storage was unavailable.
+    pub unavailable_retries: u64,
 }
 
 impl Results {
@@ -206,6 +233,7 @@ impl Results {
         self.completions
             .extend(other.completions.into_iter().map(|at| at + offset));
         self.tot_duration += other.tot_duration;
+        self.unavailable_retries += other.unavailable_retries;
     }
 
     /// Counts the samples that complete in each of `windows` equal parts of
@@ -321,6 +349,7 @@ mod tests {
             samples: vec![Duration::from_millis(10); 2],
             completions: completions.map(Duration::from_millis).to_vec(),
             tot_duration: Duration::from_millis(millis),
+            unavailable_retries: 0,
         };
         let mut results = run([100, 900], 1000);
         results.append(run([0, 400], 1000));
@@ -355,6 +384,64 @@ mod tests {
 
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         assert_eq!(bench.sample_count(), 1);
+    }
+
+    // A throttled storage slows the operation, and the retries after the start
+    // are counted.
+    #[tokio::test]
+    async fn unavailable_storage_is_retried_and_counted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let bench = Bench::new(Duration::from_secs(1));
+        let measure = || {
+            bench.measure(|| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if attempt % 3 == 2 {
+                        Ok(())
+                    } else {
+                        Err(Error::Unavailable("throttled".into()))
+                    }
+                }
+            })
+        };
+        // Before the start, the retries are not counted.
+        measure().await.unwrap();
+        bench.start();
+        measure().await.unwrap();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 6);
+        assert_eq!(bench.sample_count(), 1);
+        assert_eq!(bench.results().unavailable_retries, 2);
+    }
+
+    // A storage that stays unavailable ends the benchmark with its error.
+    #[tokio::test]
+    async fn lasting_unavailable_storage_is_an_error() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let attempts = AtomicU32::new(0);
+        let bench = Bench::new(Duration::from_secs(1));
+        bench.start();
+        let err = bench
+            .measure(|| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                async { Err(Error::Unavailable("outage".into())) }
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::Unavailable(_)));
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            MAX_UNAVAILABLE_RETRIES + 1
+        );
+        assert_eq!(
+            bench.results().unavailable_retries,
+            u64::from(MAX_UNAVAILABLE_RETRIES)
+        );
+        assert_eq!(bench.sample_count(), 0);
     }
 
     #[tokio::test]

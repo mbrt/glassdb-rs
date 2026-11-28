@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import perfbench_results
+
 SHAPE_NAMES = {
     "rwSingle": "rw-single",
     "rwMany": "rw-many",
@@ -105,6 +107,28 @@ def conflict_cell(
                 "windowCounts": [round(value / 10)] * 10,
                 "converged": converged,
             }
+        ],
+    }
+
+
+def stale_cell(
+    run: int, workers: int, shapes: list[str] | None = None, converged: bool = True
+) -> dict[str, Any]:
+    """Return a `stale-reads` cell with a reader for each name of `shapes`."""
+    names = shapes or list(perfbench_results.STALE_READERS)
+    return {
+        "failures": 0,
+        "workload": "stale-reads",
+        "workersPerShape": workers,
+        "shapes": [
+            {
+                "shape": name,
+                "meanMs": float(run + workers + index) * 1.5,
+                "p50Ms": float(run + workers + index),
+                "p90Ms": float(2 * (run + workers + index)),
+                "converged": converged,
+            }
+            for index, name in enumerate(names)
         ],
     }
 

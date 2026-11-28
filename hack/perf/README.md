@@ -57,7 +57,7 @@ cell completion deadline, and the run then stops.
 | `membership-churn` | Creates and deletes of keys in one leaf, with direct and locked commits, while another instance scans the leaf. |
 | `mixed` | Four shapes (`rw-single`, `rw-many`, `ro-single`, `ro-multi`) at the same time, with low and high conflict, at five collection affinities. |
 | `workers` | The worker grid of the canonical plots: 1 to 200 workers per shape. Each count starts from the seed. |
-| `stale-reads` | The stale-read grid of the canonical plots, on one database instance and one collection: `rw-single` and `rw-many` with 1, 50, 100, and 200 workers each give the load, and one worker for each read-only shape of one and of ten keys reads with `Database::tx`, with a stale view for each transaction, or with one stale view for the worker (`StaleDatabaseView::read_tx`, 5 s bound). |
+| `stale-reads` | The stale-read grid of the canonical plots, on one database instance: each transaction picks one of 5 collections of 4,100 keys at random, so that no collection goes past the S3 write limit of one prefix. `rw-single` and `rw-many` with 1, 50, 100, and 200 workers each give the load, and one worker for each read-only shape of one and of ten keys reads with `Database::tx`, with a stale view for each transaction, or with one stale view for the worker (`StaleDatabaseView::read_tx`, 5 s bound). |
 | `stale-reads-scaling` | Stale read-only transactions of one key with a new view for each transaction (`stale-single`), 1, 4, 16, and 64 workers on one database instance, beside the writer of `stale-reads-single`. The readers use cached leaf states only, so in real time it shows how the read path scales across the cores of the host, and in virtual time the model cores of the instance cap it. |
 | `affinity` | The affinity grid: 5 affinities × 1, 3, 5, and 7 database instances. It is not part of the canonical plots. |
 | `conflict-sweep` | The conflict grid of the canonical plots: 20 workers on 1 and on 5 database instances run read-modify-write transactions of 1 or 4 keys on one pool, from 5,000 keys down to 5 keys (1 key) or 100 keys (4 keys). A smaller pool gives more conflicts. |
@@ -308,7 +308,8 @@ EXTENDED=1 hack/perf/compare_refs.sh
 
 To compare result files that already exist, such as a real S3 run against a
 local model run, call `compare.py` directly. It reads the `mixed`,
-`contention`, and `inline-pressure` experiments of each directory, from
+`contention`, `inline-pressure`, `workers`, `conflict-sweep`, and `stale-reads`
+experiments of each directory, from
 `<experiment>.json` or from any other result file of the directory that has the
 experiment, such as the result of `make bench-all`. It compares the experiments
 that both directories have.
@@ -318,9 +319,23 @@ hack/perf/compare.py --a hack/aws-bench/out --label-a s3 --b out-model --label-b
   --out /tmp/cmp-plots --summary-out /tmp/cmp-plots/summary.md
 ```
 
+Both directories must have the same runs, because the tables pair the cells by
+run. A run that fails keeps the cells before the failure, so the tables of
+`workers`, `conflict-sweep`, and `stale-reads` pair the cells that both
+directories have, and the summary counts the rows of only one side. For a reader
+of `stale-reads`, which has one worker, the throughput is the inverse of its
+mean latency.
+
+A cell where S3 throttled more than 1% of the attempts of either side (from
+`s3Attempts`) measured the capacity of an S3 partition, not the engine or the
+model. The tables mark it `throttled`, and the summary lines leave it out and
+count it, for `mixed` and the canonical experiments.
+
 It prints tables of the ratio b/a and a verdict for each metric, and draws one
-set of overlay figures per experiment: `cmp-mixed-*.png` and
-`cmp-contention-latency.png`. Draw the overlays alone with
+set of overlay figures for `mixed` and for `contention`: `cmp-mixed-*.png`
+and `cmp-contention-latency.png`. The other experiments get tables only, with
+one summary line for each experiment and one for each shape, count of keys, or
+read. Draw the overlays alone with
 `plot_results.py --out DIR --series s3=hack/aws-bench/out/mixed.json --series model=out-model/mixed.json`.
 
 ## CPU profiling

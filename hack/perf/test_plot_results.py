@@ -21,7 +21,7 @@ from unittest import mock
 
 import perfbench_results
 import plot_results as plotter
-from perfbench_fixtures import conflict_cell, contention_cell, mixed_cell
+from perfbench_fixtures import conflict_cell, contention_cell, mixed_cell, stale_cell
 
 
 def read_canonical(path: Path):
@@ -122,25 +122,6 @@ def conflict_report() -> dict:
     )
 
 
-def stale_cell(run: int, workers: int, shapes: list[str] | None = None) -> dict:
-    names = shapes or list(perfbench_results.STALE_READERS)
-    return {
-        "failures": 0,
-        "workload": "stale-reads",
-        "workersPerShape": workers,
-        "shapes": [
-            {
-                "shape": name,
-                "meanMs": float(run + workers + index) * 1.5,
-                "p50Ms": float(run + workers + index),
-                "p90Ms": float(2 * (run + workers + index)),
-                "converged": True,
-            }
-            for index, name in enumerate(names)
-        ],
-    }
-
-
 def stale_report() -> dict:
     return report(
         [
@@ -226,6 +207,14 @@ class StaleSweepTest(unittest.TestCase):
                 [line.get_linestyle() for line in axis.get_lines()], ["-", "--", ":"]
             )
         plotter.plt.close(figure)
+
+
+class DurationLabelTest(unittest.TestCase):
+    def test_a_latency_takes_the_unit_that_keeps_it_at_least_one(self) -> None:
+        self.assertEqual(
+            [plotter.duration_label(ms) for ms in (0.001, 0.1, 1, 100, 1000, 10000)],
+            ["1 µs", "100 µs", "1 ms", "100 ms", "1 s", "10 s"],
+        )
 
 
 class StaleFilePlotterTest(unittest.TestCase):

@@ -3,6 +3,7 @@
 //! One runner runs every experiment. An experiment is a TOML file over layers
 //! of shared configuration; the README of this crate explains it.
 
+mod attempts;
 mod backend;
 mod parallel;
 mod progress;
@@ -219,12 +220,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         if experiments.is_empty() {
             return outcome;
         }
-        // A run of all experiments can take hours, so the experiments that
+        // A run of all experiments can take hours, so the cells that
         // completed before the error are kept.
-        crate::progress::log!(
-            "the result has only the {} experiments that completed",
-            experiments.len()
-        );
+        crate::progress::log!("the result has only the cells that completed");
     }
     let report = Report {
         schema_version: SCHEMA_VERSION,
@@ -298,11 +296,15 @@ fn run_all(
     experiments: &mut Vec<serde_json::Value>,
 ) -> Result<(), Box<dyn Error>> {
     for experiment in resolved {
-        let runs = runner::run(runtime, factory, experiment, execution)
-            .map_err(|e| format!("{}: {e}", experiment.name))?;
-        let mut described = experiment.describe();
-        described["runs"] = serde_json::to_value(runs)?;
-        experiments.push(described);
+        let mut runs = Vec::new();
+        let outcome = runner::run(runtime, factory, experiment, execution, &mut runs);
+        let completed = runs.iter().any(|run| !run.cells.is_empty());
+        if outcome.is_ok() || completed {
+            let mut described = experiment.describe();
+            described["runs"] = serde_json::to_value(runs)?;
+            experiments.push(described);
+        }
+        outcome.map_err(|e| format!("{}: {e}", experiment.name))?;
     }
     Ok(())
 }

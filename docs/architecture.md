@@ -291,6 +291,10 @@ Correctness depends on these properties:
 The in-memory backend and the middleware wrappers are for tests and debugging.
 The PR benchmarks add modeled provider latency and throttling to the in-memory
 backend. See [the benchmark conditions](../crates/glassdb-bench-scale/README.md).
+Each modeled request takes the latency of its outcome: a read, an unchanged
+read, a write, a failed write, or a list. It applies after a lead of half the
+mean of the fast outcome of its kind, so a write is visible before its caller
+gets the reply.
 
 ## Transaction algorithm
 

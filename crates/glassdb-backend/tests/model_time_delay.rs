@@ -11,7 +11,10 @@ use glassdb_concurr::rt;
 async fn delay_backend_uses_process_model_time() {
     rt::set_model_time_speedup(5.0).unwrap();
     let mut options = gcs_delays();
-    options.latency.obj_read = Latency::new(50, 0);
+    options.latency.read = Latency::new(50, 0);
+    // A lead of 25 ms and a rest of 25 ms are whole wall milliseconds at the
+    // speedup, so the paused clock does not round them.
+    options.latency.read_unchanged = Latency::new(50, 0);
     let backend = DelayBackend::new(Arc::new(MemoryBackend::new()), options).unwrap();
 
     let wall_start = tokio::time::Instant::now();

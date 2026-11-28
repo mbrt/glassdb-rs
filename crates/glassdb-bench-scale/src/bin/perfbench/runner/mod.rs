@@ -28,6 +28,7 @@ use glassdb_concurr::rt;
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 
+use super::attempts::AttemptCounter;
 use super::backend::Factory;
 use super::{Execution, cooldown, progress, stall};
 use crate::time::Cores;
@@ -115,17 +116,18 @@ pub(crate) fn chains(resolved: &Resolved, runs: usize) -> Result<Vec<Chain>, Box
         .collect())
 }
 
-/// Runs all cells of `resolved` for each run.
+/// Runs all cells of `resolved` for each run, and adds each run to `runs`
+/// with its cells as they complete. After an error, `runs` keeps the cells
+/// that completed, because a run on real storage can take hours.
 pub(crate) fn run(
     runtime: &tokio::runtime::Runtime,
     factory: &Factory,
     resolved: &Resolved,
     execution: Execution,
-) -> Result<Vec<RunResult>, Box<dyn Error>> {
-    let (points, specs) = plan(resolved)?;
+    runs: &mut Vec<RunResult>,
+) -> Result<(), Box<dyn Error>> {
     let invocation = SystemTime::UNIX_EPOCH.elapsed()?.as_millis();
     let chains = chains(resolved, execution.runs)?;
-    let mut runs: Vec<RunResult> = Vec::with_capacity(execution.runs);
     for run in 1..=execution.runs {
         runtime.block_on(cooldown(execution, run));
         // The chains of a run share the cached seeds.
@@ -134,15 +136,16 @@ pub(crate) fn run(
             seed_prefix(resolved, invocation, run),
             execution.drain_timeout,
         );
-        let mut cells = Vec::with_capacity(points.len());
+        runs.push(RunResult {
+            run,
+            cells: Vec::new(),
+        });
+        let cells = &mut runs.last_mut().expect("the run was added").cells;
         for chain in chains.iter().filter(|chain| chain.run == run) {
-            cells.extend(run_cells(
-                runtime, &mut seeds, resolved, &points, &specs, chain, execution,
-            )?);
+            run_cells(runtime, &mut seeds, resolved, chain, execution, cells)?;
         }
-        runs.push(RunResult { run, cells });
     }
-    Ok(runs)
+    Ok(())
 }
 
 /// Runs the cells of one chain of `resolved` on their own seeds. `id` is
@@ -155,16 +158,15 @@ pub(crate) fn run_chain(
     id: usize,
     execution: Execution,
 ) -> Result<Vec<CellResult>, Box<dyn Error>> {
-    let (points, specs) = plan(resolved)?;
     let invocation = SystemTime::UNIX_EPOCH.elapsed()?.as_millis();
     // The processes of two chains can start in the same millisecond, and two
     // experiment names can keep the same letters and digits, so the id keeps
     // their databases apart.
     let prefix = format!("{}c{id}", seed_prefix(resolved, invocation, chain.run));
     let mut seeds = Seeds::new(factory, prefix, execution.drain_timeout);
-    run_cells(
-        runtime, &mut seeds, resolved, &points, &specs, chain, execution,
-    )
+    let mut cells = Vec::with_capacity(chain.cells.len());
+    run_cells(runtime, &mut seeds, resolved, chain, execution, &mut cells)?;
+    Ok(cells)
 }
 
 /// Returns the prefix of the database names of one run.
@@ -178,19 +180,19 @@ fn seed_prefix(resolved: &Resolved, invocation: u128, run: usize) -> String {
     format!("perfbench{name}{invocation}r{run}")
 }
 
+/// Runs the cells of `chain`, and adds each to `cells` when it completes.
 fn run_cells(
     runtime: &tokio::runtime::Runtime,
     seeds: &mut Seeds<'_>,
     resolved: &Resolved,
-    points: &[CellPoint],
-    specs: &[CellSpec],
     chain: &Chain,
     execution: Execution,
-) -> Result<Vec<CellResult>, Box<dyn Error>> {
+    cells: &mut Vec<CellResult>,
+) -> Result<(), Box<dyn Error>> {
+    let (points, specs) = plan(resolved)?;
     let run = chain.run;
     let _watched = stall::watch_chain();
     let mut carry: Option<Carry> = None;
-    let mut cells = Vec::with_capacity(chain.cells.len());
     for index in chain.cells.clone() {
         let point = &points[index];
         progress::header(format_args!(
@@ -228,7 +230,7 @@ fn run_cells(
             execution.drain_timeout,
         ))?;
     }
-    Ok(cells)
+    Ok(())
 }
 
 /// Returns the cells of `resolved`, and checks that the chains can continue.
@@ -404,6 +406,7 @@ async fn run_cell(
     let warm_model_start = rt::Instant::now();
     let changes_start = topology_stats(&databases);
     let gc_start = gc_stats(&databases);
+    let warm_attempts_start = storage.attempts.as_ref().map(AttemptCounter::snapshot);
     let warm_up = &spec.params.warm_up;
     let (warm_stage, mut measure_stage) = Stage::split(
         warm_model_start,
@@ -426,8 +429,16 @@ async fn run_cell(
         let remaining = warm_up.timeout.saturating_sub(warm_model_start.elapsed());
         match warm_up.quiet {
             Some(quiet) => {
+                // S3 throttles a prefix until it has partitioned it for the
+                // load, so the warm-up also waits for the throttles to stop.
+                let throttles = || {
+                    storage.attempts.as_ref().map_or(0, |attempts| {
+                        let counts = attempts.snapshot();
+                        counts.reads.throttled + counts.writes.throttled
+                    })
+                };
                 let wait = seed::wait_for_quiet(
-                    || structural_changes(&databases),
+                    || structural_changes(&databases) + throttles(),
                     &shared.stop,
                     quiet,
                     warm_up.quiet_rate,
@@ -454,6 +465,11 @@ async fn run_cell(
         quiet,
         change_rate,
         gc: (gc_stats(&databases) - gc_start).into(),
+        s3_attempts: storage
+            .attempts
+            .as_ref()
+            .zip(warm_attempts_start)
+            .map(|(attempts, start)| attempts.snapshot() - start),
     };
     crate::progress::debug!(
         "  warm-up took {}ms: {} splits and {} merges{}{}",
@@ -491,6 +507,7 @@ async fn run_cell(
     };
     let baselines: Vec<Stats> = databases.iter().map(Database::stats).collect();
     let breakdown_start = storage.breakdown.snapshot();
+    let attempts_start = storage.attempts.as_ref().map(AttemptCounter::snapshot);
     let measure_start = Instant::now();
     let measure_model_start = rt::Instant::now();
     measure_stage.started = measure_model_start;
@@ -538,6 +555,12 @@ async fn run_cell(
     }
     let mut measured: Vec<Stats> = databases.iter().map(Database::stats).collect();
     let mut breakdown_measured = storage.breakdown.snapshot();
+    // The attempts of the measurement and of the drain of its transactions.
+    let mut s3_attempts = storage
+        .attempts
+        .as_ref()
+        .zip(attempts_start)
+        .map(|(counter, start)| counter.snapshot() - start);
     // An end condition that leaves its last pass out ends the measurement at
     // the start of that pass. The cells with such a condition have one worker
     // on one instance, so the stats of that instance are the boundary.
@@ -548,6 +571,9 @@ async fn run_cell(
     {
         measured = vec![boundary.window.stats];
         breakdown_measured = boundary.window.breakdown;
+        // The attempts have no snapshot at the boundary, and they would
+        // count the pass that the measurement leaves out.
+        s3_attempts = None;
         measure_wall = boundary.wall.duration_since(measure_start);
         cut = Some(boundary);
     }
@@ -700,6 +726,7 @@ async fn run_cell(
         gc: total.gc.into(),
         timeline: timeline.entries,
         costs,
+        s3_attempts,
     };
     Ok((
         cell,

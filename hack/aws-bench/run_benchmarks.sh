@@ -30,6 +30,9 @@ run_perfbench() {
   mkdir -p files
   base64 -d <<<"$EXPERIMENT_FILES" | tar -C files -xz
 
+  # A failed experiment keeps its completed cells, and the experiments after it
+  # still run. The function fails at the end.
+  local failed=()
   IFS=',' read -r -a names <<<"$EXPERIMENTS"
   for experiment in "${names[@]}"; do
     # An experiment of real S3 replaces the local one with the same name.
@@ -46,9 +49,15 @@ run_perfbench() {
     if [[ "$experiment" == "contention" ]]; then
       extra=(--set="cell.measure.duration=\"$CONTENTION_DURATION\"")
     fi
-    ./perfbench "${common[@]}" "${extra[@]}" --experiment="$file" \
-      --output="out/$experiment.json"
+    if ! ./perfbench "${common[@]}" "${extra[@]}" --experiment="$file" \
+      --output="out/$experiment.json"; then
+      failed+=("$experiment")
+    fi
   done
+  if ((${#failed[@]})); then
+    echo "failed experiments: ${failed[*]}" >&2
+    return 1
+  fi
 }
 
 run_backendbench() {
