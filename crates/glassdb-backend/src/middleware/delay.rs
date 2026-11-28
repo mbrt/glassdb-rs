@@ -52,16 +52,17 @@ pub fn gcs_delays() -> DelayOptions {
 /// Unlike GCS, S3 has no per-object write limit; throughput scales per prefix.
 /// `same_obj_write_ps` is therefore set high so the per-object limiter never
 /// binds, and the per-prefix request-rate limit is modeled separately via
-/// `prefix_read_ps` / `prefix_write_ps` / `prefix_depth` (S3 sustains at least
-/// 5,500 GET/HEAD and 3,500 PUT/COPY/POST/DELETE requests per second per
-/// partitioned prefix before returning `503 SlowDown`). The model rejects a
-/// request over the limit, and retries it as `S3Backend` does
+/// `prefix_read_ps` / `prefix_write_ps` / `prefix_depth`. AWS documents 11,000
+/// GET/HEAD and 3,500 PUT/COPY/POST/DELETE requests per second per partitioned
+/// prefix, before S3 returns `503 SlowDown`. The model rejects a request over
+/// the limit, and retries it as `S3Backend` does
 /// ([`ThrottleRetries::s3_client`]).
 ///
 /// S3 documents no partition boundary, and it partitions a prefix further under
 /// sustained load. Depth 3 gives each collection (`db/_c/<collection>`) and each
 /// first symbol of a transaction ID (`db/_t/<symbol>`) its own partition, the
-/// granularity that S3 reaches under a sustained load on these prefixes.
+/// granularity that S3 reaches under a sustained load on these prefixes. So
+/// depth 3 models a warmed bucket, not the write limit of a new key range.
 pub fn s3_delays() -> DelayOptions {
     DelayOptions {
         latency: ProviderLatencyProfile {
@@ -74,7 +75,7 @@ pub fn s3_delays() -> DelayOptions {
         rate_limits: WriteRateLimits {
             same_obj_write_ps: RateLimit::PerSecond(NonZeroU32::new(3500).unwrap()),
             same_obj_write_retry_delay: Duration::from_millis(110),
-            prefix_read_ps: RateLimit::PerSecond(NonZeroU32::new(5500).unwrap()),
+            prefix_read_ps: RateLimit::PerSecond(NonZeroU32::new(11_000).unwrap()),
             prefix_write_ps: RateLimit::PerSecond(NonZeroU32::new(3500).unwrap()),
             prefix_depth: 3,
             prefix_retries: ThrottleRetries::s3_client(),

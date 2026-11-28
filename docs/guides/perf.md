@@ -31,6 +31,8 @@ and retries it as `S3Backend` does: a read up to 10 times with full jitter, a
 conditional write up to 10 times without jitter, and a delete not at all. A
 request out of attempts is unavailable. Earlier entries queued the request
 until its prefix had a token, which delays every request when the limit binds.
+The read limit of a prefix is 11,000 requests per second since 2026-11-28,
+and was 5,500 before.
 
 ## ADR-092: key accesses cover the binding of their collection
 

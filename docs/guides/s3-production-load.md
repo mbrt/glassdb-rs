@@ -90,28 +90,70 @@ throttled requests.
   `5xx` (0.75%), at an average of 6,250 req/s in that hour.
 - Bucket P gets `5xx` all the time: about 9,000 an hour on average, and up to
   26,600. Its average rate is 458 req/s, below the documented limit of one
-  prefix (5,500 GET and 3,500 PUT per second).
+  prefix (11,000 GET and 3,500 PUT per second).
 - For bucket Q, the client logs `503` with "Please reduce your request rate"
   on PUT and DELETE, and retries after a delay.
 
 ## Throttling of a new key range in the benchmark
 
-The `workers` experiment ran on real S3 in November 2026, from one EC2
-instance in `us-east-1` (`hack/aws-bench`). Its setup:
+The `workers` grid ran on real S3 in November 2026, from one EC2 instance in
+`us-east-1` (`hack/aws-bench`), up to 200 workers per shape. Its setup:
 
 - Each run writes its keys under new database names, so S3 sees a key range
   that it has not partitioned.
 - The cells run 5 database instances with 5 collections each, and the
   `low-conflict` workload. Each worker count continues on the storage of the
   count before it.
-- Reads use the standard retryer of the SDK, with 10 attempts and backoff from
-  25 ms to 1 s. The engine retries an unavailable read 5 more times.
 - A cell measures after its warm-up becomes quiet, or after 180 s. The warm-up
   counts the splits and merges of the tree and the throttled S3 attempts.
 
-After the first cell, the warm-up never became quiet. From 20 workers, the
-tree did not split, so all changes at the end of a warm-up were throttled
-attempts:
+The grid ran three times, with two retry policies of the SDK:
+
+- The standard retryer, with 10 attempts and backoff from 25 ms to 1 s. The
+  engine retries an unavailable read 5 more times. Two runs used it.
+- The adaptive retryer, which also slows the whole client after a throttle.
+  One run used it.
+
+### Writes stop at the limit of one prefix, until S3 partitions the range
+
+The second run with the standard retryer completed all cells, and is in
+`hack/aws-bench/out/workers.json`. The rates are the attempts that S3
+served in the measured window of each cell, so they do not include the
+throttled attempts:
+
+| Workers per shape | Reads per second | Reads throttled | Writes per second | Writes throttled |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 905 | 0.0% | 301 | 0.0% |
+| 10 | 6,718 | 0.1% | 2,805 | 0.1% |
+| 20 | 14,407 | 0.0% | 4,443 | 0.5% |
+| 30 | 16,900 | 0.7% | 3,296 | 21.2% |
+| 60 | 30,225 | 0.6% | 3,380 | 28.1% |
+| 90 | 37,472 | 0.4% | 3,527 | 29.3% |
+| 120 | 33,578 | 0.4% | 3,665 | 31.1% |
+| 130 | 41,739 | 0.4% | 5,764 | 20.0% |
+| 150 | 36,589 | 0.3% | 6,215 | 18.1% |
+| 180 | 36,285 | 0.1% | 8,456 | 7.4% |
+| 200 | 40,521 | 0.0% | 10,675 | 1.6% |
+
+- From 30 to 120 workers, S3 served 3,300 to 3,700 writes per second and
+  throttled 21% to 32% of the write attempts. That is the documented limit of
+  one prefix, 3,500 PUT per second, although the keys were in 25 collections.
+- About 30 minutes after the writes reached the limit, at 130 workers, the
+  write rate went up in steps, to 10,675 per second at 200 workers, and the
+  throttled writes went down to 1.6%. S3 partitioned the range.
+- S3 served up to 41,739 reads per second and throttled at most 0.7% of the
+  read attempts. That is more than the documented 11,000 GET per second of one
+  prefix, so S3 had partitioned the range for reads.
+- 319 reads were unavailable after all retries, and the benchmark retried
+  their transactions. 266 of them were in the cell with 30 workers, when the
+  writes reached the limit. All of them were in warm-ups, so no measured
+  window had one.
+
+### Reads can also be throttled
+
+The first run with the standard retryer stopped at 120 workers. After the
+first cell, the warm-up never became quiet. From 20 workers, the tree did not
+split, so all changes at the end of a warm-up were throttled attempts:
 
 | Workers per shape | Warm-up | Changes per second at the end |
 | ---: | ---: | ---: |
@@ -138,14 +180,21 @@ attempts:
 - At 120 workers, one transaction was unavailable on 10 retries in a row, and
   the run stopped.
 
-An earlier run of the same grid used the adaptive retryer of the SDK, which
-slows the whole client after a throttle. It completed. The cells with 30 and
-with 60 to 200 workers per shape served 3,300 to 4,070 writes and 2,200 to
-5,700 reads per second, so 5,600 to 9,800 requests per second in all. The
-cells with 20, 40, and 50 workers stalled, at fewer than 200 reads per
-second. That is about the limit
-of one prefix (5,500 GET and 3,500 PUT per second), although the keys were in
-25 collections.
+The two runs had the same setup, and the first run had 4.6 times as many
+unavailable reads as the completed run. So how much S3 throttles the reads of
+a new range changes from run to run.
+
+### The adaptive retryer slows reads after write throttles
+
+The run with the adaptive retryer completed. The cells with 30 and with 60 to
+200 workers per shape served 3,300 to 4,070 writes and 2,200 to 5,700 reads
+per second. The cells with 20, 40, and 50 workers stalled, at fewer than 200
+reads per second. The writes were at the limit of one prefix, as in the
+standard runs. The reads were 5 to 18 times below the rate of the completed
+standard run, because the client-side rate limiter of the adaptive retryer delays every
+request after a throttle, and the writes were throttled all the time. The
+median read-only transaction was as fast as at low load, but the mean was 13
+to 20 times the median.
 
 ## Comparison with the benchmark data
 
@@ -163,9 +212,9 @@ client.
 - The p99 of the production buckets is 3.4 to 4.1 times their average. The p99
   of the model is 1.6 times its average.
 - The production buckets serve up to 31,141 req/s with at most 0.006% `5xx`.
-  The heaviest real-S3 benchmark cell asks for about 10,000 req/s. On a new key
-  range, S3 throttled from about 8,000 req/s (10 workers per shape) and did
-  not partition the range within 40 minutes.
+  The heaviest real-S3 benchmark cell served about 51,000 req/s. On a new key
+  range, S3 limited the writes to one prefix for about 30 minutes, and then
+  partitioned the range.
 - A bucket can get a steady `5xx` rate of 0.54% at a load below the limit of
   one prefix (bucket P).
 

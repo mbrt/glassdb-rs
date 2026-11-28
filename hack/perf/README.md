@@ -314,11 +314,12 @@ hack/perf/compare.py --a hack/aws-bench/out --label-a s3 --b out-model --label-b
   --out /tmp/cmp-plots --summary-out /tmp/cmp-plots/summary.md
 ```
 
-Both directories must have the same runs, because the tables pair the cells
-by run. A run that fails keeps the cells before the failure, so the tables of
+Both directories must have the same runs, because the tables pair the cells by
+run. A run that fails keeps the cells before the failure, so the tables of
 `workers`, `conflict-sweep`, and `stale-reads` pair the cells that both
-directories have, and the summary counts the rows of only one side. For a reader of `stale-reads`, which has one worker, the throughput is
-the inverse of its mean latency.
+directories have, and the summary counts the rows of only one side. For a reader
+of `stale-reads`, which has one worker, the throughput is the inverse of its
+mean latency.
 
 A cell where S3 throttled more than 1% of the attempts of either side (from
 `s3Attempts`) measured the capacity of an S3 partition, not the engine or the
