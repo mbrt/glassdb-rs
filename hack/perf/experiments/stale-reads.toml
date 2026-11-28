@@ -42,12 +42,21 @@ view = "worker"
 shapes = { ro-single = 1, ro-multi = 1, ro-single-stale = 1, ro-multi-stale = 1, ro-single-view = 1, ro-multi-view = 1 }
 loads = { rw-single = "cell", rw-many = "cell" }
 
-# One instance and one collection, so that every writer writes the collection
-# of the readers, with the same topology at each writer count.
+# One instance, so that the topology is the same at each writer count. Each
+# transaction picks one of 5 collections at random, so that the readers and the
+# writers share each collection. With one collection, the writes go past the
+# S3 write limit of one prefix from about 50 writers of each shape, a limit
+# that a warmed bucket splits. The 5 collections have 4,100 keys each, so the
+# writes of each key are as with one collection of 20,000 keys. A writer owns
+# its keys, and 406 workers need 10 keys each.
+[pools.wide]
+keys = 4100
+
 [cell]
 workload = "stale-reads"
 databases = 1
-collections = 1
+collections = 5
+affinity = 0
 
 [[axes]]
 path = "cell.workers"
