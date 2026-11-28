@@ -280,12 +280,12 @@ impl ConditionalPutState {
                 ConditionalPutAction::Retry(conflict_backoff(attempt))
             }
             // A timeout, dispatch failure, or non-throttle 5xx may have applied.
-            ProviderFact::InDoubt if attempt < DEFAULT_MAX_ATTEMPTS => {
+            ProviderFact::InDoubt if attempt + 1 < DEFAULT_MAX_ATTEMPTS => {
                 self.may_have_applied = true;
                 ConditionalPutAction::Retry(conflict_backoff(attempt))
             }
             // A throttle was rejected before applying and is safe to retry.
-            ProviderFact::Throttle if attempt < DEFAULT_MAX_ATTEMPTS => {
+            ProviderFact::Throttle if attempt + 1 < DEFAULT_MAX_ATTEMPTS => {
                 ConditionalPutAction::Retry(conflict_backoff(attempt))
             }
             _ if self.may_have_applied => ConditionalPutAction::InDoubt,
