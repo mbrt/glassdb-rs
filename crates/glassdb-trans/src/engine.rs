@@ -4,15 +4,15 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use glassdb_backend::{Backend, BackendError, BackendStats, StatsBackend};
+use glassdb_backend::{Backend, BackendStats, StatsBackend};
 use glassdb_concurr::{Background, DedupKeySnapshot, RetrySchedule, rt};
-use glassdb_data::{CollectionAddress, CollectionId, DatabaseId, DbPrefix, ObjectPath, TxId};
+use glassdb_data::{CollectionAddress, CollectionId, DatabaseId, DbPrefix, TxId};
 use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
-    CacheStats, CachedStore, CollectionRecord, CollectionStore, InlinePolicy, LeafBody,
-    MonotonicFloor, Node, NodeReads, NodeSizePolicy, NodeStore, PersistentCache,
-    PersistentCacheConfig, PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore,
-    Timeline, TreeRouter, ViewRead,
+    CacheStats, CachedStore, CollectionStore, InlinePolicy, MonotonicFloor, NodeReads,
+    NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig, PersistentCacheMedia,
+    Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter, ViewRead,
+    YieldRequestStore,
 };
 
 use crate::access::AccessSet;
@@ -262,13 +262,8 @@ impl Engine {
         B: Backend + ?Sized,
     {
         let collection = CollectionAddress::root(name);
-        let record_path = ObjectPath::CollectionRecord {
-            collection: collection.clone(),
-        }
-        .to_string();
-        Self::ensure_collection_record(backend, &record_path).await?;
-        let root_path = ObjectPath::TreeRoot { collection }.to_string();
-        Self::ensure_tree_root(backend, &root_path).await
+        CollectionStore::ensure_record_on(backend, &collection).await?;
+        NodeStore::ensure_root_on(backend, &collection).await
     }
 
     /// Returns the reader of one execution of a transaction body. `view` is
@@ -378,42 +373,6 @@ impl Engine {
             coordinator_dedup: self.coord.dedup_snapshot(),
         }
     }
-
-    async fn ensure_collection_record<B>(backend: &B, path: &str) -> Result<(), StorageError>
-    where
-        B: Backend + ?Sized,
-    {
-        match backend
-            .write_if_not_exists(path, CollectionRecord::new().encode())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(BackendError::Precondition) => {
-                let stored = backend.read(path).await?;
-                CollectionRecord::decode(&stored.contents)?;
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    async fn ensure_tree_root<B>(backend: &B, path: &str) -> Result<(), StorageError>
-    where
-        B: Backend + ?Sized,
-    {
-        match backend
-            .write_if_not_exists(path, Node::leaf(LeafBody::new()).encode())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(BackendError::Precondition) => {
-                let stored = backend.read(path).await?;
-                Node::decode(&stored.contents)?;
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
 }
 
 /// Shared storage, time, monitoring, and task ownership for an engine graph.
@@ -427,6 +386,7 @@ struct AssemblyFoundation {
     records: CollectionStore,
     nodes: NodeStore,
     structural_intents: StructuralIntentStore,
+    yield_requests: YieldRequestStore,
     timeline: Timeline,
     tx_records: TxRecordStore,
     background: Arc<Background>,
@@ -448,6 +408,7 @@ impl AssemblyFoundation {
         let records = CollectionStore::new(objects.clone(), config.transaction_leaf_parallelism);
         let nodes = NodeStore::new(objects.clone(), config.transaction_leaf_parallelism);
         let structural_intents = StructuralIntentStore::new(objects.clone());
+        let yield_requests = YieldRequestStore::new(objects.clone());
         let tx_records = TxRecordStore::new(objects.clone(), db_prefix);
         let background = Arc::new(Background::new());
         let gc_hints = GcHints::new(config.gc_limits);
@@ -466,6 +427,7 @@ impl AssemblyFoundation {
             records,
             nodes,
             structural_intents,
+            yield_requests,
             timeline,
             tx_records,
             background,
@@ -484,6 +446,7 @@ pub(crate) struct AssemblyFixture {
     pub(crate) records: CollectionStore,
     pub(crate) nodes: NodeStore,
     pub(crate) structural_intents: StructuralIntentStore,
+    pub(crate) yield_requests: YieldRequestStore,
     pub(crate) timeline: Timeline,
     pub(crate) tx_records: TxRecordStore,
     pub(crate) background: Arc<Background>,
@@ -511,6 +474,7 @@ impl AssemblyFixture {
             records: foundation.records.clone(),
             nodes: foundation.nodes.clone(),
             structural_intents: foundation.structural_intents.clone(),
+            yield_requests: foundation.yield_requests.clone(),
             timeline: foundation.timeline.clone(),
             tx_records: foundation.tx_records.clone(),
             background: foundation.background.clone(),
@@ -601,6 +565,7 @@ impl DormantEngine {
             records,
             nodes,
             structural_intents,
+            yield_requests,
             timeline,
             tx_records,
             background,
@@ -629,6 +594,7 @@ impl DormantEngine {
             background_weak.clone(),
             topology.clone(),
             nodes.clone(),
+            yield_requests.clone(),
             structural_intents.clone(),
             timeline.clone(),
             monitor.clone(),
@@ -663,6 +629,7 @@ impl DormantEngine {
         let collection_lifecycle = CollectionLifecycle::new(
             records.clone(),
             nodes.clone(),
+            yield_requests,
             monitor.clone(),
             timeline.clone(),
             retry.contention,

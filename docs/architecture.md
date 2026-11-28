@@ -222,6 +222,20 @@ state. A member receives an outcome with staged changes only after the CAS succe
 A member that is skipped because an earlier member already staged its change
 also waits for that CAS.
 
+### Rounds yield to a starving writer of another instance
+
+On a busy leaf, the next round of a database instance sends its CAS right after
+the last one lands. A writer on another instance must read the leaf first, so
+it can lose almost every race. Only that writer knows that it starves. When a
+key change of another writer rejects `REJECTIONS_TO_REQUEST` leaf CASes in a
+row of a round, and at most one in `LANDED_SHARE` of the recent leaf CASes of
+the instance on that leaf landed, the instance writes a yield request to the
+`_y` object of the collection. An instance whose rounds of a leaf run back to
+back for `POLL_EVERY` reads those requests. While a request of another instance
+lasts, its rounds in the collection leave the requested gap after the last
+round of each leaf
+([ADR-110](adr/110-a-starving-leaf-writer-asks-other-instances-to-yield.md)).
+
 ### Keep physical state out of the lock boundary
 
 The calls between `Algo` and `Locker` carry only logical data:
@@ -449,7 +463,11 @@ the identity and the status
    changed. Locked validation always resolves the logical reads, and treats the
    transaction's own exclusive lock as protection for the previous state. An
    invalidated read causes a locked replay.
-3. **Commit.** The transaction record becomes committed.
+3. **Commit.** The transaction record becomes committed. If a create of the
+   pending record can still land, the owner does not commit. The transaction
+   then replays under a new identity, so that a late create cannot bring back
+   the pending record of a committed identity
+   ([ADR-111](adr/111-an-owner-does-not-commit-while-a-pending-create-can-land.md)).
 4. **Write-back.** Write-back uses the same bounded parallelism over routed leaf
    groups. If a live structural holder is present, write-back leaves the work to
    lazy recovery.
@@ -502,7 +520,7 @@ that started at or before it, and the next newer one. While a floor is raised,
 it also keeps the newest replaced state. The other earlier states of the path go
 at that change. The mark and the earlier states of a path are a
 cache entry of their own, next to the entry of the latest state, in the same
-size limit and least-recently-used order. A point read of a view uses the
+size limit and eviction order. A point read of a view uses the
 interval of its key, not of its leaf state: the leaf states that show the key
 with the same writer, or an absent key with the same membership generation,
 never have the key changed between them. So a write of another key of the leaf
@@ -849,8 +867,9 @@ transition of the intent recorded, not against the current structural gate. A
 worker publishes its split shrink or merge drain with one CAS that expects that
 revision. The revision alone tells whether the worker can still land, and a
 later structural change of the same source cannot protect an abandoned intent.
-Each gate installation increases the membership generation, so the recorded
-revision cannot come back. Structural recovery runs on its own schedule in its
+A state of a node never comes back while the node exists, so the recorded
+revision cannot come back
+([ADR-105](adr/105-a-node-state-never-repeats.md)). Structural recovery runs on its own schedule in its
 own namespace, and does not use the GC candidate queue.
 
 ## Storage, caching, and consistency
@@ -874,7 +893,10 @@ flowchart TD
   L2 -->|"miss or validation"| Backend
 ```
 
-All typed objects share one byte-weighted LRU with one budget. Each physical
+All typed objects share one byte-weighted cache with one budget. It evicts in
+an order near least-recently-used, with second chances (CLOCK): a hit only sets
+an access bit under the shared lock of its shard, so that the readers of a hot
+path, such as the root of a tree, do not wait for each other. Each physical
 path has one decoded type. Values are not cached separately: the reader gets
 them from the inline bytes of the leaf or from the decoded transaction record
 of the writer. Eviction does not revoke observations that readers or
@@ -1015,6 +1037,7 @@ A missing historical body never becomes a missing key or a missing collection.
 | `_i` | collection record | `mydb/_c/<collection-id>/_i` |
 | `_r` | tree root | `mydb/_c/<collection-id>/_r` |
 | `_n` | standalone node | `mydb/_c/<collection-id>/_n/<node-id>` |
+| `_y` | yield requests | `mydb/_c/<collection-id>/_y` |
 | `_t` | transaction record | `mydb/_t/<a>/<b>/<transaction-identity>` |
 | `_s` | structural intent | `mydb/_s/<participant-id>/<intent-id>` |
 
@@ -1083,8 +1106,8 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   coordinator round ([ADR-029](adr/029-gc-through-shard-coordinator.md)). Entry
   references, membership locks, directory holders, and topology participants
   each need their own completion evidence. GC deletes only the exact revision
-  that it checked. It reclaims a dropped collection one node page at a time and
-  removes the root and the collection record last.
+  that it checked. It reclaims a dropped collection one node page at a time,
+  then its yield requests, and removes the root and the collection record last.
 - **Writer independence.** GC backlog never blocks transaction admission or
   completion, adds requests to the commit path, or runs inside transaction
   bodies. At the GC limit, garbage only stays longer. Shared CPU, backend
