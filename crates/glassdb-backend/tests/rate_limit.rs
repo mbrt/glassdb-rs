@@ -8,7 +8,7 @@ use glassdb_backend::Backend;
 use glassdb_backend::memory::MemoryBackend;
 use glassdb_backend::middleware::{
     DelayBackend, DelayOptions, DelayOptionsError, Latency, LognormalError, ProviderLatencyProfile,
-    RateLimit, WriteRateLimits,
+    RateLimit, ThrottleRetries, WriteRateLimits,
 };
 
 /// Creates a positive per-second rate for test configurations.
@@ -26,6 +26,7 @@ fn unlimited_options() -> DelayOptions {
             prefix_read_ps: RateLimit::Unlimited,
             prefix_write_ps: RateLimit::Unlimited,
             prefix_depth: 0,
+            prefix_retries: ThrottleRetries::none(),
         },
     }
 }

@@ -4,7 +4,9 @@ use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use glassdb::middleware::{DelayOptions, ProviderLatencyProfile, RateLimit, WriteRateLimits};
+use glassdb::middleware::{
+    DelayOptions, ProviderLatencyProfile, RateLimit, ThrottleRetries, WriteRateLimits,
+};
 
 use super::config::{Resolved, Selection, repository_experiment};
 use super::result::RunResult;
@@ -21,6 +23,7 @@ fn factory() -> Factory {
             prefix_read_ps: RateLimit::Unlimited,
             prefix_write_ps: RateLimit::Unlimited,
             prefix_depth: 0,
+            prefix_retries: ThrottleRetries::none(),
         },
     })
 }

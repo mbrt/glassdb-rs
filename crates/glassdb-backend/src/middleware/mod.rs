@@ -11,8 +11,9 @@ mod recording;
 mod scheduled;
 
 pub use delay::{
-    DelayBackend, DelayOptions, DelayOptionsError, Latency, OutcomeLatency, ProviderLatencyProfile,
-    RateLimit, RequestLatencies, RequestOutcome, WriteRateLimits, gcs_delays, s3_delays,
+    ClientRetry, DelayBackend, DelayOptions, DelayOptionsError, Latency, OutcomeLatency,
+    ProviderLatencyProfile, RateLimit, RequestLatencies, RequestOutcome, ThrottleRetries,
+    WriteRateLimits, gcs_delays, s3_delays,
 };
 pub use fault::{FaultBackend, FaultOptions};
 pub use hook::{BackendOp, HookBackend, HookFuture, HookOutcome};
@@ -43,6 +44,7 @@ mod tests {
                 prefix_read_ps: RateLimit::Unlimited,
                 prefix_write_ps: RateLimit::Unlimited,
                 prefix_depth: 0,
+                prefix_retries: ThrottleRetries::none(),
             },
         }
     }

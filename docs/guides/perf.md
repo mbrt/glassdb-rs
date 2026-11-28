@@ -26,6 +26,12 @@ limit. Earlier entries that do not pass `--prefix-depth` used 2 segments, where
 all collections of a database share one limit. Pass `--prefix-depth=2` to
 measure them again.
 
+Since 2026-11-28, the s3 delay profile rejects a request over the prefix limit,
+and retries it as `S3Backend` does: a read up to 10 times with full jitter, a
+conditional write up to 10 times without jitter, and a delete not at all. A
+request out of attempts is unavailable. Earlier entries queued the request
+until its prefix had a token, which delays every request when the limit binds.
+
 ## ADR-092: key accesses cover the binding of their collection
 
 [ADR-092](../adr/092-key-accesses-cover-the-binding-of-their-collection.md)

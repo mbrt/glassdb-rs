@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use glassdb_concurr::entropy;
 use glassdb_concurr::rt::{self, Instant};
-use rand::TryRng;
+use rand::{RngExt, TryRng};
 
 use crate::{Backend, BackendError, ListCursor, ListLimit, ListPage, ReadReply, Revision};
 
@@ -38,6 +38,7 @@ pub fn gcs_delays() -> DelayOptions {
             prefix_read_ps: RateLimit::Unlimited,
             prefix_write_ps: RateLimit::Unlimited,
             prefix_depth: 0,
+            prefix_retries: ThrottleRetries::none(),
         },
     }
 }
@@ -53,7 +54,9 @@ pub fn gcs_delays() -> DelayOptions {
 /// binds, and the per-prefix request-rate limit is modeled separately via
 /// `prefix_read_ps` / `prefix_write_ps` / `prefix_depth` (S3 sustains at least
 /// 5,500 GET/HEAD and 3,500 PUT/COPY/POST/DELETE requests per second per
-/// partitioned prefix before returning `503 SlowDown`).
+/// partitioned prefix before returning `503 SlowDown`). The model rejects a
+/// request over the limit, and retries it as `S3Backend` does
+/// ([`ThrottleRetries::s3_client`]).
 ///
 /// S3 documents no partition boundary, and it partitions a prefix further under
 /// sustained load. Depth 3 gives each collection (`db/_c/<collection>`) and each
@@ -74,6 +77,7 @@ pub fn s3_delays() -> DelayOptions {
             prefix_read_ps: RateLimit::PerSecond(NonZeroU32::new(5500).unwrap()),
             prefix_write_ps: RateLimit::PerSecond(NonZeroU32::new(3500).unwrap()),
             prefix_depth: 3,
+            prefix_retries: ThrottleRetries::s3_client(),
         },
     }
 }
@@ -230,10 +234,10 @@ pub struct WriteRateLimits {
     pub same_obj_write_ps: RateLimit,
     /// Delay before retrying when the same-object write limit is exceeded.
     pub same_obj_write_retry_delay: Duration,
-    /// Caps the GET/HEAD request rate against a shared key prefix, modeling
-    /// S3's documented per-prefix request-rate limit. A request that would
-    /// exceed the rate is delayed (not failed) until the bucket refills, so the
-    /// cap bounds throughput without inflating body-replay counts.
+    /// Caps the GET/HEAD/LIST request rate against a shared key prefix,
+    /// modeling S3's documented per-prefix request-rate limit. The limiter
+    /// rejects a request over the rate, and the request retries as
+    /// [`Self::prefix_retries`] sets.
     pub prefix_read_ps: RateLimit,
     /// Caps the PUT/POST/DELETE request rate against a shared key prefix (the
     /// write analog of [`Self::prefix_read_ps`]).
@@ -244,6 +248,91 @@ pub struct WriteRateLimits {
     /// each immediate subtree independently). Ignored when both prefix limits
     /// are unlimited.
     pub prefix_depth: usize,
+    /// Sets how a client retries a request that a prefix limiter rejects.
+    pub prefix_retries: ThrottleRetries,
+}
+
+/// The retry policy of a client for each kind of request that a prefix limiter
+/// rejects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThrottleRetries {
+    /// Reads and lists.
+    pub read: ClientRetry,
+    /// Conditional writes.
+    pub write: ClientRetry,
+    /// Conditional deletes.
+    pub delete: ClientRetry,
+}
+
+impl ThrottleRetries {
+    /// Returns the policy of `S3Backend`. The SDK retryer retries reads and
+    /// lists with full jitter. `S3Backend` retries a conditional write with
+    /// the same bounds and no jitter. It does not retry a delete: a throttled
+    /// delete is unavailable.
+    pub fn s3_client() -> Self {
+        let read = ClientRetry {
+            max_attempts: NonZeroU32::new(10).unwrap(),
+            initial_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_secs(1),
+            full_jitter: true,
+        };
+        Self {
+            read,
+            write: ClientRetry {
+                full_jitter: false,
+                ..read
+            },
+            delete: ClientRetry::none(),
+        }
+    }
+
+    /// Returns a policy that does not retry a rejected request.
+    pub fn none() -> Self {
+        Self {
+            read: ClientRetry::none(),
+            write: ClientRetry::none(),
+            delete: ClientRetry::none(),
+        }
+    }
+}
+
+/// How a client retries one kind of rejected request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientRetry {
+    /// The attempts of a request, including the first.
+    pub max_attempts: NonZeroU32,
+    /// The backoff before the first retry. Each later retry doubles it, up to
+    /// [`Self::max_backoff`].
+    pub initial_backoff: Duration,
+    /// The longest backoff.
+    pub max_backoff: Duration,
+    /// Makes each backoff a uniform sample between zero and its value.
+    pub full_jitter: bool,
+}
+
+impl ClientRetry {
+    /// Returns a policy with one attempt.
+    pub fn none() -> Self {
+        Self {
+            max_attempts: NonZeroU32::MIN,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            full_jitter: false,
+        }
+    }
+
+    /// Returns the backoff before the given (zero-based) retry.
+    fn backoff<R: rand::Rng + ?Sized>(&self, retry: u32, uniform: &mut R) -> Duration {
+        let bound = self
+            .initial_backoff
+            .saturating_mul(1u32.checked_shl(retry).unwrap_or(u32::MAX))
+            .min(self.max_backoff);
+        if self.full_jitter {
+            bound.mul_f64(uniform.random::<f64>())
+        } else {
+            bound
+        }
+    }
 }
 
 /// Configures simulated provider latency and rate limiting.
@@ -276,6 +365,7 @@ pub struct DelayBackend {
     rlimit: Option<RateLimiter>,
     prefix_reads: Option<PrefixLimiter>,
     prefix_writes: Option<PrefixLimiter>,
+    prefix_retries: ThrottleRetries,
 }
 
 impl DelayBackend {
@@ -307,6 +397,7 @@ impl DelayBackend {
             rlimit,
             prefix_reads,
             prefix_writes,
+            prefix_retries: rate_limits.prefix_retries,
         })
     }
 
@@ -327,18 +418,62 @@ impl DelayBackend {
         result
     }
 
-    /// Blocks on the read prefix limiter (a no-op when it is disabled).
-    async fn prefix_read_wait(&self, path: &str) {
-        if let Some(l) = &self.prefix_reads {
-            l.wait(path).await;
+    /// Sends `op` on `path` to the prefix limiter until it is admitted.
+    ///
+    /// Each rejected attempt takes the latency of a request whose precondition
+    /// is false, the fast outcome of `latency`, and waits for the backoff of
+    /// `retry`. When the attempts of `retry` run out, the request is
+    /// unavailable. Returns at once when `limiter` is disabled.
+    async fn admit(
+        &self,
+        limiter: Option<&PrefixLimiter>,
+        retry: &ClientRetry,
+        latency: &OutcomeLatency,
+        op: &str,
+        path: &str,
+    ) -> Result<(), BackendError> {
+        let Some(limiter) = limiter else {
+            return Ok(());
+        };
+        let attempts = retry.max_attempts.get();
+        for attempt in 0..attempts {
+            if limiter.try_acquire(path, Instant::now()) {
+                return Ok(());
+            }
+            let rejection = latency.lead()
+                + latency.rest(RequestOutcome::PreconditionFalse, &mut ActiveEntropy);
+            rt::sleep(rejection).await;
+            if attempt + 1 < attempts {
+                rt::sleep(retry.backoff(attempt, &mut ActiveEntropy)).await;
+            }
         }
+        Err(BackendError::Unavailable(format!(
+            "{op}({path}): throttled until the retry budget ran out"
+        )))
     }
 
-    /// Blocks on the write prefix limiter (a no-op when it is disabled).
-    async fn prefix_write_wait(&self, path: &str) {
-        if let Some(l) = &self.prefix_writes {
-            l.wait(path).await;
-        }
+    /// Admits a read or a list of `path` through the read prefix limiter.
+    async fn admit_read(
+        &self,
+        op: &str,
+        path: &str,
+        latency: &OutcomeLatency,
+    ) -> Result<(), BackendError> {
+        let retry = &self.prefix_retries.read;
+        self.admit(self.prefix_reads.as_ref(), retry, latency, op, path)
+            .await
+    }
+
+    /// Admits a mutation of `path` through the write prefix limiter.
+    async fn admit_write(
+        &self,
+        op: &str,
+        path: &str,
+        retry: &ClientRetry,
+    ) -> Result<(), BackendError> {
+        let latency = &self.latency.write;
+        self.admit(self.prefix_writes.as_ref(), retry, latency, op, path)
+            .await
     }
 
     /// Blocks on the object limiter when one is enabled.
@@ -352,7 +487,7 @@ impl DelayBackend {
 #[async_trait]
 impl Backend for DelayBackend {
     async fn read(&self, path: &str) -> Result<ReadReply, BackendError> {
-        self.prefix_read_wait(path).await;
+        self.admit_read("Read", path, &self.latency.read).await?;
         self.delayed(&self.latency.read, self.inner.read(path))
             .await
     }
@@ -362,7 +497,8 @@ impl Backend for DelayBackend {
         path: &str,
         expected: &Revision,
     ) -> Result<ReadReply, BackendError> {
-        self.prefix_read_wait(path).await;
+        self.admit_read("ReadIfModified", path, &self.latency.read)
+            .await?;
         self.delayed(
             &self.latency.read,
             self.inner.read_if_modified(path, expected),
@@ -376,7 +512,8 @@ impl Backend for DelayBackend {
         value: Vec<u8>,
         expected: &Revision,
     ) -> Result<Revision, BackendError> {
-        self.prefix_write_wait(path).await;
+        self.admit_write("WriteIf", path, &self.prefix_retries.write)
+            .await?;
         self.object_write_wait(path).await;
         self.delayed(
             &self.latency.write,
@@ -390,7 +527,8 @@ impl Backend for DelayBackend {
         path: &str,
         value: Vec<u8>,
     ) -> Result<Revision, BackendError> {
-        self.prefix_write_wait(path).await;
+        self.admit_write("WriteIfNotExists", path, &self.prefix_retries.write)
+            .await?;
         self.object_write_wait(path).await;
         self.delayed(
             &self.latency.write,
@@ -400,7 +538,8 @@ impl Backend for DelayBackend {
     }
 
     async fn delete_if(&self, path: &str, expected: &Revision) -> Result<(), BackendError> {
-        self.prefix_write_wait(path).await;
+        self.admit_write("DeleteIf", path, &self.prefix_retries.delete)
+            .await?;
         self.object_write_wait(path).await;
         self.delayed(&self.latency.write, self.inner.delete_if(path, expected))
             .await
@@ -412,7 +551,7 @@ impl Backend for DelayBackend {
         cursor: Option<&ListCursor>,
         limit: ListLimit,
     ) -> Result<ListPage, BackendError> {
-        self.prefix_read_wait(prefix).await;
+        self.admit_read("List", prefix, &self.latency.list).await?;
         self.delayed(&self.latency.list, self.inner.list(prefix, cursor, limit))
             .await
     }
@@ -521,11 +660,9 @@ impl RateLimiter {
 }
 
 /// A per-prefix request-rate limiter using a continuous token bucket per
-/// prefix. Mirrors the Go `prefixLimiter`. Unlike [`RateLimiter`] (tuned for
-/// infrequent per-object writes), it behaves correctly under thousands of
-/// concurrent acquisitions per second: callers that exceed the rate are told
-/// how long to wait, and that debt accumulates so the long-run rate converges
-/// to the cap. Timekeeping uses model monotonic time, so it stays coherent with
+/// prefix. It admits a request while its prefix has a token, and rejects it
+/// otherwise, as S3 does with `503 SlowDown`. A rejected request takes no
+/// token. Timekeeping uses model monotonic time, so it stays coherent with
 /// accelerated latency and deterministic under paused time.
 struct PrefixLimiter {
     /// Tokens added per model second.
@@ -561,19 +698,10 @@ impl PrefixLimiter {
         }))
     }
 
-    /// Blocks until a request token for `path`'s prefix is available. The
-    /// caller cancels by dropping the surrounding future.
-    async fn wait(&self, path: &str) {
-        let d = self.reserve(prefix_key(path, self.depth.get()), Instant::now());
-        if d.is_zero() {
-            return;
-        }
-        rt::sleep(d).await;
-    }
-
-    /// Takes a token for `key` and returns how long the caller must wait before
-    /// the request may proceed (zero if a token was immediately available).
-    fn reserve(&self, key: &str, now: Instant) -> Duration {
+    /// Takes a token for the prefix of `path` and returns true, or returns
+    /// false when the prefix has no token.
+    fn try_acquire(&self, path: &str, now: Instant) -> bool {
+        let key = prefix_key(path, self.depth.get());
         let mut buckets = self.buckets.lock().unwrap();
         let b = buckets.entry(key.to_string()).or_insert(TokenBucket {
             tokens: self.burst,
@@ -584,12 +712,11 @@ impl PrefixLimiter {
             b.tokens = self.burst.min(b.tokens + elapsed * self.rate);
             b.last_fill = now;
         }
-        b.tokens -= 1.0;
-        if b.tokens >= 0.0 {
-            return Duration::ZERO;
+        if b.tokens < 1.0 {
+            return false;
         }
-        // Negative tokens represent queued demand: wait for them to refill.
-        secs_f64_or_zero(-b.tokens / self.rate)
+        b.tokens -= 1.0;
+        true
     }
 }
 
@@ -639,6 +766,7 @@ mod tests {
                 prefix_read_ps: RateLimit::Unlimited,
                 prefix_write_ps: RateLimit::Unlimited,
                 prefix_depth: 0,
+                prefix_retries: ThrottleRetries::none(),
             },
         }
     }
@@ -751,18 +879,109 @@ mod tests {
         assert!(rl.try_acquire_token("k"));
     }
 
-    // Ports the Go middleware `TestPrefixLimiter` at its nominal model-time
-    // rate. Process-wide acceleration is covered at the runtime seam.
+    // The limiter admits a burst of one second of requests, rejects the next
+    // one, and admits one more after a token refills.
     #[tokio::test(start_paused = true)]
-    async fn prefix_limiter_rate() {
+    async fn prefix_limiter_rejects_over_the_rate() {
         let l = PrefixLimiter::from_limit(RateLimit::PerSecond(NonZeroU32::new(100).unwrap()), 1)
             .unwrap()
             .expect("limiter enabled");
         let now = Instant::now();
         for _ in 0..100 {
-            l.reserve("bench", now);
+            assert!(l.try_acquire("bench/a", now));
         }
-        assert_eq!(l.reserve("bench", now), Duration::from_millis(10));
+        assert!(!l.try_acquire("bench/b", now));
+        assert!(!l.try_acquire("bench/a", now + Duration::from_millis(9)));
+        assert!(l.try_acquire("bench/a", now + Duration::from_millis(11)));
+        assert!(l.try_acquire("other", now));
+    }
+
+    /// Fixed latencies, a limit of one read and one write per second for each
+    /// prefix, and retries without jitter.
+    fn throttled_options(retry: ClientRetry) -> DelayOptions {
+        let mut options = outcome_options();
+        let limit = RateLimit::PerSecond(NonZeroU32::MIN);
+        options.rate_limits.prefix_read_ps = limit;
+        options.rate_limits.prefix_write_ps = limit;
+        options.rate_limits.prefix_depth = 1;
+        options.rate_limits.prefix_retries = ThrottleRetries {
+            read: retry,
+            write: retry,
+            delete: ClientRetry::none(),
+        };
+        options
+    }
+
+    fn retry(max_attempts: u32) -> ClientRetry {
+        ClientRetry {
+            max_attempts: NonZeroU32::new(max_attempts).unwrap(),
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_millis(400),
+            full_jitter: false,
+        }
+    }
+
+    // A rejected attempt takes the latency of the fast outcome, and the
+    // request retries after its backoff until a token refills.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_request_retries_after_a_backoff() {
+        let backend =
+            DelayBackend::new(Arc::new(MemoryBackend::new()), throttled_options(retry(10)))
+                .unwrap();
+        let ms = Duration::from_millis;
+
+        let (written, elapsed) = timed(backend.write_if_not_exists("p/k", vec![1])).await;
+        let revision = written.unwrap();
+        assert_eq!(elapsed, ms(50));
+        // The token refills 1 s after the first write. Until then, rejections
+        // of 20 ms, with backoffs of 250 ms and then 400 ms.
+        let (written, elapsed) = timed(backend.write_if("p/k", vec![2], &revision)).await;
+        written.unwrap();
+        assert_eq!(elapsed, ms(20 + 250 + 20 + 400 + 20 + 400 + 50));
+
+        let (read, elapsed) = timed(backend.read("p/k")).await;
+        assert!(read.is_ok());
+        assert_eq!(elapsed, ms(30));
+        // Rejections of 10 ms each.
+        let (read, elapsed) = timed(backend.read("p/k")).await;
+        assert!(read.is_ok());
+        assert_eq!(elapsed, ms(10 + 250 + 10 + 400 + 10 + 400 + 30));
+    }
+
+    // A request that is rejected on each attempt is unavailable, and does not
+    // reach the storage.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_out_of_attempts_is_unavailable() {
+        let memory = Arc::new(MemoryBackend::new());
+        let backend = DelayBackend::new(memory.clone(), throttled_options(retry(2))).unwrap();
+        let ms = Duration::from_millis;
+        let revision = backend.write_if_not_exists("p/k", vec![1]).await.unwrap();
+
+        let (written, elapsed) = timed(backend.write_if("p/k", vec![2], &revision)).await;
+        assert!(matches!(written, Err(BackendError::Unavailable(_))));
+        assert_eq!(elapsed, ms(20 + 250 + 20));
+        let (deleted, elapsed) = timed(backend.delete_if("p/k", &revision)).await;
+        assert!(matches!(deleted, Err(BackendError::Unavailable(_))));
+        assert_eq!(elapsed, ms(20));
+        assert_eq!(memory.read("p/k").await.unwrap().contents, vec![1]);
+    }
+
+    // A full-jitter backoff is at most its bound, which doubles up to the
+    // longest backoff.
+    #[test]
+    fn backoff_doubles_up_to_its_bound() {
+        let mut retry = retry(10);
+        let ms = Duration::from_millis;
+        retry.initial_backoff = ms(25);
+        retry.max_backoff = ms(1000);
+        let bounds: Vec<_> = (0..7)
+            .map(|r| retry.backoff(r, &mut ActiveEntropy))
+            .collect();
+        assert_eq!(bounds, [25, 50, 100, 200, 400, 800, 1000].map(ms));
+        retry.full_jitter = true;
+        for (r, bound) in bounds.iter().enumerate() {
+            assert!(retry.backoff(r as u32, &mut ActiveEntropy) <= *bound);
+        }
     }
 
     #[test]
