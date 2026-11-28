@@ -131,7 +131,7 @@
           }
         }
       },
-      "name": "workers-throttled",
+      "name": "workers",
       "runs": [
         {
           "cells": [
