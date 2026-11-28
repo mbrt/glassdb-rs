@@ -209,6 +209,14 @@ class StaleSweepTest(unittest.TestCase):
         plotter.plt.close(figure)
 
 
+class DurationLabelTest(unittest.TestCase):
+    def test_a_latency_takes_the_unit_that_keeps_it_at_least_one(self) -> None:
+        self.assertEqual(
+            [plotter.duration_label(ms) for ms in (0.001, 0.1, 1, 100, 1000, 10000)],
+            ["1 µs", "100 µs", "1 ms", "100 ms", "1 s", "10 s"],
+        )
+
+
 class StaleFilePlotterTest(unittest.TestCase):
     def test_a_stale_reads_file_is_plotted_without_canonical_grid(self) -> None:
         value = stale_report()

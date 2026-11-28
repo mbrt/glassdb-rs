@@ -101,7 +101,7 @@ The `workers` grid ran on real S3 in November 2026, from one EC2 instance in
 
 - Each run writes its keys under new database names, so S3 sees a key range
   that it has not partitioned.
-- The cells run 5 database instances with 5 collections each, and the
+- The cells run 5 database instances, each with its own collection, and the
   `low-conflict` workload. Each worker count continues on the storage of the
   count before it.
 - A cell measures after its warm-up becomes quiet, or after 180 s. The warm-up
@@ -137,7 +137,7 @@ throttled attempts:
 
 - From 30 to 120 workers, S3 served 3,300 to 3,700 writes per second and
   throttled 21% to 32% of the write attempts. That is the documented limit of
-  one prefix, 3,500 PUT per second, although the keys were in 25 collections.
+  one prefix, 3,500 PUT per second, although the keys were in 5 collections.
 - About 30 minutes after the writes reached the limit, at 130 workers, the
   write rate went up in steps, to 10,675 per second at 200 workers, and the
   throttled writes went down to 1.6%. S3 partitioned the range.
