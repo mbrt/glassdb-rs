@@ -5,7 +5,8 @@ buckets under production load. The buckets belong to another system, not to
 GlassDB. The data is a reference for the S3 model of the benchmarks
 (`s3_delays` in `crates/glassdb-backend/src/middleware/delay.rs`), which comes
 from measurements of one client on an unloaded bucket
-(`hack/aws-bench/out/backendbench.md`).
+(`hack/aws-bench/out/backendbench.md`). For contrast, the page also records
+how S3 throttled the new key range of a real-S3 benchmark run.
 
 ## Source
 
@@ -93,6 +94,59 @@ throttled requests.
 - For bucket Q, the client logs `503` with "Please reduce your request rate"
   on PUT and DELETE, and retries after a delay.
 
+## Throttling of a new key range in the benchmark
+
+The `workers` experiment ran on real S3 in November 2026, from one EC2
+instance in `us-east-1` (`hack/aws-bench`). Its setup:
+
+- Each run writes its keys under new database names, so S3 sees a key range
+  that it has not partitioned.
+- The cells run 5 database instances with 5 collections each, and the
+  `low-conflict` workload. Each worker count continues on the storage of the
+  count before it.
+- Reads use the standard retryer of the SDK, with 10 attempts and backoff from
+  25 ms to 1 s. The engine retries an unavailable read 5 more times.
+- A cell measures after its warm-up becomes quiet, or after 180 s. The warm-up
+  counts the splits and merges of the tree and the throttled S3 attempts.
+
+After the first cell, the warm-up never became quiet. From 20 workers, the
+tree did not split, so all changes at the end of a warm-up were throttled
+attempts:
+
+| Workers per shape | Warm-up | Changes per second at the end |
+| ---: | ---: | ---: |
+| 1 | 29 s, quiet | 0.2 |
+| 10 | 180 s | 232 |
+| 20 | 180 s | 596 |
+| 30 | 180 s | 757 |
+| 40 | 180 s | 875 |
+| 50 | 180 s | 1,030 |
+| 60 | 180 s | 1,287 |
+| 70 | 180 s | 1,256 |
+| 80 | 180 s | 1,644 |
+| 90 | 180 s | 1,616 |
+| 100 | 180 s | 1,961 |
+| 110 | 180 s | 1,868 |
+| 120 | stopped after 149 s | 2,081 |
+
+- S3 throttled the key range for about 40 minutes, from the cell with 10
+  workers to the cell with 120, in every cell. The throttled attempts grew by
+  about 20 per second for each worker per shape.
+- 1,455 reads were unavailable after all retries, and the benchmark retried
+  their transactions. The reads were `ReadIfModified` of 700 different node
+  objects, spread evenly over the 5 collections.
+- At 120 workers, one transaction was unavailable on 10 retries in a row, and
+  the run stopped.
+
+An earlier run of the same grid used the adaptive retryer of the SDK, which
+slows the whole client after a throttle. It completed. The cells with 30 and
+with 60 to 200 workers per shape served 3,300 to 4,070 writes and 2,200 to
+5,700 reads per second, so 5,600 to 9,800 requests per second in all. The
+cells with 20, 40, and 50 workers stalled, at fewer than 200 reads per
+second. That is about the limit
+of one prefix (5,500 GET and 3,500 PUT per second), although the keys were in
+25 collections.
+
 ## Comparison with the benchmark data
 
 The model and `backendbench` use objects of 1 KiB to 1 MiB, and measure at the
@@ -109,7 +163,9 @@ client.
 - The p99 of the production buckets is 3.4 to 4.1 times their average. The p99
   of the model is 1.6 times its average.
 - The production buckets serve up to 31,141 req/s with at most 0.006% `5xx`.
-  The heaviest real-S3 benchmark cell asks for about 10,000 req/s.
+  The heaviest real-S3 benchmark cell asks for about 10,000 req/s. On a new key
+  range, S3 throttled from about 8,000 req/s (10 workers per shape) and did
+  not partition the range within 40 minutes.
 - A bucket can get a steady `5xx` rate of 0.54% at a load below the limit of
   one prefix (bucket P).
 
