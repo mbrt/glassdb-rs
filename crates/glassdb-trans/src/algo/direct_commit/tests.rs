@@ -567,9 +567,28 @@ async fn single_rw_observing_a_gate_uses_a_locked_commit() {
         let result = committing_tm.commit(&mut handle).await;
         (handle, result)
     });
-    rt::sleep(Duration::from_millis(50)).await;
+    // The gate owner is pending in this instance, so the parallel acquisition
+    // waits for it until the deadlock timeout and then falls back to a serial
+    // acquisition under a new identity.
+    rt::sleep(MAX_DEADLOCK_TIMEOUT + Duration::from_secs(1)).await;
     assert!(!committing.is_finished());
 
+    // Finish the gated worker as the restructurer does: open the gate, then
+    // retire the owner without a record. A retired owner whose gate is still
+    // in the leaf would resolve only when its missing record times out on the
+    // wall clock.
+    let (mut root, root_observation) = tctx
+        .nodes
+        .load_root(&test_collection(), Requirement::ANY)
+        .await
+        .unwrap();
+    assert!(root.remove_structural_gate(&gate));
+    assert!(
+        tctx.nodes
+            .store_root(&test_collection(), &root, &root_observation)
+            .await
+            .unwrap()
+    );
     tctx.tmon
         .commit_tx(TxRecord::new(gate, TxCommitStatus::Committed))
         .await
