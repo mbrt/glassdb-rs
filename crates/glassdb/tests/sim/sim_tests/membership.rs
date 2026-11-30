@@ -1,4 +1,4 @@
-//! Deterministic-simulation self-checks for the membership fuzz workload
+//! Deterministic-simulation self-checks for the membership workload
 //! (ADR-031 dynamic range sharding).
 //!
 //! These only build under the in-repo simulation executor with the `sim` harness

@@ -1,5 +1,4 @@
-//! Deterministic-simulation self-checks for the concurrency fuzzer
-//! (ADR-010/011).
+//! Deterministic-simulation checks of concurrent transactions (ADR-011).
 //!
 //! These only build under the in-repo simulation executor with the `sim`
 //! harness feature:

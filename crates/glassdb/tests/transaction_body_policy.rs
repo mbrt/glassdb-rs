@@ -41,8 +41,7 @@ fn is_user_workload_source(path: &Path) -> bool {
         })
         .collect();
 
-    path.starts_with("fuzz")
-        || path.starts_with("crates/glassdb/src/sim")
+    path.starts_with("crates/glassdb/src/sim")
         || path.file_name().is_some_and(|name| name == "tests.rs")
         || components
             .iter()
@@ -200,7 +199,7 @@ fn policy_recognizes_panicking_transaction_bodies() {
 #[test]
 fn user_transaction_bodies_return_errors_instead_of_panicking() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let roots = [workspace.join("crates"), workspace.join("fuzz")];
+    let roots = [workspace.join("crates")];
     let sources = rust_sources::collect(&workspace, &roots);
 
     let mut inspected = 0;

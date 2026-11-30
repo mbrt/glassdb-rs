@@ -134,8 +134,8 @@ type LateMutation = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// harness can seed and verify over a perfect connection and inject faults only
 /// while the clients run.
 ///
-/// Fault decisions come from a [`Tape`]: the fuzzer can guide the *fault
-/// schedule* byte-for-byte, and with an empty tape the decisions fall back to a
+/// Fault decisions come from a [`Tape`]: a test can fix the *fault schedule*
+/// byte-for-byte, and with an empty tape the decisions fall back to a
 /// seeded PRNG (pure seed-breadth sampling, e.g. PCT runs).
 pub struct FaultBackend {
     inner: Arc<dyn Backend>,

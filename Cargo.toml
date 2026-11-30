@@ -12,9 +12,6 @@ members = [
     "crates/glassdb",
     "crates/glassdb-bench-scale",
 ]
-# The cargo-fuzz crate is its own workspace (needs nightly and libFuzzer); keep
-# it out of the main build/test graph.
-exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.4.2"

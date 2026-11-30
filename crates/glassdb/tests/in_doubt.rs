@@ -69,6 +69,8 @@ type Competitor = Box<dyn FnOnce() -> BoxFuture<()> + Send + Sync>;
 /// The path, value, and expected revision of a conditional write that a test
 /// delivers later.
 type HeldWrite = (String, Vec<u8>, glassdb::backend::Revision);
+/// The task of a transaction that joins a round from a hook.
+type Joiner = tokio::task::JoinHandle<Result<(), Error>>;
 
 fn is_committed_tx_record(body: &[u8]) -> bool {
     glassdb_storage::txrecord::status(body)
@@ -914,5 +916,91 @@ async fn a_pending_create_in_doubt_replays_under_a_new_identity() {
         statuses,
         [TxCommitStatus::Aborted, TxCommitStatus::Committed],
         "the old identity aborted, and a renewed identity committed"
+    );
+}
+
+/// Regression (direct commit double-apply): a CAS that comes back in doubt
+/// keeps its member in doubt across a later rejected CAS of the same round.
+///
+/// The owner's commit CAS for `k` lands and loses its ack. Before the ack
+/// returns, a peer instance overwrites `k`, so the owner cannot prove that its
+/// CAS landed, and a second transaction of the owner on `k2` joins the round.
+/// The round's next CAS, which carries only the joiner, is rejected once. If
+/// that rejection dropped the doubt of the first member, the next plan would
+/// classify it as moved, and its body would run again over the peer's value.
+#[tokio::test(start_paused = true)]
+async fn an_in_doubt_member_stays_in_doubt_after_a_rejected_cas_of_its_round() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let backend = HookBackend::new(memory.clone());
+    let db = Arc::new(Database::open("example", backend.clone()).await.unwrap());
+    let coll = db
+        .root_collection()
+        .create_collection_if_absent(b"c")
+        .await
+        .unwrap();
+    seed(&coll, b"k", 10).await;
+    seed(&coll, b"k2", 0).await;
+    // The peer writes past the hooks, so that only the owner's CASes count.
+    let peer = Database::open("example", memory).await.unwrap();
+    let peer_coll = peer
+        .open_collection(&CollectionPath::new(b"c").unwrap())
+        .await
+        .unwrap();
+    settle_writebacks().await;
+
+    let joiner: Arc<Mutex<Option<Joiner>>> = Arc::default();
+    let _ = arm_after(
+        &backend,
+        lost_ack_after_racing(leaf_cas, {
+            let (db, coll, joiner) = (db.clone(), coll.clone(), joiner.clone());
+            Box::new(move || {
+                Box::pin(async move {
+                    peer_coll.write(b"k", &write_int(99)).await.unwrap();
+                    *joiner.lock().unwrap() =
+                        Some(tokio::spawn(
+                            async move { increment(&db, &coll, b"k2").await },
+                        ));
+                    // Let the joiner submit to the round before the ack returns.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                })
+            })
+        }),
+    );
+    // The first leaf CAS is the owner's commit, and the second one is the
+    // round's next CAS.
+    let leaf_cases = Arc::new(AtomicUsize::new(0));
+    arm_before(
+        &backend,
+        Box::new({
+            let leaf_cases = leaf_cases.clone();
+            move |op| {
+                if leaf_cas(op) && leaf_cases.fetch_add(1, Ordering::SeqCst) == 1 {
+                    Err(BackendError::Precondition)
+                } else {
+                    Ok(())
+                }
+            }
+        }),
+    );
+
+    let res = increment(&db, &coll, b"k").await;
+    let joined = joiner.lock().unwrap().take().expect("the joiner started");
+    joined
+        .await
+        .unwrap()
+        .expect("the joiner commits after one rejection");
+    assert!(
+        matches!(res, Err(Error::InDoubt(_))),
+        "a member in doubt must stay in doubt after a rejected CAS, got {res:?}"
+    );
+    assert_eq!(
+        read_int(&coll.read(b"k").await.unwrap().unwrap()),
+        99,
+        "the body of the in-doubt member must not run again"
+    );
+    assert_eq!(read_int(&coll.read(b"k2").await.unwrap().unwrap()), 1);
+    assert!(
+        leaf_cases.load(Ordering::SeqCst) >= 2,
+        "the round's next CAS must reach the rejection"
     );
 }

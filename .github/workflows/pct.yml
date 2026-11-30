@@ -1,0 +1,44 @@
+name: PCT
+
+on:
+  schedule:
+    - cron: '33 2 * * *'   # daily
+  workflow_dispatch:        # allow manual runs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pct
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # PCT finds a race only on the seeds that it runs, and `make test` runs a
+  # small number of seeds per sweep. This job runs many more seeds in each
+  # sweep. Each sweep starts at a random seed, so each run explores new
+  # schedules, also when the code did not change. A failure prints its seed,
+  # and `pct_assert` (or the generated-workload variant that the message names)
+  # with that seed reproduces it.
+  pct:
+    runs-on: ubuntu-latest
+    steps:
+
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+
+    - name: Deep PCT seed sweep
+      timeout-minutes: 90
+      env:
+        GLASSDB_PCT_SEEDS: 49152
+      run: |
+        echo "Sweeping commit $(git rev-parse HEAD)"
+        make test-sim

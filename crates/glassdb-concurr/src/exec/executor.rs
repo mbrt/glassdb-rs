@@ -5,8 +5,8 @@
 //! pluggable [`Scheduler`], and drives time virtually (a sleep registers a timer
 //! and "now" only advances when no task is runnable). Because scheduling and
 //! time are pure functions of the scheduler's own state, a whole run replays
-//! identically from the same seed/tape — the property the concurrency fuzzer
-//! relies on (see ADR-010/011).
+//! identically from the same seed/tape — the property the simulation tests
+//! rely on (see ADR-011).
 //!
 //! Crucially, the executor reuses `tokio::sync` (which is runtime-agnostic) and
 //! `tokio::select!` unchanged: those wake tasks through the standard `Waker`
@@ -38,8 +38,7 @@ use super::scheduler::{Scheduler, TapeScheduler, TaskId};
 /// run that never terminates trips this instead of hanging forever.
 ///
 /// Set ~700x above the heaviest legitimate run observed across the whole sim
-/// suite (~1.4k steps), so it cannot false-trip a bounded workload. Note this is
-/// a *complement* to, not a replacement for, libFuzzer's wall-clock `-timeout`.
+/// suite (~1.4k steps), so it cannot false-trip a bounded workload.
 const DEFAULT_STEP_BUDGET: u64 = 1_000_000;
 
 struct TimerEntry {
@@ -403,7 +402,7 @@ fn run_loop<T>(
     loop {
         // Bound a single execution: a run that never terminates (livelock /
         // infinite retry) trips this deterministic step budget and panics rather
-        // than hanging the fuzzer or a corpus replay forever.
+        // than hanging a sweep forever.
         steps += 1;
         if steps > budget {
             panic!(
@@ -527,7 +526,7 @@ mod sim_tests {
     fn step_budget_bounds_a_runaway_execution() {
         // A run that takes far more steps than its budget allows must trip the
         // deterministic non-termination guard and panic, instead of spinning
-        // forever and hanging the fuzzer or a corpus replay. A tiny budget keeps
+        // forever and hanging a sweep. A tiny budget keeps
         // the test fast: the workload below would otherwise take ~10k steps.
         block_on_with_budget(LowestFirst, 0, 100, async {
             for _ in 0..10_000 {

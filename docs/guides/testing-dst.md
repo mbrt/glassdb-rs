@@ -7,7 +7,7 @@ graded against the five stated intents:
 1. Easy to maintain (robust to changes in `tokio`, and minimal)
 2. Easy to use
 3. Fully deterministic and reproducible
-4. Fuzz-guided exploration of edge cases
+4. Controlled exploration of schedules and faults
 5. Efficient
 
 Sources: ADR-008/010/011/012/013/048, the `rt`/`exec`/`fault` modules, and the
@@ -26,19 +26,18 @@ than through a simulated network. ADR-048 applies the same principle to the
 optional disk cache through a narrow byte-level media model rather than a
 general simulated filesystem. For _this_ system — a **library over object
 storage** where database instances coordinate only through the store and there
-is no peer-to-peer network — it scores best on determinism, fuzz-guidability,
+is no peer-to-peer network — it scores best on determinism, schedule control,
 and efficiency. The full media-fault space is explored against
-`PersistentCache`; `CachedStore` uses selected faults, and every existing
-database fuzz target replays each input both without L2 and with L2 under basic
-media faults. This costs ownership of a small executor, media model, and `--cfg
+`PersistentCache`; `CachedStore` uses selected faults, and every generated
+database workload runs both without L2 and with L2 under basic media faults. This costs ownership of a small executor, media model, and `--cfg
 sim` seam.
 
 | Criterion                             | Current (in-repo `DetExecutor`)                                                        | madsim                                                                 | turmoil                                                                    | mad-turmoil                                                                 |
 | ------------------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | Maintainable / minimal / tokio-robust | **Good** — small and owned; but bespoke executor/media + `tokio_unstable` coupling     | **Partial** — large dependency that re-implements Tokio's runtime      | **Good** — tokio-org maintained; filesystem surface is new and unstable   | **Partial** — small crate but global `libc` interposition + young 3rd-party |
 | Easy to use                           | **Good** — distinct `exec`, `rt`, entropy, and media seams + `--cfg sim`; users unaffected | **Partial** — `--cfg madsim` + tokio alias; cloud backends excluded    | **Partial (here)** — useful filesystem shim, mismatched host/runtime model | **Partial** — turmoil structuring + `main()` init incantation               |
-| Fully deterministic & reproducible    | **Strong** — verified by byte-identical op-stream + corpus replay; owned input streams | **Good** — but leaks tokio's `select!`/`watch` RNG until tamed         | **Partial** — seeded model does not close application entropy/time leaks   | **Strong** — closes turmoil's `libc` leaks; trace-diff meta-test            |
-| Fuzz-guided edge-case exploration     | **Strong** — schedule/backend/media tapes + PCT depth bound                            | **Weak** — own seeded scheduler, not byte-guidable                     | **Weak** — own seeded scheduler and event sampling                         | **Weak** — same as turmoil                                                  |
+| Fully deterministic & reproducible    | **Strong** — verified by byte-identical op streams of repeated runs; owned input streams | **Good** — but leaks tokio's `select!`/`watch` RNG until tamed         | **Partial** — seeded model does not close application entropy/time leaks   | **Strong** — closes turmoil's `libc` leaks; trace-diff meta-test            |
+| Schedule and fault exploration        | **Strong** — PCT depth bound + schedule/backend/media tapes                            | **Weak** — own seeded scheduler, not byte-guidable                     | **Weak** — own seeded scheduler and event sampling                         | **Weak** — same as turmoil                                                  |
 | Efficient                             | **Strong** — single thread, narrow in-memory models, virtual time                      | **Partial** — full runtime + simulated net + RPC                       | **Partial** — per-host runtimes and general network/filesystem models      | **Partial** — turmoil overhead + cheap overrides                            |
 
 ## Tests structure
@@ -56,9 +55,9 @@ Simulation tests outside such a module compile but do not run through
 `make test-sim`. The ordinary test suite enforces these rules with
 [`simulation_test_policy.rs`](../../crates/glassdb/tests/simulation_test_policy.rs).
 
-### Database fuzz workloads
+### Database workloads
 
-Each database fuzz input drives several logical clients as separate tasks, each
+Each database workload drives several logical clients as separate tasks, each
 with its own operation order and model identity. Clients are paired onto shared
 database instances, so one input exercises both concurrent coordinator rounds
 inside an instance and independent instances over one backend. Each instance
@@ -132,7 +131,7 @@ on time and are not generated.
   entropy facade selects the run's seeded stream. `tokio::sync`,
   `tokio::select!`, and `tokio_util::CancellationToken` are reused as-is. Time
   is virtual, entropy is a seeded RNG, and tokio's own `select!` branch RNG is
-  seeded via `RngSeed`. Two schedulers provide a **schedule-tape** (libFuzzer
+  seeded via `RngSeed`. Two schedulers provide a **schedule-tape** (fixed
   bytes choose the next task) and **PCT** (randomized priorities + change
   points). `FaultBackend` consumes an independent backend-fault tape for request
   delays, failures, and reply delays. A delayed reply retains the result
@@ -185,9 +184,9 @@ authority. Those facts drive the comparison:
 - Media durability and corruption are explored primarily at the
   `PersistentCache` boundary. Selected `CachedStore` simulations cover
   currentness and invalidation. Rather than maintain a separate full-database
-  cache workload, each existing transaction fuzz target runs its decoded
-  workload once cache-free and once with `SimMedia`; that paired run uses only
-  delay and pre-effect error injection from its independent media tape. This
+  cache workload, each generated transaction workload runs once cache-free and
+  once with `SimMedia`; that paired run uses only delay and pre-effect error
+  injection from its independent media stream. This
   preserves broad identity, timeline, lifecycle, and crash/reopen integration
   without multiplying those workloads by the complete media-fault space.
 - The bugs the DST hunts live in the **order of shared-state accesses** (a write
@@ -265,8 +264,8 @@ authority. Those facts drive the comparison:
   neutralized by path-sorting at the four commit-path sites. Crucially this is
   **verified**, not asserted: `RecordingBackend` checks two same-tape/seed runs
   emit a **byte-identical backend-op stream** (with and without faults, tape and
-  PCT), and the committed corpus replays twice and diffs (ADR-008/011/013). A
-  failing schedule reproduces exactly from its libFuzzer input.
+  PCT), and the generated cache programs run twice and compare their traces.
+  A failing run reproduces exactly from its seed at the same code.
   - _Honest caveat:_ determinism is **scoped** to this model. By design it does
     not expose real multi-threaded data races, OS scheduling, real cloud-SDK
     behavior, or network partitions outside the `Backend` fault model (ADR-013
@@ -290,30 +289,28 @@ authority. Those facts drive the comparison:
   not **control** task interleaving, so the _space explored_ is whatever that
   stack happens to generate.
 
-### 4. Fuzz-guided exploration of edge cases
+### 4. Controlled exploration of schedules and faults
 
 This is the current approach's clearest win, and the reason it exists.
 
-- **Current — Strong.** ADR-010 established that coverage-guidance has _no
-  gradient over schedules_ (`seed → schedule` is chaotic; edge coverage is blind
-  to interleaving). ADR-011's answer makes the **interleaving itself** a byte
-  string libFuzzer mutates locally — `tape[pos] % ready.len()` chooses the next
-  task — so a byte flip is a single, local scheduling perturbation (a real
-  gradient). When the schedule tape of a fuzz input runs out, the run continues
-  with random choices seeded from the input, so a short input still explores
-  preemptions after its tape. A second **fault tape** extends the same gradient
-  to the fault schedule (which ops delay/drop/lose-ack, when instances crash,
-  when outages open).
-  **PCT** complements it with a principled seed-breadth sweep that has a provable
-  lower bound on catching depth-`d` bugs. All replay byte-for-byte.
+- **Current — Strong.** **PCT** sweeps run each workload under one schedule
+  per seed, with a provable lower bound on catching depth-`d` bugs. They run
+  written workloads, and workloads that the `Arbitrary` decoders generate from
+  each seed. The seed also selects the faults: which ops delay, drop, or lose
+  their ack, when instances crash, and when outages open. A **schedule tape**
+  (`tape[pos] % ready.len()` chooses the next task) and a **fault tape** let a
+  test fix one interleaving and one fault schedule. All replay byte-for-byte.
+  Coverage-guided fuzzing over the same tapes was removed: on reintroduced bugs
+  it found far less than PCT
+  ([ADR-112](../adr/112-pct-sweeps-replace-coverage-guided-fuzzing.md)).
 
 - **madsim / turmoil / mad-turmoil — Weak.** All three **seed their own
   schedulers** and expose no "consume _these_ bytes to pick the next task" hook
   (ADR-011 calls this out as a primary reason to build in-repo). They give
-  seed-breadth _random sampling_ of schedules and I/O events, not fuzzer-guided
-  interleaving search, and none offer a PCT-style depth guarantee out of the box.
-  Bending them to a fuzzer tape would mean re-plumbing their scheduler, defeating
-  the point of adopting a blessed substrate.
+  seed-breadth _random sampling_ of schedules and I/O events, not a fixed
+  interleaving, and none offer a PCT-style depth guarantee out of the box.
+  Bending them to a tape or to PCT would mean re-plumbing their scheduler,
+  defeating the point of adopting a blessed substrate.
 
 ### 5. Efficient
 
@@ -338,11 +335,10 @@ This is the current approach's clearest win, and the reason it exists.
 **Pros**
 
 - Directly **controls task interleaving**, which is where the target bugs live,
-  and is the only one of the four that makes that control **fuzzer-guidable**
-  (schedule, backend-fault, and media-fault streams) and **smartly sampled**
-  (PCT).
-- **Fully and verifiably deterministic** for its model (byte-identical op stream,
-  corpus replay), including the tokio `select!`-RNG and HashMap leaks the others
+  and is the only one of the four that makes that control **fixable** (schedule,
+  backend-fault, and media-fault tapes) and **smartly sampled** (PCT).
+- **Fully and verifiably deterministic** for its model (byte-identical op streams
+  of repeated runs), including the tokio `select!`-RNG and HashMap leaks the others
   trip on.
 - **Minimal and owned**: no heavy external simulation runtime, trivially forkable,
   production stays on stock tokio behind `--cfg sim`.

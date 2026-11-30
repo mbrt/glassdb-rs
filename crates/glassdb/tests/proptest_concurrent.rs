@@ -5,8 +5,8 @@
 //! successful increments applied to it.
 //!
 //! This is the fast, normal-build sanity check. The deterministic executor
-//! drives the same invariant under `--cfg sim` (see the `fuzz/` crate and
-//! `concurrent_sim` integration test), where it controls its own clock, so this
+//! drives the same invariant under `--cfg sim` (see the `concurrent` simulation
+//! tests), where it controls its own clock, so this
 //! file (which builds a `start_paused` tokio runtime directly) is compiled out.
 #![cfg(not(sim))]
 

@@ -1,4 +1,4 @@
-//! Deterministic-simulation self-checks for the transaction API fuzz workload.
+//! Deterministic-simulation self-checks for the transaction API workload.
 //! The workload is inspired by FoundationDB's `FuzzApiCorrectness`: randomized
 //! key and collection-lifecycle calls are checked against an exact state model
 //! while a tape-guided scheduler and fault injector explore interleavings and

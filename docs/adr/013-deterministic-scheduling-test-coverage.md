@@ -9,6 +9,8 @@ Follow-up to [ADR-008](008-deterministic-simulation-fuzzer.md),
 [ADR-011](011-guided-interleaving-executor.md), and
 [ADR-012](012-tokio-util-cancellation.md).
 
+The committed corpus and its replay test are superseded by [ADR-112](112-pct-sweeps-replace-coverage-guided-fuzzing.md).
+
 ## Context
 
 ADR-011 moved the concurrency DST onto a small in-repo deterministic executor.

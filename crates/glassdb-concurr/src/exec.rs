@@ -10,7 +10,7 @@ pub(crate) mod executor;
 mod scheduler;
 
 pub use executor::{block_on, block_on_with};
-pub use scheduler::{PctScheduler, RandomScheduler, Scheduler, TapeScheduler, TaskId};
+pub use scheduler::{PctScheduler, Scheduler, TapeScheduler, TaskId};
 
 #[cfg(test)]
 mod sim_tests {

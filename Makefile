@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-sim test-bench lint format build clean fuzz fuzz-min bench bench-all flamegraph
+.PHONY: test test-unit test-sim test-bench lint format build clean bench bench-all flamegraph
 
 # Flags for every build under the in-repo deterministic simulation executor:
 # `--cfg sim` routes spawn/time/randomness through it, and `--cfg tokio_unstable`
@@ -10,7 +10,6 @@ build:
 
 clean:
 	cargo clean
-	cd fuzz && cargo clean
 
 # Run all database checks. Benchmark checks belong to performance CI.
 test: lint test-unit test-sim
@@ -111,7 +110,7 @@ flamegraph:
 
 # Run only tests that start the in-repo deterministic simulation executor
 # (ADR-011, `--cfg sim`). Storage and `glassdb` enable their simulation
-# harnesses so each crate owns its committed corpus replay. The final `sim_test`
+# harnesses so each crate owns its PCT sweeps. The final `sim_test`
 # is a substring filter over each full test name. Put every selected test in a
 # `sim_tests` module. The stable test policy discovers source roots marked with
 # `#![cfg(sim)]` and enforces this.
@@ -124,33 +123,3 @@ test-sim:
 		--lib --test sim \
 		--features glassdb-storage/sim,glassdb/sim \
 		sim_test -- $(SIM_TEST_ARGS)
-
-# Run the fuzzers one target after another. Needs nightly and cargo-fuzz.
-#   FUZZ_TARGETS  targets to fuzz (default: all targets of `cargo fuzz list`)
-#   FUZZ_TIME     seconds per target (0: no limit)
-#   FUZZ_JOBS     parallel workers per target
-# A crash stops only its worker, and `make fuzz` fails when FUZZ_TIME ends.
-# To reproduce a crash:
-#   cd fuzz && RUSTFLAGS="--cfg sim --cfg tokio_unstable" cargo +nightly fuzz run -s none <target> <crash-file>
-FUZZ_JOBS ?= $(shell nproc)
-FUZZ_TIME ?= 60
-FUZZ_TARGETS ?=
-fuzz:
-	cd fuzz && targets="$(FUZZ_TARGETS)"; \
-		[ -n "$$targets" ] || targets=$$(cargo +nightly fuzz list); \
-		for t in $$targets; do \
-			echo "=== fuzzing $$t for $(FUZZ_TIME)s ==="; \
-			rm -f fuzz-*.log; \
-			RUSTFLAGS="$(SIM_RUSTFLAGS)" cargo +nightly fuzz run -s none $$t -- \
-				-jobs=$(FUZZ_JOBS) -workers=$(FUZZ_JOBS) \
-				-max_total_time=$(FUZZ_TIME) \
-				-len_control=0 -timeout=10 || exit $$?; \
-		done
-
-# Remove the corpus inputs that add no coverage. Uses FUZZ_TARGETS as `fuzz`.
-fuzz-min:
-	cd fuzz && targets="$(FUZZ_TARGETS)"; \
-		[ -n "$$targets" ] || targets=$$(cargo +nightly fuzz list); \
-		for t in $$targets; do \
-			RUSTFLAGS="$(SIM_RUSTFLAGS)" cargo +nightly fuzz cmin -s none $$t || exit $$?; \
-		done

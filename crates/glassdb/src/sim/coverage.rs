@@ -9,7 +9,7 @@ use glassdb_concurr::rt;
 use crate::{Database, Error};
 
 use super::SimMedia;
-use super::harness::{FaultConfig, InstanceId, PctSeeds, SimWorkload};
+use super::harness::{FaultConfig, InstanceId, PctSeeds, SimWorkload, pct_assert};
 
 /// The percentage of the checked runs of a [`Covered::pct_sweep`] that must
 /// make each required structural change. A schedule can delay a change past
@@ -84,7 +84,9 @@ impl<W: SimWorkload> Covered<W> {
             sweep: Some(Arc::clone(&tally)),
         };
         let seeds = PctSeeds::from_env();
-        seeds.sweep(&swept, faults);
+        for seed in seeds.iter() {
+            pct_assert(&swept, faults, seed);
+        }
         let tally = tally.lock().unwrap();
         let min_runs = tally.runs * SWEEP_MIN_SHARE_PERCENT / 100;
         assert!(

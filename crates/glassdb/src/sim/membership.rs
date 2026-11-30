@@ -61,7 +61,7 @@ pub enum MembOp {
     /// Scan the common `k` prefix into a limited materialized page.
     PrefixPage(usize),
     /// Wait without a transaction, so that background work can run without
-    /// contention. The fuzzer does not generate it.
+    /// contention. The generator does not generate it.
     Pause,
 }
 
