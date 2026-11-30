@@ -88,7 +88,7 @@ pub use glassdb_backend_gcs as gcs;
 pub use glassdb_backend_s3 as s3;
 
 // Deterministic execution control and runtime services (only under `--cfg sim`).
-// The concurrency fuzzers and simulation self-checks use `exec` to drive the
+// The simulation tests use `exec` to drive the
 // harness while application code uses `rt` for task and time services.
 #[cfg(sim)]
 pub use glassdb_concurr::{exec, rt};

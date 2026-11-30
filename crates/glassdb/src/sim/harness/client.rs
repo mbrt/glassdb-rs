@@ -381,7 +381,7 @@ mod sim_tests {
 
     #[test]
     fn an_instance_crash_retires_both_clients_before_restart() {
-        for media_tape in [None, Some(Vec::new())] {
+        for cached in [false, true] {
             exec::block_on(async move {
                 let workload = RestartWorkload {
                     clients: (0..4)
@@ -391,7 +391,7 @@ mod sim_tests {
                     expected_writes: (0..4).collect(),
                 };
                 let mut context =
-                    RunPlan::new(workload, FaultConfig::none(), 1, Vec::new(), media_tape)
+                    RunPlan::new(workload, FaultConfig::none(), 1, Vec::new(), cached)
                         .setup()
                         .await;
                 let state = context.state.clone();
@@ -444,7 +444,7 @@ mod sim_tests {
 
     #[test]
     fn foreground_limit_preserves_completed_work_for_verification() {
-        for media_tape in [None, Some(Vec::new())] {
+        for cached in [false, true] {
             exec::block_on(async move {
                 let workload = RestartWorkload {
                     clients: (0..4)
@@ -456,7 +456,7 @@ mod sim_tests {
                     expected_writes: (0..4).collect(),
                 };
                 let mut context =
-                    RunPlan::new(workload, FaultConfig::none(), 1, Vec::new(), media_tape)
+                    RunPlan::new(workload, FaultConfig::none(), 1, Vec::new(), cached)
                         .setup()
                         .await;
                 let state = context.state.clone();
@@ -480,7 +480,7 @@ mod sim_tests {
                 expected_retired: 0,
                 expected_writes: vec![0],
             };
-            crate::sim::harness::run_generic(workload, FaultConfig::none(), 1, Vec::new(), None)
+            crate::sim::harness::run_generic(workload, FaultConfig::none(), 1, Vec::new(), false)
                 .await;
         });
     }
@@ -498,9 +498,10 @@ mod sim_tests {
                 expected_retired: 2,
                 expected_writes: vec![1],
             };
-            let mut context = RunPlan::new(workload, FaultConfig::failures(0), 1, Vec::new(), None)
-                .setup()
-                .await;
+            let mut context =
+                RunPlan::new(workload, FaultConfig::failures(0), 1, Vec::new(), false)
+                    .setup()
+                    .await;
             let state = context.state.clone();
             let mut clients = context.start_clients();
             while !state.failed.load(Ordering::SeqCst) || state.entered.load(Ordering::SeqCst) != 2
@@ -753,7 +754,6 @@ mod sim_tests {
                     .chain((0..8).map(PublicFailure::MutationReply))
                 {
                     in_doubt |= exec::block_on(async move {
-                        let media_tape = cached.then(Vec::new);
                         let mut workload = RecoveryWorkload {
                             failure,
                             ..Default::default()
@@ -784,7 +784,7 @@ mod sim_tests {
                             }],
                         }];
                         let state = Arc::new(workload.new_state());
-                        let media = media_tape.map(|tape| RunMedia::new(tape, 0, 2));
+                        let media = cached.then(|| RunMedia::new(0, 2));
                         // Use the ordinary public backend interface for injection.
                         // No transaction record, fence, cache, or monitor state
                         // participates in error classification or verification.

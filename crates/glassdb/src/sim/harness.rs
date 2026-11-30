@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arbitrary::{Arbitrary, Unstructured};
 use glassdb_backend::Backend;
 use glassdb_backend::memory::MemoryBackend;
 use glassdb_backend::middleware::{FaultOptions, OpLog, RecordingBackend};
@@ -27,8 +26,8 @@ use self::nemesis::{FaultTransports, NemesisRunner};
 pub(crate) use self::scheduling::PctSeeds;
 #[cfg(sim)]
 pub use self::scheduling::{
-    PCT_DEFAULT_DEPTH, PCT_DEFAULT_SEEDS, PCT_DEFAULT_STEPS, pct_assert, pct_record, pct_sweep,
-    record_input, replay_input,
+    pct_assert, pct_disk_cache_assert, pct_disk_cache_record, pct_disk_cache_sweep,
+    pct_generated_assert, pct_generated_record, pct_generated_sweep, pct_record, pct_sweep,
 };
 use super::slow_backend;
 use super::{CLIENT_COUNT, CLIENTS_PER_INSTANCE, MAX_INSTANCES, MediaFaultProfile, SimMedia};
@@ -123,18 +122,6 @@ impl FaultConfig {
     }
 }
 
-impl<'a> Arbitrary<'a> for FaultConfig {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let mode = u.arbitrary::<u8>()? % 4;
-        let intensity = u.arbitrary()?;
-        Ok(match mode {
-            0 => FaultConfig::none(),
-            1 => FaultConfig::failures(intensity),
-            2 => FaultConfig::slow_mutations(),
-            _ => FaultConfig::combined(intensity),
-        })
-    }
-}
 /// Opens a simulation database with the given node size and inline policies,
 /// and optional persistent-cache media. Every simulation database has the
 /// default topology policy, because it is the one that the simulation must
@@ -165,9 +152,8 @@ pub(crate) async fn open_det_db(
     builder.open().await
 }
 /// Deinterleaves a fault tape into `N` independent byte streams (byte `i` goes to
-/// stream `i % N`). Keeping the streams disjoint means a single mutated byte maps
-/// to exactly one fault decision, which is what makes the fault schedule
-/// coverage-guidable.
+/// stream `i % N`). The streams are disjoint, so one byte of the tape sets
+/// exactly one fault decision.
 fn deinterleave<const N: usize>(tape: &[u8]) -> [Vec<u8>; N] {
     let mut out: [Vec<u8>; N] = std::array::from_fn(|_| Vec::new());
     for (i, &b) in tape.iter().enumerate() {
@@ -179,7 +165,6 @@ fn deinterleave<const N: usize>(tape: &[u8]) -> [Vec<u8>; N] {
 const INIT_VERIFY_MEDIA_STREAM: usize = 0;
 const INSTANCE_MEDIA_STREAM_BASE: usize = 1;
 const OBSERVER_MEDIA_STREAM: usize = INSTANCE_MEDIA_STREAM_BASE + MAX_INSTANCES;
-const MEDIA_STREAMS: usize = OBSERVER_MEDIA_STREAM + 1;
 
 struct RunMedia {
     init_and_verify: SimMedia,
@@ -188,16 +173,16 @@ struct RunMedia {
 }
 
 impl RunMedia {
-    fn new(tape: Vec<u8>, seed: u64, instance_count: usize) -> Self {
+    /// Creates the media of a run. The seed selects all media decisions.
+    fn new(seed: u64, instance_count: usize) -> Self {
         assert!(instance_count <= MAX_INSTANCES);
-        let streams = deinterleave::<MEDIA_STREAMS>(&tape);
         let create = |stream: usize| {
             // Broad transaction workloads need ordinary latency and error
             // integration, while partial and indefinitely pending operations
             // remain in the isolated cache fault domain.
             SimMedia::new(
                 MediaFaultProfile::Selected,
-                streams[stream].clone(),
+                Vec::new(),
                 seed ^ CACHE_MEDIA_SEED.wrapping_mul(stream as u64 + 1),
             )
         };
@@ -380,23 +365,18 @@ struct RunPlan<W: SimWorkload> {
     faults: FaultConfig,
     seed: u64,
     fault_tape: Vec<u8>,
-    media_tape: Option<Vec<u8>>,
+    /// Whether the instances use the persistent cache.
+    cached: bool,
 }
 
 impl<W: SimWorkload> RunPlan<W> {
-    fn new(
-        workload: W,
-        faults: FaultConfig,
-        seed: u64,
-        fault_tape: Vec<u8>,
-        media_tape: Option<Vec<u8>>,
-    ) -> Self {
+    fn new(workload: W, faults: FaultConfig, seed: u64, fault_tape: Vec<u8>, cached: bool) -> Self {
         Self {
             workload,
             faults,
             seed,
             fault_tape,
-            media_tape,
+            cached,
         }
     }
 
@@ -406,7 +386,7 @@ impl<W: SimWorkload> RunPlan<W> {
             faults,
             seed,
             fault_tape,
-            media_tape,
+            cached,
         } = self;
 
         // The fault tape guides each instance's transport latency and failures,
@@ -421,7 +401,7 @@ impl<W: SimWorkload> RunPlan<W> {
         let client_ops: Vec<Vec<W::Op>> = workload.clients().to_vec();
         assert!(client_ops.len() <= CLIENT_COUNT);
         let ninstances = client_ops.len().div_ceil(CLIENTS_PER_INSTANCE);
-        let run_media = media_tape.map(|tape| RunMedia::new(tape, seed, ninstances));
+        let run_media = cached.then(|| RunMedia::new(seed, ninstances));
 
         // Let the workload open and seed its collection(s), over the faultless
         // backbone so setup cannot fail spuriously.
@@ -554,9 +534,9 @@ async fn run_generic<W: SimWorkload>(
     faults: FaultConfig,
     seed: u64,
     fault_tape: Vec<u8>,
-    media_tape: Option<Vec<u8>>,
+    cached: bool,
 ) -> OpLog {
-    let plan = RunPlan::new(workload, faults, seed, fault_tape, media_tape);
+    let plan = RunPlan::new(workload, faults, seed, fault_tape, cached);
     let mut context = plan.setup().await;
     let mut clients = context.start_clients();
 
@@ -598,18 +578,19 @@ async fn run_generic<W: SimWorkload>(
 
 // ---------------------------------------------------------------------------
 // Public entry points, generic over the workload. These are plain async fns; the
-// deterministic driver (a `TapeScheduler`/seed under `exec::block_on_with`) is
-// supplied by the fuzz target and the `*_sim` self-checks.
+// deterministic driver (a `TapeScheduler` or `PctScheduler` under
+// `exec::block_on_with`) is supplied by the PCT entry points and the
+// simulation tests.
 // ---------------------------------------------------------------------------
 
 /// Runs `workload` over a fresh in-memory store and asserts its invariant,
 /// without injecting faults.
 pub async fn run_and_assert<W: SimWorkload>(workload: W) {
-    run_generic(workload, FaultConfig::none(), 0, Vec::new(), None).await;
+    run_generic(workload, FaultConfig::none(), 0, Vec::new(), false).await;
 }
 
 /// Like [`run_and_assert`] but applies the failure and slow-mutation modes in
-/// `faults`. `fault_tape` guides their schedule (the fuzzer's secondary tape);
+/// `faults`. `fault_tape` guides their schedule;
 /// once it is exhausted, decisions fall back to `seed`.
 pub async fn run_and_assert_with_faults<W: SimWorkload>(
     workload: W,
@@ -617,13 +598,13 @@ pub async fn run_and_assert_with_faults<W: SimWorkload>(
     seed: u64,
     fault_tape: Vec<u8>,
 ) {
-    run_generic(workload, faults, seed, fault_tape, None).await;
+    run_generic(workload, faults, seed, fault_tape, false).await;
 }
 
 /// Like [`run_and_assert`] but records the ordered stream of backend operations
 /// and returns the log, for byte-for-byte determinism comparison across runs.
 pub async fn run_and_record<W: SimWorkload>(workload: &W) -> OpLog {
-    run_generic(workload.clone(), FaultConfig::none(), 0, Vec::new(), None).await
+    run_generic(workload.clone(), FaultConfig::none(), 0, Vec::new(), false).await
 }
 
 /// Like [`run_and_record`] but with the configured failure/slow-mutation modes.
@@ -634,7 +615,7 @@ pub async fn run_and_record_with_faults<W: SimWorkload>(
     seed: u64,
     fault_tape: Vec<u8>,
 ) -> OpLog {
-    run_generic(workload.clone(), faults, seed, fault_tape, None).await
+    run_generic(workload.clone(), faults, seed, fault_tape, false).await
 }
 
 #[cfg(test)]
@@ -766,7 +747,7 @@ mod sim_tests {
     #[test]
     fn two_clients_share_each_database_and_coordinate_concurrent_writes() {
         for seed in 0..16 {
-            for media_tape in [None, Some(Vec::new())] {
+            for cached in [false, true] {
                 glassdb_concurr::exec::block_on_with(FairScheduler::default(), seed, async move {
                     run_generic(
                         SharedInstanceWorkload {
@@ -780,29 +761,11 @@ mod sim_tests {
                         },
                         seed,
                         Vec::new(),
-                        media_tape,
+                        cached,
                     )
                     .await;
                 });
             }
-        }
-    }
-
-    #[test]
-    fn fault_config_decodes_four_modes_without_shifting_the_tail() {
-        let cases = [
-            (0, false, false),
-            (1, true, false),
-            (2, false, true),
-            (3, true, true),
-        ];
-        for (mode, failures, slow_mutations) in cases {
-            let bytes = [mode, 99, 77];
-            let mut input = Unstructured::new(&bytes);
-            let decoded = FaultConfig::arbitrary(&mut input).unwrap();
-            assert_eq!(decoded.failures, failures);
-            assert_eq!(decoded.slow_mutations, slow_mutations);
-            assert_eq!(input.len(), 1, "mode {mode} consumed the wrong byte count");
         }
     }
 

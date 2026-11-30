@@ -14,6 +14,9 @@ by [ADR-069](069-deterministic-only-simulation-builds.md).
 Follow-up to [ADR-010](010-fuzzer-coverage-guidance.md) and the runtime side of
 [ADR-008](008-deterministic-simulation-fuzzer.md).
 
+The libFuzzer targets, the committed corpus, and the random fallback of the
+schedule tape are superseded by [ADR-112](112-pct-sweeps-replace-coverage-guided-fuzzing.md).
+
 ## Context
 
 [ADR-008](008-deterministic-simulation-fuzzer.md) made the concurrency DST

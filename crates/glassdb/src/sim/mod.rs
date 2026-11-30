@@ -50,8 +50,8 @@ pub use harness::{
 };
 #[cfg(sim)]
 pub use harness::{
-    PCT_DEFAULT_DEPTH, PCT_DEFAULT_SEEDS, PCT_DEFAULT_STEPS, pct_assert, pct_record, pct_sweep,
-    record_input, replay_input,
+    pct_assert, pct_disk_cache_assert, pct_disk_cache_record, pct_disk_cache_sweep,
+    pct_generated_assert, pct_generated_record, pct_generated_sweep, pct_record, pct_sweep,
 };
 pub use history::{
     HistoryCollectionOp, HistoryInstruction, HistoryMode, HistoryTransaction, HistoryView,

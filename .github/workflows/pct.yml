@@ -20,7 +20,8 @@ jobs:
   # small number of seeds per sweep. This job runs many more seeds in each
   # sweep. Each sweep starts at a random seed, so each run explores new
   # schedules, also when the code did not change. A failure prints its seed,
-  # and `pct_assert` with that seed reproduces it.
+  # and `pct_assert` (or the generated-workload variant that the message names)
+  # with that seed reproduces it.
   pct:
     runs-on: ubuntu-latest
     steps:

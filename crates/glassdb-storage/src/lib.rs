@@ -33,9 +33,7 @@ pub mod sim {
     /// Isolated persistent-cache deterministic simulation.
     #[cfg(sim)]
     pub mod disk_cache {
-        pub use crate::disk_cache::sim_harness::{
-            DiskCacheEvent, record_disk_cache_input, replay_disk_cache_input,
-        };
+        pub use crate::disk_cache::sim_harness::{DiskCacheEvent, record_disk_cache_program};
     }
 }
 

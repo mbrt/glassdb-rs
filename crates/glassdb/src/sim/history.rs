@@ -2456,7 +2456,7 @@ mod sim_tests {
     }
 
     #[test]
-    fn fuzz_program_decoder_reaches_bounded_scans() {
+    fn program_decoder_reaches_bounded_scans() {
         let mut input = Unstructured::new(&[1, 0, 0, 0, 5, 2, 0, 4, 1, 0, 0, 0]);
         let workload = HistoryWorkload::arbitrary(&mut input).unwrap();
         assert!(matches!(

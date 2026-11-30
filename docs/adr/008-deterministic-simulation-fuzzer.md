@@ -16,6 +16,8 @@ The whole-engine-suite simulation test gate is superseded by
 [ADR-069](069-deterministic-only-simulation-builds.md), which selects only tests
 that start the deterministic executor.
 
+The libFuzzer targets and the committed corpus are superseded by [ADR-112](112-pct-sweeps-replace-coverage-guided-fuzzing.md).
+
 ## Context
 
 GlassDB's correctness rests on a serializable concurrency-control protocol.

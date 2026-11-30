@@ -4220,8 +4220,7 @@ mod tests {
         coord.close().await;
     }
 
-    // Regression (fuzz `concurrent-tx`,
-    // corpus/cd4e97be8a631c59fe32bc49de539f38056bcb40): one transaction can have
+    // Regression (found by fuzzing the `concurrent-tx` workload): one transaction can have
     // two operations in flight on the same leaf at once — GC releasing a
     // presumed-dead transaction's holds (ADR-029) while that transaction's own
     // acquire is still resolving on the same object (ADR-025). Both submissions
@@ -5018,13 +5017,10 @@ mod tests {
     // This pins the coordinator half of the fix in isolation: the in-doubt
     // member declines to restage while an idempotent peer drives the later CAS.
     // The *end-to-end* manifestation (a real commit being interrupted and
-    // double-applying under the true 3-way co-batched interleaving) is covered
-    // deterministically by the committed fuzz reproducer
-    // `fuzz/corpus/concurrent-tx/crash-95084997…`, which the corpus-replay test
-    // (`crates/glassdb/tests/fuzz_corpus.rs`) replays through the sim scheduler.
-    // That interleaving cannot be forced by the plain-tokio in-doubt harness
-    // (`crates/glassdb/tests/in_doubt.rs`), whose 2-step lost-ack→moved case
-    // classifies in-doubt without ever hitting the resetting rejected CAS.
+    // double-applying under the true 3-way co-batched interleaving) has its
+    // own test:
+    // `an_in_doubt_member_stays_in_doubt_after_a_rejected_cas_of_its_round` in
+    // `crates/glassdb/tests/in_doubt.rs`.
     #[tokio::test(start_paused = true)]
     async fn in_doubt_cas_stays_in_doubt_across_a_later_rejected_cas() {
         let mem: Arc<dyn Backend> = Arc::new(MemoryBackend::new());

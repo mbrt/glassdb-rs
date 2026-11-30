@@ -1,4 +1,4 @@
-//! Deterministic-simulation self-checks for the Cycle fuzz workload (ported from
+//! Deterministic-simulation self-checks for the Cycle workload (ported from
 //! FoundationDB's `Cycle.cpp`; see ADR-010/011).
 //!
 //! These only build under the in-repo simulation executor with the `sim` harness

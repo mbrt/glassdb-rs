@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use glassdb_concurr::{exec, rt};
+use glassdb_concurr::{Rng, exec, rt};
 use glassdb_data::DatabaseId;
 use sha2::{Digest, Sha256};
 
@@ -16,7 +16,9 @@ use super::{PathChanges, PersistentCache, PersistentCacheConfig, SequencePoint};
 
 const CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_COMMANDS: usize = 48;
-const PATH_COUNT: u8 = 4;
+/// Paths of a generated program. Few paths make a lookup read the record that
+/// a corruption or a crash damaged.
+const PATH_COUNT: u64 = 2;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 
 /// Observable trace emitted by the isolated persistent-cache simulation.
@@ -62,21 +64,6 @@ enum CommandKind {
 }
 
 impl CommandKind {
-    const fn from_byte(byte: u8) -> Self {
-        match byte % 10 {
-            0 => Self::Open,
-            1 => Self::Replace,
-            2 => Self::Lookup,
-            3 => Self::Invalidate,
-            4 => Self::Close,
-            5 => Self::Crash,
-            6 => Self::Detach,
-            7 => Self::Reattach,
-            8 => Self::Corrupt,
-            _ => Self::MakePermanentlyUnavailable,
-        }
-    }
-
     const fn operation_code(self) -> u8 {
         self as u8
     }
@@ -89,13 +76,6 @@ struct Command {
     identity: u8,
     argument: u16,
     pattern: u8,
-}
-
-struct DecodedInput {
-    seed: u64,
-    commands: Vec<Command>,
-    schedule_tape: Vec<u8>,
-    media_tape: Vec<u8>,
 }
 
 struct HarnessState {
@@ -272,17 +252,22 @@ impl HarnessState {
     }
 
     fn handle_corrupt(&mut self, command: Command) {
-        let durable_len = self
+        // Corrupt a byte below the end of the written data. Most of the
+        // container is unused, and a corrupt unused byte changes nothing that
+        // a lookup reads. A zero byte below the end can be the high byte of a
+        // length, so it stays a candidate.
+        let written = self
             .media
             .durable_bytes()
-            .map_or(0, |bytes| bytes.len() as u64);
-        if durable_len != 0 {
+            .unwrap_or_default()
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |last| last as u64 + 1);
+        if written > 0 {
             let scaled = u64::from(command.argument)
                 .wrapping_mul(257)
                 .wrapping_add(u64::from(command.path));
-            let _ = self
-                .media
-                .corrupt(scaled % durable_len, command.pattern | 1);
+            let _ = self.media.corrupt(scaled % written, command.pattern | 1);
         }
         self.push_state(command.kind);
     }
@@ -308,19 +293,50 @@ impl HarnessState {
     }
 }
 
-/// Runs one cache-only fuzz input and panics on a safety-oracle violation.
-pub fn replay_disk_cache_input(data: &[u8]) {
-    let _ = record_disk_cache_input(data);
+/// Media decisions that a run draws in its tape mode. A crash takes one
+/// decision for each unsynced byte from the same tape, so a large crash can use
+/// up the tape. Each decision after the tape falls back to the seed, as a
+/// uniform random decision.
+const MEDIA_DECISIONS: usize = 1024;
+
+/// A media decision byte that delays the operation and then completes it.
+const MEDIA_DELAY: u8 = 230;
+
+/// Returns a media tape of [`MEDIA_DECISIONS`] bytes in a mode that `rng`
+/// selects. A zero byte completes the operation, and keeps the new byte in a
+/// crash. Uniform random bytes fail or stall one operation in sixteen, so the
+/// cache fails open after a few operations and seldom reaches recovery. The other modes
+/// let a program write, crash, and read records back: delays suspend a write,
+/// so that a crash can land in the middle of it.
+fn generate_media_tape(rng: &mut Rng) -> Vec<u8> {
+    let mode = rng.below(4);
+    (0..MEDIA_DECISIONS)
+        .map(|_| match mode {
+            0 => 0,
+            1 if rng.below(4) == 0 => MEDIA_DELAY,
+            1 => 0,
+            2 if rng.below(64) == 0 => rng.next_u64() as u8,
+            2 => 0,
+            _ => rng.next_u64() as u8,
+        })
+        .collect()
 }
 
-/// Runs one cache-only fuzz input and returns its deterministic observable trace.
-pub fn record_disk_cache_input(data: &[u8]) -> Vec<DiskCacheEvent> {
-    let decoded = decode(data);
-    exec::block_on_with(
-        exec::TapeScheduler::with_random_fallback(decoded.schedule_tape, decoded.seed),
-        decoded.seed,
-        run(decoded.seed, decoded.commands, decoded.media_tape),
-    )
+/// Seed offset of the program and media streams of a run, so that they do not
+/// repeat the scheduling stream of the same seed.
+const PROGRAM_STREAM: u64 = 0xD15C_CAC4_E5EE_D048;
+
+/// Runs one cache-only program, which `seed` generates, under `scheduler`, and
+/// returns its deterministic observable trace. Panics on a safety-oracle
+/// violation.
+pub fn record_disk_cache_program<S: exec::Scheduler + 'static>(
+    seed: u64,
+    scheduler: S,
+) -> Vec<DiskCacheEvent> {
+    let mut rng = Rng::new(seed ^ PROGRAM_STREAM);
+    let commands = generate_commands(&mut rng);
+    let media_tape = generate_media_tape(&mut rng);
+    exec::block_on_with(scheduler, seed, run(seed, commands, media_tape))
 }
 
 async fn run(seed: u64, commands: Vec<Command>, media_tape: Vec<u8>) -> Vec<DiskCacheEvent> {
@@ -338,40 +354,51 @@ async fn run(seed: u64, commands: Vec<Command>, media_tape: Vec<u8>) -> Vec<Disk
     state.events
 }
 
-fn decode(data: &[u8]) -> DecodedInput {
-    let mut seed_bytes = [0; 8];
-    let seed_len = data.len().min(seed_bytes.len());
-    seed_bytes[..seed_len].copy_from_slice(&data[..seed_len]);
-    let seed = u64::from_le_bytes(seed_bytes);
-    let rest = data.get(seed_len..).unwrap_or_default();
-    let third = rest.len() / 3;
-    let command_tape = &rest[..third];
-    let schedule_tape = rest[third..third * 2].to_vec();
-    let media_tape = rest[third * 2..].to_vec();
+/// Relative weights of the command kinds in a generated program. Uniform
+/// kinds would make a third of the commands destroy the cache (crash, detach,
+/// or permanent failure), and few programs would reach a lookup of a
+/// recovered record.
+const COMMAND_WEIGHTS: [(CommandKind, u64); 10] = [
+    (CommandKind::Open, 3),
+    (CommandKind::Replace, 6),
+    (CommandKind::Lookup, 6),
+    (CommandKind::Invalidate, 1),
+    (CommandKind::Close, 2),
+    (CommandKind::Crash, 1),
+    (CommandKind::Detach, 1),
+    (CommandKind::Reattach, 1),
+    (CommandKind::Corrupt, 2),
+    (CommandKind::MakePermanentlyUnavailable, 1),
+];
 
-    let requested = command_tape
-        .first()
-        .map_or(0, |count| usize::from(*count) % (MAX_COMMANDS + 1));
-    let mut commands = Vec::with_capacity(requested);
-    let (command_chunks, _) = command_tape[command_tape.len().min(1)..].as_chunks::<6>();
-    for bytes in command_chunks {
-        if commands.len() == requested {
-            break;
-        }
-        commands.push(Command {
-            kind: CommandKind::from_byte(bytes[0]),
-            path: bytes[1] % PATH_COUNT,
-            identity: bytes[2],
-            argument: u16::from_le_bytes([bytes[3], bytes[4]]),
-            pattern: bytes[5],
-        });
-    }
-    DecodedInput {
-        seed,
-        commands,
-        schedule_tape,
-        media_tape,
-    }
+/// Database identities of a generated program. Few identities make a reopen
+/// find the records of an earlier open.
+const IDENTITY_COUNT: u64 = 2;
+
+/// Generates a program of up to [`MAX_COMMANDS`] commands.
+fn generate_commands(rng: &mut Rng) -> Vec<Command> {
+    let total: u64 = COMMAND_WEIGHTS.iter().map(|(_, weight)| weight).sum();
+    let count = rng.below(MAX_COMMANDS as u64 + 1);
+    (0..count)
+        .map(|_| {
+            let mut draw = rng.below(total);
+            let (kind, _) = COMMAND_WEIGHTS
+                .iter()
+                .find(|(_, weight)| {
+                    let found = draw < *weight;
+                    draw = draw.saturating_sub(*weight);
+                    found
+                })
+                .expect("the draw is below the total weight");
+            Command {
+                kind: *kind,
+                path: rng.below(PATH_COUNT) as u8,
+                identity: rng.below(IDENTITY_COUNT) as u8,
+                argument: rng.next_u64() as u16,
+                pattern: rng.next_u64() as u8,
+            }
+        })
+        .collect()
 }
 
 fn config() -> PersistentCacheConfig {
@@ -413,31 +440,4 @@ fn digest_record(revision: &[u8], body: &[u8], sequence_point: u64, start: u64) 
     digest.update(sequence_point.to_le_bytes());
     digest.update(start.to_le_bytes());
     digest.finalize().into()
-}
-
-#[cfg(test)]
-mod sim_tests {
-    use super::CommandKind;
-
-    #[test]
-    fn command_kind_preserves_byte_mapping() {
-        const KINDS: [CommandKind; 10] = [
-            CommandKind::Open,
-            CommandKind::Replace,
-            CommandKind::Lookup,
-            CommandKind::Invalidate,
-            CommandKind::Close,
-            CommandKind::Crash,
-            CommandKind::Detach,
-            CommandKind::Reattach,
-            CommandKind::Corrupt,
-            CommandKind::MakePermanentlyUnavailable,
-        ];
-
-        for byte in u8::MIN..=u8::MAX {
-            let kind = CommandKind::from_byte(byte);
-            assert_eq!(kind, KINDS[usize::from(byte % 10)], "byte {byte}");
-            assert_eq!(kind.operation_code(), byte % 10, "byte {byte}");
-        }
-    }
 }

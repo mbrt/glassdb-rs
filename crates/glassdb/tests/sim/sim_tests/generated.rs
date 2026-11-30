@@ -1,0 +1,66 @@
+//! PCT sweeps of generated workloads.
+//!
+//! The other PCT sweeps run written workloads. These sweeps run workloads that
+//! the `Arbitrary` decoders generate from each seed: without faults, with
+//! transport faults, and with transport faults and a slow mutation.
+
+use arbitrary::Arbitrary;
+use glassdb::sim::{
+    ApiWorkload, CycleWorkload, FaultConfig, HistoryWorkload, MembershipWorkload, RmwWorkload,
+    SimWorkload, pct_generated_record, pct_generated_sweep,
+};
+
+use crate::sim_support::assert_no_divergence;
+
+/// Sweeps the generated workloads of type `W` in each fault mode.
+fn sweep<W: SimWorkload + for<'a> Arbitrary<'a>>() {
+    pct_generated_sweep::<W>(FaultConfig::none());
+    pct_generated_sweep::<W>(FaultConfig::failures(super::FAULT_INTENSITY));
+    pct_generated_sweep::<W>(FaultConfig::combined(super::FAULT_INTENSITY));
+}
+
+#[test]
+fn pct_generated_api_workloads_hold() {
+    sweep::<ApiWorkload>();
+}
+
+#[test]
+fn pct_generated_rmw_workloads_hold() {
+    sweep::<RmwWorkload>();
+}
+
+#[test]
+fn pct_generated_cycle_workloads_hold() {
+    sweep::<CycleWorkload>();
+}
+
+#[test]
+fn pct_generated_history_workloads_hold() {
+    sweep::<HistoryWorkload>();
+}
+
+#[test]
+fn pct_generated_membership_workloads_hold() {
+    sweep::<MembershipWorkload>();
+}
+
+/// Checks that two runs of each of a few seeds of the generated workloads of
+/// type `W` give the same backend op streams, without and with the cache.
+fn assert_replays<W: SimWorkload + for<'a> Arbitrary<'a>>() {
+    let faults = FaultConfig::combined(super::FAULT_INTENSITY);
+    for seed in [0u64, 1, 7, 42, 1234] {
+        let first = pct_generated_record::<W>(faults, seed);
+        let second = pct_generated_record::<W>(faults, seed);
+        let label = format!("{} seed {seed}", std::any::type_name::<W>());
+        assert_no_divergence(&label, &first, &second);
+    }
+}
+
+#[test]
+fn pct_generated_workloads_replay_byte_for_byte() {
+    assert_replays::<ApiWorkload>();
+    assert_replays::<RmwWorkload>();
+    assert_replays::<CycleWorkload>();
+    assert_replays::<HistoryWorkload>();
+    assert_replays::<MembershipWorkload>();
+}

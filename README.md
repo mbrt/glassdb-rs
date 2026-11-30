@@ -339,10 +339,10 @@ Updating `glassdb-proto` protos require the Protocol Buffers compiler
 ### Deterministic simulated time in tests
 
 GlassDB tests the implementation under deterministic time and scheduling,
-inspired by FoundationDB. PCT sweeps run workloads under many schedules, and
-each failure reproduces from its seed. To run a deeper sweep, set
-`GLASSDB_PCT_SEEDS`, for example `GLASSDB_PCT_SEEDS=49152 make test-sim`. See [testing-dst](docs/guides/testing-dst.md) for more
-details.
+inspired by FoundationDB. PCT sweeps run written and generated workloads under
+many schedules, and each failure reproduces from its seed. To run a deeper
+sweep, set `GLASSDB_PCT_SEEDS`, for example `GLASSDB_PCT_SEEDS=49152 make
+test-sim`. See [testing-dst](docs/guides/testing-dst.md) for more details.
 
 ## Design notes
 

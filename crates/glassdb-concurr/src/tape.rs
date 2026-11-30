@@ -1,11 +1,10 @@
-//! A fuzzer-guidable decision source backed by a seeded PRNG.
+//! A decision source backed by a byte string and a seeded PRNG.
 //!
 //! [`Tape`] yields deterministic decisions (coin flips and bounded integers)
-//! from a byte string supplied by the fuzzer, falling back to a seeded [`Rng`]
-//! once the bytes run out. This lets the deterministic-simulation harness make
-//! the *fault schedule* coverage-guidable (a byte mutation maps locally to a
-//! single fault decision) while staying fully deterministic and degrading
-//! gracefully to pure seed-breadth sampling when no tape is provided (e.g. PCT
+//! from a byte string that a test supplies, falling back to a seeded [`Rng`]
+//! once the bytes run out. This lets a simulation test fix a *fault schedule*
+//! (one byte maps to one fault decision) while staying fully deterministic and
+//! degrading to pure seed-breadth sampling when no tape is provided (e.g. PCT
 //! runs pass an empty tape). It complements the executor's `TapeScheduler`,
 //! which guides task *interleavings* the same way.
 
