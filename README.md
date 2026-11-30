@@ -328,7 +328,6 @@ on the same keys. Each transaction picks one of 5 collections:
 cargo build --workspace
 make test       # format checks, linting, ordinary tests, and simulation tests
 make test-bench # benchmark tests and Python CI comparison-tool tests
-make fuzz       # fuzz testing under DST. See Makefile for longer sweeps
 ```
 
 Performance CI runs `make test-bench` before building and measuring the
@@ -339,9 +338,10 @@ Updating `glassdb-proto` protos require the Protocol Buffers compiler
 
 ### Deterministic simulated time in tests
 
-GlassDB uses deterministic time combined with coverage-guided fuzz testing,
-inspired by FoundationDB, for stress test the implementation while producing
-reproducible failures. See [testing-dst](docs/guides/testing-dst.md) for more
+GlassDB tests the implementation under deterministic time and scheduling,
+inspired by FoundationDB. PCT sweeps run workloads under many schedules, and
+each failure reproduces from its seed. To run a deeper sweep, set
+`GLASSDB_PCT_SEEDS`, for example `GLASSDB_PCT_SEEDS=49152 make test-sim`. See [testing-dst](docs/guides/testing-dst.md) for more
 details.
 
 ## Design notes
