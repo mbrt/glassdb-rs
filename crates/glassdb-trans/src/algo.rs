@@ -32,9 +32,9 @@ use glassdb_concurr::{Background, Backoff, RetrySchedule, rt};
 use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
 use glassdb_storage::{
-    CollectionRecord, CollectionStore, CurrentnessBarrier, CutPart, CutTarget, InlinePolicy,
-    LeafObservation, LeafObservationCheck, LockType, MonotonicFloor, NodeSizePolicy, NodeStore,
-    Observation, Requirement, StalenessCutoff, StorageError, Timeline, TreeRouter, ViewRead,
+    CollectionRecord, CollectionStore, CurrentnessBarrier, InlinePolicy, LeafObservation,
+    LeafObservationCheck, LockType, MonotonicFloor, NodeSizePolicy, NodeStore, Observation,
+    Requirement, StalenessCutoff, StorageError, Timeline, TreeRouter, ViewRead,
 };
 
 use crate::access::{AccessSet, LeafCoverage, ReadAccess, WriteOp};
@@ -682,70 +682,44 @@ impl Algo {
             return fresh();
         };
         let mut search = self.nodes.cut_search();
+        let mut nodes = self.nodes.cut();
         // A stale view cuts a point read with the interval of its key, which
         // spans the writes of the other keys of the leaf (ADR-103), and a
         // covered leaf with the interval of its key membership, which spans
         // the writes that do not create or delete keys (ADR-112).
-        let mut keyed = Vec::new();
-        let mut covered = Vec::new();
         if tx.floor.is_some() {
-            for (observed, key) in keys {
-                let cut = self.nodes.add_key_to_cut(&mut search, &observed, &key)?;
-                keyed.push((observed, key, cut));
+            for (observed, key) in &keys {
+                nodes.add_key(&mut search, observed, key)?;
             }
-            for observed in std::mem::take(&mut leaves) {
-                let cut = self.nodes.add_coverage_to_cut(&mut search, &observed)?;
-                covered.push((observed, cut));
+            for observed in &leaves {
+                nodes.add_coverage(&mut search, observed)?;
             }
         } else {
             leaves.extend(keys.into_iter().map(|(observed, _)| observed));
+            nodes.add_leaves(&mut search, &leaves)?;
         }
-        self.nodes.add_leaves_to_cut(&mut search, &leaves)?;
         self.records.add_records_to_cut(&mut search, &records)?;
         let Some(target) = search.plan(tx.staleness_cutoff, tx.floor.as_ref()) else {
             return fresh();
         };
-        keyed.retain(|(_, _, cut)| !target.is_reached_by_part(cut));
-        covered.retain(|(_, cut)| !target.is_reached_by_part(cut));
-        // The cached leaf state already shows that the part changed after its
+        // A cached leaf state already shows that a part changed after its
         // interval, so no check can make the part reach the target. A replay
         // reads the cached states with no check.
-        if keyed.iter().any(|(_, _, cut)| cut.cached_changed())
-            || covered.iter().any(|(_, cut)| cut.cached_changed())
-        {
+        if nodes.cached_changed(&target) {
             return Err(TransError::Retry);
         }
-        let covered: Vec<_> = covered.into_iter().map(|(observed, _)| observed).collect();
-        let (keys, covered, leaves, records) = futures::future::join4(
-            self.refresh_keys_for_cut(&keyed, &target),
-            self.nodes.refresh_coverage_for_cut(&covered, &target),
-            self.nodes.refresh_leaves_for_cut(&leaves, &target),
+        let (nodes, records) = futures::future::join(
+            nodes.refresh(&target),
             self.records.refresh_records_for_cut(&records, &target),
         )
         .await;
-        if !(keys? && covered? && leaves? && records?) {
+        if !(nodes? && records?) {
             return Ok(ReadCertification::ValidateAt(target.barrier()));
         }
         if let Some(floor) = &tx.floor {
             target.raise_floor(floor);
         }
         Ok(ReadCertification::AtCutPoint)
-    }
-
-    /// Checks the leaf states of `keys`, which do not reach `target`. Reports
-    /// whether every key is unchanged after the barrier of the target: its
-    /// leaf state is still current, or the current leaf state shows the same
-    /// key state (ADR-103).
-    async fn refresh_keys_for_cut(
-        &self,
-        keys: &[(LeafObservation, Vec<u8>, CutPart)],
-        target: &CutTarget,
-    ) -> Result<bool, TransError> {
-        let keys: Vec<_> = keys
-            .iter()
-            .map(|(observed, key, _)| (observed.clone(), key.clone()))
-            .collect();
-        Ok(self.nodes.refresh_keys_for_cut(&keys, target).await?)
     }
 
     /// Raises the monotonic floor of the stale view after a stale read-only
@@ -1428,11 +1402,8 @@ impl Algo {
     ) -> Result<bool, TransError> {
         let lock_validation = context.lock_validation();
         let own_lock_holder = context.own_lock_holder();
-        let physical_reads_valid = self
-            .validate_read_observations(accesses, barrier, lock_validation)
-            .await?;
-        let physical_scans_valid = self
-            .validate_scan_observations(accesses, barrier, lock_validation)
+        let (physical_reads_valid, physical_scans_valid) = self
+            .validate_observations(accesses, barrier, lock_validation)
             .await?;
         let reads_valid = physical_reads_valid
             || self
@@ -1448,25 +1419,58 @@ impl Algo {
         Ok(scans_valid)
     }
 
-    async fn validate_read_observations(
+    /// Reports whether the point reads, and then the range scans, are still
+    /// in the leaf states that they observed. Without lock validation, it
+    /// checks the leaf states of both in one batch, so a leaf that a read and
+    /// a scan share needs one check.
+    async fn validate_observations(
         &self,
         accesses: &AccessSet,
         barrier: CurrentnessBarrier,
         lock_validation: Option<&LockedTx>,
-    ) -> Result<bool, TransError> {
-        if lock_validation.is_some() {
-            return Ok(false);
-        }
-        let observations = accesses
-            .point_reads()
+    ) -> Result<(bool, bool), TransError> {
+        let covered = accesses
+            .range_scans()
             .iter()
-            .map(|read| read.observation().clone())
-            .collect::<Vec<_>>();
-        let checks = self
-            .nodes
-            .check_leaves_current(&observations, Requirement::after(barrier))
-            .await;
-        for (read, check) in accesses.point_reads().iter().zip(checks) {
+            .flat_map(|scan| scan.covered());
+        let Some(locked) = lock_validation else {
+            let reads = accesses.point_reads();
+            let observations: Vec<_> = reads
+                .iter()
+                .map(|read| read.observation().clone())
+                .chain(covered.clone().map(|coverage| coverage.observation.clone()))
+                .collect();
+            let mut checks = self
+                .nodes
+                .check_leaves_current(&observations, Requirement::after(barrier))
+                .await;
+            let scan_checks = checks.split_off(reads.len());
+            let reads_valid = self.reads_unchanged(reads, checks)?;
+            let scans = covered.zip(scan_checks).map(|(coverage, check)| {
+                let unchanged = check.map(|check| matches!(check, LeafObservationCheck::Current));
+                (coverage, unchanged)
+            });
+            return Ok((reads_valid, self.scans_unchanged(scans, barrier).await?));
+        };
+        let scans = covered.map(|coverage| {
+            let unchanged = locked.certifies_membership(
+                &coverage.observation,
+                coverage.membership_generation,
+                barrier,
+            );
+            (coverage, Ok(unchanged))
+        });
+        Ok((false, self.scans_unchanged(scans, barrier).await?))
+    }
+
+    /// Reports whether every point read is still in the leaf state it
+    /// observed, from the check of each state.
+    fn reads_unchanged(
+        &self,
+        reads: &[ReadAccess],
+        checks: Vec<Result<LeafObservationCheck, StorageError>>,
+    ) -> Result<bool, TransError> {
+        for (read, check) in reads.iter().zip(checks) {
             if !matches!(check?, LeafObservationCheck::Current) {
                 return Ok(false);
             }
@@ -1478,7 +1482,8 @@ impl Algo {
     }
 
     /// Reports whether every covered leaf is still in the exact state the scan
-    /// observed, which needs no re-resolution of the page.
+    /// observed, which needs no re-resolution of the page. `covered` gives
+    /// each covered leaf with the result of the check of its state.
     ///
     /// This is stronger than ADR-032's membership-generation condition, so it also
     /// covers what that generation cannot: a split does not bump it, but a split
@@ -1486,30 +1491,14 @@ impl Algo {
     /// such a rewrite. Exact per-leaf state equality therefore leaves the
     /// covered leaf set unchanged, and the set comparison stays in the logical
     /// fallback.
-    async fn validate_scan_observations(
+    async fn scans_unchanged<'a>(
         &self,
-        accesses: &AccessSet,
+        covered: impl Iterator<Item = (&'a LeafCoverage, Result<bool, StorageError>)>,
         barrier: CurrentnessBarrier,
-        lock_validation: Option<&LockedTx>,
     ) -> Result<bool, TransError> {
-        for scan in accesses.range_scans() {
-            for coverage in scan.covered() {
-                let unchanged = match lock_validation {
-                    Some(locked) => locked.certifies_membership(
-                        &coverage.observation,
-                        coverage.membership_generation,
-                        barrier,
-                    ),
-                    None => matches!(
-                        self.nodes
-                            .check_leaf_current(&coverage.observation, Requirement::after(barrier))
-                            .await?,
-                        LeafObservationCheck::Current
-                    ),
-                };
-                if !unchanged || self.any_committed([coverage], barrier).await? {
-                    return Ok(false);
-                }
+        for (coverage, unchanged) in covered {
+            if !unchanged? || self.any_committed([coverage], barrier).await? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -3471,9 +3460,10 @@ mod tests {
         tctx.tmon.commit_tx(record).await.unwrap();
 
         assert!(
-            !tm.validate_read_observations(&accesses, barrier, None)
+            !tm.validate_observations(&accesses, barrier, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             "an exclusive holder prevents the leaf-only shortcut"
         );
         assert!(
@@ -3519,9 +3509,10 @@ mod tests {
         // resolution at the validation barrier accepts the unchanged value.
         tctx.tmon.abort_owned_tx(&holder).await.unwrap();
         assert!(
-            !tm.validate_read_observations(&accesses, barrier, None)
+            !tm.validate_observations(&accesses, barrier, None)
                 .await
                 .unwrap()
+                .0
         );
         assert!(
             tm.validate(&accesses, ValidationContext::Optimistic, barrier)
@@ -3603,9 +3594,10 @@ mod tests {
         };
         assert!(!current_locked.certifies_membership(&observed, observed_membership, barrier));
         assert!(
-            !tm.validate_read_observations(&current_data, barrier, Some(&current_locked),)
+            !tm.validate_observations(&current_data, barrier, Some(&current_locked))
                 .await
                 .unwrap()
+                .0
         );
 
         tctx.locker
@@ -3689,9 +3681,10 @@ mod tests {
         let accesses = AccessSet::new(vec![read], Vec::new(), Vec::new());
         log.lock().unwrap().clear();
         assert!(
-            !tm.validate_read_observations(&accesses, barrier, None)
+            !tm.validate_observations(&accesses, barrier, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             "the retained physical revision changed"
         );
         assert!(
@@ -4459,7 +4452,11 @@ mod tests {
                 b.records.load_record(collection, Requirement::ANY).await,
                 Err(StorageError::NotFound)
             ));
-            let root = b.nodes.load_root_state(collection, Requirement::ANY).await;
+            let root = b
+                .nodes
+                .reads()
+                .load_root_state(collection, Requirement::ANY)
+                .await;
             assert!(root.unwrap().is_absent());
         }
         let (_creator, a) = new_algo_from_backend(backend).await;

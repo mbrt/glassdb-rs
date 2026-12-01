@@ -893,6 +893,7 @@ async fn replace_root(nodes: &NodeStore, node: &Node) {
 
 async fn replace_node(nodes: &NodeStore, node_id: &NodeId, node: &Node) {
     let observed = nodes
+        .reads()
         .load_node_state(&collection(), node_id, Requirement::ANY)
         .await
         .unwrap();
@@ -2872,6 +2873,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
     .to_string();
     for path in &node_paths {
         ctx.nodes
+            .reads()
             .load_node_at_state(path, Requirement::ANY)
             .await
             .unwrap();
@@ -2944,6 +2946,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         let requirement = Requirement::after(ctx.timeline.currentness_barrier());
         for path in &node_paths {
             ctx.nodes
+                .reads()
                 .load_node_at_state(path, requirement)
                 .await
                 .unwrap();
@@ -3027,6 +3030,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
     for path in &node_paths {
         let node = owner
             .nodes
+            .reads()
             .load_node_at_state(path, verification)
             .await
             .unwrap();

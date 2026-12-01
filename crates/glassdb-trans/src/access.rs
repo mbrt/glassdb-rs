@@ -508,6 +508,7 @@ mod tests {
             None,
         );
         let observation = NodeStore::new(store, std::num::NonZeroUsize::MIN)
+            .reads()
             .load_root_state(key.collection(), Requirement::ANY)
             .await
             .unwrap();

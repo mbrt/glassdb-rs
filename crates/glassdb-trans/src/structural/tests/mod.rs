@@ -130,6 +130,7 @@ impl TestStore {
     ) -> Result<Option<(Node, LeafObservation)>, StorageError> {
         let observation = self
             .nodes
+            .reads()
             .load_root_state(&collection_at(prefix), requirement)
             .await?;
         let node = observation.value().map(|node| node.as_ref().clone());

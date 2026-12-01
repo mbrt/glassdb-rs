@@ -45,7 +45,7 @@ impl CutPart {
 
     /// Reports whether the cached state of the leaf already shows the part
     /// changed. Then a part that does not reach a target cannot reach it.
-    pub fn cached_changed(&self) -> bool {
+    pub(crate) fn cached_changed(&self) -> bool {
         self.cached_changed
     }
 }
@@ -153,12 +153,12 @@ impl CutTarget {
     }
 
     /// Reports whether a part already covers the target without a check.
-    pub fn is_reached_by_part(&self, part: &CutPart) -> bool {
+    pub(crate) fn is_reached_by_part(&self, part: &CutPart) -> bool {
         part.watermark >= self.target
     }
 
     /// Reports whether a state already covers the target without a check.
-    pub(super) fn is_reached_by<V>(&self, observation: &Observation<V>) -> bool {
+    pub(crate) fn is_reached_by<V>(&self, observation: &Observation<V>) -> bool {
         observation.current_after() >= self.target
     }
 

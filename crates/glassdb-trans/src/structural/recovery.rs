@@ -1053,6 +1053,7 @@ impl StructuralRecovery {
                 if !linked {
                     match self
                         .nodes
+                        .reads()
                         .load_node_state(collection, id, Requirement::after(barrier))
                         .await
                     {

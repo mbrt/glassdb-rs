@@ -3431,10 +3431,11 @@ mod tests {
         // Dropping the collection deletes its only leaf.
         let root = ctx
             .nodes
+            .reads()
             .load_root_state(&dropped, Requirement::ANY)
             .await
             .unwrap();
-        ctx.nodes.delete_root(&root).await.unwrap();
+        ctx.nodes.delete_node(&root).await.unwrap();
 
         assert!(matches!(
             locker

@@ -1437,6 +1437,7 @@ mod tests {
 
         let terminal_warm = store_over(backend);
         terminal_warm
+            .reads()
             .load_node_state(&collection(), &node_id(1), Requirement::ANY)
             .await
             .unwrap();
@@ -1478,6 +1479,7 @@ mod tests {
         let mixed = store_over(backend);
         for byte in [0, 1] {
             mixed
+                .reads()
                 .load_node_state(&collection(), &node_id(byte), Requirement::ANY)
                 .await
                 .unwrap();
@@ -1505,7 +1507,8 @@ mod tests {
         take_reads(&log);
 
         let s = store_over(backend);
-        s.load_node_state(&collection(), &node_id(1), Requirement::ANY)
+        s.reads()
+            .load_node_state(&collection(), &node_id(1), Requirement::ANY)
             .await
             .unwrap();
         take_reads(&log);
@@ -1553,6 +1556,7 @@ mod tests {
 
         let terminal_warm = store_over(backend);
         terminal_warm
+            .reads()
             .load_node_state(&collection(), &node_id(4), Requirement::ANY)
             .await
             .unwrap();
@@ -2049,7 +2053,11 @@ mod tests {
         let a = store_over(backend.clone());
         let b = store_over(backend);
         for path in [root_path(), node_path(1)] {
-            let cached = b.nodes.load_node_at_state(&path, Requirement::ANY).await;
+            let cached = b
+                .nodes
+                .reads()
+                .load_node_at_state(&path, Requirement::ANY)
+                .await;
             assert!(cached.unwrap().is_absent());
         }
         seed_two_level(&a.nodes).await;
@@ -2441,6 +2449,7 @@ mod tests {
             .unwrap();
         let reader = store_over(backend);
         reader
+            .reads()
             .load_node_state(&collection(), &node_id(3), Requirement::ANY)
             .await
             .unwrap();

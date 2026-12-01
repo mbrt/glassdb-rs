@@ -1770,6 +1770,7 @@ mod tests {
 
     async fn replace_leaf_node(store: &NodeStore, node: &Node) {
         let observed = store
+            .reads()
             .load_node_state(&collection(), &leaf_id(), Requirement::ANY)
             .await
             .unwrap();
@@ -3211,6 +3212,7 @@ mod tests {
                 let future: HookFuture = Box::pin(async move {
                     if fire {
                         let observed = peer
+                            .reads()
                             .load_node_state(&collection(), &leaf_id(), Requirement::ANY)
                             .await
                             .unwrap();

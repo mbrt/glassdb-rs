@@ -212,6 +212,7 @@ impl CollectionLifecycle {
             deleted += u64::from(self.yield_requests.delete(collection).await?);
             let root = self
                 .nodes
+                .reads()
                 .load_root_state(collection, Requirement::ANY)
                 .await?;
             deleted += u64::from(self.delete_current_node(root).await?);
@@ -234,6 +235,7 @@ impl CollectionLifecycle {
             }
             observed = self
                 .nodes
+                .reads()
                 .load_node_at_state(observed.path(), Requirement::ANY)
                 .await?;
         }
@@ -939,6 +941,7 @@ mod tests {
         for path in paths {
             let observed = verifier
                 .nodes
+                .reads()
                 .load_node_at_state(&path, Requirement::ANY)
                 .await
                 .unwrap();
