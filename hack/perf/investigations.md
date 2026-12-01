@@ -9,6 +9,61 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-01: the seed race of the stale-reads leaves is frequent
+
+Status: the seed stays as it is. `ci/counters` now runs five times on each
+side. `hack/ci/perf_report.py` reports a counter only if the ranges of the runs
+of the two sides do not overlap, beyond the byte threshold. If they overlap but
+the medians differ, the counter is a warning.
+
+The CI comparison of PR 186 reported `writeBodyBytes` of
+`stale-reads-single-counters` 12.2% higher. The PR changed only a test, and
+the two perfbench binaries had the same SHA-256. Both sides had the same two
+values of the workload write bytes, with 12 writes in each run:
+
+| Side | Run 1 | Run 2 | Run 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| main | 29722 | 33351 | 29725 | 29725 |
+| pr | 29725 | 33351 | 33351 | 33351 |
+
+The 2026-11-21 entry measured the other path in about 2% of runs. It is now
+much more frequent. Results with `--time=virtual --latency-jitter=false
+--runs=40`, at `6e90004ed`:
+
+| Experiment | Runs on the other path | Runs whose seed GC deleted 18 objects, not 17 |
+| --- | --- | --- |
+| `stale-reads-single-counters` | 7 of 40 (33347 to 33351 bytes, not 29721 to 29725) | 7 on the other path, 2 on the usual path |
+| `stale-reads-shared-leaves-counters` | 10 of 40 (about 832 KB, not 687 KB) | 10 on the other path, 1 on the usual path |
+
+Each run on the other path deleted one more object after the seed, so the
+other path starts in the seed. This agrees with the race of the 2026-11-21
+entry. The extra object was not traced.
+
+The medians of three runs of the same binary differ in about 15% of
+comparisons for `stale-reads-single-counters` (17.5% for each run), in about
+26% for `stale-reads-shared-leaves-counters` (25% for each run), and in about
+37% for the two together. With the new rule, a false change needs all runs of
+one side on one path and all runs of the other side on the other path. At 25%
+for each run, this is about 1.3% for each experiment with three runs, and
+about 0.05% with five runs.
+
+The rule has a limit. The two paths are about 12% apart in
+`stale-reads-single-counters` and about 21% apart in
+`stale-reads-shared-leaves-counters`. A change of `writeBodyBytes` smaller than
+that gap hides in the overlap if any of the ten runs takes the other path: in
+about 85% to 94% of comparisons with five runs. So the report gives a warning
+when the ranges overlap and the medians differ.
+
+Rejected fixes:
+
+- More runs with the median. With five runs, the medians of the same binary
+  still differ in about 8% (`stale-reads-single-counters`) to 19%
+  (`stale-reads-shared-leaves-counters`) of comparisons.
+- A wait for the quiet period after each seed transaction. It removes the
+  cause, but it changes the tree of the stale-reads experiments and makes the
+  seed of large pools slower in real time (2026-11-21). It is a possible
+  follow-up.
+
 ## 2026-11-26: a database instance starves a foreign writer of its leaves
 
 Status: accepted (ADR-110). A round whose CASes another writer keeps
