@@ -16,7 +16,7 @@ SHARED_LEAF_SHAPES = ("rw-single", "rw-many", "ro-single", "ro-multi")
 # The runs of the timing experiments of each side.
 RUNS = 4
 # The runs of the counter experiments of each side.
-COUNTER_RUNS = 3
+COUNTER_RUNS = 5
 COUNTER_KEYS = (
     "reads",
     "writes",
@@ -520,10 +520,15 @@ class PerfReportTest(unittest.TestCase):
         self.assertIn("example/shutdown: writeBodyBytes", report)
         self.assertIn("new from zero", report)
 
-    def test_a_counter_that_changes_in_one_run_is_not_a_change(self):
-        # The seed of an experiment can take another path in a few runs
-        # (hack/perf/investigations.md, 2026-11-21).
-        for runs, reported in (([2], False), ([1, 3], True)):
+    def test_a_counter_that_changes_in_some_runs_is_not_a_change(self):
+        # The seed of an experiment can take another path in some runs
+        # (hack/perf/investigations.md, 2026-12-01).
+        name = "example/combined: writeBodyBytes"
+        for runs, reported, warned in (
+            ([2], False, False),
+            ([1, 3, 5], False, True),
+            ([1, 2, 3, 4, 5], True, False),
+        ):
             with self.subTest(runs=runs):
                 self.setUp()
                 self.update_cell(
@@ -532,7 +537,47 @@ class PerfReportTest(unittest.TestCase):
                     lambda cell: cell["costs"]["combined"].update(writeBodyBytes=500),
                     runs=runs,
                 )
-                self.assertEqual("example/combined: writeBodyBytes" in self.report(), reported)
+                report = self.report()
+                self.assertEqual(f"| {name} |" in report, reported)
+                self.assertEqual(f"- {name}: noisy or inconclusive" in report, warned)
+
+    def test_two_medians_of_the_same_two_paths_are_not_a_change(self):
+        # The write body bytes of `stale-reads-single-counters` in PR 186,
+        # with the same binary on both sides.
+        base = perf_report.Metric("bytes/tx", "cost")
+        candidate = perf_report.Metric("bytes/tx", "cost")
+        for value in (29722, 33351, 29725):
+            base.add(value)
+        for value in (29725, 33351, 33351):
+            candidate.add(value)
+        comparison = perf_report.compare(base, candidate)
+        self.assertFalse(comparison.report)
+        # A change smaller than the gap between the paths can hide in the
+        # overlap.
+        self.assertTrue(comparison.uncertain)
+
+    def test_a_change_of_every_run_is_visible_when_the_runs_vary(self):
+        base = perf_report.Metric("bytes/tx", "cost")
+        candidate = perf_report.Metric("bytes/tx", "cost")
+        for value in (29722, 33351, 29725):
+            base.add(value)
+        for value in (36000, 39600, 36000):
+            candidate.add(value)
+        comparison = perf_report.compare(base, candidate)
+        self.assertTrue(comparison.report)
+
+    def test_ranges_of_bytes_need_a_gap_above_the_byte_threshold(self):
+        for low, reported in ((1005, False), (1020, True)):
+            with self.subTest(low=low):
+                base = perf_report.Metric("bytes/tx", "cost")
+                candidate = perf_report.Metric("bytes/tx", "cost")
+                for value in (995, 1000):
+                    base.add(value)
+                for value in (low, low + 5):
+                    candidate.add(value)
+                comparison = perf_report.compare(base, candidate)
+                self.assertEqual(comparison.report, reported)
+                self.assertFalse(comparison.uncertain)
 
     def test_any_count_change_is_visible(self):
         base = perf_report.Metric("count/tx", "cost")
