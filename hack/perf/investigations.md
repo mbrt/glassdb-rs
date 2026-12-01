@@ -9,6 +9,128 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-11-30: a stale view cuts a range scan with the membership interval
+
+Status: the change of
+[ADR-112](../../docs/adr/112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)
+makes a scan of 640 keys through a stale view cost 2.6 ms at every writer
+count of the `stale-reads` grid. Before, it cost about 50 ms under writers,
+as much as `Database::tx`. With a bound of 250 ms, a scan of 64 keys commits
+19% fewer calls, because the floor of the view stays older than the bound.
+The counters of point reads do not change. The floor rule is open.
+
+### The question
+
+A stale view cut each leaf that a range scan covered with the interval of the
+leaf state (ADR-103). Under writes, a scan of about 10 leaves almost always
+covers a leaf that changed after the floor. The question was how much a
+scan gains from the membership interval of each covered leaf.
+
+### Setup
+
+The `scan` kind got the `staleness` and `view` parameters of `read`.
+`stale-reads` got three scan shapes of 640 keys: `scan` (`Database::tx`),
+`scan-stale` (a new view for each call), and `scan-view` (one view for the
+worker), all with a 5 s bound. Each run used
+`--backend=memory --delays=s3 --prefix-depth=3 --time=virtual --runs 2`, the
+`stale-reads` experiment, and 30 s measure windows
+(`--set cell.measure.until="duration" --set cell.measure.duration="30s"`). The
+baseline is `887c8ffdf` with the new scan shapes.
+
+### Results
+
+Mean latency in ms, baseline → change, for each of the two runs:
+
+| Writers of each shape | 1 | 50 | 100 | 200 |
+| --- | --- | --- | --- | --- |
+| `scan` | 24.6, 24.5 → 24.2, 24.5 | 50.5, 50.5 → 50.6, 50.4 | 52.3, 52.4 → 52.3, 52.5 | 52.7, 52.3 → 51.8, 51.8 |
+| `scan-stale` | 17.5, 18.0 → 2.6, 2.6 | 51.4, 51.9 → 2.6, 2.6 | 53.0, 52.3 → 2.6, 2.6 | 49.5, 50.1 → 2.6, 2.6 |
+| `scan-view` | 3.6, 4.0 → 2.6, 2.6 | 50.9, 50.7 → 2.6, 2.6 | 52.8, 52.3 → 2.6, 2.6 | 50.4, 50.1 → 2.6, 2.6 |
+
+- 2.6 ms is about the model CPU time of a scan of 640 keys.
+- The other shapes did not change beyond the variation between runs. At 50
+  and 100 writers, `ro-single-view` went from 0.13 to 0.16 ms and from 0.20 to
+  0.23 ms in both runs. Point reads use the same code path before and after the
+  change, so a control ran the same cells without the scan shapes, one run each:
+  `ro-single-view` went from 0.168 to 0.198 ms at 50 writers and from 0.229 to
+  0.200 ms at 100 writers. These moves in both directions are the variation
+  between runs. The p90 of `ro-multi-view` was 0.05 ms in every cell. No cell
+  had failures.
+- The scan shapes add three workers to each cell, which share the model cores
+  of the instance with the readers of the canonical plots. The canonical
+  readers did not change between the baseline and the change, which both have
+  these workers. A comparison with canonical plots from before the scan shapes
+  must take the extra workers into account.
+- The writers of the grid overwrite keys, so they do not change the key
+  membership. A create or a delete in a covered leaf still moves the floor.
+- The measured binary did not yet exclude drained leaf states from the
+  membership interval. No merge completed in these cells, so the exclusion does
+  not change the result.
+
+### A short bound: the floor stays behind the cutoff
+
+`stale-reads-view-scan-counters` scans 64 keys, about 5 leaves, with one view
+for the worker and a bound of 250 ms, beside the writer of
+`stale-reads-view`. These runs used the options of `make bench` with one run
+and a window of 10 s
+(`--set cell.measure.duration="10s" --set cell.measure.max-duration="10s"`).
+Temporary counters in `CutSearch::plan` and in `Algo::certify_at_cut` gave
+the floor and check counts. The counts include the warm-up.
+
+| | Before ADR-112 | ADR-112 |
+| --- | --- | --- |
+| Calls | 19,946 | 16,128 |
+| Mean latency | 0.50 ms | 0.62 ms |
+| Backend reads of the cell | 983 | 546 |
+| Plans with the floor older than the bound | 46 of 21,000 | 16,374 of 17,000 |
+| Calls with a cut that needed a check | 361 | 547 |
+
+The CI case uses this window of 10 s. Its counters do not repeat exactly
+between processes. Persisted records carry a timestamp from the wall clock,
+so their size and the delays of their writes vary, and the full GC of the seed
+deleted 17 objects in some processes and 18 in others. The stuck floor makes
+the checks follow these delays: in five processes, the scan committed 16,128
+calls four times and 16,256 once. In a window of 500 ms, the same variation
+gave 678 or 890 calls. `virtual_runs_repeat_exactly` lists the case with the
+experiments that have timestamped records.
+
+The cause is the floor raise after a cut: `floor.raise(latest_start)`. The
+writer only overwrites keys, so the membership interval of each leaf starts at
+the seed. When the floor gets older than the bound, the target is the cutoff,
+and `latest_start` is before the cutoff in each of these plans (16,374 of
+16,374). The raise then does nothing, and the floor stays behind the cutoff.
+The cutoff moves with each call, so a leaf needs a check each time the cutoff
+passes its last confirmation. The leaves pass at different times, so a call
+seldom checks more than one: 612 lagging leaves in 547 calls. A call with a
+check costs one backend round trip, whatever the number of leaves that it
+checks. Before ADR-112, a leaf state that the writer had just replaced gave a
+recent `latest_start`, which brought the floor back within the bound for most
+of a bound.
+
+Variants of the floor raise, same window:
+
+| Variant | Scan calls | `stale-view-single` calls | `stale-view-multi` calls |
+| --- | --- | --- | --- |
+| ADR-112 (raise to `latest_start`) | 16,128 | 1,537,133 | 170,946 |
+| Raise to the target | 16,128 | - | - |
+| Raise to the earliest watermark of the cut on each call | 1,423 | - | - |
+| Raise to the earliest watermark only when the floor is older than the bound | 21,835 | 1,086,645 | 161,210 |
+| Covered leaves give the raise the start of their leaf state | 23,292 | - | - |
+
+- Raising to the target keeps the floor at the cutoff, which the next call
+  already passed.
+- Raising on each call makes the floor follow the present.
+- Raising to the earliest watermark on an expiry fixes the scan, but costs 29%
+  of the calls of `stale-view-single` in `stale-reads-view-counters`. In the
+  `stale-reads` grid, the same variant made `ro-multi-view` faster: 1.37 to
+  0.67 ms at 50 writers, and 1.89 to 0.23 ms at 200 writers, in one run each.
+  The cause of the loss is not known. In the scan case, this variant checked
+  694 lagging leaves in 434 calls, and ADR-112 checked 612 in 547.
+- The start of the leaf state fixes the short bound, but in the `stale-reads`
+  grid `scan-view` goes back to 44 ms, because the floor follows the present.
+- `stale-single`, `stale-multi`, `stale-view-single`, and `stale-view-multi`
+  have the same counters with and without ADR-112.
+
 ## 2026-12-01: the seed race of the stale-reads leaves is frequent
 
 Status: the seed stays as it is. `ci/counters` now runs five times on each

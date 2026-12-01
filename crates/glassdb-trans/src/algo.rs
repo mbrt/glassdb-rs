@@ -32,7 +32,7 @@ use glassdb_concurr::{Background, Backoff, RetrySchedule, rt};
 use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
 use glassdb_storage::{
-    CollectionRecord, CollectionStore, CurrentnessBarrier, CutKey, CutTarget, InlinePolicy,
+    CollectionRecord, CollectionStore, CurrentnessBarrier, CutPart, CutTarget, InlinePolicy,
     LeafObservation, LeafObservationCheck, LockType, MonotonicFloor, NodeSizePolicy, NodeStore,
     Observation, Requirement, StalenessCutoff, StorageError, Timeline, TreeRouter, ViewRead,
 };
@@ -683,12 +683,19 @@ impl Algo {
         };
         let mut search = self.nodes.cut_search();
         // A stale view cuts a point read with the interval of its key, which
-        // spans the writes of the other keys of the leaf (ADR-103).
+        // spans the writes of the other keys of the leaf (ADR-103), and a
+        // covered leaf with the interval of its key membership, which spans
+        // the writes that do not create or delete keys (ADR-112).
         let mut keyed = Vec::new();
+        let mut covered = Vec::new();
         if tx.floor.is_some() {
             for (observed, key) in keys {
                 let cut = self.nodes.add_key_to_cut(&mut search, &observed, &key)?;
                 keyed.push((observed, key, cut));
+            }
+            for observed in std::mem::take(&mut leaves) {
+                let cut = self.nodes.add_coverage_to_cut(&mut search, &observed)?;
+                covered.push((observed, cut));
             }
         } else {
             leaves.extend(keys.into_iter().map(|(observed, _)| observed));
@@ -698,20 +705,25 @@ impl Algo {
         let Some(target) = search.plan(tx.staleness_cutoff, tx.floor.as_ref()) else {
             return fresh();
         };
-        keyed.retain(|(_, _, cut)| !target.is_reached_by_key(cut));
-        // The cached leaf state already shows that the key changed after its
-        // interval, so no check can make the key reach the target. A replay
+        keyed.retain(|(_, _, cut)| !target.is_reached_by_part(cut));
+        covered.retain(|(_, cut)| !target.is_reached_by_part(cut));
+        // The cached leaf state already shows that the part changed after its
+        // interval, so no check can make the part reach the target. A replay
         // reads the cached states with no check.
-        if keyed.iter().any(|(_, _, cut)| cut.cached_changed()) {
+        if keyed.iter().any(|(_, _, cut)| cut.cached_changed())
+            || covered.iter().any(|(_, cut)| cut.cached_changed())
+        {
             return Err(TransError::Retry);
         }
-        let (keys, leaves, records) = futures::future::join3(
+        let covered: Vec<_> = covered.into_iter().map(|(observed, _)| observed).collect();
+        let (keys, covered, leaves, records) = futures::future::join4(
             self.refresh_keys_for_cut(&keyed, &target),
+            self.nodes.refresh_coverage_for_cut(&covered, &target),
             self.nodes.refresh_leaves_for_cut(&leaves, &target),
             self.records.refresh_records_for_cut(&records, &target),
         )
         .await;
-        if !(keys? && leaves? && records?) {
+        if !(keys? && covered? && leaves? && records?) {
             return Ok(ReadCertification::ValidateAt(target.barrier()));
         }
         if let Some(floor) = &tx.floor {
@@ -726,7 +738,7 @@ impl Algo {
     /// key state (ADR-103).
     async fn refresh_keys_for_cut(
         &self,
-        keys: &[(LeafObservation, Vec<u8>, CutKey)],
+        keys: &[(LeafObservation, Vec<u8>, CutPart)],
         target: &CutTarget,
     ) -> Result<bool, TransError> {
         let keys: Vec<_> = keys

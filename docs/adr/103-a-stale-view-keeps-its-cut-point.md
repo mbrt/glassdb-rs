@@ -14,6 +14,8 @@ keeps some in memory. It does not reopen
 [ADR-067](067-reject-backend-versioned-snapshot-ingestion.md), or
 [ADR-068](068-reject-demand-activated-dependency-checkpoints.md): the history
 is local, it costs the commit path nothing, and it does not depend on a clock.
+[ADR-112](112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)
+cuts a range scan with the membership interval of each covered leaf.
 
 ## Context
 

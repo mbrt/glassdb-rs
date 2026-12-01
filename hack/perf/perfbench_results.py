@@ -300,7 +300,8 @@ def read_stale(
 
     With `require_converged`, a reader that hit its time cap before reaching
     the target commits per window is an error. The writers only give the load,
-    so the result has no entry for them.
+    so the result has no entry for them. The result has no entry for the other
+    shapes of a cell either, such as the scans.
     """
     source = str(path)
     report = check_envelope(_load(path), source, "stale-reads", name)
@@ -326,10 +327,10 @@ def read_stale(
             for value in _array(cell.get("shapes"), f"{label}.shapes"):
                 shape = _object(value, f"{label}.shapes")
                 shapes[shape.get("shape")] = shape
-            if set(shapes) != expected:
+            if not expected <= set(shapes):
                 raise ReportError(
                     f"{label}: shapes are {sorted(shapes, key=str)}; "
-                    f"expected {sorted(expected)}"
+                    f"expected at least {sorted(expected)}"
                 )
             for name, (keys, read) in STALE_READERS.items():
                 shape = shapes[name]

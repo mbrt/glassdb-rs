@@ -164,6 +164,20 @@ class StaleSweepTest(unittest.TestCase):
             with self.assertRaisesRegex(perfbench_results.ReportError, "shapes are"):
                 perfbench_results.read_stale(path, require_converged=True)
 
+    def test_other_shapes_of_a_cell_are_not_readers(self) -> None:
+        value = stale_report()
+        value["experiments"][0]["runs"][0]["cells"][0] = stale_cell(
+            1, 1, [*perfbench_results.STALE_READERS, "scan-view"]
+        )
+        with tempfile.TemporaryDirectory() as directory_name:
+            path = self.write_report(Path(directory_name), value)
+            _, data = perfbench_results.read_stale(path, require_converged=True)
+        first = data[(data["run"] == 1) & (data["workers"] == 1)]
+        self.assertEqual(
+            sorted(zip(first["keys"], first["read"])),
+            sorted(perfbench_results.STALE_READERS.values()),
+        )
+
     def test_a_reader_must_converge(self) -> None:
         value = stale_report()
         value["experiments"][0]["runs"][0]["cells"][0]["shapes"][0]["converged"] = False

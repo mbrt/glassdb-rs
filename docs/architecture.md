@@ -524,8 +524,15 @@ size limit and eviction order. A point read of a view uses the
 interval of its key, not of its leaf state: the leaf states that show the key
 with the same writer, or an absent key with the same membership generation,
 never have the key changed between them. So a write of another key of the leaf
-does not end the interval. When the floor is older than the bound, or a read
-key changed after it, the call reads the cached states and the floor moves.
+does not end the interval. A range scan of a view uses the membership interval
+of each covered leaf: the leaf states with the same membership generation and
+range, no membership writer, and no drain
+([ADR-112](adr/112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
+A scan returns keys only, so an overwrite does not end it. When the floor is
+older than the bound, or a read key or a covered key membership changed after
+it, the call reads the cached states. After the cut, the floor rises to the
+latest start among the intervals of the cut. When every interval started before
+the staleness cutoff, the floor stays older than the bound.
 
 ```text
 leaf A   [start ─────────── watermark]

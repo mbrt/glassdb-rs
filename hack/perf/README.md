@@ -57,7 +57,7 @@ cell completion deadline, and the run then stops.
 | `membership-churn` | Creates and deletes of keys in one leaf, with direct and locked commits, while another instance scans the leaf. |
 | `mixed` | Four shapes (`rw-single`, `rw-many`, `ro-single`, `ro-multi`) at the same time, with low and high conflict, at five collection affinities. |
 | `workers` | The worker grid of the canonical plots: 1 to 200 workers per shape. Each count starts from the seed. |
-| `stale-reads` | The stale-read grid of the canonical plots, on one database instance: each transaction picks one of 5 collections of 4,100 keys at random, so that no collection goes past the S3 write limit of one prefix. `rw-single` and `rw-many` with 1, 50, 100, and 200 workers each give the load, and one worker for each read-only shape of one and of ten keys reads with `Database::tx`, with a stale view for each transaction, or with one stale view for the worker (`StaleDatabaseView::read_tx`, 5 s bound). |
+| `stale-reads` | The stale-read grid of the canonical plots, on one database instance: each transaction picks one of 5 collections of 4,100 keys at random, so that no collection goes past the S3 write limit of one prefix. `rw-single` and `rw-many` with 1, 50, 100, and 200 workers each give the load, and one worker for each read-only shape of one and of ten keys reads with `Database::tx`, with a stale view for each transaction, or with one stale view for the worker (`StaleDatabaseView::read_tx`, 5 s bound). Three more workers scan 640 keys in the same three ways; the canonical plots do not show them. |
 | `stale-reads-scaling` | Stale read-only transactions of one key with a new view for each transaction (`stale-single`), 1, 4, 16, and 64 workers on one database instance, beside the writer of `stale-reads-single`. The readers use cached leaf states only, so in real time it shows how the read path scales across the cores of the host, and in virtual time the model cores of the instance cap it. |
 | `affinity` | The affinity grid: 5 affinities × 1, 3, 5, and 7 database instances. It is not part of the canonical plots. |
 | `conflict-sweep` | The conflict grid of the canonical plots: 20 workers on 1 and on 5 database instances run read-modify-write transactions of 1 or 4 keys on one pool, from 5,000 keys down to 5 keys (1 key) or 100 keys (4 keys). A smaller pool gives more conflicts. |
@@ -93,7 +93,8 @@ pool.
 The experiments with the tags `ci/counters` and `ci/timing` replace the
 Criterion suite of `glassdb`. Each case of the CI comparison has two files:
 `<case>.toml` with the tag `ci/timing`, and `<case>-counters.toml` with the tag
-`ci/counters`. `stale-reads-view-foreign` has only the timing file. Up to
+`ci/counters`. `stale-reads-view-foreign` has only the timing file, and
+`stale-reads-view-scan` only the counter file. Up to
 `read-long-keys`, each case runs one worker on one instance with warm caches. A case warms up for 1250 ms. The counter file
 measures for 10 s of model time, which ends before the first pass of the garbage
 collector. The timing file measures for 300 s. The counter files include
@@ -116,6 +117,7 @@ window. Most cases use built-in parts:
 | `stale-reads-single` | The same leaves, with the writer and a stale read-only transaction of one key with a new view for each transaction (`stale-single`). The reader uses cached leaf states only, so it commits one transaction for each 4 µs of model time, and in virtual time it costs about as much wall time as model time. Its windows are 500 ms for the counters and 2 s for the latency. The writer only gives the load (`loads`): it has too few transactions in 2 s for its metrics. |
 | `stale-reads-view` | The same leaves, with the writer and stale read-only transactions of one key and of ten keys with one view for each worker (`stale-view-single`, `stale-view-multi`), with a 250 ms bound. Most calls use cached leaf states only, so they have the short windows of `stale-reads-single`. The bound is shorter than the window, so that the floors of the views move in it. The writer only gives the load. |
 | `stale-reads-view-foreign` | `stale-reads-view` with the writer on a second instance, in the same collection. A write of another instance does not advance the watermarks of the reader instance, so after each move of a floor the readers check each leaf that they read. It has only a timing file: in the 500 ms window of a counters file, the single writer changes too few leaves to show this cost. |
+| `stale-reads-view-scan` | The same leaves, with the writer and a stale scan of 64 keys with one view for the worker (`stale-view-scan`), with a 250 ms bound. The writer only overwrites keys, so the key membership of the leaves does not change (ADR-112). The floor of the view gets older than the bound in the window, so the case shows whether the floor comes back within the bound. It has only a counter file, which measures for 10 s. Its counters move by under 1% between processes, as those of the cases with timestamped records. |
 
 The CI comparison builds perfbench for both revisions, runs `make bench` with
 each binary, and then compares the results:

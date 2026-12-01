@@ -1,7 +1,7 @@
-# The body of the `stale-reads-shared-leaves`, `stale-reads-single`, and
-# `stale-reads-view` experiments: stale read-only transactions
-# (`StaleDatabaseView::read_tx`) of one and of ten keys, and a writer, on the
-# same leaves of one collection.
+# The body of the `stale-reads-shared-leaves`, `stale-reads-single`,
+# `stale-reads-view`, and `stale-reads-view-scan` experiments: stale read-only
+# transactions (`StaleDatabaseView::read_tx`) of one and of ten keys, a stale
+# scan, and a writer, on the same leaves of one collection.
 # Each write gives the readers a new leaf state, so the cost of the order
 # between stale read-only transactions shows in the checks of the other leaves. The `stale` readers use
 # a new view for each transaction, and the `stale-view` readers one view for
@@ -57,6 +57,16 @@ keys = 10
 staleness = "250ms"
 view = "worker"
 
+# A scan of 64 keys, about 5 leaves, from a random key, with one view for the
+# worker.
+[shapes.stale-view-scan]
+kind = "scan"
+pool = "stale"
+source = "pool"
+span = 64
+staleness = "250ms"
+view = "worker"
+
 [workloads.stale-shared-leaves.groups.all]
 instances = 1
 shapes = { stale-writer = 1, stale-multi = 1 }
@@ -81,6 +91,14 @@ loads = { stale-writer = 1 }
 [workloads.stale-view-shared-leaves.groups.all]
 instances = 1
 shapes = { stale-view-single = 1, stale-view-multi = 1 }
+loads = { stale-writer = 1 }
+
+# `stale-view-scan` beside the writer. The writer overwrites keys, so the
+# membership interval of each covered leaf starts at the seed (ADR-112). Its
+# case has the window of 10 s of the other counter files.
+[workloads.stale-view-scan-shared-leaves.groups.all]
+instances = 1
+shapes = { stale-view-scan = 1 }
 loads = { stale-writer = 1 }
 
 [cell]
