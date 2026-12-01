@@ -74,7 +74,7 @@ pub(crate) fn build(name: &str, params: Table) -> Result<Arc<dyn Kind>, Box<dyn 
         "read-modify-write" => Arc::new(parse::<ReadModifyWrite>(&params, name)?),
         "read" => Arc::new(Read::parse(&params, name)?),
         "write" => Arc::new(parse::<Write>(&params, name)?),
-        "scan" => Arc::new(parse::<Scan>(&params, name)?),
+        "scan" => Arc::new(Scan::parse(&params, name)?),
         "create-delete" => Arc::new(parse::<CreateDelete>(&params, name)?),
         "delete" => Arc::new(parse::<Delete>(&params, name)?),
         other => match crate::scenarios::kind(other, &params)? {
@@ -137,10 +137,41 @@ enum View {
 impl Read {
     fn parse(params: &Value, name: &str) -> Result<Self, Box<dyn Error>> {
         let read: Self = parse(params, name)?;
-        if read.view.is_some() && read.staleness.is_none() {
-            return Err(format!("kind {name}: view needs staleness").into());
-        }
+        check_view(name, read.staleness, read.view)?;
         Ok(read)
+    }
+}
+
+/// Rejects a view without a staleness bound.
+fn check_view(
+    name: &str,
+    staleness: Option<std::time::Duration>,
+    view: Option<View>,
+) -> Result<(), Box<dyn Error>> {
+    if view.is_some() && staleness.is_none() {
+        return Err(format!("kind {name}: view needs staleness").into());
+    }
+    Ok(())
+}
+
+/// Runs `body` as a stale read-only transaction with the bound `staleness`,
+/// through the view that `view` selects.
+async fn read_stale<F, Fut>(
+    op: &Op<'_>,
+    staleness: std::time::Duration,
+    view: Option<View>,
+    body: F,
+) -> Result<(), GError>
+where
+    F: FnMut(glassdb::ReadTransaction) -> Fut + Send,
+    Fut: std::future::Future<Output = Result<(), GError>> + Send,
+{
+    match view.unwrap_or(View::Call) {
+        View::Call => op.db.stale(staleness).read_tx(body).await,
+        View::Worker => {
+            let view = op.view.get_or_init(|| op.db.stale(staleness));
+            view.read_tx(body).await
+        }
     }
 }
 
@@ -167,12 +198,35 @@ struct Write {
 }
 
 /// Scans `span` keys from the selected key, or the whole collection without
-/// a span.
+/// a span, in `Database::tx` or in a stale read-only transaction.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Scan {
     #[serde(default)]
     span: Option<usize>,
+    /// Run a stale read-only transaction with this bound (ADR-097), in place
+    /// of `Database::tx`.
+    #[serde(default, deserialize_with = "optional_duration")]
+    staleness: Option<std::time::Duration>,
+    /// The stale view that runs each stale read-only transaction. The
+    /// default is a new view for each transaction.
+    #[serde(default)]
+    view: Option<View>,
+}
+
+impl Scan {
+    fn parse(params: &Value, name: &str) -> Result<Self, Box<dyn Error>> {
+        let scan: Self = parse(params, name)?;
+        check_view(name, scan.staleness, scan.view)?;
+        Ok(scan)
+    }
+
+    fn key_scan<'a>(&self, op: &'a Op<'_>) -> KeyScan<'a> {
+        match self.span {
+            None => KeyScan::all(),
+            Some(span) => KeyScan::range(&op.keys[0], &[0xff]).limit(span),
+        }
+    }
 }
 
 /// Deletes the selected key.
@@ -253,16 +307,10 @@ impl Kind for Read {
         let collection = &op.collections[0];
         match self.staleness {
             Some(staleness) => {
-                let body = |tx: glassdb::ReadTransaction| async move {
+                read_stale(op, staleness, self.view, |tx| async move {
                     consume(join_all(op.keys.iter().map(|key| tx.read(collection, key))).await)
-                };
-                match self.view.unwrap_or(View::Call) {
-                    View::Call => op.db.stale(staleness).read_tx(body).await,
-                    View::Worker => {
-                        let view = op.view.get_or_init(|| op.db.stale(staleness));
-                        view.read_tx(body).await
-                    }
-                }
+                })
+                .await
             }
             None => {
                 op.db
@@ -318,17 +366,15 @@ impl Kind for Scan {
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
         let collection = &op.collections[0];
-        let keys = match self.span {
-            None => collection.scan_keys(KeyScan::all()).await?,
-            Some(span) => {
-                let start = &op.keys[0];
-                collection
-                    .scan_keys(KeyScan::range(start, &[0xff]).limit(span))
-                    .await?
-            }
+        let Some(staleness) = self.staleness else {
+            std::hint::black_box(collection.scan_keys(self.key_scan(op)).await?);
+            return Ok(());
         };
-        std::hint::black_box(keys);
-        Ok(())
+        read_stale(op, staleness, self.view, |tx| async move {
+            std::hint::black_box(tx.scan_keys(collection, self.key_scan(op)).await?);
+            Ok(())
+        })
+        .await
     }
 }
 

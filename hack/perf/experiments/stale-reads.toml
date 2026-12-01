@@ -3,7 +3,9 @@
 # `rw-many`, with `cell.workers` writers of each shape. One worker reads with
 # each kind of read: `Database::tx` (`ro-single`, `ro-multi`), a stale view
 # with a 5 s bound for each transaction (`-stale`), and one stale view for all
-# transactions of the worker (`-view`).
+# transactions of the worker (`-view`). The `scan` shapes read the same way, but
+# each one scans 640 keys, about 10 leaves. The canonical plots do not show
+# them.
 #
 # A stale read that uses cached leaf states only takes about as much wall time
 # as model time in virtual time, so each kind of read has one worker, and the
@@ -38,8 +40,26 @@ keys = 10
 staleness = "5s"
 view = "worker"
 
+[shapes.scan]
+kind = "scan"
+pool = "wide"
+span = 640
+
+[shapes.scan-stale]
+kind = "scan"
+pool = "wide"
+span = 640
+staleness = "5s"
+
+[shapes.scan-view]
+kind = "scan"
+pool = "wide"
+span = 640
+staleness = "5s"
+view = "worker"
+
 [workloads.stale-reads.groups.all]
-shapes = { ro-single = 1, ro-multi = 1, ro-single-stale = 1, ro-multi-stale = 1, ro-single-view = 1, ro-multi-view = 1 }
+shapes = { ro-single = 1, ro-multi = 1, ro-single-stale = 1, ro-multi-stale = 1, ro-single-view = 1, ro-multi-view = 1, scan = 1, scan-stale = 1, scan-view = 1 }
 loads = { rw-single = "cell", rw-many = "cell" }
 
 # One instance, so that the topology is the same at each writer count. Each
@@ -48,7 +68,7 @@ loads = { rw-single = "cell", rw-many = "cell" }
 # S3 write limit of one prefix from about 50 writers of each shape, a limit
 # that a warmed bucket splits. The 5 collections have 4,100 keys each, so the
 # writes of each key are as with one collection of 20,000 keys. A writer owns
-# its keys, and 406 workers need 10 keys each.
+# its keys, and 409 workers need 10 keys each.
 [pools.wide]
 keys = 4100
 

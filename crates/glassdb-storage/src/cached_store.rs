@@ -53,7 +53,7 @@ mod path_lane;
 mod persistent_bridge;
 
 pub use converge::{CasRetries, Converged, Decision};
-pub use cut::{CutKey, CutSearch, CutTarget};
+pub use cut::{CutPart, CutSearch, CutTarget};
 use evidence::Evidence;
 pub use evidence::{CasReceipt, CasResult, Observation, ObservationCheck, Revision};
 
@@ -915,7 +915,7 @@ impl<C: Codec> TypedCachedStore<C> {
         search: &mut CutSearch,
         observed: &Observation<C::Value>,
         part: impl Fn(&C::Value) -> Option<S>,
-    ) -> Result<CutKey, StorageError> {
+    ) -> Result<CutPart, StorageError> {
         Self::check_path(&observed.key)?;
         match self
             .store
@@ -924,11 +924,11 @@ impl<C: Codec> TypedCachedStore<C> {
             .part_interval::<C, S>(observed, part)?
         {
             Some(interval) => {
-                Ok(search.add_key(interval.start, interval.watermark, interval.cached_changed))
+                Ok(search.add_part(interval.start, interval.watermark, interval.cached_changed))
             }
             None => {
                 search.add(std::slice::from_ref(observed));
-                Ok(CutKey::of_state(observed))
+                Ok(CutPart::of_state(observed))
             }
         }
     }

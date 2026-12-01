@@ -1,5 +1,6 @@
 //! Cut-point search over the currentness intervals of retained observations
-//! (ADR-097) and of the keys that they show (ADR-103).
+//! (ADR-097), of the keys that they show (ADR-103), and of the key membership
+//! of the leaves that scans covered (ADR-112).
 //!
 //! Changes to this module require the review in
 //! `docs/guides/storage-consistency.md` (E5).
@@ -23,17 +24,18 @@ pub struct CutSearch {
     unknown_start: bool,
 }
 
-/// The interval of one read key in a cut search (ADR-103). It spans every
-/// known state of the leaf of the key that shows the key unchanged.
+/// The interval of one part of a leaf state in a cut search: of a read key
+/// (ADR-103), or of the key membership of a covered leaf (ADR-112). It spans
+/// every known state of the leaf that shows the part unchanged.
 #[derive(Debug, Clone, Copy)]
-pub struct CutKey {
+pub struct CutPart {
     watermark: SequencePoint,
     cached_changed: bool,
 }
 
-impl CutKey {
-    /// The interval of a key read from `observed` when the key has no
-    /// interval of its own: the interval of the state.
+impl CutPart {
+    /// The interval of a part of `observed` when the part has no interval of
+    /// its own: the interval of the state.
     pub(super) fn of_state<V>(observed: &Observation<V>) -> Self {
         Self {
             watermark: observed.current_after(),
@@ -41,9 +43,9 @@ impl CutKey {
         }
     }
 
-    /// Reports whether the cached state of the leaf already shows the key
-    /// changed. Then a key that does not reach a target cannot reach it.
-    pub fn cached_changed(&self) -> bool {
+    /// Reports whether the cached state of the leaf already shows the part
+    /// changed. Then a part that does not reach a target cannot reach it.
+    pub(crate) fn cached_changed(&self) -> bool {
         self.cached_changed
     }
 }
@@ -92,18 +94,18 @@ impl CutSearch {
         }
     }
 
-    /// Adds the interval of one read key, with the start and the watermark
+    /// Adds the interval of one part, with the start and the watermark
     /// that [`EarlierStates::part_interval`](super::earlier::EarlierStates::part_interval)
     /// found.
-    pub(super) fn add_key(
+    pub(super) fn add_part(
         &mut self,
         start: SequencePoint,
         watermark: SequencePoint,
         cached_changed: bool,
-    ) -> CutKey {
+    ) -> CutPart {
         self.states += 1;
         self.latest_start = self.latest_start.max(start);
-        CutKey {
+        CutPart {
             watermark,
             cached_changed,
         }
@@ -150,13 +152,13 @@ impl CutTarget {
         self.barrier
     }
 
-    /// Reports whether a key already covers the target without a check.
-    pub fn is_reached_by_key(&self, key: &CutKey) -> bool {
-        key.watermark >= self.target
+    /// Reports whether a part already covers the target without a check.
+    pub(crate) fn is_reached_by_part(&self, part: &CutPart) -> bool {
+        part.watermark >= self.target
     }
 
     /// Reports whether a state already covers the target without a check.
-    pub(super) fn is_reached_by<V>(&self, observation: &Observation<V>) -> bool {
+    pub(crate) fn is_reached_by<V>(&self, observation: &Observation<V>) -> bool {
         observation.current_after() >= self.target
     }
 

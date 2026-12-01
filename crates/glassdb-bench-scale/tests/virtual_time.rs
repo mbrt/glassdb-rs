@@ -42,7 +42,14 @@ fn virtual_ci_report() -> Value {
 /// The experiments whose persisted records carry a timestamp. The anchor of the wall
 /// clock is the start time of the process, so the size of these records, and
 /// with it the delay of their writes, moves by under 1% between processes.
-const TIMESTAMPED_EXPERIMENTS: [&str; 2] = ["rmw-external-counters", "rmw-five-leaves-counters"];
+/// In `stale-reads-view-scan-counters`, the floor of the view stays older than
+/// the bound, so its checks follow the delays of the writes, and its counters
+/// move by under 1% too.
+const TIMESTAMPED_EXPERIMENTS: [&str; 3] = [
+    "rmw-external-counters",
+    "rmw-five-leaves-counters",
+    "stale-reads-view-scan-counters",
+];
 
 /// The numbers that a comparison of two revisions reads.
 fn measured(report: &Value) -> Vec<Value> {

@@ -434,6 +434,142 @@ async fn a_view_keeps_its_cut_point_when_a_check_finds_only_another_key_changed(
     writer.shutdown().await;
 }
 
+/// Scans every key of `c` in one call through `view`.
+async fn view_scan(view: &StaleDatabaseView, c: &Collection) -> Vec<Vec<u8>> {
+    let c = c.clone();
+    view.read_tx(move |tx: ReadTransaction| {
+        let c = c.clone();
+        async move { Ok(tx.scan_keys(&c, KeyScan::all()).await?.into_keys()) }
+    })
+    .await
+    .unwrap()
+}
+
+/// Creates `pair` with keys `a` and `b`, and a view whose floor is after the
+/// last confirmation of `pair`. A call through the view reads `other`.
+async fn pair_and_view_after_it(reader: &Database) -> (Collection, Collection, StaleDatabaseView) {
+    let pair = create_top(reader, b"pair").await;
+    pair.write(b"a", b"a").await.unwrap();
+    pair.write(b"b", b"b").await.unwrap();
+    // A view scans `pair`, so the cache keeps its replaced states (ADR-103).
+    view_scan(&reader.stale(Duration::MAX), &pair).await;
+    let other = create_top(reader, b"other").await;
+    other.write(b"k", b"v").await.unwrap();
+    tx_read_all(reader, std::slice::from_ref(&other)).await;
+    let view = reader.stale(Duration::MAX);
+    assert_eq!(
+        view_read_all(&view, std::slice::from_ref(&other)).await,
+        [b"v"]
+    );
+    (pair, other, view)
+}
+
+/// An overwrite of a key gives a scanned leaf a new state, but the leaf keeps
+/// its key membership, so the view keeps its cut point (ADR-112).
+#[tokio::test(start_paused = true)]
+async fn a_view_keeps_its_cut_point_when_a_scanned_leaf_only_overwrites_a_key() {
+    let backend = mem();
+    let reader = Database::open("example", backend.clone()).await.unwrap();
+    let (pair, other, view) = pair_and_view_after_it(&reader).await;
+
+    let writer = Database::open("example", backend).await.unwrap();
+    open_top(&writer, b"pair")
+        .await
+        .write(b"b", b"new")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(pair.read(b"b").await.unwrap().unwrap(), b"new");
+
+    let before = reader.stats();
+    assert_eq!(view_scan(&view, &pair).await, [b"a", b"b"]);
+    assert_eq!(view_read_all(&view, &[other]).await, [b"v"]);
+    assert_eq!(backend_ops(&reader, &before), (0, 0, 0));
+    writer.shutdown().await;
+}
+
+/// A check that finds a new state of a scanned leaf with the same key
+/// membership keeps the cut at the floor (ADR-112).
+#[tokio::test(start_paused = true)]
+async fn a_view_keeps_its_cut_point_when_a_check_finds_a_scanned_leaf_only_overwritten() {
+    let backend = mem();
+    let reader = Database::open("example", backend.clone()).await.unwrap();
+    let (pair, other, view) = pair_and_view_after_it(&reader).await;
+
+    // This instance does not see the write.
+    let writer = Database::open("example", backend).await.unwrap();
+    open_top(&writer, b"pair")
+        .await
+        .write(b"b", b"new")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let before = reader.stats();
+    assert_eq!(view_scan(&view, &pair).await, [b"a", b"b"]);
+    assert_eq!(backend_ops(&reader, &before), (1, 0, 0));
+    let before = reader.stats();
+    assert_eq!(view_read_all(&view, &[other]).await, [b"v"]);
+    assert_eq!(backend_ops(&reader, &before), (0, 0, 0));
+    writer.shutdown().await;
+}
+
+/// A create in a scanned leaf changes its key membership, so the check fails
+/// and the call scans the new key.
+#[tokio::test(start_paused = true)]
+async fn a_view_scan_sees_a_key_created_after_the_floor_when_a_check_finds_it() {
+    let backend = mem();
+    let reader = Database::open("example", backend.clone()).await.unwrap();
+    let (pair, other, view) = pair_and_view_after_it(&reader).await;
+
+    let writer = Database::open("example", backend).await.unwrap();
+    open_top(&writer, b"pair")
+        .await
+        .write(b"c", b"c")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    assert_eq!(view_scan(&view, &pair).await, [b"a", b"b", b"c"]);
+    // The floor moved past the create, so the next call reads the new state
+    // and checks it once. A call at the old floor would read the state before
+    // the create, fail its check, and validate.
+    let before = reader.stats();
+    assert_eq!(view_scan(&view, &pair).await, [b"a", b"b", b"c"]);
+    assert_eq!(backend_ops(&reader, &before), (1, 0, 0));
+    assert_eq!(view_read_all(&view, &[other]).await, [b"v"]);
+    writer.shutdown().await;
+}
+
+/// A create of this instance in a scanned leaf gives the cache a state with a
+/// new key membership. When a read of the same call needs a cut point after
+/// the create, the state at the floor cannot reach it, so the call replays
+/// and scans the new key.
+#[tokio::test(start_paused = true)]
+async fn a_view_scan_replays_when_the_cache_shows_a_create_before_the_target() {
+    let reader = Database::open("example", mem()).await.unwrap();
+    let (pair, _, view) = pair_and_view_after_it(&reader).await;
+    assert_eq!(view_scan(&view, &pair).await, [b"a", b"b"]);
+
+    pair.write(b"c", b"c").await.unwrap();
+    // Only states after the create show `fresh`, so the target is after the
+    // create.
+    let fresh = create_top(&reader, b"fresh").await;
+    fresh.write(b"k", b"v").await.unwrap();
+    let (scanned, read) = view
+        .read_tx(|tx: ReadTransaction| {
+            let (pair, fresh) = (pair.clone(), fresh.clone());
+            async move {
+                let scanned = tx.scan_keys(&pair, KeyScan::all()).await?.into_keys();
+                Ok((scanned, tx.read(&fresh, b"k").await?))
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(scanned, [b"a", b"b", b"c"]);
+    assert_eq!(read.unwrap(), b"v");
+}
+
 #[tokio::test(start_paused = true)]
 async fn read_tx_after_tx_can_miss_a_foreign_write_that_tx_saw() {
     let backend = mem();

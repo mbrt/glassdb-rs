@@ -13,14 +13,18 @@ use glassdb_backend as backend;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, Converged, CutKey, CutSearch, CutTarget, Decision,
-    Observation, ObservationCheck, Requirement,
+    CachedStore, CasResult, CasRetries, Codec, Converged, CutSearch, Decision, Observation,
+    ObservationCheck, Requirement,
 };
 use crate::error::StorageError;
 use crate::leaf::LeafBody;
 use crate::lock::LockType;
 use crate::node::{Node, NodeLocks};
 use crate::stale_view::ViewRead;
+
+mod cut;
+
+pub use cut::NodeCut;
 
 const NODE_LIST_PAGE_SIZE: usize = 128;
 
@@ -326,79 +330,14 @@ impl NodeStore {
         self.nodes.cut_search()
     }
 
-    /// Adds the interval of `key` to a cut search, from the leaf states of the
-    /// path of `observed` that show the key unchanged (ADR-103).
-    pub fn add_key_to_cut(
-        &self,
-        search: &mut CutSearch,
-        observed: &LeafObservation,
-        key: &[u8],
-    ) -> Result<CutKey, StorageError> {
-        self.nodes
-            .add_part_to_cut(search, observed, |node| key_state(node, key))
+    /// Starts to collect the leaf states of a cut search.
+    pub fn cut(&self) -> NodeCut<'_> {
+        NodeCut::new(self)
     }
 
-    /// Checks the leaf states of `keys`, which do not reach `target`. Reports
-    /// whether every key is unchanged after the barrier of the target: its
-    /// leaf state is still current, or the current leaf state shows the key
-    /// unchanged (ADR-103).
-    pub async fn refresh_keys_for_cut(
-        &self,
-        keys: &[(LeafObservation, Vec<u8>)],
-        target: &CutTarget,
-    ) -> Result<bool, StorageError> {
-        let observations: Vec<_> = keys.iter().map(|(observed, _)| observed.clone()).collect();
-        let checks = self
-            .check_leaves_current(&observations, Requirement::after(target.barrier()))
-            .await;
-        for ((observed, key), check) in keys.iter().zip(checks) {
-            if let LeafObservationCheck::Changed(current) = check? {
-                let before = observed.value().and_then(|node| key_state(node, key));
-                let after = current.value().and_then(|node| key_state(node, key));
-                if before.is_none() || before != after {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// Adds retained leaf observations to a cut search (ADR-097).
-    pub fn add_leaves_to_cut(
-        &self,
-        search: &mut CutSearch,
-        observations: &[LeafObservation],
-    ) -> Result<(), StorageError> {
-        self.nodes.add_to_cut(search, observations)
-    }
-
-    /// Checks the leaf observations that do not reach a cut target.
-    pub async fn refresh_leaves_for_cut(
-        &self,
-        observations: &[LeafObservation],
-        target: &CutTarget,
-    ) -> Result<bool, StorageError> {
-        self.nodes
-            .refresh_for_cut(observations, target, self.parallelism)
-            .await
-    }
-
-    /// Loads the fixed tree root's exact observation, including absence.
-    pub async fn load_root_state(
-        &self,
-        collection: &CollectionAddress,
-        requirement: Requirement,
-    ) -> Result<LeafObservation, StorageError> {
-        self.reads.load_root_state(collection, requirement).await
-    }
-
-    /// Loads an exact `_r` or `_n/<node-id>` node observation, including absence.
-    pub async fn load_node_at_state(
-        &self,
-        path: &ObjectPath,
-        requirement: Requirement,
-    ) -> Result<LeafObservation, StorageError> {
-        self.reads.load_node_at_state(path, requirement).await
+    /// Returns the reads of this store, which never write.
+    pub fn reads(&self) -> &NodeReads {
+        &self.reads
     }
 
     /// Loads an existing node at an exact `_r` or `_n/<node-id>` path.
@@ -407,24 +346,12 @@ impl NodeStore {
         path: &ObjectPath,
         requirement: Requirement,
     ) -> Result<(Node, LeafObservation), StorageError> {
-        let observed = self.load_node_at_state(path, requirement).await?;
+        let observed = self.reads.load_node_at_state(path, requirement).await?;
         let node = observed
             .value()
             .map(|node| node.as_ref().clone())
             .ok_or(StorageError::NotFound)?;
         Ok((node, observed))
-    }
-
-    /// Loads the non-root node's exact observation.
-    pub async fn load_node_state(
-        &self,
-        collection: &CollectionAddress,
-        id: &NodeId,
-        requirement: Requirement,
-    ) -> Result<LeafObservation, StorageError> {
-        self.reads
-            .load_node_state(collection, id, requirement)
-            .await
     }
 
     /// Loads the non-root node named `id` (`{prefix}/_n/<node-id>`, ADR-031). A
@@ -437,7 +364,10 @@ impl NodeStore {
         id: &NodeId,
         requirement: Requirement,
     ) -> Result<(Node, LeafObservation), StorageError> {
-        let observation = self.load_node_state(collection, id, requirement).await?;
+        let observation = self
+            .reads
+            .load_node_state(collection, id, requirement)
+            .await?;
         let node = observation
             .value()
             .expect("load_node_state rejects absence")
@@ -557,7 +487,8 @@ impl NodeStore {
             .await
     }
 
-    /// Deletes the exact observed standalone node, converging if it is missing.
+    /// Deletes the exact observed `_r` or `_n/<node-id>` node, converging if it
+    /// is missing.
     pub async fn delete_node(&self, expected: &Observation<Node>) -> Result<(), StorageError> {
         self.nodes.delete(expected).await?;
         Ok(())
@@ -716,31 +647,6 @@ impl NodeStore {
             Err(error) => Err(error),
         }
     }
-
-    /// Creates a fixed tree root if absent and returns its exact installed
-    /// observation. `None` means another object already occupies the path.
-    pub async fn create_root_observed(
-        &self,
-        collection: &CollectionAddress,
-        root: &Node,
-    ) -> Result<Option<Observation<Node>>, StorageError> {
-        let path = ObjectPath::TreeRoot {
-            collection: collection.clone(),
-        };
-        match self
-            .nodes
-            .create(path, None, Arc::new(root.clone().created()))
-            .await?
-        {
-            CasResult::Applied(receipt) => Ok(Some(receipt.into_installed())),
-            CasResult::Rejected => Ok(None),
-        }
-    }
-
-    /// Deletes the exact observed fixed tree root.
-    pub async fn delete_root(&self, expected: &Observation<Node>) -> Result<(), StorageError> {
-        self.delete_node(expected).await
-    }
 }
 
 /// Returns `node` as the change that follows the observed state, so that the
@@ -784,6 +690,31 @@ fn validate_node_path(path: &ObjectPath) -> Result<(), StorageError> {
         ObjectPath::TreeRoot { .. } | ObjectPath::Node { .. } => Ok(()),
         _ => Err(StorageError::other("expected a tree-node object path")),
     }
+}
+
+/// The key membership of a leaf state: its membership generation and its
+/// range. Returns `None` for a state that is not a leaf, for a drained leaf,
+/// and for a leaf whose membership lock has an exclusive holder, because the
+/// status of the holder at a past point is unknown (ADR-112).
+///
+/// A range scan returns keys only, and only a membership writer changes the
+/// key membership (ADR-077), so the generation covers the keys and the gaps of
+/// the leaf. The range is part of the state because an abandoned merge
+/// restores the range of a leaf without a new generation. A drain keeps the
+/// generation and the range, but the keys of the range move to the target.
+fn membership_state(node: &Node) -> Option<(u64, Vec<u8>, Option<Vec<u8>>)> {
+    if node.as_leaf().is_none() || node.is_drained() {
+        return None;
+    }
+    let lock = node.membership_lock();
+    if lock.lock_type() == LockType::Write && !lock.holders().is_empty() {
+        return None;
+    }
+    Some((
+        node.membership_generation(),
+        node.low_key().to_vec(),
+        node.high_key().map(<[u8]>::to_vec),
+    ))
 }
 
 /// The state of `key` in one leaf state, for the key interval of a read
@@ -910,6 +841,50 @@ mod tests {
         assert_eq!(key_state(&leaf(vec![write_locked]), b"a"), None);
     }
 
+    #[test]
+    fn membership_state_is_the_generation_and_the_range_of_a_leaf() {
+        let writer = TxId::with_priority(1, b"writer");
+        let holder = TxId::with_priority(2, b"holder");
+        let written = LeafEntry::new(b"a".to_vec()).with_current(CurrentState::External { writer });
+        let node = Node::leaf(LeafBody::from_entries(vec![written.clone()]))
+            .with_high_key(Some(b"m".to_vec()));
+        let state = membership_state(&node);
+        assert!(state.is_some());
+
+        // An overwrite of a key keeps the key membership.
+        let mut overwritten = written;
+        overwritten.replace_write_lock(holder);
+        let overwritten = Node::leaf(LeafBody::from_entries(vec![overwritten]))
+            .with_high_key(Some(b"m".to_vec()));
+        assert_eq!(membership_state(&overwritten), state);
+
+        // A new generation or a new range is a new key membership.
+        let mut grown = node.clone();
+        let mut locks = grown.locks().clone();
+        locks.advance_membership_generation();
+        grown.set_locks(locks);
+        assert_ne!(membership_state(&grown), state);
+        assert_ne!(
+            membership_state(&node.clone().with_high_key(Some(b"z".to_vec()))),
+            state
+        );
+        assert_ne!(
+            membership_state(&node.clone().with_low_key(b"0".to_vec())),
+            state
+        );
+
+        // A membership writer can change the key membership at an unknown
+        // point.
+        let mut held = node.clone();
+        held.set_membership_writer(holder);
+        assert_eq!(membership_state(&held), None);
+
+        // A drain moves the keys of the range to the target of the merge.
+        let mut drained = node;
+        drained.drain(NodeId::from_bytes([1; 16]));
+        assert_eq!(membership_state(&drained), None);
+    }
+
     /// Writes a leaf, observes it twice, raises a view floor between the two
     /// observations, and replaces the leaf. When `view_read` is set, the first
     /// observation is a read through the view. Returns the first revision, the
@@ -943,6 +918,7 @@ mod tests {
                 .unwrap();
         } else {
             store
+                .reads()
                 .load_node_state(&collection(), &id, fresh)
                 .await
                 .unwrap();
@@ -950,6 +926,7 @@ mod tests {
         // A point between two observations is in the interval of the state.
         let mid = timeline.now();
         let observed = store
+            .reads()
             .load_node_state(
                 &collection(),
                 &id,
@@ -983,6 +960,7 @@ mod tests {
         assert_eq!(by_id.revision(), first.as_ref());
         assert_eq!(by_path.revision(), first.as_ref());
         let latest = store
+            .reads()
             .load_node_state(&collection(), &node_id(1), Requirement::ANY)
             .await
             .unwrap();
@@ -1025,7 +1003,7 @@ mod tests {
         assert!(store.store_root(&c, &index(1), &leaf).await.unwrap());
         view().load_root_state(&c, fresh()).await.unwrap();
         let mid = timeline.now();
-        let first = store.load_root_state(&c, fresh()).await.unwrap();
+        let first = store.reads().load_root_state(&c, fresh()).await.unwrap();
         floor.raise(mid);
         assert!(store.store_root(&c, &index(2), &first).await.unwrap());
 
@@ -1047,7 +1025,7 @@ mod tests {
                 .unwrap()
         );
         let (_, first) = store.load_root(&c, Requirement::ANY).await.unwrap();
-        store.delete_root(&first).await.unwrap();
+        store.delete_node(&first).await.unwrap();
         assert!(
             store
                 .create_root(&c, &Node::leaf(LeafBody::new()))
@@ -1175,10 +1153,12 @@ mod tests {
             NonZeroUsize::MIN,
         );
         let first = first_store
+            .reads()
             .load_node_state(&collection(), &node_id(7), Requirement::ANY)
             .await
             .unwrap();
         let second = second_store
+            .reads()
             .load_node_state(&collection(), &node_id(7), Requirement::ANY)
             .await
             .unwrap();
@@ -1201,12 +1181,42 @@ mod tests {
         assert_eq!(count(&log, "read_if_modified"), 1);
     }
 
+    // ADR-097: one state needs no interval, also when a call reads it twice.
+    #[tokio::test]
+    async fn a_cut_of_one_leaf_state_read_twice_needs_no_check() {
+        let recorder = RecordingBackend::new(Arc::new(MemoryBackend::new()));
+        let log = recorder.log();
+        let backend: Arc<dyn Backend> = Arc::new(recorder);
+        seed_empty_leaf(&backend, &node_id(7)).await;
+        let store = NodeStore::new(
+            CachedStore::new(backend, 1 << 20, Timeline::new(), None),
+            NonZeroUsize::MIN,
+        );
+        let observed = store
+            .reads()
+            .load_node_state(&collection(), &node_id(7), Requirement::ANY)
+            .await
+            .unwrap();
+        log.lock().unwrap().clear();
+
+        let mut search = store.cut_search();
+        let mut cut = store.cut();
+        cut.add_leaves(&mut search, &[observed.clone(), observed])
+            .unwrap();
+        let target = search
+            .plan(crate::timeline::StalenessCutoff::ANY, None)
+            .unwrap();
+        assert!(cut.refresh(&target).await.unwrap());
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    }
+
     #[tokio::test]
     async fn batch_currentness_does_not_advance_a_changed_revision() {
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
         seed_empty_leaf(&backend, &node_id(7)).await;
         let reader = store_over(backend.clone());
         let old = reader
+            .reads()
             .load_node_state(&collection(), &node_id(7), Requirement::ANY)
             .await
             .unwrap();
@@ -1222,6 +1232,7 @@ mod tests {
 
         let requirement = Requirement::after(reader.timeline.currentness_barrier());
         let current = reader
+            .reads()
             .load_node_state(&collection(), &node_id(7), requirement)
             .await
             .unwrap();
@@ -1260,10 +1271,12 @@ mod tests {
             NonZeroUsize::new(16).unwrap(),
         );
         let first = first_store
+            .reads()
             .load_node_at_state(&node_path(8), Requirement::ANY)
             .await
             .unwrap();
         let second = second_store
+            .reads()
             .load_node_at_state(&node_path(8), Requirement::ANY)
             .await
             .unwrap();
@@ -1614,6 +1627,7 @@ mod tests {
         let local = store_over(backend.clone());
         let peer = store_over(backend);
         let absent = local
+            .reads()
             .load_node_at_state(&node_path(1), Requirement::ANY)
             .await
             .unwrap();

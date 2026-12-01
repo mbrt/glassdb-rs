@@ -1181,6 +1181,7 @@ mod tests {
             .unwrap();
         let nodes = seed_split_leaves(backend.clone()).await;
         let root = nodes
+            .reads()
             .load_node_at_state(&root_path(), Requirement::ANY)
             .await
             .unwrap();
@@ -1224,6 +1225,7 @@ mod tests {
             id: LEFT_LEAF,
         };
         let observed = nodes
+            .reads()
             .load_node_at_state(&left, Requirement::ANY)
             .await
             .unwrap();

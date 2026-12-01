@@ -39,8 +39,8 @@ pub mod sim {
 
 pub use cache_stats::CacheStats;
 pub use cached_store::{
-    CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutKey, CutSearch, CutTarget,
-    Decision, Observation, ObservationCheck, Revision,
+    CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutSearch, CutTarget, Decision,
+    Observation, ObservationCheck, Revision,
 };
 pub use collection_store::{CollectionRecord, CollectionStore, Fenced};
 pub use disk_cache::{
@@ -55,7 +55,8 @@ pub use node::{
     NodeSizePolicyBuilder,
 };
 pub use node_store::{
-    LeafEdit, LeafObservation, LeafObservationCheck, LoadedLeaf, NodePage, NodeReads, NodeStore,
+    LeafEdit, LeafObservation, LeafObservationCheck, LoadedLeaf, NodeCut, NodePage, NodeReads,
+    NodeStore,
 };
 pub use stale_view::{MonotonicFloor, ViewFloors, ViewRead};
 pub use structural_intent::{

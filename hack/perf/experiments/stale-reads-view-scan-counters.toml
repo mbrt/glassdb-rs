@@ -1,0 +1,12 @@
+# The counters of a stale scan of 64 keys with one view for the worker, with a
+# bound of 250 ms, beside a writer on the same leaves (ADR-112): one run
+# without latency jitter, in the window of 10 s of `default.toml`, after the
+# warm-up that loads the leaves into the cache. The writer only gives the load.
+# The bound is shorter than the window, so the floor of the view gets older
+# than the bound in it, and the case shows whether the floor comes back within
+# the bound.
+tags = ["ci/counters", "area/read"]
+include = ["../configs/default.toml", "../configs/stale-reads-shared-leaves.toml"]
+
+[cell]
+workload = "stale-view-scan-shared-leaves"

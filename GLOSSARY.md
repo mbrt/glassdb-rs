@@ -375,6 +375,10 @@ _Avoid_: Version, history entry, old revision
 The span of sequence points over which one logical key is known to have kept one committed writer: from the earliest start to the latest currentness watermark among the known leaf states that show the key with that writer.
 _Avoid_: Key version lifetime
 
+**Membership interval**:
+The span of sequence points over which one leaf is known to have kept one key membership: from the earliest start to the latest currentness watermark among the known states of the leaf that have the same membership generation and range, no membership writer, and no drain.
+_Avoid_: Scan interval
+
 **Stale read-only transaction**:
 A read-only transaction that accepts the state of the database at one cut point within a stated age, instead of a cut point after the start of the call.
 _Avoid_: Snapshot transaction, follower read
