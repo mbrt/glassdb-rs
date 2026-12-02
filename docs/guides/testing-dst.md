@@ -294,7 +294,8 @@ authority. Those facts drive the comparison:
 This is the current approach's clearest win, and the reason it exists.
 
 - **Current — Strong.** **PCT** sweeps run each workload under one schedule
-  per seed, with a provable lower bound on catching depth-`d` bugs. They run
+  per seed, with a provable lower bound on catching depth-`d` bugs. Half of
+  the seeds target depth 3, and the rest depth 4 or 5. They run
   written workloads, and workloads that the `Arbitrary` decoders generate from
   each seed. The seed also selects the faults: which ops delay, drop, or lose
   their ack, when instances crash, and when outages open. A **schedule tape**
