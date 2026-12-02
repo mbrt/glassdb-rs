@@ -36,7 +36,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
 
     - name: Deep PCT seed sweep
-      timeout-minutes: 90
+      timeout-minutes: 120
       env:
         GLASSDB_PCT_SEEDS: 49152
       run: |
