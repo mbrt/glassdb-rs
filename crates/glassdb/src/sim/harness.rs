@@ -38,10 +38,14 @@ const CACHE_CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
 const CACHE_MEDIA_SEED: u64 = 0xCA43_5EED_D15C_0048;
 
 /// Upper bound on the latency of each request and each reply without transport
-/// failures. One round trip stays below the refresh interval of
-/// [`ProtocolTiming::simulation`] (half the pending timeout), so the lease of a
-/// live transaction expires only when several delays add up.
-const FAULTLESS_MAX_DELAY: Duration = Duration::from_millis(10);
+/// failures. A round trip can pass the refresh interval of
+/// [`ProtocolTiming::simulation`], so a reply often arrives after other
+/// instances changed its object. The refresh interval plus one round trip can
+/// pass the pending timeout, so the lease of a live transaction can expire
+/// when the reply of one refresh and the request of the next are both slow.
+/// A bound of 30 ms or more gives fewer distinct landing orders, and runs
+/// without transport failures time out.
+const FAULTLESS_MAX_DELAY: Duration = Duration::from_millis(20);
 
 /// Identifies one database instance of a simulation run.
 ///
