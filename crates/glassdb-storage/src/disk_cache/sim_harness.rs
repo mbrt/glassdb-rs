@@ -84,6 +84,15 @@ struct HarnessState {
     identity: u8,
     next_sequence_point: u64,
     known_records: HashMap<(u8, u8), Vec<KnownRecord>>,
+    /// Whether a program command corrupted a durable byte. Recovery does not
+    /// verify index slots, so after a corruption it can recover a point that
+    /// was never admitted (ADR-045).
+    corrupted: bool,
+    /// The first sequence point admitted after the last open, and the point
+    /// that the open recovered. A record admitted before the open must not be
+    /// newer than the recovered point, or the reopened timeline could repeat
+    /// its point.
+    opened_at: Option<(u64, Option<u64>)>,
     events: Vec<DiskCacheEvent>,
 }
 
@@ -95,6 +104,8 @@ impl HarnessState {
             identity: 0,
             next_sequence_point: 1,
             known_records: HashMap::new(),
+            corrupted: false,
+            opened_at: None,
             events: Vec::with_capacity(event_capacity),
         }
     }
@@ -127,7 +138,9 @@ impl HarnessState {
         )
         .await;
         let recovered = opened.last_sequence_point.map(SequencePoint::raw);
-        if let Some(point) = recovered {
+        if let Some(point) = recovered
+            && !self.corrupted
+        {
             assert!(
                 self.known_records
                     .iter()
@@ -140,6 +153,7 @@ impl HarnessState {
                 "cache recovered a sequence point that was never admitted"
             );
         }
+        self.opened_at = Some((self.next_sequence_point, recovered));
         self.events.push(DiskCacheEvent::Opened {
             identity: self.identity,
             enabled: opened.cache.is_enabled(),
@@ -206,6 +220,20 @@ impl HarnessState {
                     })
                 });
             assert!(valid, "cache returned a fabricated or mixed record");
+            if let Some((first_after_open, recovered)) = self.opened_at
+                && record.current_after.raw() < first_after_open
+            {
+                let latest = record
+                    .start
+                    .map_or(record.current_after, |start| {
+                        start.max(record.current_after)
+                    })
+                    .raw();
+                assert!(
+                    recovered.is_some_and(|point| latest <= point),
+                    "cache served a record newer than the point that its open recovered"
+                );
+            }
             digest_record(
                 &record.revision,
                 &record.body,
@@ -267,7 +295,7 @@ impl HarnessState {
             let scaled = u64::from(command.argument)
                 .wrapping_mul(257)
                 .wrapping_add(u64::from(command.path));
-            let _ = self.media.corrupt(scaled % written, command.pattern | 1);
+            self.corrupted |= self.media.corrupt(scaled % written, command.pattern | 1);
         }
         self.push_state(command.kind);
     }
@@ -440,4 +468,122 @@ fn digest_record(revision: &[u8], body: &[u8], sequence_point: u64, start: u64) 
     digest.update(sequence_point.to_le_bytes());
     digest.update(start.to_le_bytes());
     digest.finalize().into()
+}
+
+#[cfg(test)]
+mod sim_tests {
+    use super::*;
+
+    fn command(kind: CommandKind, argument: u16, pattern: u8) -> Command {
+        Command {
+            kind,
+            path: 0,
+            identity: 0,
+            argument,
+            pattern,
+        }
+    }
+
+    fn healthy_state() -> HarnessState {
+        let mut state = HarnessState::new(0, Vec::new(), 0);
+        state.media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 0);
+        state
+    }
+
+    /// Returns the offset of the `current_after` field of the only index slot
+    /// that points to a record with `point`. A slot holds, in order, the path
+    /// fingerprint, the segment generation, the record offset, the record
+    /// length, `current_after`, and `start`, as little-endian `u64` values.
+    fn slot_point_offset(bytes: &[u8], point: u64) -> usize {
+        let field =
+            |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        let found: Vec<usize> = (32..bytes.len() - 16)
+            .filter(|&offset| {
+                field(offset) == point
+                    && field(offset - 32) != 0
+                    && field(offset - 24) != 0
+                    && field(offset - 16) > offset as u64
+                    && field(offset - 8) % 8 == 0
+                    && field(offset - 8) >= 4096
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "expected one slot with point {point}");
+        found[0]
+    }
+
+    #[test]
+    fn a_corrupt_slot_point_can_advance_the_recovered_point() {
+        exec::block_on(async {
+            let mut state = healthy_state();
+            for command in [
+                command(CommandKind::Open, 0, 0),
+                command(CommandKind::Replace, 0, 0),
+                command(CommandKind::Close, 0, 0),
+            ] {
+                state.dispatch(command).await;
+            }
+            // Corrupt the high byte of the slot's `current_after`, which is
+            // zero. The Corrupt command selects the offset from its argument.
+            let bytes = state.media.durable_bytes().unwrap();
+            let target = slot_point_offset(&bytes, 1) as u64 + 7;
+            let written = bytes.iter().rposition(|byte| *byte != 0).unwrap() as u64 + 1;
+            let argument = (0..=u16::MAX)
+                .find(|argument| u64::from(*argument) * 257 % written == target)
+                .expect("an argument selects the target offset");
+            for command in [
+                command(CommandKind::Corrupt, argument, 0x10),
+                command(CommandKind::Open, 0, 0),
+                command(CommandKind::Lookup, 0, 0),
+            ] {
+                state.dispatch(command).await;
+            }
+            // ADR-045: recovery does not verify slots, so the corrupt point
+            // advances the timeline, and the lookup rejects the slot.
+            assert!(matches!(
+                state.events[4],
+                DiskCacheEvent::Opened {
+                    last_sequence_point: Some(point),
+                    ..
+                } if point > 1 << 56
+            ));
+            assert!(matches!(
+                state.events[5],
+                DiskCacheEvent::Lookup {
+                    record_digest: None,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn a_record_from_before_a_reopen_is_not_newer_than_the_recovered_point() {
+        exec::block_on(async {
+            let mut state = healthy_state();
+            // An odd pattern gives the record a start after its watermark.
+            for command in [
+                command(CommandKind::Open, 0, 0),
+                command(CommandKind::Replace, 0, 1),
+                command(CommandKind::Close, 0, 0),
+                command(CommandKind::Open, 0, 0),
+                command(CommandKind::Lookup, 0, 0),
+            ] {
+                state.dispatch(command).await;
+            }
+            assert!(matches!(
+                state.events[3],
+                DiskCacheEvent::Opened {
+                    last_sequence_point: Some(2),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                state.events[4],
+                DiskCacheEvent::Lookup {
+                    record_digest: Some(_),
+                    ..
+                }
+            ));
+        });
+    }
 }
