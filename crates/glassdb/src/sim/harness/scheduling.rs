@@ -20,7 +20,25 @@ use glassdb_storage::sim::disk_cache::{DiskCacheEvent, record_disk_cache_program
 use super::{FaultConfig, SimWorkload, run_generic};
 
 fn pct_scheduler(seed: u64) -> exec::PctScheduler {
-    exec::PctScheduler::new(seed, PCT_DEFAULT_DEPTH, PCT_DEFAULT_STEPS)
+    exec::PctScheduler::new(seed, pct_depth(seed), PCT_DEFAULT_STEPS)
+}
+
+/// Seed offset of the depth selection, so that it does not repeat the PCT
+/// stream of the same seed.
+const PCT_DEPTH_STREAM: u64 = 0xDE97_4D3F_0000_0011;
+
+/// Returns the bug depth that the PCT schedule of `seed` targets (preemption
+/// points + 1): 3 for half of the seeds, and 4 or 5 for a quarter each.
+///
+/// Each extra depth lowers the chance of a run to find a shallower bug, so
+/// most seeds keep depth 3. The other seeds sample schedules with more change
+/// points, which a bug of a higher depth needs.
+fn pct_depth(seed: u64) -> usize {
+    match glassdb_concurr::Rng::new(seed ^ PCT_DEPTH_STREAM).next_u64() % 4 {
+        0 | 1 => 3,
+        2 => 4,
+        _ => 5,
+    }
 }
 
 /// Runs `workload` once under a PCT schedule seeded by `seed`, asserting its
@@ -149,9 +167,6 @@ pub fn pct_disk_cache_sweep() {
         );
     }
 }
-
-/// Default bug depth the PCT scheduler targets (preemption points + 1).
-const PCT_DEFAULT_DEPTH: usize = 3;
 
 /// Rough estimate of the scheduling steps a run makes. It affects only the
 /// distribution of PCT change points, not correctness.
