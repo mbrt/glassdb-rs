@@ -15,6 +15,9 @@ that a read-only `Database::tx` uses in
 [ADR-103](103-a-stale-view-keeps-its-cut-point.md) keeps the cut point of a
 view while it is within the bound, and removes the guarantees of a view about
 the writes of its own instance.
+[ADR-113](113-a-stale-view-checks-its-recent-leaves-when-its-floor-expires.md)
+raises an expired floor to the barrier of a batch check of the recent leaves of
+the view.
 
 ## Context
 

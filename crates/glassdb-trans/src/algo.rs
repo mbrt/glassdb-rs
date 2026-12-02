@@ -682,7 +682,7 @@ impl Algo {
             return fresh();
         };
         let mut search = self.nodes.cut_search();
-        let mut nodes = self.nodes.cut();
+        let mut nodes = self.nodes.cut(tx.floor.as_ref());
         // A stale view cuts a point read with the interval of its key, which
         // spans the writes of the other keys of the leaf (ADR-103), and a
         // covered leaf with the interval of its key membership, which spans
@@ -708,17 +708,15 @@ impl Algo {
         if nodes.cached_changed(&target) {
             return Err(TransError::Retry);
         }
-        let (nodes, records) = futures::future::join(
+        let (leaves_reach, records_reach) = futures::future::join(
             nodes.refresh(&target),
             self.records.refresh_records_for_cut(&records, &target),
         )
         .await;
-        if !(nodes? && records?) {
+        if !(leaves_reach? && records_reach?) {
             return Ok(ReadCertification::ValidateAt(target.barrier()));
         }
-        if let Some(floor) = &tx.floor {
-            target.raise_floor(floor);
-        }
+        nodes.raise_floor(&target);
         Ok(ReadCertification::AtCutPoint)
     }
 

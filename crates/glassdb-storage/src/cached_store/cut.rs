@@ -59,6 +59,7 @@ pub struct CutTarget {
     target: SequencePoint,
     barrier: CurrentnessBarrier,
     latest_start: SequencePoint,
+    floor_expired: bool,
 }
 
 impl CutSearch {
@@ -139,6 +140,7 @@ impl CutSearch {
             target,
             barrier: self.timeline.currentness_barrier(),
             latest_start: self.latest_start,
+            floor_expired: floor.is_some_and(|floor| floor.is_expired(cutoff)),
         })
     }
 }
@@ -162,9 +164,15 @@ impl CutTarget {
         observation.current_after() >= self.target
     }
 
+    /// Reports whether the floor of the stale view was raised and is older
+    /// than the staleness cutoff of the plan (ADR-113).
+    pub(crate) fn floor_expired(&self) -> bool {
+        self.floor_expired
+    }
+
     /// Raises `floor` after the target became a cut point, so that a later cut
     /// point follows every commit that the states show.
-    pub fn raise_floor(&self, floor: &MonotonicFloor) {
+    pub(crate) fn raise_floor(&self, floor: &MonotonicFloor) {
         floor.raise(self.latest_start);
     }
 }

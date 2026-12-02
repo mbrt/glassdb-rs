@@ -196,6 +196,42 @@ async fn a_view_moves_its_cut_point_when_the_point_is_older_than_the_bound() {
     assert_eq!(view_read_all(&view, &[c]).await, [b"new"]);
 }
 
+/// When the floor of a view is older than the bound and a call must check a
+/// leaf, the same batch checks the other leaves that the view read, and the
+/// floor moves to the barrier of the call. The next calls then reach the floor
+/// with no check (ADR-113).
+#[tokio::test(start_paused = true)]
+async fn a_view_checks_its_recent_leaves_when_its_floor_expires() {
+    let db = Database::open("example", mem()).await.unwrap();
+    let collections = collections_with_one_key(&db).await;
+    tx_read_all(&db, &collections).await;
+    let view = db.stale(STALENESS);
+    view_read_all(&view, &collections).await;
+
+    tokio::time::sleep(STALENESS * 2).await;
+    let before = db.stats();
+    view_read_all(&view, &collections[..1]).await;
+    assert_eq!(backend_ops(&db, &before), (LEAVES as u64, 0, 0));
+    let before = db.stats();
+    view_read_all(&view, &collections[1..2]).await;
+    assert_eq!(backend_ops(&db, &before), (0, 0, 0));
+}
+
+/// A view whose floor was never raised has no floor to bring back, so a call
+/// checks only the leaves that lag (ADR-113).
+#[tokio::test(start_paused = true)]
+async fn a_new_view_checks_only_the_leaves_that_lag() {
+    let db = Database::open("example", mem()).await.unwrap();
+    let collections = collections_with_one_key(&db).await;
+    tx_read_all(&db, &collections).await;
+    tokio::time::sleep(STALENESS * 2).await;
+    tx_read_all(&db, &collections[1..]).await;
+
+    let before = db.stats();
+    read_tx_all(&db, STALENESS, &collections).await;
+    assert_eq!(backend_ops(&db, &before), (1, 0, 0));
+}
+
 /// A write of another key of a leaf gives the leaf a new state, but the read
 /// key keeps its writer, so the view keeps its cut point.
 #[tokio::test(start_paused = true)]

@@ -6,18 +6,30 @@
 //! read uses. It is not currentness evidence: do not convert it to a barrier
 //! or a requirement (`docs/guides/storage-consistency.md`).
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+use glassdb_data::ObjectPath;
 
 use crate::timeline::{SequencePoint, StalenessCutoff};
 
 /// The earliest cut point that the next stale read-only transaction of a
-/// stale view can use (ADR-097, ADR-102). Clones share one floor.
+/// stale view can use (ADR-097, ADR-102), and the recent leaves of the view
+/// (ADR-113). Clones share one floor.
 ///
 /// It only rises. Use it only with the timeline of the database instance of
 /// its view. [`ViewFloors::new_floor`] creates it.
 #[derive(Debug, Clone)]
-pub struct MonotonicFloor(Arc<AtomicU64>);
+pub struct MonotonicFloor(Arc<FloorState>);
+
+#[derive(Debug, Default)]
+struct FloorState {
+    point: AtomicU64,
+    /// The leaves that the cuts of the view used since the floor last moved,
+    /// the most recent last.
+    recent: Mutex<Vec<ObjectPath>>,
+}
 
 impl MonotonicFloor {
     /// Captures how one stale read-only transaction reads: at the floor, if an
@@ -32,11 +44,46 @@ impl MonotonicFloor {
     }
 
     pub(crate) fn get(&self) -> SequencePoint {
-        SequencePoint::from_raw(self.0.load(Ordering::SeqCst))
+        SequencePoint::from_raw(self.0.point.load(Ordering::SeqCst))
     }
 
+    /// Reports whether an earlier transaction raised the floor, and the floor
+    /// is older than `cutoff` (ADR-113).
+    pub(crate) fn is_expired(&self, cutoff: StalenessCutoff) -> bool {
+        let floor = self.get();
+        floor != SequencePoint::default() && floor < cutoff.point()
+    }
+
+    /// Raises the floor. A move of the floor clears the recent leaves.
     pub(crate) fn raise(&self, point: SequencePoint) {
-        self.0.fetch_max(point.raw(), Ordering::SeqCst);
+        let before = self.0.point.fetch_max(point.raw(), Ordering::SeqCst);
+        if point.raw() > before {
+            self.0.recent.lock().unwrap().clear();
+        }
+    }
+
+    /// The leaves that the cuts of the view used since the floor last moved.
+    pub(crate) fn recent_leaves(&self) -> Vec<ObjectPath> {
+        self.0.recent.lock().unwrap().clone()
+    }
+
+    /// Adds `paths` to the recent leaves, and keeps the `limit` most recent.
+    pub(crate) fn add_recent_leaves<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a ObjectPath>,
+        limit: NonZeroUsize,
+    ) {
+        let mut recent = self.0.recent.lock().unwrap();
+        for path in paths {
+            if let Some(index) = recent.iter().position(|recent| recent == path) {
+                let path = recent.remove(index);
+                recent.push(path);
+            } else {
+                recent.push(path.clone());
+            }
+        }
+        let excess = recent.len().saturating_sub(limit.get());
+        recent.drain(..excess);
     }
 }
 
@@ -78,7 +125,7 @@ impl FloorPoint {
 /// When a path that a view read changes, the decoded cache keeps only the
 /// earlier states that these floors can use (ADR-103).
 #[derive(Debug, Clone, Default)]
-pub struct ViewFloors(Arc<Mutex<Vec<Weak<AtomicU64>>>>);
+pub struct ViewFloors(Arc<Mutex<Vec<Weak<FloorState>>>>);
 
 impl ViewFloors {
     /// Creates the floor of a new stale view. It admits every cut point.
@@ -98,7 +145,7 @@ impl ViewFloors {
         let mut raised: Vec<_> = floors
             .iter()
             .filter_map(Weak::upgrade)
-            .map(|floor| floor.load(Ordering::SeqCst))
+            .map(|floor| floor.point.load(Ordering::SeqCst))
             .filter(|point| *point != 0)
             .map(SequencePoint::from_raw)
             .collect();
@@ -124,6 +171,28 @@ mod tests {
         assert!(floor.view_read(StalenessCutoff::ANY).point().is_some());
         let zero = timeline.staleness_cutoff(Duration::ZERO);
         assert!(floor.view_read(zero).point().is_none());
+    }
+
+    #[test]
+    fn a_move_of_the_floor_clears_the_recent_leaves() {
+        let floor = ViewFloors::default().new_floor();
+        let paths: Vec<ObjectPath> = (1..=3)
+            .map(|byte| ObjectPath::Node {
+                collection: glassdb_data::CollectionAddress::root("c"),
+                id: glassdb_data::NodeId::from_bytes([byte; 16]),
+            })
+            .collect();
+        let limit = NonZeroUsize::new(2).unwrap();
+        floor.add_recent_leaves(&paths, limit);
+        assert_eq!(floor.recent_leaves(), paths[1..]);
+        floor.add_recent_leaves(&paths[1..2], limit);
+        assert_eq!(floor.recent_leaves(), [paths[2].clone(), paths[1].clone()]);
+
+        floor.raise(SequencePoint::from_raw(4));
+        assert!(floor.recent_leaves().is_empty());
+        floor.add_recent_leaves(&paths[..1], limit);
+        floor.raise(SequencePoint::from_raw(4));
+        assert_eq!(floor.recent_leaves(), paths[..1]);
     }
 
     #[test]

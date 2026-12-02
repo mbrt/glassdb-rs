@@ -20,7 +20,7 @@ use crate::error::StorageError;
 use crate::leaf::LeafBody;
 use crate::lock::LockType;
 use crate::node::{Node, NodeLocks};
-use crate::stale_view::ViewRead;
+use crate::stale_view::{MonotonicFloor, ViewRead};
 
 mod cut;
 
@@ -330,9 +330,10 @@ impl NodeStore {
         self.nodes.cut_search()
     }
 
-    /// Starts to collect the leaf states of a cut search.
-    pub fn cut(&self) -> NodeCut<'_> {
-        NodeCut::new(self)
+    /// Starts to collect the leaf states of a cut search, for the stale view
+    /// of `floor` if there is one.
+    pub fn cut<'a>(&'a self, floor: Option<&'a MonotonicFloor>) -> NodeCut<'a> {
+        NodeCut::new(self, floor)
     }
 
     /// Returns the reads of this store, which never write.
@@ -747,7 +748,6 @@ mod tests {
     use super::*;
     use crate::cached_store::Revision;
     use crate::node::IndexNode;
-    use crate::stale_view::MonotonicFloor;
     use crate::timeline::StalenessCutoff;
     use crate::{CurrentState, LeafEntry, Timeline};
 
@@ -1200,7 +1200,7 @@ mod tests {
         log.lock().unwrap().clear();
 
         let mut search = store.cut_search();
-        let mut cut = store.cut();
+        let mut cut = store.cut(None);
         cut.add_leaves(&mut search, &[observed.clone(), observed])
             .unwrap();
         let target = search

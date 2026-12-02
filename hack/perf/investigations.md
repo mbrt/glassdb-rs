@@ -9,6 +9,111 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-02: a stale view checks its recent leaves when its floor expires
+
+Status: accepted
+([ADR-113](../../docs/adr/113-a-stale-view-checks-its-recent-leaves-when-its-floor-expires.md)).
+When the floor of a view is older than the bound and a call must check a leaf,
+the call also checks every leaf of its cut and the recent leaves of the view in
+the same batch, and the floor rises to the barrier of the call.
+`stale-reads-view-scan-counters` then commits 34,020 calls, not 16,128, and the
+point-read views of `stale-reads-view-counters` commit more calls too.
+In the `stale-reads` grid, `scan-view` is about 1% slower from 50 writers up.
+
+### Setup
+
+The counter runs used the options of `make bench` with one run, no latency
+jitter, and a window of 10 s
+(`--set cell.measure.duration="10s" --set cell.measure.max-duration="10s"`).
+The grid runs used the options of the 2026-11-30 entry: two runs and windows of
+30 s. Temporary counters in `Algo::certify_at_cut` gave the floor and check
+counts. The counts include the warm-up. One binary ran all variants, and an
+environment variable selected the variant.
+
+### Where the time goes
+
+In `stale-reads-view-scan-counters` and `stale-reads-view-counters`, the
+committed calls of each variant fit about 11 ms for each call with a check.
+Calls with no check cost about 4 µs (`stale-view-single`) and 0.27 ms (the scan).
+So one call with a check costs as much as about 2,700 calls of
+`stale-view-single`.
+
+With ADR-112, the scan checks about as many leaves as with the earliest
+watermark (566 and 655), but one leaf in most calls with a check (468 of 504).
+`stale-view-single` has a floor older than the bound in 5,040 plans, and only 8
+of these calls check a leaf. With the earliest watermark on an expiry, the
+floor goes to the watermark of the one leaf of the cut, which is often the
+present. The other leaves of the view then lag behind the floor:
+`stale-view-single` has 510 calls with a check, not 363, and this explains its
+loss.
+
+### Variants
+
+| Variant | Scan calls | Scan calls with a check | `stale-view-single` calls | `stale-view-multi` calls |
+| --- | ---: | ---: | ---: | ---: |
+| ADR-112 | 16,128 | 504 | 1,537,133 | 170,946 |
+| Earliest watermark on an expiry | 20,645 | 393 | 1,141,109 | 163,237 |
+| Check every leaf of the call on an expiry | 25,563 | 237 | 1,531,149 | 152,967 |
+| Also check the recent leaves of the view | 34,020 | 55 | 1,941,446 | 178,160 |
+| Same, at most `parallelism` leaves in the batch | 34,020 | - | 1,693,544 | 163,398 |
+
+- An expiry here is a call with a check whose floor is older than the bound.
+- The recent leaves are the leaves of the cuts of the view since its floor last
+  moved. Caps of 16 and 64 recent leaves give the same counters, so the cap does
+  not bind in these cases. A cap of 4 gives 27,229 scan calls.
+- With the recent leaves, the batches read more leaves: 627 for the scan, not
+  566, and 1,658 in the cell of `stale-reads-view-counters`, not 1,303.
+- Five processes of the scan case with the recent leaves all committed 34,020
+  calls.
+- The first prototype also used the rule for a floor that was never raised.
+  Each call through a new view then checked every leaf of its cut, and
+  `ro-multi-stale` in the grid went from 0.52 to 0.99 ms at 50 writers. The
+  rule now needs a raised floor.
+
+### The grid
+
+Mean latency in ms over the two runs, ADR-112 → the change:
+
+| Shape | 1 | 50 | 100 | 200 |
+| --- | --- | --- | --- | --- |
+| `ro-single-view` | 0.0083 → 0.0086 | 0.16 → 0.12 | 0.22 → 0.13 | 0.28 → 0.27 |
+| `ro-multi-view` | 0.079 → 0.071 | 1.37 → 0.94 | 1.63 → 0.29 | 1.98 → 1.97 |
+| `scan-view` | 2.59 → 2.56 | 2.56 → 2.60 | 2.57 → 2.59 | 2.57 → 2.58 |
+| `ro-multi-stale` | 0.049 → 0.049 | 0.52 → 0.53 | 0.62 → 0.64 | 1.05 → 1.01 |
+
+- The two runs of a view cell can differ much. At 100 writers, the change gave
+  0.232 and 0.029 ms for `ro-single-view`.
+- The prototype gave the same counters as the change. In its grid,
+  `ro-multi-stale` took 0.70 ms at 100 writers in both runs, and the change is
+  within the variation between runs. In the prototype, a change of a state of
+  the cut that reached the target made the call fall back to validation. In the
+  change, only the states that do not reach the target decide. The cause of the
+  difference in this cell was not traced.
+- No cell had failures. The shapes of `Database::tx` and `scan-stale` did not
+  change.
+- The `-stale` shapes use the earlier states and the key intervals that the
+  views keep in the shared decoded cache. Without the view shapes, both rules
+  gave the same `-stale` cells, but `ro-multi-stale` took 6.6 to 42 ms and
+  `scan-stale` 14.5 to 52 ms. So the moves of the `-stale` cells come from the
+  states that the views keep, and the grid does not measure them alone.
+
+### The cost on `scan-view`
+
+At 50 writers, with the rule for scans only, `scan-view` took 2.596 and
+2.593 ms (ADR-112: 2.560 and 2.562). With the rule for point reads only, it
+took 2.563 and 2.562 ms. So the cost comes from the rule of the scan, not from
+the shared model cores. The p50 did not change (2.557 ms).
+
+The batches are rare: 1 to 3 in each window, with 9 to 48 recent leaves. With
+ADR-112, about 11,700 calls of `scan-view` have a floor older than the bound,
+and 2 to 5 of them check a leaf, because 50 writers in the instance keep the
+scanned leaves fresher than the bound of 5 s. After a batch, about 2,000 more
+calls cut at a floor within the bound, and about 9% of these calls check a leaf
+that was not confirmed after the floor. That gives about 30 more calls with a
+check in each window. The scan reads about 10 of about 320 leaves in 5
+collections, so the recent leaves of the view are seldom the leaves of its next
+calls.
+
 ## 2026-11-30: a stale view cuts a range scan with the membership interval
 
 Status: the change of
