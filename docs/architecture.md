@@ -532,7 +532,11 @@ A scan returns keys only, so an overwrite does not end it. When the floor is
 older than the bound, or a read key or a covered key membership changed after
 it, the call reads the cached states. After the cut, the floor rises to the
 latest start among the intervals of the cut. When every interval started before
-the staleness cutoff, the floor stays older than the bound.
+the staleness cutoff, the floor stays older than the bound. Then the first call
+that must check a leaf also checks the other leaves of its cut and the recent
+leaves of the view in the same batch, and the floor rises to the barrier of the
+call ([ADR-113](adr/113-a-stale-view-checks-its-recent-leaves-when-its-floor-expires.md)).
+So one batch brings the leaves of the view back within the bound.
 
 ```text
 leaf A   [start ─────────── watermark]

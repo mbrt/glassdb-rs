@@ -395,6 +395,10 @@ _Avoid_: Session watermark, read floor
 A handle that runs stale read-only transactions with one staleness bound, and orders them with its own monotonic floor. Clones of a view share its floor.
 _Avoid_: Session, snapshot handle
 
+**Recent leaves**:
+The leaves that the cuts of a stale view used since its monotonic floor last moved. When the floor would stay older than the bound, a call that checks a leaf also checks them.
+_Avoid_: Working set
+
 ## Point routing
 
 **Collection tree**:

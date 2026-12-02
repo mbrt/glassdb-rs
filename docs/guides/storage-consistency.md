@@ -116,9 +116,12 @@ the target never becomes a requirement. The plan runs after the body, so the
 same barrier also serves as the validation barrier when a state changed.
 
 Only a stale read-only transaction raises the floor. A completed cut raises
-it to the latest start of its states. A fallback to optimistic validation
-raises it to the validation barrier, and a locked validation raises it to a
-barrier captured after the locked pass.
+it to the latest start of its states. A cut raises it to the barrier of its
+plan instead, which follows the target, when an earlier cut raised the floor,
+the floor and the latest start of the states are older than the staleness
+cutoff, and a state of the cut did not reach the target before its check. A
+fallback to optimistic validation raises it to the validation barrier, and a
+locked validation raises it to a barrier captured after the locked pass.
 
 The floor exposes its point only to storage modules. Do not convert it to a
 barrier or a requirement, and do not raise it from a requirement.
