@@ -48,12 +48,14 @@ last moved. These are its recent leaves. Clones of a view share them. When the
 floor moves, the view clears them. The view keeps at most as many recent leaves
 as the leaf parallelism of a transaction, and it drops the oldest first.
 
-### An expired floor moves to the barrier of a batch check
+### A floor that stays expired moves to the barrier of a batch check
 
-A call checks the recent leaves of its view when both of these are true:
+A call checks the recent leaves of its view when all of these are true:
 
 - An earlier call raised the floor of the view, and the floor is older than
   the staleness cutoff.
+- Every interval of the cut started before the cutoff, so the raise to the
+  latest start leaves the floor older than the bound.
 - A part of the cut does not reach the target, so the call must check a leaf.
 
 The call then checks, in one batch with the bounded parallelism of
@@ -72,8 +74,10 @@ call still cuts after this one, and the order of ADR-102 does not change.
 
 In all other cases, the floor rule of ADR-102 and ADR-103 does not change. A
 call whose floor is older than the bound and that needs no check cuts at the
-cutoff. A view whose floor was never raised, for example a new view for each
-call, does not check other leaves.
+cutoff. When an interval of the cut started within the bound, the raise to the
+latest start already brings the floor back within the bound. A view whose floor
+was never raised, for example a new view for each call, does not check other
+leaves.
 
 ## Consequences
 
@@ -81,8 +85,11 @@ call, does not check other leaves.
   recent leaves of the view to the new floor in one batch. The next calls in
   the bound use cached states with no check, unless a part that they read
   changed. A scan through a view with a short bound commits about twice as many
-  calls as with ADR-112, and point reads through a view commit more calls too.
-  The measurements are in [the performance
+  calls as with ADR-112. A call that reads a key that changed within the bound
+  does not check the recent leaves, because the raise to the latest start
+  already brings the floor back. Reads of many keys under writes are mostly in
+  this case. A call that reads only keys that did not change within the bound
+  checks them each time its floor expires. The measurements are in [the performance
   investigations](../../hack/perf/investigations.md#2026-12-02-a-stale-view-checks-its-recent-leaves-when-its-floor-expires).
 - A view reads more leaves from the backend. A batch also checks leaves that
   the view does not read again.
@@ -114,6 +121,16 @@ call, does not check other leaves.
 - **A separate refresh round when the floor expires.** It adds a round trip to
   calls that need none. A call whose floor is older than the bound and that
   needs no check is cheap.
+- **Check the recent leaves on each expired floor, also when the raise to the
+  latest start brings it back.** Reads of one key gain more, but reads of ten
+  keys commit fewer calls. Their calls already check their lagging leaves
+  together, so the batch saves few checks. It also has more leaves than the
+  parallelism and takes two round trips, and the floor at the barrier makes the
+  leaves outside the batch lag.
+- **Check the recent leaves in the background.** The call then waits only for
+  its own checks. But the floor at the barrier still makes the leaves outside
+  the batch lag, and reads of ten keys still commit fewer calls. It also needs
+  a task with a limit of its own.
 - **Limit the batch to one round trip.** In a cut with many leaves, few recent
   leaves fit, and reads of ten keys commit fewer calls than with ADR-112.
 - **Check the recent leaves on each move of the floor.** It changes the cost of

@@ -13,12 +13,18 @@ This file is evidence, not a record of accepted behavior:
 
 Status: accepted
 ([ADR-113](../../docs/adr/113-a-stale-view-checks-its-recent-leaves-when-its-floor-expires.md)).
-When the floor of a view is older than the bound and a call must check a leaf,
-the call also checks every leaf of its cut and the recent leaves of the view in
-the same batch, and the floor rises to the barrier of the call.
-`stale-reads-view-scan-counters` then commits 34,020 calls, not 16,128, and the
-point-read views of `stale-reads-view-counters` commit more calls too.
-In the `stale-reads` grid, `scan-view` is about 1% slower from 50 writers up.
+When the floor of a view would stay older than the bound and a call must check
+a leaf, the call also checks every leaf of its cut and the recent leaves of the
+view in the same batch, and the floor rises to the barrier of the call. The
+floor stays older than the bound when every interval of the cut started before
+the staleness cutoff. `stale-reads-view-scan-counters` then commits 34,020
+calls, not 16,128. In the timing case `stale-reads-view`, the point-read views
+do not change beyond the variation between runs. In the `stale-reads` grid,
+`scan-view` is about 1% slower from 50 writers up.
+
+The first rule had no condition on the start of the cut. The sections up to
+"The cost on `scan-view`" measure it. It made `stale-view-multi` slower, and
+the last section explains the cause and the condition.
 
 ### Setup
 
@@ -113,6 +119,74 @@ that was not confirmed after the floor. That gives about 30 more calls with a
 check in each window. The scan reads about 10 of about 320 leaves in 5
 collections, so the recent leaves of the view are seldom the leaves of its next
 calls.
+
+### A floor that comes back: the cost on `stale-view-multi`
+
+The CI comparison runs `stale-reads-view-counters` with a window of 500 ms, not
+10 s. With the first rule, `stale-view-multi` committed 7,579 calls there, not
+9,243 (−18%), and the five runs gave the same counts. With other windows, it
+committed 5% fewer calls at 1 s, 11% fewer at 2 s, 4% fewer at 5 s, and 4% more
+at 10 s. The timing case `stale-reads-view` (latency jitter, 32 runs, 2 s) gave
+a median of −4.5% for `stale-view-multi`, with a 95% bootstrap interval of
+[−8.9%, −2.3%], and +23.2% for `stale-view-single`.
+
+Temporary timing in `NodeCut::refresh`, with the warm-up included:
+
+| | ADR-112, 500 ms | First rule, 500 ms | ADR-112, 2 s | First rule, 2 s |
+| --- | ---: | ---: | ---: | ---: |
+| Calls of `stale-view-multi` with a check | 37 | 35 | 71 | 62 |
+| Lagging leaves for each check | 4.2 | 4.9 | 4.2 | 4.5 |
+| Mean time of a check | 13.1 ms | 16.3 ms | 13.1 ms | 17.5 ms |
+| Batches with the recent leaves | - | 6, 24 ms each | - | 12, 22 ms each |
+
+- A call of `stale-view-multi` reads 10 keys, so it already checks its lagging
+  leaves together. The batches with the recent leaves saved only 2 and 9 calls
+  with a check.
+- A batch with the recent leaves has the 10 leaves of the cut and up to 16
+  recent leaves. It has more leaves than the parallelism of 16, so it takes two
+  round trips. At 500 ms, the extra 85 ms in checks is about 1,570 calls of
+  `stale-view-multi`, and the loss was 1,664 calls.
+- With ADR-112, the floor of `stale-view-multi` seldom stays older than the
+  bound. One of its 10 keys usually changed within the bound, so the raise to
+  the latest start brings the floor back.
+
+Variants, calls of `stale-view-multi` in `stale-reads-view-counters`:
+
+| Variant | 500 ms | 1 s | 2 s | 5 s | 10 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ADR-112 | 9,243 | 17,749 | 35,874 | 89,974 | 170,946 |
+| First rule | 7,579 | 16,853 | 31,940 | 86,492 | 178,160 |
+| Batch of one round trip, the call waits | 8,734 | 14,362 | 29,782 | 81,214 | 163,398 |
+| The call waits only for its lagging leaves | 8,754 | 17,191 | 32,367 | 79,611 | 158,192 |
+| Only when the floor stays older than the bound | 10,194 | 19,290 | 37,499 | 87,910 | 181,589 |
+
+- The batch of one round trip had the lagging leaves first, then the other
+  leaves of the cut and the recent leaves, at most the parallelism in all. A
+  check of a state that is already current at the barrier did not count.
+- In the variant where the call waits only for its lagging leaves, a detached
+  task checked the other leaves, at most the free slots of the parallelism.
+  `stale-view-multi` still lost calls, so the wait is not the main cause. The
+  floor at the barrier makes the leaves outside the batch lag.
+- The last variant is the change. It adds one condition: every interval of the
+  cut started before the staleness cutoff.
+
+The change against ADR-112:
+
+| Case | Result |
+| --- | --- |
+| `stale-reads-view-scan-counters` | 34,020 calls (16,128) |
+| `stale-reads-view-counters`, 500 ms | `stale-view-single` +43%, `stale-view-multi` +10% |
+| `stale-reads-view-counters`, 1 s, 2 s, 5 s, 10 s | `stale-view-single` +8%, +4%, −10%, −1%; `stale-view-multi` +9%, +5%, −2%, +6% |
+| `stale-reads-view`, 32 runs | `stale-view-single` +7.2% [−2.1%, +12.2%], `stale-view-multi` +0.6% [−1.7%, +3.4%] |
+
+- The counters of one window are one sample of the cell. Their changes between
+  windows are as large as the effects that the variants measure, so the timing
+  case decides.
+- In the `stale-reads` grid, the view shapes were faster or equal at 50 to 200
+  writers, `scan-view` was about 1% slower from 50 writers up, and
+  `ro-multi-stale` took 0.71 ms at 100 writers (ADR-112: 0.62 ms). That shape
+  uses a new view for each call, so this change does not run for it. It uses
+  the states that the views keep, as "The grid" shows. No cell had failures.
 
 ## 2026-11-30: a stale view cuts a range scan with the membership interval
 

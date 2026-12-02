@@ -232,6 +232,29 @@ async fn a_new_view_checks_only_the_leaves_that_lag() {
     assert_eq!(backend_ops(&db, &before), (1, 0, 0));
 }
 
+/// When a state of the cut started within the bound, the raise to the latest
+/// start brings an expired floor back within the bound, so a call checks only
+/// the leaves that lag (ADR-113).
+#[tokio::test(start_paused = true)]
+async fn a_view_whose_cut_starts_within_the_bound_checks_only_the_leaves_that_lag() {
+    let db = Database::open("example", mem()).await.unwrap();
+    let collections = collections_with_one_key(&db).await;
+    tx_read_all(&db, &collections).await;
+    let view = db.stale(STALENESS);
+    view_read_all(&view, &collections).await;
+
+    tokio::time::sleep(STALENESS * 2).await;
+    collections[1].write(b"k", b"new").await.unwrap();
+    let before = db.stats();
+    assert_eq!(
+        view_read_all(&view, &collections[..2]).await,
+        [b"v".to_vec(), b"new".to_vec()]
+    );
+    // `c0` lags, and so does `c1`: the write gives its new state no
+    // confirmation after its start. The other leaves are not checked.
+    assert_eq!(backend_ops(&db, &before), (2, 0, 0));
+}
+
 /// A write of another key of a leaf gives the leaf a new state, but the read
 /// key keeps its writer, so the view keeps its cut point.
 #[tokio::test(start_paused = true)]

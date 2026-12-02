@@ -127,10 +127,11 @@ impl<'a> NodeCut<'a> {
     /// current after the barrier of the target, or the current state shows
     /// the same part.
     ///
-    /// When the floor of the stale view expired and a part lags, the batch also
-    /// checks the other leaf states of the cut and the recent leaves of the
-    /// view (ADR-113). Their checks only update the decoded cache, so that they
-    /// reach the floor that [`raise_floor`](Self::raise_floor) then sets.
+    /// When the floor of the stale view would stay older than the bound and a
+    /// part lags, the batch also checks the other leaf states of the cut and
+    /// the recent leaves of the view (ADR-113). Their checks only update the
+    /// decoded cache, so that they reach the floor that
+    /// [`raise_floor`](Self::raise_floor) then sets.
     pub async fn refresh(&self, target: &CutTarget) -> Result<bool, StorageError> {
         let lagging: Vec<_> = self.lagging(target).collect();
         let mut observations: Vec<_> = lagging
@@ -179,13 +180,13 @@ impl<'a> NodeCut<'a> {
         );
     }
 
-    /// Reports whether the floor of the view expired and a part lags, so that
-    /// the call checks a leaf anyway and can bring the recent leaves of the
-    /// view to its barrier in the same batch. The parts of the cut of a view
-    /// keep the intervals that the search found, so the checks do not change
-    /// the answer.
+    /// Reports whether the floor of the view would stay older than the bound
+    /// and a part lags, so that the call checks a leaf anyway and can bring
+    /// the recent leaves of the view to its barrier in the same batch. The
+    /// parts of the cut of a view keep the intervals that the search found, so
+    /// the checks do not change the answer.
     fn catches_up(&self, target: &CutTarget) -> bool {
-        target.floor_expired() && self.lagging(target).next().is_some()
+        target.floor_stays_expired() && self.lagging(target).next().is_some()
     }
 
     /// The leaf states that a catch-up checks beside the lagging parts: the
