@@ -26,7 +26,7 @@ use crate::{
 
 use super::harness::{InstanceId, SimWorkload, open_det_db};
 use super::slow_backend::BOUNDARY_EPSILON;
-use super::{CLIENT_COUNT, SimMedia, key_name, tiny_node_size_policy};
+use super::{CLIENT_COUNT, SimCaches, key_name, tiny_node_size_policy};
 
 mod collections;
 
@@ -1504,7 +1504,7 @@ impl SimWorkload for HistoryWorkload {
 
     fn open_db(
         backend: &Arc<dyn Backend>,
-        media: Option<SimMedia>,
+        caches: SimCaches,
     ) -> impl Future<Output = Result<Database, Error>> {
         // Three preseeded keys exceed the two-entry leaf cap. The same public
         // histories therefore cross a B-link split without exposing topology
@@ -1513,7 +1513,7 @@ impl SimWorkload for HistoryWorkload {
             backend,
             tiny_node_size_policy(),
             InlinePolicy::default(),
-            media,
+            caches,
         )
     }
 
@@ -1584,7 +1584,7 @@ impl SimWorkload for HistoryWorkload {
         &self,
         _backbone: &Arc<dyn glassdb_backend::Backend>,
         _state: &Arc<Self::State>,
-        _media: Option<SimMedia>,
+        _caches: SimCaches,
     ) -> Option<rt::JoinHandle<()>> {
         // Point and concurrent-group reads are recorded inside explicit
         // transaction programs. The long-lived snapshot observer is

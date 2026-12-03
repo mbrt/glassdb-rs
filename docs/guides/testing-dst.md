@@ -63,7 +63,10 @@ database instances, so one input exercises both concurrent coordinator rounds
 inside an instance and independent instances over one backend. Each instance
 owns its caches, backend transport, and crash/restart lifetime: a crash
 interrupts the streams of that instance, and a restart continues each stream
-after its last attempted operation. The optional cycle observer uses a separate
+after its last attempted operation. In a quarter of the runs, the seed gives
+the instances and the observer a small decoded cache, so that they evict
+states. The default size holds every decoded state of a workload. The optional
+cycle observer uses a separate
 instance and a faultless transport. Generated streams can be empty, and
 per-client operation counts are bounded, so small cases stay easy to generate
 and minimize and the exact-history checker stays affordable. This fixed pairing
@@ -298,7 +301,9 @@ This is the current approach's clearest win, and the reason it exists.
   the seeds target depth 3, and the rest depth 4 or 5. They run
   written workloads, and workloads that the `Arbitrary` decoders generate from
   each seed. The seed also selects the faults: which ops delay, drop, or lose
-  their ack, when instances crash, and when outages open. A **schedule tape**
+  their ack, and the client operation at which an instance crashes or an
+  outage opens. A crash or an outage can thus land in any part of a run,
+  whatever its length. A **schedule tape**
   (`tape[pos] % ready.len()` chooses the next task) and a **fault tape** let a
   test fix one interleaving and one fault schedule. All replay byte-for-byte.
   Coverage-guided fuzzing over the same tapes was removed: on reintroduced bugs

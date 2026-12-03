@@ -21,7 +21,7 @@ impl<'a> HolderWait<'a> {
     pub(super) fn new(monitor: &'a Monitor) -> Self {
         Self {
             monitor,
-            backoff: Mutex::new(monitor.inner.holder_poll.backoff()),
+            backoff: Mutex::new(monitor.inner.retry.holder_poll.backoff()),
         }
     }
 
@@ -44,7 +44,7 @@ impl<'a> HolderWait<'a> {
             _ = glassdb_concurr::rt::sleep(delay) => None,
         };
         if status.is_some() {
-            *self.backoff.lock().unwrap() = self.monitor.inner.holder_poll.backoff();
+            *self.backoff.lock().unwrap() = self.monitor.inner.retry.holder_poll.backoff();
         }
         Ok(status)
     }

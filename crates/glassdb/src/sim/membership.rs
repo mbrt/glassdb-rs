@@ -11,7 +11,7 @@ use crate::{CollectionPath, Database, Error, KeyScan};
 
 use super::harness::{InstanceId, SimWorkload, open_det_db};
 use super::{
-    CLIENT_COUNT, MAX_OPS_PER_CLIENT, SimMedia, assert_valid_listing, key_name,
+    CLIENT_COUNT, MAX_OPS_PER_CLIENT, SimCaches, assert_valid_listing, key_name,
     merging_node_size_policy, tiny_node_size_policy,
 };
 // ===========================================================================
@@ -202,16 +202,13 @@ impl SimWorkload for MembershipWorkload {
         Mutex::new(MembershipAcct::new())
     }
 
-    async fn open_db(
-        backend: &Arc<dyn Backend>,
-        media: Option<SimMedia>,
-    ) -> Result<Database, Error> {
+    async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
         // A tiny split soft cap so a handful of keys forces B-link splits.
         open_det_db(
             backend,
             tiny_node_size_policy(),
             glassdb_storage::InlinePolicy::default(),
-            media,
+            caches,
         )
         .await
     }
@@ -347,15 +344,12 @@ impl SimWorkload for MergingMembershipWorkload {
         self.0.new_state()
     }
 
-    async fn open_db(
-        backend: &Arc<dyn Backend>,
-        media: Option<SimMedia>,
-    ) -> Result<Database, Error> {
+    async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
         open_det_db(
             backend,
             merging_node_size_policy(),
             glassdb_storage::InlinePolicy::default(),
-            media,
+            caches,
         )
         .await
     }

@@ -202,6 +202,7 @@ mod tests {
     use glassdb_storage::{CachedStore, CollectionStore, LockType, Timeline};
 
     use super::*;
+    use crate::RetryTiming;
     use crate::monitor::Monitor;
 
     fn new_catalog() -> (
@@ -225,8 +226,7 @@ mod tests {
             transactions.clone(),
             timeline.clone(),
             Arc::downgrade(&background),
-            RetrySchedule::default(),
-            RetrySchedule::default(),
+            RetryTiming::uniform(RetrySchedule::default()),
             crate::monitor::ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );

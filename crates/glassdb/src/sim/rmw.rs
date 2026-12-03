@@ -9,7 +9,7 @@ use arbitrary::{Arbitrary, Unstructured};
 
 use crate::{Collection, CollectionPath, Database, Error, InlinePolicy, NodeSizePolicy};
 
-use super::SimMedia;
+use super::SimCaches;
 use super::harness::{InstanceId, SimWorkload, open_det_db};
 use super::{CLIENT_COUNT, MAX_OPS_PER_CLIENT, key_name, read_int, try_read_int, write_int};
 /// Number of distinct keys the workload operates on.
@@ -234,7 +234,7 @@ impl SimWorkload for RmwWorkload {
 
     fn open_db(
         backend: &std::sync::Arc<dyn glassdb_backend::Backend>,
-        media: Option<SimMedia>,
+        caches: SimCaches,
     ) -> impl Future<Output = Result<Database, Error>> {
         // Two distinct direct increments fill the inline budget of a leaf, so
         // the existing contention/fault schedules also cover inline rejections
@@ -247,7 +247,7 @@ impl SimWorkload for RmwWorkload {
                 max_value_bytes: 8,
                 max_leaf_bytes: 16,
             },
-            media,
+            caches,
         )
     }
 
@@ -320,7 +320,7 @@ mod sim_tests {
                 &backend,
                 NodeSizePolicy::default(),
                 InlinePolicy::default(),
-                None,
+                SimCaches::default(),
             )
             .await
             .unwrap();

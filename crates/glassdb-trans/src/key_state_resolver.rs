@@ -379,6 +379,7 @@ mod tests {
     use glassdb_storage::{CachedStore, KeyLockState, Timeline};
 
     use super::*;
+    use crate::RetryTiming;
     use crate::monitor::ProtocolTiming;
 
     const INLINE_VALUE: &[u8] = b"inline-value";
@@ -392,8 +393,7 @@ mod tests {
             transactions,
             timeline,
             Arc::downgrade(&background),
-            RetrySchedule::default(),
-            RetrySchedule::default(),
+            RetryTiming::uniform(RetrySchedule::default()),
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );
@@ -897,8 +897,7 @@ mod tests {
             transactions.clone(),
             timeline.clone(),
             Arc::downgrade(&background),
-            RetrySchedule::default(),
-            RetrySchedule::default(),
+            RetryTiming::uniform(RetrySchedule::default()),
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         ));

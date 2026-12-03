@@ -591,3 +591,93 @@ fn pct_seed_breadth_holds_exact_history_while_leaves_merge() {
     workload.pct_sweep(FaultConfig::none());
     workload.pct_sweep(FaultConfig::failures(super::FAULT_INTENSITY));
 }
+
+/// Increments of key 2 that also read key 0 and key 1, by three clients,
+/// while the fourth client deletes key 0 and key 1 and writes them again. A
+/// write can split the seeded leaf, and an increment then locks two leaves.
+/// The increments conflict on the same leaves, so an increment can retry its
+/// locks until it acquires them serially (ADR-020). The deletes leave the left
+/// leaf with no live entries, so it merges into its right sibling (ADR-073),
+/// and the next writes split it again. A merge stops while transactions hold
+/// the leaf, and tries again later, so the scans after the deletes give it the
+/// time to land. The locks of the increments thus race the changes of
+/// topology.
+fn contended_merge_history() -> Covered<HistoryWorkload> {
+    let increment = vec![
+        I::ReadGroup {
+            reads: vec![(0, 0), (1, 1)],
+        },
+        I::Read {
+            key: 2,
+            register: 0,
+        },
+        I::Yield,
+        I::WriteIncremented {
+            key: 2,
+            register: 0,
+        },
+    ];
+    let scans = |count| {
+        std::iter::repeat_with(|| {
+            vec![I::Scan {
+                start: 0,
+                end: 3,
+                after: None,
+                limit: 3,
+            }]
+        })
+        .take(count)
+    };
+    let reshape: Vec<Vec<I>> = (0..3u8)
+        .flat_map(|round| {
+            std::iter::once(vec![I::Delete { key: 0 }, I::Delete { key: 1 }])
+                .chain(scans(4))
+                .chain(std::iter::once(vec![
+                    I::WriteLiteral {
+                        key: 0,
+                        value: round,
+                    },
+                    I::WriteLiteral {
+                        key: 1,
+                        value: round,
+                    },
+                ]))
+                .chain(scans(2))
+        })
+        .collect();
+    let clients = [
+        vec![increment.clone(); 8],
+        vec![increment.clone(); 8],
+        vec![increment; 8],
+        reshape,
+    ];
+    let workload = HistoryWorkload {
+        clients: clients
+            .into_iter()
+            .enumerate()
+            .map(|(client_id, programs)| {
+                programs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, instructions)| {
+                        transaction((client_id * 32 + index) as u64, client_id, instructions)
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    Covered::new(
+        workload,
+        StructuralCoverage {
+            splits: true,
+            merges: true,
+        },
+    )
+}
+
+#[test]
+fn pct_seed_breadth_holds_exact_history_of_increments_while_leaves_merge() {
+    let workload = contended_merge_history();
+    workload.pct_sweep(FaultConfig::none());
+    workload.pct_sweep(FaultConfig::failures(super::FAULT_INTENSITY));
+}

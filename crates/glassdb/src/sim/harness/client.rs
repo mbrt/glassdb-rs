@@ -8,16 +8,100 @@ use glassdb_backend::Backend;
 use glassdb_concurr::rt;
 use tokio_util::sync::CancellationToken;
 
-use crate::sim::SimMedia;
 use crate::{Database, Error};
 
 use super::super::CLIENTS_PER_INSTANCE;
-use super::{FaultConfig, InstanceId, RunMedia, SimWorkload, client_error_is_admissible};
+use super::{
+    FaultConfig, InstanceId, RunCaches, SimCaches, SimWorkload, client_error_is_admissible,
+};
 
 // A stalled request must not prevent checks of completed and in-doubt work.
 // This bounds foreground execution only; final consistency verification still
-// runs through a fresh database instance.
-const FOREGROUND_LIMIT: Duration = Duration::from_secs(10);
+// runs through a fresh database instance. Without transport failures, the
+// limit is well above the time of the slowest run of each workload, so only a
+// stuck or very slow run reaches it.
+const FOREGROUND_LIMIT: Duration = Duration::from_secs(20);
+
+/// Counts the client operations of a run that started, so that a nemesis can
+/// act at a point of the run instead of at a time. The length of a run varies
+/// by seconds between workloads and faults, so a time that the seed selects
+/// often lands only at the start of the run, or after its end.
+pub(super) struct ClientProgress {
+    total: usize,
+    started: AtomicUsize,
+    /// The lowest count that a waiter needs, so that an operation start wakes
+    /// the waiters only when they can act.
+    wake_at: AtomicUsize,
+    /// Whether each instance task still runs.
+    running: Vec<AtomicBool>,
+    finished: AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+impl ClientProgress {
+    fn new(total: usize, instances: usize) -> Self {
+        Self {
+            total,
+            started: AtomicUsize::new(0),
+            wake_at: AtomicUsize::new(usize::MAX),
+            running: (0..instances).map(|_| AtomicBool::new(true)).collect(),
+            finished: AtomicBool::new(false),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Returns the instances whose tasks still run, in ascending order.
+    pub(super) fn running_instances(&self) -> Vec<usize> {
+        (0..self.running.len())
+            .filter(|instance| self.running[*instance].load(Ordering::SeqCst))
+            .collect()
+    }
+
+    fn finish_instance(&self, instance: usize) {
+        self.running[instance].store(false, Ordering::SeqCst);
+    }
+
+    /// Returns the number of planned client operations of the run.
+    pub(super) fn total(&self) -> usize {
+        self.total
+    }
+
+    fn start_operation(&self) {
+        let started = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+        if started >= self.wake_at.load(Ordering::SeqCst) {
+            // Each waiter that cannot act yet registers its count again.
+            self.wake_at.store(usize::MAX, Ordering::SeqCst);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Records that the clients stopped. A client can stop before its last
+    /// operation, so a wait for a later operation then ends.
+    pub(super) fn finish(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Waits until `count` client operations started. Returns `false` when
+    /// the clients stopped first.
+    pub(super) async fn wait_for(&self, count: usize) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the checks, so no change between a check and
+            // the wait is lost.
+            changed.as_mut().enable();
+            if self.started.load(Ordering::SeqCst) >= count {
+                return true;
+            }
+            if self.finished.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.wake_at.fetch_min(count, Ordering::SeqCst);
+            changed.await;
+        }
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum InstanceExit {
@@ -30,6 +114,7 @@ enum InstanceExit {
 pub(super) struct ClientRunner {
     handles: Vec<rt::JoinHandle<bool>>,
     signals: Vec<CancellationToken>,
+    progress: Arc<ClientProgress>,
 }
 
 impl ClientRunner {
@@ -37,7 +122,7 @@ impl ClientRunner {
     pub(super) fn spawn<W: SimWorkload>(
         client_ops: Vec<Vec<W::Op>>,
         instance_backends: Vec<Arc<dyn Backend>>,
-        run_media: Option<&RunMedia>,
+        caches: &RunCaches,
         state: &Arc<W::State>,
         faults: FaultConfig,
     ) -> Self {
@@ -45,6 +130,10 @@ impl ClientRunner {
             instance_backends.len(),
             client_ops.len().div_ceil(CLIENTS_PER_INSTANCE)
         );
+        let progress = Arc::new(ClientProgress::new(
+            client_ops.iter().map(Vec::len).sum(),
+            instance_backends.len(),
+        ));
         let mut clients = client_ops.into_iter();
         let next_instance = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::with_capacity(instance_backends.len());
@@ -63,25 +152,38 @@ impl ClientRunner {
                     })
                 })
                 .collect();
-            handles.push(rt::spawn(
-                InstanceTask::<W> {
-                    clients,
-                    backend,
-                    signal,
-                    state: state.clone(),
-                    media: run_media.map(|media| media.instances[instance].clone()),
-                    faults,
-                    next_instance: next_instance.clone(),
-                }
-                .run(),
-            ));
+            let task = InstanceTask::<W> {
+                clients,
+                backend,
+                signal,
+                state: state.clone(),
+                caches: caches.instance(instance),
+                faults,
+                next_instance: next_instance.clone(),
+                progress: progress.clone(),
+            };
+            let progress = progress.clone();
+            handles.push(rt::spawn(async move {
+                let timed_out = task.run().await;
+                progress.finish_instance(instance);
+                timed_out
+            }));
         }
-        Self { handles, signals }
+        Self {
+            handles,
+            signals,
+            progress,
+        }
     }
 
     /// Returns the instance signals targeted by the crash nemesis.
     pub(super) fn signals(&self) -> &[CancellationToken] {
         &self.signals
+    }
+
+    /// Returns the progress of the client operations of the run.
+    pub(super) fn progress(&self) -> &Arc<ClientProgress> {
+        &self.progress
     }
 
     /// Collects instance results and reports whether a foreground limit was reached.
@@ -112,11 +214,12 @@ struct InstanceTask<W: SimWorkload> {
     backend: Arc<dyn Backend>,
     signal: CancellationToken,
     state: Arc<W::State>,
-    media: Option<SimMedia>,
+    caches: SimCaches,
     faults: FaultConfig,
     /// Shared by every instance task of the run, so each open gets a new
     /// identifier.
     next_instance: Arc<AtomicU64>,
+    progress: Arc<ClientProgress>,
 }
 
 impl<W: SimWorkload> InstanceTask<W> {
@@ -125,7 +228,7 @@ impl<W: SimWorkload> InstanceTask<W> {
         if exit == InstanceExit::Finished {
             return false;
         }
-        if let Some(media) = &self.media {
+        if let Some(media) = &self.caches.media {
             // All client handles and the owning database must be dropped before
             // the shared cache medium can crash and reopen.
             media.crash();
@@ -144,7 +247,7 @@ impl<W: SimWorkload> InstanceTask<W> {
 
     /// Runs one database instance until its streams finish or it crashes.
     async fn run_until_stopped(&self, signal: CancellationToken) -> InstanceExit {
-        let db = match W::open_db(&self.backend, self.media.clone()).await {
+        let db = match W::open_db(&self.backend, self.caches.clone()).await {
             Ok(db) => db,
             Err(error) => {
                 Self::assert_admissible_error(self.faults, "opening client database", error);
@@ -164,11 +267,12 @@ impl<W: SimWorkload> InstanceTask<W> {
             let state = self.state.clone();
             let signal = signal.clone();
             let faults = self.faults;
+            let progress = self.progress.clone();
             handles.push(rt::spawn(async move {
                 tokio::select! {
                     biased;
                     _ = signal.cancelled() => {}
-                    _ = Self::run_operations(&db, &instance, &client, &state, faults) => {}
+                    _ = Self::run_operations(&db, &instance, &client, &state, &progress, faults) => {}
                 }
             }));
         }
@@ -203,6 +307,7 @@ impl<W: SimWorkload> InstanceTask<W> {
         instance: &W::Instance,
         client: &ClientStream<W::Op>,
         state: &W::State,
+        progress: &ClientProgress,
         faults: FaultConfig,
     ) {
         let consumed = client.consumed.load(Ordering::SeqCst);
@@ -210,6 +315,7 @@ impl<W: SimWorkload> InstanceTask<W> {
             // Publish consumption before invocation so cancellation cannot replay
             // an operation that may already have changed storage.
             client.consumed.store(operation + 1, Ordering::SeqCst);
+            progress.start_operation();
             if let Err(error) = W::run_op(db, instance, op, state).await {
                 Self::assert_admissible_error(faults, "running client operation", error);
                 if !W::CONTINUE_AFTER_ADMISSIBLE_ERROR {
@@ -655,11 +761,8 @@ mod sim_tests {
             }
         }
 
-        async fn open_db(
-            backend: &Arc<dyn Backend>,
-            media: Option<SimMedia>,
-        ) -> Result<Database, Error> {
-            HistoryWorkload::open_db(backend, media).await
+        async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
+            HistoryWorkload::open_db(backend, caches).await
         }
 
         async fn seed(&self, db: &Database) {
@@ -784,12 +887,12 @@ mod sim_tests {
                             }],
                         }];
                         let state = Arc::new(workload.new_state());
-                        let media = cached.then(|| RunMedia::new(0, 2));
+                        let caches = RunCaches::new(0, 2, cached);
                         // Use the ordinary public backend interface for injection.
                         // No transaction record, fence, cache, or monitor state
                         // participates in error classification or verification.
                         let seed_backend: Arc<dyn Backend> = workload.backend.clone();
-                        let seed = RecoveryWorkload::open_db(&seed_backend, None)
+                        let seed = RecoveryWorkload::open_db(&seed_backend, SimCaches::default())
                             .await
                             .unwrap();
                         workload.seed(&seed).await;
@@ -797,17 +900,16 @@ mod sim_tests {
                         let mut clients = ClientRunner::spawn::<RecoveryWorkload>(
                             workload.history.clients.clone(),
                             vec![seed_backend.clone(), seed_backend.clone()],
-                            media.as_ref(),
+                            &caches,
                             &state,
                             FaultConfig::failures(0),
                         );
                         assert!(
                             !clients.join().await,
-                            "foreground limit reached: peer={peer}, failure={failure:?}, cached={}, public outcomes={:?}",
-                            media.is_some(),
+                            "foreground limit reached: peer={peer}, failure={failure:?}, cached={cached}, public outcomes={:?}",
                             state.outcomes.lock().unwrap()
                         );
-                        let verify = RecoveryWorkload::open_db(&seed_backend, None)
+                        let verify = RecoveryWorkload::open_db(&seed_backend, SimCaches::default())
                             .await
                             .unwrap();
                         workload.verify(&verify, &state, true).await;

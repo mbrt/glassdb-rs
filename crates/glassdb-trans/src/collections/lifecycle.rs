@@ -687,8 +687,7 @@ mod tests {
             TxRecordStore::new(store.objects.clone(), DbPrefix::try_from("db").unwrap()),
             store.timeline.clone(),
             Arc::downgrade(&background),
-            RetrySchedule::default(),
-            RetryTiming::default().holder_poll,
+            RetryTiming::default(),
             crate::monitor::ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );

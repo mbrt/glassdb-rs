@@ -9,10 +9,11 @@ use glassdb_concurr::RetrySchedule;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryTiming {
     /// Retries of a CAS round on a leaf or a collection record that lost to
-    /// the write of another transaction. The other writer is a short time
-    /// ahead, so a short delay is enough. If the delay grows to seconds, a
-    /// database instance that keeps winning can starve the others. Defaults to
-    /// 20 ms first, and at most 300 ms.
+    /// the write of another transaction, and of a wound that lost to the
+    /// refresh of a live owner. The other writer is a short time ahead, so a
+    /// short delay is enough. If the delay grows to seconds, a database
+    /// instance that keeps winning can starve the others. Defaults to 20 ms
+    /// first, and at most 300 ms.
     pub contention: RetrySchedule,
     /// Retries while a backend fails or throttles, or while other
     /// transactions must make progress first: unavailable reads, conditional

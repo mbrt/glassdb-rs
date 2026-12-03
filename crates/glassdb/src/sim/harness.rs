@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Database, Error, PersistentCacheConfig, ProtocolTiming};
 
-use self::client::ClientRunner;
+use self::client::{ClientProgress, ClientRunner};
 use self::nemesis::{FaultTransports, NemesisRunner};
 #[cfg(sim)]
 pub(crate) use self::scheduling::PctSeeds;
@@ -36,12 +36,21 @@ const DB_NAME: &str = "fuzz";
 const SLOW_MUTATION_SEED: u64 = 0x510A_7E00_5EED_BA5E;
 const CACHE_CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
 const CACHE_MEDIA_SEED: u64 = 0xCA43_5EED_D15C_0048;
+const DECODED_CACHE_STREAM: u64 = 0xDEC0_DED0_CA5E_0001;
+/// The decoded cache size of the instances in the runs that make it small.
+/// The default size holds every decoded state of a workload, so only a small
+/// size evicts states.
+const SMALL_DECODED_CACHE_BYTES: usize = 1024;
 
 /// Upper bound on the latency of each request and each reply without transport
-/// failures. One round trip stays below the refresh interval of
-/// [`ProtocolTiming::simulation`] (half the pending timeout), so the lease of a
-/// live transaction expires only when several delays add up.
-const FAULTLESS_MAX_DELAY: Duration = Duration::from_millis(10);
+/// failures. A round trip can pass the refresh interval of
+/// [`ProtocolTiming::simulation`], so a reply often arrives after other
+/// instances changed its object. The refresh interval plus one round trip can
+/// pass the pending timeout, so the lease of a live transaction can expire
+/// when the reply of one refresh and the request of the next are both slow.
+/// A bound of 30 ms or more gives fewer distinct landing orders, and runs
+/// without transport failures time out.
+const FAULTLESS_MAX_DELAY: Duration = Duration::from_millis(20);
 
 /// Identifies one database instance of a simulation run.
 ///
@@ -122,21 +131,34 @@ impl FaultConfig {
     }
 }
 
+/// The caches of one simulation database.
+#[derive(Clone, Default)]
+pub struct SimCaches {
+    /// The simulated media of the persistent cache. `None` turns the
+    /// persistent cache off.
+    pub media: Option<SimMedia>,
+    /// The size of the decoded cache in bytes. `None` keeps the default size.
+    pub decoded_cache_size: Option<usize>,
+}
+
 /// Opens a simulation database with the given node size and inline policies,
-/// and optional persistent-cache media. Every simulation database has the
-/// default topology policy, because it is the one that the simulation must
-/// cover.
+/// and caches. Every simulation database has the default topology policy,
+/// because it is the one that the simulation must cover.
 pub(crate) async fn open_det_db(
     backend: &Arc<dyn Backend>,
     node_size_policy: NodeSizePolicy,
     inline_policy: InlinePolicy,
-    media: Option<SimMedia>,
+    caches: SimCaches,
 ) -> Result<Database, Error> {
     let builder = Database::builder(DB_NAME, backend.clone())
         .node_size_policy(node_size_policy)
         .inline_policy(inline_policy)
         .protocol_timing(ProtocolTiming::simulation());
-    let builder = if let Some(media) = media {
+    let builder = match caches.decoded_cache_size {
+        Some(bytes) => builder.cache_size(bytes),
+        None => builder,
+    };
+    let builder = if let Some(media) = caches.media {
         builder.simulated_persistent_cache(
             PersistentCacheConfig {
                 directory: PathBuf::from("simulated-fuzz-cache"),
@@ -199,6 +221,57 @@ impl RunMedia {
     }
 }
 
+/// The caches of the databases of one run.
+pub(super) struct RunCaches {
+    media: Option<RunMedia>,
+    decoded_cache_size: Option<usize>,
+}
+
+impl RunCaches {
+    /// Creates the caches of a run. With `cached`, the instances use the
+    /// persistent cache. The seed selects the media decisions, and a small
+    /// decoded cache for the instances and the observer of a quarter of the
+    /// runs, so that they evict states. Initialization and verification keep
+    /// the default size.
+    pub(super) fn new(seed: u64, instance_count: usize, cached: bool) -> Self {
+        let small = glassdb_concurr::Rng::new(seed ^ DECODED_CACHE_STREAM)
+            .next_u64()
+            .is_multiple_of(4);
+        Self {
+            media: cached.then(|| RunMedia::new(seed, instance_count)),
+            decoded_cache_size: small.then_some(SMALL_DECODED_CACHE_BYTES),
+        }
+    }
+
+    fn init_and_verify(&self) -> SimCaches {
+        SimCaches {
+            media: self
+                .media
+                .as_ref()
+                .map(|media| media.init_and_verify.clone()),
+            decoded_cache_size: None,
+        }
+    }
+
+    /// Returns the caches of the instance `instance`.
+    pub(super) fn instance(&self, instance: usize) -> SimCaches {
+        SimCaches {
+            media: self
+                .media
+                .as_ref()
+                .map(|media| media.instances[instance].clone()),
+            decoded_cache_size: self.decoded_cache_size,
+        }
+    }
+
+    fn observer(&self) -> SimCaches {
+        SimCaches {
+            media: self.media.as_ref().map(|media| media.observer.clone()),
+            decoded_cache_size: self.decoded_cache_size,
+        }
+    }
+}
+
 // Fault-tape stream layout: one stream for each nemesis, plus one per instance
 // transport (so each instance has its own fault decisions).
 const CRASH_STREAM: usize = 0;
@@ -232,6 +305,7 @@ fn spawn_nemeses(
     seed: u64,
     streams: &[Vec<u8>; FAULT_STREAMS],
     signals: &[CancellationToken],
+    progress: &Arc<ClientProgress>,
     transports: &FaultTransports,
 ) -> NemesisRunner {
     let mut nemeses = NemesisRunner::new();
@@ -239,9 +313,9 @@ fn spawn_nemeses(
         return nemeses;
     }
     let crash_tape = Tape::new(streams[CRASH_STREAM].clone(), seed ^ 0x00C0_FFEE_C0DE_BEEF);
-    nemeses.spawn_crash(signals, faults.intensity, crash_tape);
+    nemeses.spawn_crash(signals, progress, faults.intensity, crash_tape);
     let outage_tape = Tape::new(streams[OUTAGE_STREAM].clone(), seed ^ 0xFEED_FACE_DEAD_5EED);
-    nemeses.spawn_outage(transports, faults.intensity, outage_tape);
+    nemeses.spawn_outage(transports, progress, faults.intensity, outage_tape);
     nemeses
 }
 
@@ -288,8 +362,8 @@ pub trait SimWorkload: Clone + Default + 'static {
     /// A fresh oracle state for one run.
     fn new_state(&self) -> Self::State;
 
-    /// Opens a database for this workload over `backend` and optional simulated
-    /// cache media. The harness calls this for the seed/verify database and for
+    /// Opens a database for this workload over `backend` with `caches`. The
+    /// harness calls this for the seed/verify database and for
     /// every instance (and restart), so the workload — not the harness — chooses
     /// the node size policy. The default uses production caps; override to
     /// exercise B-link splits with few keys. Implementations must go through
@@ -297,13 +371,13 @@ pub trait SimWorkload: Clone + Default + 'static {
     /// byte-identical replay.
     fn open_db(
         backend: &Arc<dyn Backend>,
-        media: Option<SimMedia>,
+        caches: SimCaches,
     ) -> impl Future<Output = Result<Database, Error>> {
         open_det_db(
             backend,
             NodeSizePolicy::default(),
             InlinePolicy::default(),
-            media,
+            caches,
         )
     }
 
@@ -343,7 +417,7 @@ pub trait SimWorkload: Clone + Default + 'static {
         &self,
         _backbone: &Arc<dyn Backend>,
         _state: &Arc<Self::State>,
-        _media: Option<SimMedia>,
+        _caches: SimCaches,
     ) -> Option<rt::JoinHandle<()>> {
         None
     }
@@ -401,18 +475,13 @@ impl<W: SimWorkload> RunPlan<W> {
         let client_ops: Vec<Vec<W::Op>> = workload.clients().to_vec();
         assert!(client_ops.len() <= CLIENT_COUNT);
         let ninstances = client_ops.len().div_ceil(CLIENTS_PER_INSTANCE);
-        let run_media = cached.then(|| RunMedia::new(seed, ninstances));
+        let caches = RunCaches::new(seed, ninstances, cached);
 
         // Let the workload open and seed its collection(s), over the faultless
         // backbone so setup cannot fail spuriously.
-        let init_db = W::open_db(
-            &backbone,
-            run_media
-                .as_ref()
-                .map(|media| media.init_and_verify.clone()),
-        )
-        .await
-        .expect("open init db");
+        let init_db = W::open_db(&backbone, caches.init_and_verify())
+            .await
+            .expect("open init db");
         workload.seed(&init_db).await;
         init_db.shutdown().await;
         drop(init_db);
@@ -450,7 +519,7 @@ impl<W: SimWorkload> RunPlan<W> {
             backbone,
             log,
             client_ops,
-            run_media,
+            caches,
             state,
             client_backbone,
             transports,
@@ -467,7 +536,7 @@ struct RunContext<W: SimWorkload> {
     backbone: Arc<dyn Backend>,
     log: OpLog,
     client_ops: Vec<Vec<W::Op>>,
-    run_media: Option<RunMedia>,
+    caches: RunCaches,
     state: Arc<W::State>,
     client_backbone: Arc<dyn Backend>,
     transports: FaultTransports,
@@ -478,7 +547,7 @@ impl<W: SimWorkload> RunContext<W> {
         ClientRunner::spawn::<W>(
             std::mem::take(&mut self.client_ops),
             self.transports.take_instance_backends(),
-            self.run_media.as_ref(),
+            &self.caches,
             &self.state,
             self.faults,
         )
@@ -491,14 +560,9 @@ impl<W: SimWorkload> RunContext<W> {
 
         // The workload reads the final committed state (driving recovery of any
         // crashed instance's locks via lease expiry) and asserts its invariant.
-        let verify_db = W::open_db(
-            &self.backbone,
-            self.run_media
-                .as_ref()
-                .map(|media| media.init_and_verify.clone()),
-        )
-        .await
-        .expect("open fresh verification db");
+        let verify_db = W::open_db(&self.backbone, self.caches.init_and_verify())
+            .await
+            .expect("open fresh verification db");
         self.workload
             .verify(
                 &verify_db,
@@ -547,20 +611,19 @@ async fn run_generic<W: SimWorkload>(
     let observer = context.workload.spawn_observer(
         &context.backbone,
         &context.state,
-        context
-            .run_media
-            .as_ref()
-            .map(|media| media.observer.clone()),
+        context.caches.observer(),
     );
     let nemeses = spawn_nemeses(
         context.faults,
         context.seed,
         &context.fault_streams,
         clients.signals(),
+        clients.progress(),
         &context.transports,
     );
 
     let timed_out = clients.join().await;
+    clients.progress().finish();
     // Only transport failures can keep a client from finishing. A slow
     // mutation delays one operation by a few lease periods, far below the
     // foreground limit.
