@@ -170,6 +170,25 @@ impl From<&String> for ObjectKey {
     }
 }
 
+/// The parts of a value that a stale view cuts with intervals of their own,
+/// such as the keys of a leaf (ADR-115). The value of a part never comes back
+/// after it changes.
+pub(crate) trait ValueParts<V> {
+    /// Returns, for each part slot of `new`, the slot of the part of `old`
+    /// that has the same value, or `None`. So `new` carries the starts of
+    /// these parts from `old`. A value with no parts returns no slot.
+    fn same_parts(old: &V, new: &V) -> Vec<Option<usize>>;
+}
+
+/// The parts of a value that has none.
+pub(crate) struct NoParts;
+
+impl<V> ValueParts<V> for NoParts {
+    fn same_parts(_old: &V, _new: &V) -> Vec<Option<usize>> {
+        Vec::new()
+    }
+}
+
 /// Encoding, decoding, and decoded-size accounting for one physical object type.
 ///
 /// Each typed store supplies its own codec; the cache holds the decoded value
@@ -177,6 +196,9 @@ impl From<&String> for ObjectKey {
 pub(crate) trait Codec: Send + Sync + 'static {
     /// The decoded, immutable value cached for this object type.
     type Value: Send + Sync + 'static;
+
+    /// The parts of the decoded value.
+    type Parts: ValueParts<Self::Value>;
 
     /// Decodes an object body into its cached value.
     fn decode(path: &ObjectPath, bytes: &[u8]) -> Result<Self::Value, StorageError>;
@@ -193,15 +215,6 @@ pub(crate) trait Codec: Send + Sync + 'static {
 
     /// Describes this physical object type in diagnostics.
     fn name() -> &'static str;
-
-    /// Returns, for each part slot of `new`, the slot of the part of `old`
-    /// that has the same value, or `None` (ADR-115). A part is a piece of a
-    /// value that a stale view cuts with an interval of its own, and its
-    /// value never comes back after it changes. So `new` carries the starts
-    /// of these parts from `old`. A value with no parts returns no slot.
-    fn same_parts(_old: &Self::Value, _new: &Self::Value) -> Vec<Option<usize>> {
-        Vec::new()
-    }
 }
 
 /// The decoded object cache over a [`Backend`] (ADR-036). Reads and mutations of
@@ -673,9 +686,7 @@ impl CachedStore {
             key.encoded().clone(),
             &revision,
             bytes,
-            invoked,
-            fetched.start(),
-            fetched.part_starts(),
+            fetched.to_persisted(invoked),
         ) {
             fetched.persisted_at(invoked);
         }
@@ -919,7 +930,7 @@ impl<C: Codec> TypedCachedStore<C> {
     /// Adds the interval of the part of `observed` that `part` selects to a cut
     /// search, from every known state of its path and their carried starts
     /// (ADR-103, ADR-115). `part` returns the value of the part in a state and
-    /// its slot in the [`Codec::same_parts`] of the state, and it must select a
+    /// its slot in the [`ValueParts`] of the state, and it must select a
     /// value that never comes back after it changes. Without an interval of
     /// the part, the search uses the interval of `observed`.
     pub(crate) fn add_part_to_cut<S: PartialEq>(
@@ -1043,10 +1054,10 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    #[cfg(sim)]
-    use crate::disk_cache::PathChanges;
-    use crate::disk_cache::PersistentCacheConfig;
     use crate::disk_cache::sim_media::{MediaFaultProfile, SimMedia};
+    #[cfg(sim)]
+    use crate::disk_cache::{EncodedBody, PathChanges};
+    use crate::disk_cache::{PersistedEvidence, PersistentCacheConfig};
     use crate::stale_view::MonotonicFloor;
     use crate::timeline::{PartStarts, StalenessCutoff, TimeSource};
 
@@ -1056,6 +1067,7 @@ mod tests {
 
     impl Codec for Bytes {
         type Value = Vec<u8>;
+        type Parts = NoParts;
         fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
             Ok(bytes.to_vec())
         }
@@ -1170,6 +1182,7 @@ mod tests {
 
     impl Codec for Ints {
         type Value = u64;
+        type Parts = NoParts;
         fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<u64, StorageError> {
             let arr: [u8; 8] = bytes
                 .try_into()
@@ -1381,11 +1394,15 @@ mod tests {
                     .unwrap();
                 persistent.replace(
                     Arc::from("p"),
-                    vec![0xff],
-                    b"untrusted".to_vec(),
-                    SequencePoint::from_raw(1),
-                    None,
-                    PartStarts::default(),
+                    EncodedBody {
+                        revision: vec![0xff],
+                        body: b"untrusted".to_vec(),
+                        evidence: PersistedEvidence {
+                            current_after: SequencePoint::from_raw(1),
+                            start: None,
+                            parts: PartStarts::default(),
+                        },
+                    },
                     change,
                 );
 
@@ -4077,19 +4094,15 @@ mod tests {
 
     #[test]
     fn eviction_reports_each_evicted_present_state() {
+        use entry::EvictedState;
+
         struct Recorder(Mutex<Vec<(String, SequencePoint)>>);
         impl EvictionSink for Recorder {
-            fn evicted(
-                &self,
-                key: &ObjectKey,
-                _: &Revision,
-                evidence: &Evidence,
-                _: &dyn Fn() -> Option<Vec<u8>>,
-            ) {
+            fn evicted(&self, state: &EvictedState<'_>) {
                 self.0
                     .lock()
                     .unwrap()
-                    .push((key.as_str().to_owned(), evidence.get()));
+                    .push((state.key().as_str().to_owned(), state.evidence().get()));
             }
         }
         let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
@@ -4115,9 +4128,11 @@ mod tests {
             v(b"a"),
             1,
             revision,
-            point(5),
-            None,
-            PartStarts::default(),
+            PersistedEvidence {
+                current_after: point(5),
+                start: None,
+                parts: PartStarts::default(),
+            },
         );
         latest.install_absent_result(&ObjectKey::from("gone"), point(7));
         assert_eq!(
@@ -4146,6 +4161,7 @@ mod tests {
 
     impl Codec for Kept {
         type Value = Vec<u8>;
+        type Parts = BytesAtPositions;
         fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
             Ok(bytes.to_vec())
         }
@@ -4161,6 +4177,12 @@ mod tests {
         fn name() -> &'static str {
             "kept"
         }
+    }
+
+    /// The parts of a [`Kept`] value: each byte, in the slot of its position.
+    struct BytesAtPositions;
+
+    impl ValueParts<Vec<u8>> for BytesAtPositions {
         fn same_parts(old: &Vec<u8>, new: &Vec<u8>) -> Vec<Option<usize>> {
             (0..new.len())
                 .map(|slot| (old.get(slot) == new.get(slot)).then_some(slot))
@@ -4384,9 +4406,11 @@ mod tests {
             v(b"a2"),
             2,
             second.revision().unwrap().clone(),
-            second.evidence.get(),
-            second.evidence.start(),
-            parts,
+            PersistedEvidence {
+                current_after: second.evidence.get(),
+                start: second.evidence.start(),
+                parts,
+            },
         );
         let loaded = latest
             .to_observation::<Kept>(ObjectKey::from("p"), latest.result_from_seed(seed))
@@ -4408,18 +4432,22 @@ mod tests {
             v(b"a"),
             1,
             revision.clone(),
-            point(5),
-            None,
-            PartStarts::default(),
+            PersistedEvidence {
+                current_after: point(5),
+                start: None,
+                parts: PartStarts::default(),
+            },
         );
         latest.install_persistent::<Bytes>(
             &ObjectKey::from("same"),
             v(b"a"),
             1,
             revision.clone(),
-            point(5),
-            None,
-            PartStarts::default(),
+            PersistedEvidence {
+                current_after: point(5),
+                start: None,
+                parts: PartStarts::default(),
+            },
         );
         // The persistent cache has no copy of a fetched state until its
         // publication.
@@ -4600,7 +4628,7 @@ mod tests {
         typed.read(&neighbor, Requirement::ANY).await.unwrap();
         let persisted = cache.lookup(Arc::from("p")).await.unwrap();
         assert_eq!(persisted.body, b"two");
-        assert_eq!(persisted.start, written.evidence.start());
+        assert_eq!(persisted.evidence.start, written.evidence.start());
         clear(&log);
 
         let restored = typed.read("p", Requirement::ANY).await.unwrap();

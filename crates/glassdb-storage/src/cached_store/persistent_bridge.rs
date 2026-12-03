@@ -6,15 +6,14 @@ use std::time::Duration;
 use glassdb_backend as backend;
 use glassdb_concurr::rt;
 
-use super::entry::EvictionSink;
+use super::entry::{EvictedState, EvictionSink};
 use super::latest::{LatestStates, PresentSeed};
 use super::path_lane::{PathCoordinator, PathState};
 use super::{Codec, Evidence, ObjectKey, Revision};
 use crate::cache_stats::CacheMetrics;
 use crate::disk_cache::{
-    EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistentCache,
+    EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistedEvidence, PersistentCache,
 };
-use crate::timeline::{PartStarts, SequencePoint};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -162,15 +161,7 @@ impl PersistentBridge {
         let size = C::size(&decoded);
         let value = Arc::new(decoded);
         let revision = Revision::from_backend(backend::Revision::new(token));
-        let seed = latest.install_persistent::<C>(
-            key,
-            value,
-            size,
-            revision,
-            encoded.current_after,
-            encoded.start,
-            encoded.parts,
-        );
+        let seed = latest.install_persistent::<C>(key, value, size, revision, encoded.evidence);
         cache.record_present_hit(key.encoded(), owner);
         Some(seed)
     }
@@ -183,32 +174,27 @@ impl EvictionSink for PersistentBridge {
     /// the watermark is newer than the one that the copy has. The persistent
     /// cache writes it only if its current record of the path is this
     /// revision. When L2 has no copy of the state, it queues the state itself.
-    fn evicted(
-        &self,
-        key: &ObjectKey,
-        revision: &Revision,
-        evidence: &Evidence,
-        body: &dyn Fn() -> Option<Vec<u8>>,
-    ) {
+    fn evicted(&self, state: &EvictedState<'_>) {
         let Some(cache) = &self.cache else {
             return;
         };
-        let path = key.encoded().clone();
+        let (revision, evidence) = (state.revision(), state.evidence());
+        let path = state.key().encoded().clone();
         if !evidence.is_persisted() {
+            if !cache.wants(&path) {
+                return;
+            }
+            let Some(body) = state.body() else {
+                return;
+            };
+            let owner = PathOwner::shared(&self.coordinator.state(&path));
             let watermark = evidence.get();
-            let admitted = cache.admit_evicted(path.clone(), || {
-                let owner: Arc<dyn PathChangeOwner> =
-                    PathOwner::shared(&self.coordinator.state(&path));
-                let record = EncodedBody {
-                    revision: revision.serialize().as_bytes().to_vec(),
-                    body: body()?,
-                    current_after: watermark,
-                    start: evidence.start(),
-                    parts: evidence.part_starts(),
-                };
-                Some((owner, record))
-            });
-            if admitted {
+            let encoded = EncodedBody {
+                revision: revision.serialize().as_bytes().to_vec(),
+                body,
+                evidence: evidence.to_persisted(watermark),
+            };
+            if cache.store(path, owner, encoded) {
                 evidence.persisted_at(watermark);
             }
             return;
@@ -216,10 +202,10 @@ impl EvictionSink for PersistentBridge {
         let Some(watermark) = evidence.unpersisted_watermark() else {
             return;
         };
-        let state = self.coordinator.state(&path);
+        let owner = PathOwner::shared(&self.coordinator.state(&path));
         if cache.advance_watermark(
             path,
-            PathOwner::shared(&state),
+            owner,
             revision.serialize().as_bytes().to_vec(),
             watermark,
         ) {
@@ -265,22 +251,17 @@ impl PersistentChange {
         path: Arc<str>,
         revision: &Revision,
         body: Vec<u8>,
-        current_after: SequencePoint,
-        start: Option<SequencePoint>,
-        parts: PartStarts,
+        evidence: PersistedEvidence,
     ) -> bool {
         let Some(active) = self.active.take() else {
             return false;
         };
-        active.cache.replace(
-            path,
-            revision.serialize().as_bytes().to_vec(),
+        let encoded = EncodedBody {
+            revision: revision.serialize().as_bytes().to_vec(),
             body,
-            current_after,
-            start,
-            parts,
-            active.change,
-        )
+            evidence,
+        };
+        active.cache.replace(path, encoded, active.change)
     }
 
     /// Clears every persistent candidate for the changed path.

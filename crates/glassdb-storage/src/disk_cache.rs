@@ -83,15 +83,34 @@ pub struct OpenedPersistentCache {
     pub last_sequence_point: Option<SequencePoint>,
 }
 
-pub(crate) struct EncodedBody {
-    pub(crate) revision: Vec<u8>,
-    pub(crate) body: Vec<u8>,
+/// The currentness evidence that the persistent cache keeps for one state.
+pub(crate) struct PersistedEvidence {
     pub(crate) current_after: SequencePoint,
     /// The start of the state's currentness interval, when this or an earlier
     /// open observed it.
     pub(crate) start: Option<SequencePoint>,
     /// The carried starts of the parts of the state (ADR-115).
     pub(crate) parts: PartStarts,
+}
+
+/// One state as the persistent cache keeps it.
+pub(crate) struct EncodedBody {
+    pub(crate) revision: Vec<u8>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) evidence: PersistedEvidence,
+}
+
+impl EncodedBody {
+    /// The record bytes that the state takes in `format`, if it fits a record.
+    fn record_bytes(&self, format: &format::CacheFormat) -> Option<u64> {
+        format
+            .record_bytes(
+                self.revision.len(),
+                self.body.len(),
+                self.evidence.parts.len(),
+            )
+            .filter(|size| *size <= format.maximum_record_bytes())
+    }
 }
 
 impl PersistentCache {
@@ -213,15 +232,12 @@ impl PersistentCache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Queues `encoded` as the record of `path`, at the end of `change`.
+    /// Returns whether it was queued: otherwise the change clears the path.
     pub(crate) fn replace(
         &self,
         path: Arc<str>,
-        revision: Vec<u8>,
-        body: Vec<u8>,
-        current_after: SequencePoint,
-        start: Option<SequencePoint>,
-        parts: PartStarts,
+        encoded: EncodedBody,
         change: PendingChange,
     ) -> bool {
         let Some(inner) = &self.inner else {
@@ -231,13 +247,9 @@ impl PersistentCache {
             self.invalidate(path, change);
             return false;
         }
-        let format = &inner.shared.disk.format;
-        let size = match format.record_bytes(revision.len(), body.len(), parts.len()) {
-            Some(size) if size <= format.maximum_record_bytes() => size,
-            _ => {
-                self.invalidate(path, change);
-                return false;
-            }
+        let Some(size) = encoded.record_bytes(&inner.shared.disk.format) else {
+            self.invalidate(path, change);
+            return false;
         };
         let Some(payload) = inner.shared.admission.reserve_payload(size) else {
             self.invalidate(path, change);
@@ -245,11 +257,7 @@ impl PersistentCache {
         };
         inner.enqueue_required(Work::Replace {
             path,
-            revision,
-            body,
-            current_after,
-            start,
-            parts,
+            encoded,
             change,
             payload,
         });
@@ -327,53 +335,56 @@ impl PersistentCache {
         })
     }
 
-    /// Queues the body of a state that the decoded cache evicted, when the
-    /// persistent cache has no copy of it and reads hit its path (ADR-116).
-    /// `evicted` gives the owner of the path and the state, and runs only when
-    /// reads hit the path. Returns whether the work was queued.
+    /// Reports whether the persistent cache would store a new record of
+    /// `path`: reads hit the path (ADR-116). A caller uses it to skip the
+    /// encoding of a record that [`Self::store`] refuses.
+    pub(crate) fn wants(&self, path: &str) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        inner.shared.enabled.load(Ordering::Acquire)
+            && u32::try_from(path.len()).is_ok()
+            && inner
+                .shared
+                .admission
+                .was_hit(inner.shared.disk.path_fingerprint(path))
+    }
+
+    /// Queues `encoded` as the record of `path`, when [`Self::wants`] the path
+    /// and no change of it is pending. The worker writes it only when no
+    /// change of the path started since this call. Returns whether the work
+    /// was queued.
     ///
-    /// The worker writes the state only when no change of the path started
-    /// since this call: the evicted state was then the latest knowledge of
-    /// the path. A change that is pending now skips it.
-    pub(crate) fn admit_evicted(
+    /// The caller makes sure that `encoded` is the latest knowledge of `path`
+    /// at this call, and that the persistent cache has no copy of it. This
+    /// call cannot see a change that ended before it.
+    pub(crate) fn store(
         &self,
         path: Arc<str>,
-        evicted: impl FnOnce() -> Option<(Arc<dyn PathChangeOwner>, EncodedBody)>,
+        owner: Arc<dyn PathChangeOwner>,
+        encoded: EncodedBody,
     ) -> bool {
         let Some(inner) = &self.inner else {
             return false;
         };
-        if !inner.shared.enabled.load(Ordering::Acquire)
-            || u32::try_from(path.len()).is_err()
-            || !inner
-                .shared
-                .admission
-                .was_hit(inner.shared.disk.path_fingerprint(&path))
-        {
+        if !self.wants(&path) {
             return false;
         }
-        let Some((owner, record)) = evicted() else {
-            return false;
-        };
         let (latest, pending) = owner.path_changes().snapshot();
         if pending {
             return false;
         }
-        let format = &inner.shared.disk.format;
-        let size =
-            match format.record_bytes(record.revision.len(), record.body.len(), record.parts.len())
-            {
-                Some(size) if size <= format.maximum_record_bytes() => size,
-                _ => return false,
-            };
+        let Some(size) = encoded.record_bytes(&inner.shared.disk.format) else {
+            return false;
+        };
         let Some(payload) = inner.shared.admission.reserve_payload(size) else {
             return false;
         };
-        inner.enqueue_optional(move |optional| Work::AdmitEvicted {
+        inner.enqueue_optional(move |optional| Work::Store {
             path,
             owner,
             latest,
-            record,
+            encoded,
             optional,
             payload,
         })
@@ -628,11 +639,15 @@ mod tests {
         let change = cache.begin_change(path_changes).unwrap();
         cache.replace(
             Arc::from(path),
-            revision.to_vec(),
-            body.to_vec(),
-            current_after,
-            start,
-            PartStarts::default(),
+            EncodedBody {
+                revision: revision.to_vec(),
+                body: body.to_vec(),
+                evidence: PersistedEvidence {
+                    current_after,
+                    start,
+                    parts: PartStarts::default(),
+                },
+            },
             change,
         );
     }
@@ -684,7 +699,7 @@ mod tests {
         let got = reopened.lookup(Arc::from("db/object")).await.unwrap();
         assert_eq!(got.revision, b"r1");
         assert_eq!(got.body, b"body");
-        assert_eq!(got.current_after, point(17));
+        assert_eq!(got.evidence.current_after, point(17));
         reopened.shutdown().await;
         drop(reopened);
 
@@ -753,11 +768,15 @@ mod tests {
         let slot = writer
             .append(
                 "db/object",
-                b"r1",
-                b"body",
-                point(17),
-                Some(point(19)),
-                &parts(),
+                &EncodedBody {
+                    revision: b"r1".to_vec(),
+                    body: b"body".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: point(17),
+                        start: Some(point(19)),
+                        parts: parts(),
+                    },
+                },
             )
             .await
             .unwrap();
@@ -802,19 +821,23 @@ mod tests {
         .unwrap();
         assert_eq!(last_sequence_point, Some(point(19)));
         let record = disk.lookup("db/object").await.unwrap().unwrap();
-        assert_eq!(record.revision, b"r1");
-        assert_eq!(record.body, b"body");
-        assert_eq!(record.current_after, point(17));
-        assert_eq!(record.start, Some(point(19)));
-        assert_eq!(record.parts, parts());
+        assert_eq!(record.encoded.revision, b"r1");
+        assert_eq!(record.encoded.body, b"body");
+        assert_eq!(record.encoded.evidence.current_after, point(17));
+        assert_eq!(record.encoded.evidence.start, Some(point(19)));
+        assert_eq!(record.encoded.evidence.parts, parts());
         let resumed = writer
             .append(
                 "db/next",
-                b"r2",
-                b"next",
-                point(20),
-                None,
-                &PartStarts::default(),
+                &EncodedBody {
+                    revision: b"r2".to_vec(),
+                    body: b"next".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: point(20),
+                        start: None,
+                        parts: PartStarts::default(),
+                    },
+                },
             )
             .await
             .unwrap();
@@ -853,10 +876,10 @@ mod tests {
         publish_at(&cache, "db/unknown", b"r2", b"b", point(18));
 
         let observed = cache.lookup(Arc::from("db/observed")).await.unwrap();
-        assert_eq!(observed.current_after, point(17));
-        assert_eq!(observed.start, Some(point(19)));
+        assert_eq!(observed.evidence.current_after, point(17));
+        assert_eq!(observed.evidence.start, Some(point(19)));
         let unknown = cache.lookup(Arc::from("db/unknown")).await.unwrap();
-        assert_eq!(unknown.start, None);
+        assert_eq!(unknown.evidence.start, None);
         cache.shutdown().await;
     }
 
@@ -878,64 +901,63 @@ mod tests {
 
         let record = cache.lookup(Arc::from("db/object")).await.unwrap();
         assert_eq!(record.body, b"a");
-        assert_eq!(record.current_after, point(30));
-        assert_eq!(record.start, Some(point(10)));
+        assert_eq!(record.evidence.current_after, point(30));
+        assert_eq!(record.evidence.start, Some(point(10)));
 
         // An older watermark never lowers the slot.
         advance(&cache, "db/object", b"r1", point(20));
         let record = cache.lookup(Arc::from("db/object")).await.unwrap();
-        assert_eq!(record.current_after, point(30));
+        assert_eq!(record.evidence.current_after, point(30));
         cache.shutdown().await;
     }
 
     #[tokio::test]
-    async fn an_evicted_state_goes_in_only_while_its_path_does_not_change() {
+    async fn a_stored_record_goes_in_only_while_its_path_does_not_change() {
         let dir = TempDir::new().unwrap();
         let cache = open(&dir, id(1)).await;
-        let evicted = |owner: &Arc<PathChanges>| {
-            let owner: Arc<dyn PathChangeOwner> = owner.clone();
-            move || {
-                Some((
-                    owner,
-                    EncodedBody {
-                        revision: b"r1".to_vec(),
-                        body: b"body".to_vec(),
-                        current_after: point(8),
-                        start: Some(point(10)),
-                        parts: parts(),
-                    },
-                ))
-            }
+        let encoded = || EncodedBody {
+            revision: b"r1".to_vec(),
+            body: b"body".to_vec(),
+            evidence: PersistedEvidence {
+                current_after: point(8),
+                start: Some(point(10)),
+                parts: parts(),
+            },
         };
-        let admit = |path: &str, owner: &Arc<PathChanges>| {
-            let path = Arc::<str>::from(path);
-            cache.record_present_hit(&path, owner.clone());
-            cache.admit_evicted(path, evicted(owner))
+        let store = |path: &str, owner: &Arc<PathChanges>| {
+            cache.store(Arc::from(path), owner.clone(), encoded())
+        };
+        let hit = |path: &str, owner: &Arc<PathChanges>| {
+            cache.record_present_hit(&Arc::from(path), owner.clone());
         };
 
         let kept = Arc::new(PathChanges::default());
-        assert!(admit("db/kept", &kept));
-        // A change of the path after the eviction can make the state obsolete.
+        hit("db/kept", &kept);
+        assert!(cache.wants("db/kept"));
+        assert!(store("db/kept", &kept));
+        // A change of the path after the call can make the record obsolete.
         let changed = Arc::new(PathChanges::default());
-        assert!(admit("db/changed", &changed));
+        hit("db/changed", &changed);
+        assert!(store("db/changed", &changed));
         drop(cache.begin_change(changed.clone()).unwrap());
-        // So can a change that is pending at the eviction.
+        // So can a change that is pending at the call.
         let pending = Arc::new(PathChanges::default());
-        cache.record_present_hit(&Arc::from("db/pending"), pending.clone());
+        hit("db/pending", &pending);
         let change = cache.begin_change(pending.clone()).unwrap();
-        assert!(!cache.admit_evicted(Arc::from("db/pending"), evicted(&pending)));
+        assert!(!store("db/pending", &pending));
         drop(change);
 
         let record = cache.lookup(Arc::from("db/kept")).await.unwrap();
         assert_eq!(record.body, b"body");
-        assert_eq!(record.start, Some(point(10)));
-        assert_eq!(record.parts, parts());
+        assert_eq!(record.evidence.start, Some(point(10)));
+        assert_eq!(record.evidence.parts, parts());
         assert!(cache.lookup(Arc::from("db/changed")).await.is_none());
         assert!(cache.lookup(Arc::from("db/pending")).await.is_none());
 
         // A path with no hit stays out.
         let unused = Arc::new(PathChanges::default());
-        assert!(!cache.admit_evicted(Arc::from("db/unused"), evicted(&unused)));
+        assert!(!cache.wants("db/unused"));
+        assert!(!store("db/unused", &unused));
         cache.shutdown().await;
     }
 
@@ -964,7 +986,7 @@ mod tests {
         drop(held);
 
         let record = cache.lookup(Arc::from("db/object")).await.unwrap();
-        assert_eq!(record.current_after, point(30));
+        assert_eq!(record.evidence.current_after, point(30));
         cache.shutdown().await;
     }
 
@@ -978,7 +1000,7 @@ mod tests {
 
         let record = cache.lookup(Arc::from("db/object")).await.unwrap();
         assert_eq!(record.revision, b"r2");
-        assert_eq!(record.current_after, point(8));
+        assert_eq!(record.evidence.current_after, point(8));
         assert!(cache.lookup(Arc::from("db/other")).await.is_none());
         cache.shutdown().await;
     }
@@ -995,7 +1017,12 @@ mod tests {
         assert!(cache.advance_watermark(path.clone(), owner.clone(), b"r1".to_vec(), point(30)));
         let later = cache.begin_change(owner.clone()).unwrap();
         assert_eq!(
-            cache.lookup(path.clone()).await.unwrap().current_after,
+            cache
+                .lookup(path.clone())
+                .await
+                .unwrap()
+                .evidence
+                .current_after,
             point(8)
         );
         drop(later);
@@ -1005,7 +1032,12 @@ mod tests {
         let pending = cache.begin_change(owner.clone()).unwrap();
         assert!(cache.advance_watermark(path.clone(), owner.clone(), b"r1".to_vec(), point(40)));
         assert_eq!(
-            cache.lookup(path.clone()).await.unwrap().current_after,
+            cache
+                .lookup(path.clone())
+                .await
+                .unwrap()
+                .evidence
+                .current_after,
             point(8)
         );
         drop(pending);
@@ -1021,15 +1053,22 @@ mod tests {
         let change = cache.begin_change(owner.clone()).unwrap();
         cache.replace(
             path.clone(),
-            b"r1".to_vec(),
-            b"a".to_vec(),
-            point(8),
-            None,
-            PartStarts::default(),
+            EncodedBody {
+                revision: b"r1".to_vec(),
+                body: b"a".to_vec(),
+                evidence: PersistedEvidence {
+                    current_after: point(8),
+                    start: None,
+                    parts: PartStarts::default(),
+                },
+            },
             change,
         );
         assert!(cache.advance_watermark(path.clone(), owner, b"r1".to_vec(), point(30)));
-        assert_eq!(cache.lookup(path).await.unwrap().current_after, point(30));
+        assert_eq!(
+            cache.lookup(path).await.unwrap().evidence.current_after,
+            point(30)
+        );
         cache.shutdown().await;
     }
 
@@ -1044,6 +1083,7 @@ mod tests {
                 .lookup(Arc::from("db/object"))
                 .await
                 .unwrap()
+                .evidence
                 .current_after,
             point(30)
         );
@@ -1093,8 +1133,8 @@ mod tests {
         let opened = open_result(&dir, database_id).await;
         assert_eq!(opened.last_sequence_point, Some(point(50)));
         let record = opened.cache.lookup(Arc::from("db/object")).await.unwrap();
-        assert_eq!(record.current_after, point(50));
-        assert_eq!(record.start, Some(point(10)));
+        assert_eq!(record.evidence.current_after, point(50));
+        assert_eq!(record.evidence.start, Some(point(10)));
         opened.cache.shutdown().await;
     }
 
@@ -1330,7 +1370,7 @@ mod tests {
         if let Some(record) = opened.cache.lookup(Arc::from("db/object")).await {
             assert_eq!(record.revision, b"r1");
             assert_eq!(record.body, b"body");
-            assert_eq!(record.current_after, point(17));
+            assert_eq!(record.evidence.current_after, point(17));
         }
         opened.cache.shutdown().await;
     }
@@ -1394,7 +1434,11 @@ mod tests {
             if let Some(record) = reopened.lookup(Arc::from("db/object")).await {
                 assert_eq!(record.revision, b"r1", "region: {region:?}");
                 assert_eq!(record.body, b"body", "region: {region:?}");
-                assert_eq!(record.current_after, point(17), "region: {region:?}");
+                assert_eq!(
+                    record.evidence.current_after,
+                    point(17),
+                    "region: {region:?}"
+                );
             }
             reopened.shutdown().await;
         }
@@ -1511,20 +1555,28 @@ mod tests {
 
         cache.replace(
             Arc::from("db/object"),
-            b"r1".to_vec(),
-            b"old".to_vec(),
-            point(1),
-            None,
-            PartStarts::default(),
+            EncodedBody {
+                revision: b"r1".to_vec(),
+                body: b"old".to_vec(),
+                evidence: PersistedEvidence {
+                    current_after: point(1),
+                    start: None,
+                    parts: PartStarts::default(),
+                },
+            },
             older,
         );
         cache.replace(
             Arc::from("db/object"),
-            b"r2".to_vec(),
-            b"new".to_vec(),
-            point(2),
-            None,
-            PartStarts::default(),
+            EncodedBody {
+                revision: b"r2".to_vec(),
+                body: b"new".to_vec(),
+                evidence: PersistedEvidence {
+                    current_after: point(2),
+                    start: None,
+                    parts: PartStarts::default(),
+                },
+            },
             newer,
         );
 
@@ -1554,11 +1606,15 @@ mod tests {
         let old_slot = writer
             .append(
                 "db/object",
-                b"r1",
-                b"body",
-                point(1),
-                None,
-                &PartStarts::default(),
+                &EncodedBody {
+                    revision: b"r1".to_vec(),
+                    body: b"body".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: point(1),
+                        start: None,
+                        parts: PartStarts::default(),
+                    },
+                },
             )
             .await
             .unwrap();
@@ -1580,18 +1636,27 @@ mod tests {
         .unwrap();
         assert_eq!(last_sequence_point, Some(point(1)));
         assert_eq!(
-            disk.lookup("db/object").await.unwrap().unwrap().body,
+            disk.lookup("db/object")
+                .await
+                .unwrap()
+                .unwrap()
+                .encoded
+                .body,
             b"body"
         );
         assert_eq!(recovered.active_segment, None);
         let recovered_slot = recovered
             .append(
                 "db/new",
-                b"r2",
-                b"new",
-                point(2),
-                None,
-                &PartStarts::default(),
+                &EncodedBody {
+                    revision: b"r2".to_vec(),
+                    body: b"new".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: point(2),
+                        start: None,
+                        parts: PartStarts::default(),
+                    },
+                },
             )
             .await
             .unwrap();

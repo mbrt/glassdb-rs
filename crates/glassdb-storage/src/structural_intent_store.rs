@@ -5,7 +5,7 @@ use std::sync::Arc;
 use glassdb_backend as backend;
 use glassdb_data::{DbPrefix, ObjectPath, StructuralIntentId, TxId};
 
-use crate::cached_store::{CachedStore, CasResult, Codec, Observation, Requirement};
+use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, Observation, Requirement};
 use crate::error::StorageError;
 use crate::structural_intent::StructuralIntent;
 
@@ -25,6 +25,7 @@ pub struct StructuralIntentPage {
 
 impl Codec for StructuralIntent {
     type Value = StructuralIntent;
+    type Parts = NoParts;
 
     fn decode(path: &ObjectPath, body: &[u8]) -> Result<Self::Value, StorageError> {
         let ObjectPath::StructuralIntent { db_prefix, .. } = path else {

@@ -10,12 +10,12 @@ use glassdb_concurr::rt;
 use glassdb_data::DatabaseId;
 
 use crate::cache_stats::CacheMetrics;
-use crate::timeline::{PartStarts, SequencePoint};
+use crate::timeline::SequencePoint;
 
 use super::admission::HitFilter;
 use super::format::{CacheFormat, CacheGeometry};
 use super::media::{CacheFile, CacheMedia};
-use super::{CACHE_FILE, PersistentCacheConfig};
+use super::{CACHE_FILE, EncodedBody, PersistentCacheConfig};
 
 const INDEX_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const SYNC_BYTES: u64 = 64 * 1024 * 1024;
@@ -42,14 +42,10 @@ pub(super) struct Slot {
 }
 
 pub(super) struct Record {
-    pub(super) revision: Vec<u8>,
-    pub(super) body: Vec<u8>,
-    /// The watermark of the slot that points to the record. It can be newer
-    /// than the watermark in the record, after an advance.
-    pub(super) current_after: SequencePoint,
-    pub(super) start: Option<SequencePoint>,
-    /// The carried starts of the parts of the state (ADR-115).
-    pub(super) parts: PartStarts,
+    /// The state of the record. Its watermark is the watermark of the slot
+    /// that points to the record, which can be newer than the watermark in
+    /// the record, after an advance.
+    pub(super) encoded: EncodedBody,
     pub(super) digest: [u8; 32],
 }
 
@@ -124,10 +120,11 @@ impl Disk {
         if !self.format.slot_is_sealed(path, slot, &record.digest) {
             return Ok(None);
         }
-        if record.current_after > slot.current_after || record.start != slot.start {
+        let evidence = &mut record.encoded.evidence;
+        if evidence.current_after > slot.current_after || evidence.start != slot.start {
             return Err(CacheFormat::invalid_record());
         }
-        record.current_after = slot.current_after;
+        evidence.current_after = slot.current_after;
         Ok(Some(record))
     }
 
@@ -305,35 +302,22 @@ pub(super) struct WriterState {
 }
 
 impl WriterState {
-    pub(super) async fn append(
-        &mut self,
-        path: &str,
-        revision: &[u8],
-        body: &[u8],
-        current_after: SequencePoint,
-        start: Option<SequencePoint>,
-        parts: &PartStarts,
-    ) -> io::Result<Slot> {
-        let record_bytes = self
-            .disk
-            .format
-            .record_bytes(revision.len(), body.len(), parts.len())
+    pub(super) async fn append(&mut self, path: &str, encoded: &EncodedBody) -> io::Result<Slot> {
+        let record_bytes = encoded
+            .record_bytes(&self.disk.format)
             .ok_or_else(CacheFormat::invalid_record)?;
         self.ensure_space(record_bytes).await?;
         let segment = self.active_segment.expect("ensure_space selects a segment");
         let generation = self.disk.segment_generations[segment].load(Ordering::Acquire);
-        let record =
-            self.disk
-                .format
-                .encode_record(path, revision, body, current_after, start, parts)?;
+        let record = self.disk.format.encode_record(path, encoded)?;
         debug_assert_eq!(record.len() as u64, record_bytes);
         let slot = Slot {
             fingerprint: self.disk.path_fingerprint(path),
             generation,
             record_offset: self.append_offset,
             record_bytes,
-            current_after,
-            start,
+            current_after: encoded.evidence.current_after,
+            start: encoded.evidence.start,
             check: 0,
         };
         let digest =

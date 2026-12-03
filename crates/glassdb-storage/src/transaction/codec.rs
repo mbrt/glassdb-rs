@@ -8,7 +8,7 @@ use glassdb_proto as pb;
 use prost::Message;
 
 use super::{TxCollectionChange, TxCollectionOp, TxCommitStatus, TxLock, TxRecord, TxWrite};
-use crate::cached_store::Codec;
+use crate::cached_store::{Codec, NoParts};
 use crate::error::StorageError;
 use crate::lock::{LockType, lock_type_from_proto as parse_lock_type, lock_type_to_proto};
 use crate::wire_id::decode_id;
@@ -102,6 +102,7 @@ impl TxRecordCodec {
 
 impl Codec for TxRecordCodec {
     type Value = TxRecord;
+    type Parts = NoParts;
 
     fn decode(path: &ObjectPath, body: &[u8]) -> Result<Self::Value, StorageError> {
         let ObjectPath::Transaction { db_prefix, id } = path else {

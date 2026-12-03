@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::timeline::{PartStarts, SequencePoint};
 
 use super::disk::{Record, RecordPrefix, Slot};
+use super::{EncodedBody, PersistedEvidence};
 
 const SLOT_BYTES: u64 = 56;
 // The slot fields before its integrity check.
@@ -299,15 +300,17 @@ impl CacheFormat {
         Some((generation, append_offset))
     }
 
-    pub(super) fn encode_record(
-        &self,
-        path: &str,
-        revision: &[u8],
-        body: &[u8],
-        current_after: SequencePoint,
-        start: Option<SequencePoint>,
-        parts: &PartStarts,
-    ) -> io::Result<Vec<u8>> {
+    pub(super) fn encode_record(&self, path: &str, encoded: &EncodedBody) -> io::Result<Vec<u8>> {
+        let EncodedBody {
+            revision,
+            body,
+            evidence:
+                PersistedEvidence {
+                    current_after,
+                    start,
+                    parts,
+                },
+        } = encoded;
         let record_bytes = self
             .record_bytes(revision.len(), body.len(), parts.len())
             .ok_or_else(Self::invalid_record)?;
@@ -315,7 +318,7 @@ impl CacheFormat {
         record[0..4].copy_from_slice(&(revision.len() as u32).to_le_bytes());
         record[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
         record[8..16].copy_from_slice(&current_after.raw().to_le_bytes());
-        record[16..24].copy_from_slice(&encode_start(start).to_le_bytes());
+        record[16..24].copy_from_slice(&encode_start(*start).to_le_bytes());
         record[24..28].copy_from_slice(&(parts.len() as u32).to_le_bytes());
         let revision_end = RECORD_HEADER_BYTES as usize + revision.len();
         let body_end = revision_end + body.len();
@@ -380,11 +383,15 @@ impl CacheFormat {
                 .map(|raw| u64::from_le_bytes(*raw)),
         );
         Ok(Record {
-            revision: revision.to_vec(),
-            body: bytes[revision_end..body_end].to_vec(),
-            current_after,
-            start,
-            parts,
+            encoded: EncodedBody {
+                revision: revision.to_vec(),
+                body: bytes[revision_end..body_end].to_vec(),
+                evidence: PersistedEvidence {
+                    current_after,
+                    start,
+                    parts,
+                },
+            },
             digest: expected_digest,
         })
     }
