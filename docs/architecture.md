@@ -527,7 +527,7 @@ never have the key changed between them. So a write of another key of the leaf
 does not end the interval. A range scan of a view uses the membership interval
 of each covered leaf: the leaf states with the same membership generation and
 range, no membership writer, and no drain
-([ADR-112](adr/112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
+([ADR-114](adr/114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
 A scan returns keys only, so an overwrite does not end it. When the floor is
 older than the bound, or a read key or a covered key membership changed after
 it, the call reads the cached states. After the cut, the floor rises to the

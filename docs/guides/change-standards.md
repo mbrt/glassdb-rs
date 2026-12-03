@@ -13,7 +13,9 @@ These rules apply to changes to the transaction algorithm, locks, transaction
 records, the cache, evidence types, and the on-the-wire format.
 
 - For decisions based on reads, check
-  [the currentness barrier rules](caching.md#currentness-barriers).
+  [the currentness barrier rules](caching.md#currentness-barriers). A new
+  capture of a barrier has a `// Barrier:` comment that names its kind and what
+  it follows.
 - For a decision from an `ANY` read (an early return, a skipped mutation, or a
   missing object), check for a `// Proof:` comment that names a proof and its
   facts from [Decisions from `ANY` reads](caching.md#decisions-from-any-reads),
@@ -22,10 +24,9 @@ records, the cache, evidence types, and the on-the-wire format.
 - For conditional mutation, check the
   [CAS receipt semantics](caching.md#cas-receipts) and the
   [coordinator rules](caching.md#coordinator-mutation-evidence).
-- For changes to `crates/glassdb-storage/src/timeline.rs`,
-  `crates/glassdb-storage/src/stale_view.rs`, and
-  `crates/glassdb-storage/src/cached_store/evidence.rs`, identify which
-  [storage evidence rules](storage-consistency.md) each change affects. This
+- For changes to a module whose module documentation names
+  [storage evidence rules](storage-consistency.md), identify which of these
+  rules each change affects. This
   includes visibility, exports, conversions, tests, and moves. Check that the
   forbidden transformations stay impossible.
 - For changes to a backend, check the backend contract: per-object

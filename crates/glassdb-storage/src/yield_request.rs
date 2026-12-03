@@ -135,9 +135,8 @@ impl YieldRequestStore {
         &self,
         collection: &CollectionAddress,
     ) -> Result<Observation<YieldRequests>, StorageError> {
-        // Proof: any instance can create or change the object after this
-        // instance read it, so a cached state proves nothing. The read must
-        // come after the current barrier.
+        // Barrier: fresh state (any instance can create or change the object
+        // after this instance read it, so a cached state proves nothing).
         let requirement = Requirement::after(self.requests.currentness_barrier());
         let path = ObjectPath::YieldRequests {
             collection: collection.clone(),

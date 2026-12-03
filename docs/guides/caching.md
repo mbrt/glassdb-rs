@@ -154,6 +154,15 @@ currentness intervals of the states, so its consistency does not depend on
 time
 ([ADR-097](../adr/097-stale-read-only-transactions-choose-a-past-cut-point.md)).
 
+A stale view reads at its floor after a transaction of the view raised the
+floor, while the floor is within the staleness bound. The floor is not a
+requirement. It selects an earlier state that the cache keeps for the view,
+when that state's currentness interval contains the floor point and the state
+satisfies the requirement of the read. Otherwise the read is an ordinary read
+with its requirement
+([ADR-102](../adr/102-a-stale-view-orders-its-stale-read-only-transactions.md),
+[ADR-103](../adr/103-a-stale-view-keeps-its-cut-point.md)).
+
 When the cached evidence is too old for `after`, `CachedStore`
 checks the backend. For a present state, it does a revision-conditional read,
 which transfers no body if the revision is unchanged. An absent state has no
@@ -237,40 +246,40 @@ Capture a new barrier only when the decision needs a later ordering point.
 ## Currentness barriers
 
 A currentness barrier separates work that finished from work that has not
-started. For this reason, a policy captures it after its prerequisite work and
-before the operations that it uses as dependent evidence. A barrier captured
-too early accepts evidence that predates the prerequisite. Only the policy
-knows its ordering, so the policy owns the capture point:
+started. For this reason, a policy captures it after the work or the
+observation that its decision depends on, and before the reads that must not
+be older. A barrier captured too early accepts evidence that predates that work.
+Only the policy knows its ordering, so the policy owns the capture point.
 
-| Policy | Capture point |
-| --- | --- |
-| Transaction validation | After the body, before the key and predicate lock CASes used as validation evidence. |
-| GC eligibility | Before the read of candidate status. |
-| GC checks | After the eligibility checks finish. The earlier status barrier cannot replace this one. |
-| Structural recovery | After all intents in a discovery batch are observed, before their sources and reachability are checked. The barrier stays with its batch: an intent watermark or the discovery bound does not replace it, and later discoveries need a new barrier. A final transaction status does not close the intent namespace, because recursive recovery can create more intents. |
-| Split recovery link check | After a reachability descent that did not reach the created node, before that node is read. A merge can drain the node between an earlier read and the descent. |
-| Merge recovery reservation removal | After the read that shows the drained source, before a target state without the merge reservation ends the removal. The absorb sets the reservation, so a target state from before the drain can follow the discovery barrier and still have no reservation. |
-| Parent reconciliation | After the split or merge is observed, before routing and reading its child chain. The barrier stays in use for the whole reconciliation. |
-| Merge check | After the source is gated, before the read of the target for the final merge decision. |
-| Stale merge-target copy | After observing the route that reached a copy whose low key is above the key, before that node is read again. |
-| Missing-object retries | After the missing object is observed, before dependent state is checked again. |
+Each capture point has one of the kinds below. Name the kind and what the
+barrier follows in a comment at the capture point, in the form
+`// Barrier: <kind> (<what it follows>).` A barrier from an earlier step does
+not order a read after an observation of a later step, so each step that needs
+a later point captures a new barrier.
 
-A barrier from an earlier step does not order a read after an observation of a
-later step. Recovery often reads one object to prove that an event happened,
-for example a drain, and then reads a second object to decide. A conditional
-write or delete rejects a stale state only of the object that it changes. So a
-stale state is safe when the decision changes that same object conditionally.
-It is not safe when the decision skips the change, or when it changes a
-different object, as the split recovery link check does when it deletes the
-created node. In these cases, capture a new barrier after the read that proves
-the event, and read the second object at that barrier. The split recovery link
-check and the merge recovery reservation removal follow this rule. A change of
-one node or collection record by a single writer, outside the leaf coordinator
-round, goes through `NodeStore::converge` or `CollectionStore::converge`, with
-the barrier as `proof`. A single CAS at a gated revision, such as the split
-shrink and the merge drain, does not skip: a lost CAS ends the change. A skip
-needs no new barrier when the stale state shows a one-way state that alone
-excludes the event, as in `abandon_merge`.
+| Kind | Capture point | Example |
+| --- | --- | --- |
+| After the work | After work of the policy that finished, before the reads that must show its effect or a later state. The work can be a transaction body, a validation, a gate CAS, or an in-doubt CAS. | Transaction validation captures after the body, before the lock CASes that it uses as evidence. |
+| After the proving read | After the reads that prove an event or a state, before the reads of different objects that decide from it. The reads can be a batch, for example the status reads of a GC epoch or the intents of a recovery batch. | Split recovery reads a created node after the descent that did not reach it. A merge can drain the node between an earlier read and the descent. |
+| Fresh state | Before a read of an object whose cached state no proof accepts. The cached state can be an absence, a holder that left, or a state of an object that other instances change at any time. | A missing collection record reports a dropped collection only from a read after a new barrier. |
+
+The second kind exists because a conditional write or delete rejects a stale
+state only of the object that it changes. So a stale state is safe when the
+decision changes that same object conditionally. It is not safe when the
+decision skips the change, or when it changes a different object, for example
+when it deletes a node because a read of another object proves the node
+unreachable.
+
+A change of one node or collection record by a single writer, outside the leaf
+coordinator round, goes through `NodeStore::converge` or
+`CollectionStore::converge`. The `proof` requirement of the caller decides when
+a result without a write, or a missing object, ends the change. A caller passes
+`ANY` only with a proof from
+[Decisions from `ANY` reads](#decisions-from-any-reads), and a barrier
+otherwise. A single
+CAS at a gated revision does not skip: a lost CAS ends the change. A skip needs
+no new barrier when the stale state shows a one-way state that alone excludes
+the event.
 
 Transaction validation uses one barrier for every point read, scan, collection
 directory, and transaction-status dependency. Each validation attempt captures

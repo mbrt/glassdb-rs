@@ -7,7 +7,7 @@
 //! evidence from the previous open.
 //!
 //! Changes to this module require the review in
-//! `docs/guides/storage-consistency.md` (E1, E2).
+//! `docs/guides/storage-consistency.md` (E1, E2, E5).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

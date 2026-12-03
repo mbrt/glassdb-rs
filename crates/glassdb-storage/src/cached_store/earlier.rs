@@ -1,4 +1,7 @@
 //! The earlier states of the paths that the stale views can use (ADR-103).
+//!
+//! Changes to this module require the review in
+//! `docs/guides/storage-consistency.md` (E5).
 
 use std::sync::Arc;
 

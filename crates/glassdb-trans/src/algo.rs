@@ -668,6 +668,7 @@ impl Algo {
     /// of that cut, so the states that the cut search already checked need no
     /// second check.
     async fn certify_at_cut(&self, tx: &Handle) -> Result<ReadCertification, TransError> {
+        // Barrier: after the work (the body).
         let fresh = || {
             Ok(ReadCertification::ValidateAt(
                 self.timeline.currentness_barrier(),
@@ -686,7 +687,7 @@ impl Algo {
         // A stale view cuts a point read with the interval of its key, which
         // spans the writes of the other keys of the leaf (ADR-103), and a
         // covered leaf with the interval of its key membership, which spans
-        // the writes that do not create or delete keys (ADR-112).
+        // the writes that do not create or delete keys (ADR-114).
         if tx.floor.is_some() {
             for (observed, key) in &keys {
                 nodes.add_key(&mut search, observed, key)?;
@@ -801,6 +802,7 @@ impl Algo {
         // identity before the recheck, so a foreign directory holder cannot
         // wait for this identity while the recheck waits for that holder.
         self.end(tx).await?;
+        // Barrier: after the work (the body and the end of the identity).
         let barrier = self.timeline.currentness_barrier();
         if self
             .collection_commit
@@ -903,6 +905,7 @@ impl Algo {
                 self.validate_coordination_keys(&tx.accesses)?;
                 let outcome = self.commit_locked(tx).await;
                 if matches!(outcome, Ok(PassOutcome::Complete)) {
+                    // Barrier: after the work (the validation).
                     self.raise_floor_after_validation(tx, self.timeline.currentness_barrier());
                 }
                 return outcome;
@@ -969,6 +972,7 @@ impl Algo {
         if tx.should_lock_reads() {
             let outcome = self.validate_locked_reads(tx).await;
             if matches!(outcome, Ok(PassOutcome::Complete)) {
+                // Barrier: after the work (the validation).
                 self.raise_floor_after_validation(tx, self.timeline.currentness_barrier());
             }
             return outcome;
@@ -1082,8 +1086,9 @@ impl Algo {
         self.collection_commit.prepare(&mut tx.collections).await?;
         self.lock_directories(tx, directory_locks).await?;
 
-        // Capture before lock acquisition so every successful lock CAS is
-        // eligible to certify the reads it protects against this same bound.
+        // Barrier: after the work (the body). Capture before lock
+        // acquisition so every successful lock CAS is eligible to certify the
+        // reads it protects against this same bound.
         let barrier = self.timeline.currentness_barrier();
         let requirement = Requirement::after(barrier);
         let locked = match self.acquire_locks(tx, requirement).await? {
@@ -1188,8 +1193,9 @@ impl Algo {
         if is_new {
             self.mon.begin_tx(&tx.id);
         }
-        // The escalated read-only path uses lock CASes as validation evidence,
-        // so their shared lower bound must precede acquisition.
+        // Barrier: after the work (the body). The escalated read-only path
+        // uses lock CASes as validation evidence, so their shared lower bound
+        // must precede acquisition.
         let barrier = self.timeline.currentness_barrier();
         let requirement = Requirement::after(barrier);
         self.lock_directories(tx, directory_locks).await?;

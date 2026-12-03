@@ -262,6 +262,7 @@ impl Merger {
         if left.is_drained() || left.high_key().is_none() {
             return Ok(None);
         }
+        // Barrier: after the work (the gate of `left`).
         let requirement = Requirement::after(self.timeline.currentness_barrier());
         let Some(target) = self.target(collection, left, requirement).await? else {
             return Ok(None);

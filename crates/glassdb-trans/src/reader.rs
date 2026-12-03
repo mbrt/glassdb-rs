@@ -55,9 +55,8 @@ impl BodyReader {
             .scan_keys(collection, range, overlay, None, None)
             .await
         {
-            // A missing route can be a cached absence. Scan again after a new
-            // barrier (missing-object retries), so that only a bounded absence
-            // reports a dropped collection.
+            // Barrier: fresh state (a missing route can be a cached absence).
+            // Only a bounded absence reports a dropped collection.
             Err(StorageError::StaleCollection) => {
                 let fresh = Requirement::after(self.reader.timeline.currentness_barrier());
                 self.reader
@@ -160,9 +159,9 @@ impl Reader {
                     rt::yield_now().await;
                     continue;
                 }
-                // A missing route can be a cached absence. Route again after a
-                // new barrier (missing-object retries), so that only a bounded
-                // absence reports a dropped collection.
+                // Barrier: fresh state (a missing route can be a cached
+                // absence). Only a bounded absence reports a dropped
+                // collection.
                 Err(crate::error::TransError::Storage(StorageError::StaleCollection))
                     if !missing_retried =>
                 {
@@ -198,8 +197,9 @@ impl Reader {
                 }
                 ResolvedValue::External | ResolvedValue::Unresolved => {}
             }
-            // A cached status can be older than the commit that the leaf
-            // shows, so the status read is current.
+            // Barrier: after the proving read (the leaf that names the
+            // writer). A cached status can be older than the commit that the
+            // leaf shows.
             let current = Requirement::after(self.timeline.currentness_barrier());
             let cv = match self.resolver.committed_value(key, &writer, current).await {
                 Ok(value) => value,
@@ -211,6 +211,8 @@ impl Reader {
                 Err(error) => return Err(trans_to_storage(error)),
             };
             if cv.status != TxCommitStatus::Committed {
+                // Barrier: after the proving read (the status read that shows
+                // the record deleted).
                 // The resolver names only a committed writer: the current
                 // writer of the entry, or a holder whose status it read as
                 // committed. So another status means that GC deleted the

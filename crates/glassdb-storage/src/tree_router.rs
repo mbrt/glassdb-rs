@@ -525,8 +525,9 @@ impl<'a> DescentCursor<'a> {
         if !self.current.node().is_below_range(key) {
             return Ok(());
         }
-        // The route that reached this node exists only after the merge landed,
-        // so any read after this barrier holds the lowered low key.
+        // Barrier: after the proving read (the route that reached this
+        // copy). The route exists only after the merge landed, so any read
+        // after this barrier holds the lowered low key.
         let fresh = Requirement::after(self.router.nodes.currentness_barrier());
         self.load_current(self.requirement.stricter(fresh)).await?;
         if self.current.node().is_below_range(key) {
@@ -659,6 +660,8 @@ impl<'a> LeafChain<'a> {
         if !linked.node().is_below_range(first_key) {
             return Ok(linked);
         }
+        // Barrier: after the proving read (the right link that reached this
+        // copy), as in `refresh_if_older_than_merge`.
         let fresh = Requirement::after(self.router.nodes.currentness_barrier());
         let linked = self
             .router
@@ -920,8 +923,9 @@ impl TreeRouter {
                 .expect("routing work keeps an active path load");
             routing.complete(path, result);
             if routing.has_stale_copies() {
-                // Only a merge that landed creates the routes to these copies,
-                // so a read after this barrier holds their lowered low keys.
+                // Barrier: after the proving read (the routes to these
+                // copies). Only a merge that landed creates them, so a read
+                // after this barrier holds their lowered low keys.
                 let fresh = Requirement::after(self.nodes.currentness_barrier());
                 routing.reload_stale(fresh);
             }

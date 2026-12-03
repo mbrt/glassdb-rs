@@ -17,14 +17,14 @@ of the cut. When the floor is older than the bound, the call cuts at the
 staleness cutoff. If every interval of the cut started before the cutoff, the
 raise does nothing, and the floor stays older than the bound. Key intervals
 (ADR-103) and membership intervals
-([ADR-112](112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md))
+([ADR-114](114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md))
 start early, so this case is frequent.
 
 The cutoff moves with the clock. So a leaf of the view needs a check each time
 the cutoff passes its last confirmation. The leaves pass at different times, so
 a call seldom checks more than one leaf, and each call with a check costs one
 backend round trip. These round trips set the throughput of a view. With a
-short bound, a scan through a view committed fewer calls with ADR-112 than with
+short bound, a scan through a view committed fewer calls with ADR-114 than with
 the interval of each leaf state.
 
 Every point from the target up to the earliest watermark of the cut is a cut
@@ -65,7 +65,7 @@ The call then checks, in one batch with the bounded parallelism of
 - The cached state of each recent leaf that is not in the cut.
 
 Only the parts that do not reach the target decide the outcome, with the rules
-of ADR-103 and ADR-112. The other checks only update the decoded cache. A state
+of ADR-103 and ADR-114. The other checks only update the decoded cache. A state
 that is already current at the barrier needs no backend read.
 
 If every part reaches the target, the call cuts at the target, and the floor
@@ -85,7 +85,7 @@ leaves.
   recent leaves of the view to the new floor in one batch. The next calls in
   the bound use cached states with no check, unless a part that they read
   changed. A scan through a view with a short bound commits about twice as many
-  calls as with ADR-112. A call that reads a key that changed within the bound
+  calls as with ADR-114. A call that reads a key that changed within the bound
   does not check the recent leaves, because the raise to the latest start
   already brings the floor back. Reads of many keys under writes are mostly in
   this case. A call that reads only keys that did not change within the bound
@@ -117,7 +117,7 @@ leaves.
 - **Choose the point from the recent leaves, with no check.** The point is in
   the same range as the earliest watermark, so it gives the same trade-off. The
   earliest watermark among the recent leaves is almost always the target, which
-  is the rule of ADR-112.
+  is the rule of ADR-114.
 - **A separate refresh round when the floor expires.** It adds a round trip to
   calls that need none. A call whose floor is older than the bound and that
   needs no check is cheap.
@@ -132,6 +132,6 @@ leaves.
   the batch lag, and reads of ten keys still commit fewer calls. It also needs
   a task with a limit of its own.
 - **Limit the batch to one round trip.** In a cut with many leaves, few recent
-  leaves fit, and reads of ten keys commit fewer calls than with ADR-112.
+  leaves fit, and reads of ten keys commit fewer calls than with ADR-114.
 - **Check the recent leaves on each move of the floor.** It changes the cost of
   the moves that writes cause, which this decision does not measure.

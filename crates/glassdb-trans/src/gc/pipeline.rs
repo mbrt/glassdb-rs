@@ -186,8 +186,8 @@ impl CheckPipeline {
         if self.sealed.is_some() || (self.epoch_can_grow() && since.elapsed() < EPOCH_WAIT) {
             return;
         }
-        // Every status read of the epoch completed before this barrier, so
-        // leaf reads after it see each reference of these records (ADR-079).
+        // Barrier: after the proving read (the status reads of the epoch).
+        // Leaf reads after it see each reference of these records (ADR-079).
         let barrier = self.gc.timeline.currentness_barrier();
         self.sealed = Some((barrier, self.forming.drain(..).collect()));
         self.forming_since = None;
@@ -230,8 +230,9 @@ impl CheckPipeline {
             let gc = self.gc.clone();
             self.status_reads.push(
                 async move {
-                    // A cached committed or aborted status is final, so the read
-                    // serves it without a check. The barrier applies to the
+                    // Barrier: fresh state (the status of a candidate). A cached
+                    // committed or aborted status is final, so the read serves
+                    // it without a check. The barrier applies to the
                     // states that can change: a stale absence would report the
                     // candidate missing, and a stale pending or wounded state
                     // would decide its outcome.

@@ -4,9 +4,8 @@
 //! A landed CAS proves the state that the change decided on, because a CAS
 //! rejects a stale state. A change that writes nothing has no such check. So
 //! the step accepts a result without a write only from a load that satisfies
-//! the freshness requirement that the caller gives as proof (see the
-//! capture-point rules in
-//! `docs/guides/caching.md`).
+//! the freshness requirement that the caller gives as proof (see
+//! "Currentness barriers" in `docs/guides/caching.md`).
 
 use std::future::Future;
 use std::sync::Arc;

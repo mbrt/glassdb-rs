@@ -747,6 +747,8 @@ async fn check_permanent_collection(
     foundation: &AssemblyFoundation,
 ) -> Result<(), StorageError> {
     let collection = CollectionAddress::from_db_prefix(db_prefix.clone(), CollectionId::root());
+    // Barrier: fresh state (the persistent cache can hold a record from an
+    // earlier open).
     let requirement = Requirement::after(foundation.timeline.currentness_barrier());
     match foundation
         .records

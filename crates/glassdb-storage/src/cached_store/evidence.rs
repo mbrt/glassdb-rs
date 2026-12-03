@@ -1,9 +1,10 @@
 //! Exact observations, revisions, and conditional-mutation evidence.
 //!
 //! Changes to this module require the review in
-//! `docs/guides/storage-consistency.md` (E3, E4). Fields and evidence operations
-//! use `pub(super)` only for the parent cached-store implementation. Do not
-//! widen them to the storage crate or add transformations for typed stores.
+//! `docs/guides/storage-consistency.md` (E3, E4, E5). Fields and evidence
+//! operations use `pub(super)` only for the parent cached-store
+//! implementation. Do not widen them to the storage crate or add
+//! transformations for typed stores.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

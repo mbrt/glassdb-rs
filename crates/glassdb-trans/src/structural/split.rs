@@ -220,6 +220,8 @@ impl Splitter {
                 .await
                 .map(|waits| (!waits).then(|| path.clone()));
         };
+        // Barrier: fresh state (a missing route discards the split, so a
+        // cached absence must not end it).
         let located = match self
             .router
             .route_key(
