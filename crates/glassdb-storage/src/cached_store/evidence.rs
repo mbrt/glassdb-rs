@@ -260,6 +260,12 @@ impl Evidence {
         self.0.persisted.fetch_max(t.raw(), Ordering::SeqCst);
     }
 
+    /// Reports whether the persistent cache has a copy of this state, or
+    /// queued work writes one.
+    pub(super) fn is_persisted(&self) -> bool {
+        self.0.persisted.load(Ordering::SeqCst) != NOT_PERSISTED
+    }
+
     /// The watermark, when the persistent cache has a copy of this state with
     /// an older watermark.
     pub(super) fn unpersisted_watermark(&self) -> Option<SequencePoint> {

@@ -223,25 +223,25 @@ impl PersistentCache {
         start: Option<SequencePoint>,
         parts: PartStarts,
         change: PendingChange,
-    ) {
+    ) -> bool {
         let Some(inner) = &self.inner else {
-            return;
+            return false;
         };
         if u32::try_from(path.len()).is_err() {
             self.invalidate(path, change);
-            return;
+            return false;
         }
         let format = &inner.shared.disk.format;
         let size = match format.record_bytes(revision.len(), body.len(), parts.len()) {
             Some(size) if size <= format.maximum_record_bytes() => size,
             _ => {
                 self.invalidate(path, change);
-                return;
+                return false;
             }
         };
         let Some(payload) = inner.shared.admission.reserve_payload(size) else {
             self.invalidate(path, change);
-            return;
+            return false;
         };
         inner.enqueue_required(Work::Replace {
             path,
@@ -253,6 +253,7 @@ impl PersistentCache {
             change,
             payload,
         });
+        true
     }
 
     pub(crate) fn invalidate(&self, path: Arc<str>, change: PendingChange) {
@@ -323,6 +324,58 @@ impl PersistentCache {
             revision,
             current_after,
             optional,
+        })
+    }
+
+    /// Queues the body of a state that the decoded cache evicted, when the
+    /// persistent cache has no copy of it and reads hit its path (ADR-116).
+    /// `evicted` gives the owner of the path and the state, and runs only when
+    /// reads hit the path. Returns whether the work was queued.
+    ///
+    /// The worker writes the state only when no change of the path started
+    /// since this call: the evicted state was then the latest knowledge of
+    /// the path. A change that is pending now skips it.
+    pub(crate) fn admit_evicted(
+        &self,
+        path: Arc<str>,
+        evicted: impl FnOnce() -> Option<(Arc<dyn PathChangeOwner>, EncodedBody)>,
+    ) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        if !inner.shared.enabled.load(Ordering::Acquire)
+            || u32::try_from(path.len()).is_err()
+            || !inner
+                .shared
+                .admission
+                .was_hit(inner.shared.disk.path_fingerprint(&path))
+        {
+            return false;
+        }
+        let Some((owner, record)) = evicted() else {
+            return false;
+        };
+        let (latest, pending) = owner.path_changes().snapshot();
+        if pending {
+            return false;
+        }
+        let format = &inner.shared.disk.format;
+        let size =
+            match format.record_bytes(record.revision.len(), record.body.len(), record.parts.len())
+            {
+                Some(size) if size <= format.maximum_record_bytes() => size,
+                _ => return false,
+            };
+        let Some(payload) = inner.shared.admission.reserve_payload(size) else {
+            return false;
+        };
+        inner.enqueue_optional(move |optional| Work::AdmitEvicted {
+            path,
+            owner,
+            latest,
+            record,
+            optional,
+            payload,
         })
     }
 
@@ -832,6 +885,57 @@ mod tests {
         advance(&cache, "db/object", b"r1", point(20));
         let record = cache.lookup(Arc::from("db/object")).await.unwrap();
         assert_eq!(record.current_after, point(30));
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_evicted_state_goes_in_only_while_its_path_does_not_change() {
+        let dir = TempDir::new().unwrap();
+        let cache = open(&dir, id(1)).await;
+        let evicted = |owner: &Arc<PathChanges>| {
+            let owner: Arc<dyn PathChangeOwner> = owner.clone();
+            move || {
+                Some((
+                    owner,
+                    EncodedBody {
+                        revision: b"r1".to_vec(),
+                        body: b"body".to_vec(),
+                        current_after: point(8),
+                        start: Some(point(10)),
+                        parts: parts(),
+                    },
+                ))
+            }
+        };
+        let admit = |path: &str, owner: &Arc<PathChanges>| {
+            let path = Arc::<str>::from(path);
+            cache.record_present_hit(&path, owner.clone());
+            cache.admit_evicted(path, evicted(owner))
+        };
+
+        let kept = Arc::new(PathChanges::default());
+        assert!(admit("db/kept", &kept));
+        // A change of the path after the eviction can make the state obsolete.
+        let changed = Arc::new(PathChanges::default());
+        assert!(admit("db/changed", &changed));
+        drop(cache.begin_change(changed.clone()).unwrap());
+        // So can a change that is pending at the eviction.
+        let pending = Arc::new(PathChanges::default());
+        cache.record_present_hit(&Arc::from("db/pending"), pending.clone());
+        let change = cache.begin_change(pending.clone()).unwrap();
+        assert!(!cache.admit_evicted(Arc::from("db/pending"), evicted(&pending)));
+        drop(change);
+
+        let record = cache.lookup(Arc::from("db/kept")).await.unwrap();
+        assert_eq!(record.body, b"body");
+        assert_eq!(record.start, Some(point(10)));
+        assert_eq!(record.parts, parts());
+        assert!(cache.lookup(Arc::from("db/changed")).await.is_none());
+        assert!(cache.lookup(Arc::from("db/pending")).await.is_none());
+
+        // A path with no hit stays out.
+        let unused = Arc::new(PathChanges::default());
+        assert!(!cache.admit_evicted(Arc::from("db/unused"), evicted(&unused)));
         cache.shutdown().await;
     }
 

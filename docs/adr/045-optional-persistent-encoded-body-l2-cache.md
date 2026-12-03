@@ -10,6 +10,9 @@ non-persistence boundary. Its decoded LRU and currentness protocol remain the
 L1; this ADR adds a disposable encoded-body tier beneath it. Cache-local
 `SequencePoint` evidence may cross database opens only through the L2 container
 assigned to the same database identity.
+[ADR-116](116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)
+lets a capacity eviction of L1 admit a state that reads used and that L2 has no
+copy of.
 
 ## Context
 

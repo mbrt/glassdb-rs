@@ -84,6 +84,7 @@ impl EarlierStates {
             size,
             revision,
             evidence,
+            ..
         } = replaced
         {
             states.push(EarlierState {

@@ -4079,11 +4079,17 @@ mod tests {
     fn eviction_reports_each_evicted_present_state() {
         struct Recorder(Mutex<Vec<(String, SequencePoint)>>);
         impl EvictionSink for Recorder {
-            fn evicted(&self, path: &str, _: &Revision, evidence: &Evidence) {
+            fn evicted(
+                &self,
+                key: &ObjectKey,
+                _: &Revision,
+                evidence: &Evidence,
+                _: &dyn Fn() -> Option<Vec<u8>>,
+            ) {
                 self.0
                     .lock()
                     .unwrap()
-                    .push((path.to_owned(), evidence.get()));
+                    .push((key.as_str().to_owned(), evidence.get()));
             }
         }
         let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
@@ -4537,6 +4543,84 @@ mod tests {
         let restored = typed.read("p", Requirement::ANY).await.unwrap();
         assert_eq!(restored.current_after(), checked.current_after());
         assert!(log.lock().unwrap().is_empty());
+        drop(typed);
+        store.shutdown().await;
+    }
+
+    /// Returns a path that the decoded cache puts in the shard of `path`.
+    fn path_in_shard_of(path: &str) -> String {
+        let shards = glassdb_concurr::shard::count();
+        let shard =
+            |path: &str| crate::cache::shard_index(ObjectKey::from(path).object_path(), shards);
+        (0..)
+            .map(|index| format!("q{index}"))
+            .find(|candidate| shard(candidate) == shard(path))
+            .unwrap()
+    }
+
+    /// Opens a store over a backend with `p` and a path in its shard, with a
+    /// decoded cache that holds about one small state in each shard.
+    async fn one_state_store(
+        directory: &TempDir,
+    ) -> (
+        TypedCachedStore<Bytes>,
+        CachedStore,
+        PersistentCache,
+        String,
+        OpLog,
+    ) {
+        let (erased, log) = recorded_backend_with_p().await;
+        let neighbor = path_in_shard_of("p");
+        erased
+            .write_if_not_exists(&neighbor, b"q".to_vec())
+            .await
+            .unwrap();
+        let shards = glassdb_concurr::shard::count();
+        let (store, _, cache) = persistent_store_sized(directory, erased, 160 * shards).await;
+        (store.typed(), store, cache, neighbor, log)
+    }
+
+    #[tokio::test]
+    async fn an_evicted_state_that_reads_use_goes_to_the_persistent_cache() {
+        let directory = TempDir::new().unwrap();
+        let (typed, store, cache, neighbor, log) = one_state_store(&directory).await;
+        let old = typed.read("p", Requirement::ANY).await.unwrap();
+        let written = typed
+            .replace(&old, v(b"two"))
+            .await
+            .unwrap()
+            .into_receipt()
+            .unwrap()
+            .into_installed();
+        assert!(cache.lookup(Arc::from("p")).await.is_none());
+        // A hit in the decoded cache shows that reads use the path.
+        typed.read("p", Requirement::ANY).await.unwrap();
+
+        // A read of another path of its shard evicts the written state.
+        typed.read(&neighbor, Requirement::ANY).await.unwrap();
+        let persisted = cache.lookup(Arc::from("p")).await.unwrap();
+        assert_eq!(persisted.body, b"two");
+        assert_eq!(persisted.start, written.evidence.start());
+        clear(&log);
+
+        let restored = typed.read("p", Requirement::ANY).await.unwrap();
+        assert_eq!(restored.value().unwrap().as_slice(), b"two");
+        assert!(restored.same_state(&written));
+        assert_eq!(restored.evidence.start(), written.evidence.start());
+        assert!(log.lock().unwrap().is_empty());
+        drop(typed);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_evicted_state_that_no_read_used_stays_out_of_the_persistent_cache() {
+        let directory = TempDir::new().unwrap();
+        let (typed, store, cache, neighbor, _) = one_state_store(&directory).await;
+        let old = typed.read("p", Requirement::ANY).await.unwrap();
+        assert!(typed.replace(&old, v(b"two")).await.unwrap().is_applied());
+
+        typed.read(&neighbor, Requirement::ANY).await.unwrap();
+        assert!(cache.lookup(Arc::from("p")).await.is_none());
         drop(typed);
         store.shutdown().await;
     }

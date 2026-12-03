@@ -370,6 +370,15 @@ pub(super) enum Work {
         current_after: SequencePoint,
         optional: OptionalReservation,
     },
+    /// The body of a state that the decoded cache evicted (ADR-116).
+    AdmitEvicted {
+        path: Arc<str>,
+        owner: Arc<dyn PathChangeOwner>,
+        latest: u64,
+        record: EncodedBody,
+        optional: OptionalReservation,
+        payload: PayloadReservation,
+    },
     /// The advances of a clean shutdown, as one item so that they do not
     /// compete for optional reservations.
     AdvanceBatch(Vec<WatermarkAdvance>),
@@ -506,6 +515,25 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
                     current_after,
                 )
                 .await
+            } else {
+                Ok(())
+            };
+            disable_after_work_error(shared, &result);
+            ControlFlow::Continue(())
+        }
+        Work::AdmitEvicted {
+            path,
+            owner,
+            latest,
+            record,
+            optional,
+            payload,
+        } => {
+            // Queue pressure excludes work once its handler starts running.
+            drop(optional);
+            drop(payload);
+            let result = if shared.enabled.load(Ordering::Acquire) {
+                admit_evicted(writer, &path, owner.path_changes(), latest, &record).await
             } else {
                 Ok(())
             };
@@ -746,6 +774,31 @@ async fn advance(
         return Ok(());
     }
     writer.advance(path, location, current_after).await
+}
+
+/// Writes the body of an evicted state, when no change of the path started
+/// since the eviction.
+async fn admit_evicted(
+    writer: &mut WriterState,
+    path: &str,
+    path_changes: &PathChanges,
+    latest: u64,
+    record: &EncodedBody,
+) -> io::Result<()> {
+    if path_changes.snapshot() != (latest, false) {
+        return Ok(());
+    }
+    writer
+        .append(
+            path,
+            &record.revision,
+            &record.body,
+            record.current_after,
+            record.start,
+            &record.parts,
+        )
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

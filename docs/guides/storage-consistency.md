@@ -86,18 +86,22 @@ proof owned by that coordinator.
 ## E5: A cut point lies inside every currentness interval
 
 The shared evidence of a state also keeps the start of its currentness
-interval: the completion point of the first operation that observed the
-state. It is allocated after the operation completes, so it can only begin an
-interval. It never advances a watermark, and a later completion never moves
-the start. The persistent cache stores the start with the watermark, and a
-reopened timeline follows both, so a start can come from an earlier open of
-the same cache. A state that the persistent cache supplied with no stored
-start has no interval, but a part of it can have one from its carried start. An absence has no interval either: it has no revision,
-so a later absence shares its evidence even if the object existed between
-them. When the decoded cache evicts a present state, and at
-clean shutdown, the persistent cache keeps a newer watermark for the same path
-and revision. It writes it only in the index slot, under the slot's integrity
-check, and the reopened timeline follows it too.
+interval: the completion point of the first operation that observed the state.
+It is allocated after the operation completes, so it can only begin an
+interval. It never advances a watermark, and a later completion never moves the
+start. The persistent cache stores the start with the watermark, and a reopened
+timeline follows both, so a start can come from an earlier open of the same
+cache. A state that the persistent cache supplied with no stored start has no
+interval, but a part of it can have one from its carried start. An absence has
+no interval either: it has no revision, so a later absence shares its evidence
+even if the object existed between them. When the decoded cache evicts a
+present state that the persistent cache has no copy of, and reads hit its path,
+the persistent cache can store the state with its start, its watermark, and its
+carried starts, if no change of the path started since the eviction. When the
+decoded cache evicts a present state that the persistent cache has a copy of,
+and at clean shutdown, the persistent cache keeps a newer watermark for the
+same path and revision. It writes it only in the index slot, under the slot's
+integrity check, and the reopened timeline follows it too.
 
 A leaf state can also keep a carried start for each of its parts: a key with
 a committed writer, the membership generation, or the key membership. Only

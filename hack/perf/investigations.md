@@ -9,6 +9,44 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-03: an evicted state that reads use goes to the persistent cache
+
+Status: accepted
+([ADR-116](../../docs/adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
+When the decoded cache evicts a state that the persistent cache has no copy of,
+and reads hit its path, the persistent cache stores the state. With a decoded
+cache of 128 KiB, `stale-reads-view-counters` then commits 167,653–169,871
+calls of `stale-view-multi`, not 154,439–157,801, and the backend reads drop to
+about the count of the default decoded cache.
+
+### Setup
+
+The runs used the setup of the next entry: the same temporary perfbench option
+for a decoded cache of 128 KiB and a persistent cache of 160 MiB, one CPU for
+each run, and a window of 10 s. One binary ran all variants, and environment
+variables turned the eviction write and the carry of ADR-115 off. Each variant
+ran three times.
+
+### Results
+
+| Variant | `stale-view-multi` calls | Backend reads |
+| --- | ---: | ---: |
+| Default decoded cache | 181,589 | 1,136 |
+| 128 KiB | 154,439–157,801 | 1,327–1,477 |
+| 128 KiB, eviction write | 167,653–169,871 | 1,093–1,209 |
+| 128 KiB, eviction write and carry | 163,979–168,761 | 1,189–1,191 |
+
+A state that a CAS of this instance installed has no persistent copy
+(ADR-045). Before the eviction write, a read after its eviction fetched it from
+the backend. With the eviction write, 10 to 38 evicted states went to the
+persistent cache in each run, and no write was skipped for a change of the
+path. The carry adds no gain on top of it in this workload, for the reason that
+the next entry gives.
+
+The decoded cache still evicted about 200 earlier-state entries in each run.
+These runs do not measure their share of the rest of the gap to the default
+decoded cache.
+
 ## 2026-12-03: a leaf state carries the starts of its unchanged parts
 
 Status: accepted

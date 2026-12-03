@@ -13,10 +13,26 @@ use super::{Codec, Evidence, ObjectKey, Revision};
 
 pub(super) type ErasedValue = Arc<dyn Any + Send + Sync>;
 
+/// Encodes a cached value into its object body, with the codec of its path.
+pub(super) type Encoder = fn(&ObjectPath, &ErasedValue) -> Option<Vec<u8>>;
+
+/// Returns the [`Encoder`] of `C`.
+pub(super) fn encoder<C: Codec>() -> Encoder {
+    |path, value| C::encode(path, value.downcast_ref::<C::Value>()?).ok()
+}
+
 /// Receives each present state that the decoded cache evicts for capacity,
-/// so that the persistent cache can keep its newest watermark (ADR-097).
+/// so that the persistent cache can keep its newest watermark (ADR-097), or
+/// the state itself when it has no copy of it (ADR-116). `body` encodes the
+/// state.
 pub(super) trait EvictionSink: Send + Sync {
-    fn evicted(&self, path: &str, revision: &Revision, evidence: &Evidence);
+    fn evicted(
+        &self,
+        key: &ObjectKey,
+        revision: &Revision,
+        evidence: &Evidence,
+        body: &dyn Fn() -> Option<Vec<u8>>,
+    );
 }
 
 /// The latest known state of a path: either a present decoded value or a
@@ -28,6 +44,7 @@ pub(super) enum LatestState {
         size: usize,
         revision: Revision,
         evidence: Evidence,
+        encode: Encoder,
     },
     Absent {
         evidence: Evidence,
@@ -131,12 +148,15 @@ impl DecodedCache {
                     Box::new(move |slot, key, entry| {
                         if slot == Slot::Latest
                             && let CacheEntry::Latest(LatestState::Present {
+                                value,
                                 revision,
                                 evidence,
+                                encode,
                                 ..
                             }) = entry
                         {
-                            sink.evicted(key.as_str(), &revision, &evidence);
+                            let body = || encode(key.object_path(), &value);
+                            sink.evicted(key, &revision, &evidence, &body);
                         }
                     });
                 Cache::with_eviction(max_size, hook)

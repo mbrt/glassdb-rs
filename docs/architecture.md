@@ -926,7 +926,10 @@ of the writer. Eviction does not revoke observations that readers or
 transactions already hold.
 
 The optional L2 stores encoded bodies, revisions, and currentness points on
-disk. One bounded worker task owns all its file I/O. It runs each file call on
+disk. It admits a body that a backend read returned, and a state that L1
+evicts when reads used it and L2 has no copy of it
+([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
+One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB
 skips L2 instead of queuing blocking tasks without limit. Open and shutdown have
 deadlines and fail open. A shutdown that times out aborts the worker task, but a

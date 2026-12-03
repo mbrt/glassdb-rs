@@ -6,7 +6,7 @@ use crate::error::StorageError;
 use crate::timeline::{PartStarts, SequencePoint, Timeline};
 
 use super::earlier::EarlierStates;
-use super::entry::{DecodedCache, ErasedValue, LatestState, downcast};
+use super::entry::{DecodedCache, ErasedValue, LatestState, downcast, encoder};
 use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision};
 
 /// The type-erased result shared by compatible readers of one flight.
@@ -242,6 +242,7 @@ impl LatestStates {
             size,
             revision,
             evidence,
+            ..
         }) = self.cache.latest(key.object_path())
         {
             downcast::<C>(key.object_path(), value.clone())?;
@@ -498,6 +499,7 @@ impl LatestStates {
                 size: old_size,
                 revision: old_revision,
                 evidence,
+                encode,
             }) if old_revision == revision => {
                 evidence.advance(incoming.get());
                 let installed = evidence.clone();
@@ -506,6 +508,7 @@ impl LatestStates {
                     size: old_size,
                     revision: old_revision,
                     evidence,
+                    encode,
                 };
                 (state, None, installed)
             }
@@ -531,6 +534,7 @@ impl LatestStates {
                     size,
                     revision,
                     evidence: incoming,
+                    encode: encoder::<C>(),
                 };
                 (state, earlier, installed)
             }
