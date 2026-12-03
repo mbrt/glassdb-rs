@@ -12,7 +12,7 @@ use glassdb_data::DatabaseId;
 use sha2::{Digest, Sha256};
 
 use super::sim_media::{MediaFaultProfile, SimMedia};
-use super::{PathChanges, PersistentCache, PersistentCacheConfig, SequencePoint};
+use super::{PartStarts, PathChanges, PersistentCache, PersistentCacheConfig, SequencePoint};
 
 const CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_COMMANDS: usize = 48;
@@ -46,6 +46,7 @@ struct KnownRecord {
     body: Vec<u8>,
     sequence_point: u64,
     start: Option<u64>,
+    parts: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +172,12 @@ impl HarnessState {
             // after its watermark. An even pattern models an unknown start.
             let start = (command.pattern & 1 == 1).then(|| sequence_point.saturating_add(1));
             self.next_sequence_point = start.unwrap_or(sequence_point).saturating_add(1);
+            // Bits 1 and 2 of the pattern give the number of carried starts.
+            // A carried start comes from an earlier state, so it is not after
+            // the watermark.
+            let parts = PartStarts::from_fn(usize::from((command.pattern >> 1) & 3), |slot| {
+                (slot % 2 == 0).then(|| SequencePoint::from_raw(sequence_point))
+            });
             let path = path(command.path);
             let revision = revision(sequence_point, command.pattern);
             let body = body(command.argument, command.pattern);
@@ -182,6 +189,7 @@ impl HarnessState {
                     body: body.clone(),
                     sequence_point,
                     start,
+                    parts: parts.raw().to_vec(),
                 });
             current.replace(
                 path,
@@ -189,6 +197,7 @@ impl HarnessState {
                 body,
                 SequencePoint::from_raw(sequence_point),
                 start.map(SequencePoint::from_raw),
+                parts,
                 change,
             );
         }
@@ -217,6 +226,7 @@ impl HarnessState {
                             && known.body == record.body
                             && known.sequence_point == record.current_after.raw()
                             && known.start == record.start.map(SequencePoint::raw)
+                            && known.parts == record.parts.raw()
                     })
                 });
             assert!(valid, "cache returned a fabricated or mixed record");
@@ -239,6 +249,7 @@ impl HarnessState {
                 &record.body,
                 record.current_after.raw(),
                 record.start.map_or(0, SequencePoint::raw),
+                record.parts.raw(),
             )
         });
         self.events.push(DiskCacheEvent::Lookup {
@@ -459,7 +470,13 @@ fn body(argument: u16, pattern: u8) -> Vec<u8> {
         .collect()
 }
 
-fn digest_record(revision: &[u8], body: &[u8], sequence_point: u64, start: u64) -> [u8; 32] {
+fn digest_record(
+    revision: &[u8],
+    body: &[u8],
+    sequence_point: u64,
+    start: u64,
+    parts: &[u64],
+) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update((revision.len() as u64).to_le_bytes());
     digest.update(revision);
@@ -467,6 +484,10 @@ fn digest_record(revision: &[u8], body: &[u8], sequence_point: u64, start: u64) 
     digest.update(body);
     digest.update(sequence_point.to_le_bytes());
     digest.update(start.to_le_bytes());
+    digest.update((parts.len() as u64).to_le_bytes());
+    for part in parts {
+        digest.update(part.to_le_bytes());
+    }
     digest.finalize().into()
 }
 

@@ -12,7 +12,7 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::cache_stats::CacheMetrics;
-use crate::timeline::SequencePoint;
+use crate::timeline::{PartStarts, SequencePoint};
 
 use super::admission::{Admission, OptionalReservation, PayloadReservation, PromotionReservation};
 use super::change::{PathChangeOwner, PathChanges, PendingChange, PendingChangeLimit};
@@ -346,6 +346,7 @@ pub(super) enum Work {
         body: Vec<u8>,
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: PartStarts,
         // Drop ends the path change only after publication finishes.
         change: PendingChange,
         payload: PayloadReservation,
@@ -368,6 +369,15 @@ pub(super) enum Work {
         revision: Vec<u8>,
         current_after: SequencePoint,
         optional: OptionalReservation,
+    },
+    /// The body of a state that the decoded cache evicted (ADR-116).
+    AdmitEvicted {
+        path: Arc<str>,
+        owner: Arc<dyn PathChangeOwner>,
+        latest: u64,
+        record: EncodedBody,
+        optional: OptionalReservation,
+        payload: PayloadReservation,
     },
     /// The advances of a clean shutdown, as one item so that they do not
     /// compete for optional reservations.
@@ -396,6 +406,7 @@ async fn lookup(shared: &Shared, path: &str) -> Option<EncodedBody> {
                 body: record.body,
                 current_after: record.current_after,
                 start: record.start,
+                parts: record.parts,
             })
         }
         Ok(None) => {
@@ -458,6 +469,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
             body,
             current_after,
             start,
+            parts,
             change,
             payload,
         } => {
@@ -469,6 +481,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
                 body,
                 current_after,
                 start,
+                parts,
                 change,
                 payload,
             )
@@ -502,6 +515,25 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
                     current_after,
                 )
                 .await
+            } else {
+                Ok(())
+            };
+            disable_after_work_error(shared, &result);
+            ControlFlow::Continue(())
+        }
+        Work::AdmitEvicted {
+            path,
+            owner,
+            latest,
+            record,
+            optional,
+            payload,
+        } => {
+            // Queue pressure excludes work once its handler starts running.
+            drop(optional);
+            drop(payload);
+            let result = if shared.enabled.load(Ordering::Acquire) {
+                admit_evicted(writer, &path, owner.path_changes(), latest, &record).await
             } else {
                 Ok(())
             };
@@ -552,6 +584,7 @@ async fn handle_replace(
     body: Vec<u8>,
     current_after: SequencePoint,
     start: Option<SequencePoint>,
+    parts: PartStarts,
     change: PendingChange,
     payload: PayloadReservation,
 ) -> ControlFlow<()> {
@@ -559,7 +592,7 @@ async fn handle_replace(
     drop(payload);
     let result = if shared.enabled.load(Ordering::Acquire) && change.is_latest() {
         let result = writer
-            .append(&path, &revision, &body, current_after, start)
+            .append(&path, &revision, &body, current_after, start, &parts)
             .await;
         if let Ok(slot) = result {
             let earned = slot.record_bytes / PROMOTION_EARN_DIVISOR;
@@ -712,6 +745,7 @@ async fn promote(
             &record.body,
             record.current_after,
             record.start,
+            &record.parts,
         )
         .await?;
     writer.promotion_tokens -= promoted.record_bytes;
@@ -740,6 +774,31 @@ async fn advance(
         return Ok(());
     }
     writer.advance(path, location, current_after).await
+}
+
+/// Writes the body of an evicted state, when no change of the path started
+/// since the eviction.
+async fn admit_evicted(
+    writer: &mut WriterState,
+    path: &str,
+    path_changes: &PathChanges,
+    latest: u64,
+    record: &EncodedBody,
+) -> io::Result<()> {
+    if path_changes.snapshot() != (latest, false) {
+        return Ok(());
+    }
+    writer
+        .append(
+            path,
+            &record.revision,
+            &record.body,
+            record.current_after,
+            record.start,
+            &record.parts,
+        )
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -864,6 +923,7 @@ mod tests {
             body: b"body".to_vec(),
             current_after: point(1),
             start: None,
+            parts: PartStarts::default(),
             change,
             payload,
         });
@@ -905,6 +965,7 @@ mod tests {
                     body: b"body".to_vec(),
                     current_after: point(1),
                     start: None,
+                    parts: PartStarts::default(),
                     change,
                     payload,
                 },
@@ -992,6 +1053,7 @@ mod tests {
                 body: b"body".to_vec(),
                 current_after: point(1),
                 start: None,
+                parts: PartStarts::default(),
                 change,
                 payload,
             },
@@ -1057,6 +1119,7 @@ mod tests {
             body: b"body".to_vec(),
             current_after: point(1),
             start: None,
+            parts: PartStarts::default(),
             change: active_change,
             payload: active_payload,
         });
@@ -1084,6 +1147,7 @@ mod tests {
             body: b"queued".to_vec(),
             current_after: point(2),
             start: None,
+            parts: PartStarts::default(),
             change: replace_change,
             payload: replace_payload,
         });

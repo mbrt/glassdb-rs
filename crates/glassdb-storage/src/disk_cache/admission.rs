@@ -49,6 +49,12 @@ impl Admission {
         self.filter.observe(fingerprint)
     }
 
+    /// Reports whether the filter saw a present hit of the path with
+    /// `fingerprint` in its current epoch.
+    pub(super) fn was_hit(&self, fingerprint: u64) -> bool {
+        self.filter.was_hit(fingerprint)
+    }
+
     pub(super) fn reserve_payload(self: &Arc<Self>, bytes: u64) -> Option<PayloadReservation> {
         self.queued_payload_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -195,6 +201,19 @@ impl HitFilter {
             self.reset();
         }
         before == SEEN_ONCE
+    }
+
+    fn was_hit(&self, fingerprint: u64) -> bool {
+        let counters = FILTER_BYTES * FILTER_COUNTERS_PER_CELL;
+        let first = fingerprint as usize % counters;
+        let second = splitmix64_mix(fingerprint ^ SECOND_COUNTER_SALT) as usize % counters;
+        self.counter(first) >= SEEN_ONCE && self.counter(second) >= SEEN_ONCE
+    }
+
+    fn counter(&self, counter: usize) -> u8 {
+        let cell_index = counter / FILTER_COUNTERS_PER_CELL;
+        let shift = (counter % FILTER_COUNTERS_PER_CELL) * FILTER_COUNTER_BITS;
+        (self.cells[cell_index].load(Ordering::Relaxed) >> shift) & FILTER_COUNTER_MASK
     }
 
     fn increment(&self, counter: usize) -> u8 {

@@ -84,6 +84,7 @@ impl EarlierStates {
             size,
             revision,
             evidence,
+            ..
         } = replaced
         {
             states.push(EarlierState {
@@ -154,33 +155,39 @@ impl EarlierStates {
 
     /// Returns the interval over which the part of the state that `part`
     /// selects kept the value that it has in `observed`, from `observed`, the
-    /// latest state, and the earlier states of its path. The interval spans
+    /// latest state, and the earlier states of its path. `part` returns the
+    /// value of the part in a state and its slot there. The interval spans
     /// every known state with the same value of the part, also across states
     /// with another value or none, so `part` must select a value that never
-    /// comes back after it changes. Returns `None` for an absence, for a state
-    /// with no start, and when `part` selects nothing in `observed`.
+    /// comes back after it changes. Each of these states also gives the
+    /// carried start of the part (ADR-115). Returns `None` for an absence,
+    /// for a state with no known start of the part, and when `part` selects
+    /// nothing in `observed`.
     pub(super) fn part_interval<C: Codec, S: PartialEq>(
         &self,
         observed: &Observation<C::Value>,
-        part: impl Fn(&C::Value) -> Option<S>,
+        part: impl Fn(&C::Value) -> Option<(S, usize)>,
     ) -> Result<Option<PartInterval>, StorageError> {
         let Some(value) = observed.value() else {
             return Ok(None);
         };
-        let (Some(mine), Some(mut start)) = (part(value), observed.evidence.start()) else {
+        let Some((mine, slot)) = part(value) else {
+            return Ok(None);
+        };
+        let Some(mut start) = observed.evidence.part_start(slot) else {
             return Ok(None);
         };
         let mut watermark = observed.evidence.get();
         let mut extend = |value: &ErasedValue, evidence: &Evidence| -> Result<bool, StorageError> {
             let value = downcast::<C>(observed.key.object_path(), value.clone())?;
-            let same = part(&value).as_ref() == Some(&mine);
-            if same {
-                if let Some(earlier) = evidence.start() {
-                    start = start.min(earlier);
-                }
-                watermark = watermark.max(evidence.get());
+            let Some((_, slot)) = part(&value).filter(|(theirs, _)| *theirs == mine) else {
+                return Ok(false);
+            };
+            if let Some(earlier) = evidence.part_start(slot) {
+                start = start.min(earlier);
             }
-            Ok(same)
+            watermark = watermark.max(evidence.get());
+            Ok(true)
         };
         let cached_changed = match self.latest(&observed.key) {
             Some(LatestState::Present {

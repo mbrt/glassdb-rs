@@ -13,10 +13,26 @@ use super::{Codec, Evidence, ObjectKey, Revision};
 
 pub(super) type ErasedValue = Arc<dyn Any + Send + Sync>;
 
+/// Encodes a cached value into its object body, with the codec of its path.
+pub(super) type Encoder = fn(&ObjectPath, &ErasedValue) -> Option<Vec<u8>>;
+
+/// Returns the [`Encoder`] of `C`.
+pub(super) fn encoder<C: Codec>() -> Encoder {
+    |path, value| C::encode(path, value.downcast_ref::<C::Value>()?).ok()
+}
+
 /// Receives each present state that the decoded cache evicts for capacity,
-/// so that the persistent cache can keep its newest watermark (ADR-097).
+/// so that the persistent cache can keep its newest watermark (ADR-097), or
+/// the state itself when it has no copy of it (ADR-116). `body` encodes the
+/// state.
 pub(super) trait EvictionSink: Send + Sync {
-    fn evicted(&self, path: &str, revision: &Revision, evidence: &Evidence);
+    fn evicted(
+        &self,
+        key: &ObjectKey,
+        revision: &Revision,
+        evidence: &Evidence,
+        body: &dyn Fn() -> Option<Vec<u8>>,
+    );
 }
 
 /// The latest known state of a path: either a present decoded value or a
@@ -28,6 +44,7 @@ pub(super) enum LatestState {
         size: usize,
         revision: Revision,
         evidence: Evidence,
+        encode: Encoder,
     },
     Absent {
         evidence: Evidence,
@@ -78,14 +95,18 @@ impl CacheEntry {
 
 impl Weighable for CacheEntry {
     fn size(&self) -> usize {
-        // A present state weighs its decoded size plus the revision token; an
-        // absent state costs a small fixed bookkeeping amount.
+        // A present state weighs its decoded size plus the revision token and
+        // its carried starts; an absent state costs a small fixed bookkeeping
+        // amount.
         const OVERHEAD: usize = std::mem::size_of::<CacheEntry>();
         const EARLIER_OVERHEAD: usize = std::mem::size_of::<EarlierState>();
         match self {
-            CacheEntry::Latest(LatestState::Present { size, revision, .. }) => {
-                size + revision.serialize().len() + OVERHEAD
-            }
+            CacheEntry::Latest(LatestState::Present {
+                size,
+                revision,
+                evidence,
+                ..
+            }) => size + revision.serialize().len() + part_bytes(evidence) + OVERHEAD,
             CacheEntry::Latest(LatestState::Absent { .. }) => OVERHEAD,
             CacheEntry::Earlier(states) => {
                 OVERHEAD
@@ -93,12 +114,20 @@ impl Weighable for CacheEntry {
                         .0
                         .iter()
                         .map(|state| {
-                            state.size + state.revision.serialize().len() + EARLIER_OVERHEAD
+                            state.size
+                                + state.revision.serialize().len()
+                                + part_bytes(&state.evidence)
+                                + EARLIER_OVERHEAD
                         })
                         .sum::<usize>()
             }
         }
     }
+}
+
+/// The bytes that the carried starts of a state take (ADR-115).
+fn part_bytes(evidence: &Evidence) -> usize {
+    evidence.part_starts().len() * std::mem::size_of::<u64>()
 }
 
 /// The shared decoded cache: the latest state and the earlier states of each
@@ -119,12 +148,15 @@ impl DecodedCache {
                     Box::new(move |slot, key, entry| {
                         if slot == Slot::Latest
                             && let CacheEntry::Latest(LatestState::Present {
+                                value,
                                 revision,
                                 evidence,
+                                encode,
                                 ..
                             }) = entry
                         {
-                            sink.evicted(key.as_str(), &revision, &evidence);
+                            let body = || encode(key.object_path(), &value);
+                            sink.evicted(key, &revision, &evidence, &body);
                         }
                     });
                 Cache::with_eviction(max_size, hook)

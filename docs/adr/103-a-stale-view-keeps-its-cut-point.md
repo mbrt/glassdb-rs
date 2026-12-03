@@ -19,6 +19,9 @@ cuts a range scan with the membership interval of each covered leaf.
 [ADR-113](113-a-stale-view-checks-its-recent-leaves-when-its-floor-expires.md)
 raises an expired floor to the barrier of a batch check of the recent leaves of
 the view.
+[ADR-115](115-a-leaf-state-carries-the-starts-of-its-unchanged-parts.md)
+carries the start of each unchanged key to the next leaf state, also in the
+persistent cache.
 
 ## Context
 

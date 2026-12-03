@@ -14,7 +14,7 @@ use crate::cache_stats::CacheMetrics;
 use crate::disk_cache::{
     EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistentCache,
 };
-use crate::timeline::SequencePoint;
+use crate::timeline::{PartStarts, SequencePoint};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -169,25 +169,53 @@ impl PersistentBridge {
             revision,
             encoded.current_after,
             encoded.start,
+            encoded.parts,
         );
         cache.record_present_hit(key.encoded(), owner);
         Some(seed)
     }
 }
 
-/// A state that leaves L1 keeps its newest watermark in L2 (ADR-097).
+/// A state that leaves L1 keeps its newest watermark in L2 (ADR-097), and a
+/// state that L2 has no copy of goes there when reads use its path.
 impl EvictionSink for PersistentBridge {
     /// Queues the watermark of an evicted state for its persistent copy, when
     /// the watermark is newer than the one that the copy has. The persistent
-    /// cache writes it only if its current record of `path` is this revision.
-    fn evicted(&self, path: &str, revision: &Revision, evidence: &Evidence) {
+    /// cache writes it only if its current record of the path is this
+    /// revision. When L2 has no copy of the state, it queues the state itself.
+    fn evicted(
+        &self,
+        key: &ObjectKey,
+        revision: &Revision,
+        evidence: &Evidence,
+        body: &dyn Fn() -> Option<Vec<u8>>,
+    ) {
         let Some(cache) = &self.cache else {
             return;
         };
+        let path = key.encoded().clone();
+        if !evidence.is_persisted() {
+            let watermark = evidence.get();
+            let admitted = cache.admit_evicted(path.clone(), || {
+                let owner: Arc<dyn PathChangeOwner> =
+                    PathOwner::shared(&self.coordinator.state(&path));
+                let record = EncodedBody {
+                    revision: revision.serialize().as_bytes().to_vec(),
+                    body: body()?,
+                    current_after: watermark,
+                    start: evidence.start(),
+                    parts: evidence.part_starts(),
+                };
+                Some((owner, record))
+            });
+            if admitted {
+                evidence.persisted_at(watermark);
+            }
+            return;
+        }
         let Some(watermark) = evidence.unpersisted_watermark() else {
             return;
         };
-        let path = Arc::<str>::from(path);
         let state = self.coordinator.state(&path);
         if cache.advance_watermark(
             path,
@@ -231,7 +259,7 @@ pub(super) struct PersistentChange {
 
 impl PersistentChange {
     /// Publishes a backend-read body as the result of this path change.
-    /// Returns whether the body went to the persistent cache.
+    /// Returns whether the body was queued for the persistent cache.
     pub(super) fn replace(
         mut self,
         path: Arc<str>,
@@ -239,6 +267,7 @@ impl PersistentChange {
         body: Vec<u8>,
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: PartStarts,
     ) -> bool {
         let Some(active) = self.active.take() else {
             return false;
@@ -249,9 +278,9 @@ impl PersistentChange {
             body,
             current_after,
             start,
+            parts,
             active.change,
-        );
-        true
+        )
     }
 
     /// Clears every persistent candidate for the changed path.

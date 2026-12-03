@@ -10,7 +10,7 @@ use glassdb_data::DatabaseId;
 use tokio::sync::oneshot;
 
 use crate::cache_stats::CacheMetrics;
-use crate::timeline::SequencePoint;
+use crate::timeline::{PartStarts, SequencePoint};
 
 mod admission;
 mod change;
@@ -90,6 +90,8 @@ pub(crate) struct EncodedBody {
     /// The start of the state's currentness interval, when this or an earlier
     /// open observed it.
     pub(crate) start: Option<SequencePoint>,
+    /// The carried starts of the parts of the state (ADR-115).
+    pub(crate) parts: PartStarts,
 }
 
 impl PersistentCache {
@@ -211,6 +213,7 @@ impl PersistentCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn replace(
         &self,
         path: Arc<str>,
@@ -218,26 +221,27 @@ impl PersistentCache {
         body: Vec<u8>,
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: PartStarts,
         change: PendingChange,
-    ) {
+    ) -> bool {
         let Some(inner) = &self.inner else {
-            return;
+            return false;
         };
         if u32::try_from(path.len()).is_err() {
             self.invalidate(path, change);
-            return;
+            return false;
         }
         let format = &inner.shared.disk.format;
-        let size = match format.record_bytes(revision.len(), body.len()) {
+        let size = match format.record_bytes(revision.len(), body.len(), parts.len()) {
             Some(size) if size <= format.maximum_record_bytes() => size,
             _ => {
                 self.invalidate(path, change);
-                return;
+                return false;
             }
         };
         let Some(payload) = inner.shared.admission.reserve_payload(size) else {
             self.invalidate(path, change);
-            return;
+            return false;
         };
         inner.enqueue_required(Work::Replace {
             path,
@@ -245,9 +249,11 @@ impl PersistentCache {
             body,
             current_after,
             start,
+            parts,
             change,
             payload,
         });
+        true
     }
 
     pub(crate) fn invalidate(&self, path: Arc<str>, change: PendingChange) {
@@ -318,6 +324,58 @@ impl PersistentCache {
             revision,
             current_after,
             optional,
+        })
+    }
+
+    /// Queues the body of a state that the decoded cache evicted, when the
+    /// persistent cache has no copy of it and reads hit its path (ADR-116).
+    /// `evicted` gives the owner of the path and the state, and runs only when
+    /// reads hit the path. Returns whether the work was queued.
+    ///
+    /// The worker writes the state only when no change of the path started
+    /// since this call: the evicted state was then the latest knowledge of
+    /// the path. A change that is pending now skips it.
+    pub(crate) fn admit_evicted(
+        &self,
+        path: Arc<str>,
+        evicted: impl FnOnce() -> Option<(Arc<dyn PathChangeOwner>, EncodedBody)>,
+    ) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        if !inner.shared.enabled.load(Ordering::Acquire)
+            || u32::try_from(path.len()).is_err()
+            || !inner
+                .shared
+                .admission
+                .was_hit(inner.shared.disk.path_fingerprint(&path))
+        {
+            return false;
+        }
+        let Some((owner, record)) = evicted() else {
+            return false;
+        };
+        let (latest, pending) = owner.path_changes().snapshot();
+        if pending {
+            return false;
+        }
+        let format = &inner.shared.disk.format;
+        let size =
+            match format.record_bytes(record.revision.len(), record.body.len(), record.parts.len())
+            {
+                Some(size) if size <= format.maximum_record_bytes() => size,
+                _ => return false,
+            };
+        let Some(payload) = inner.shared.admission.reserve_payload(size) else {
+            return false;
+        };
+        inner.enqueue_optional(move |optional| Work::AdmitEvicted {
+            path,
+            owner,
+            latest,
+            record,
+            optional,
+            payload,
         })
     }
 
@@ -526,6 +584,11 @@ mod tests {
         SequencePoint::from_raw(value)
     }
 
+    /// Carried starts with one known slot and one unknown slot.
+    fn parts() -> PartStarts {
+        PartStarts::from_fn(2, |slot| (slot == 0).then(|| point(21)))
+    }
+
     fn assert_zero_padded_vector(label: &str, actual: &[u8], prefix: &[u8]) {
         assert_eq!(
             &actual[..prefix.len()],
@@ -569,6 +632,7 @@ mod tests {
             body.to_vec(),
             current_after,
             start,
+            PartStarts::default(),
             change,
         );
     }
@@ -635,35 +699,37 @@ mod tests {
     #[tokio::test]
     async fn persistent_format_bytes_and_clean_tail_are_golden() {
         const HEADER_PREFIX: [u8; 80] = [
-            0x47, 0x4c, 0x32, 0x54, 0x45, 0x53, 0x54, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x0f, 0x94, 0x41, 0x63, 0x33, 0xcf, 0x8b, 0xd4, 0xb1, 0x34, 0x49, 0xad,
-            0xc3, 0x54, 0xf6, 0x31, 0x52, 0x28, 0xc4, 0x95, 0x68, 0x04, 0xa1, 0x32, 0x2a, 0xac,
-            0x2d, 0x9b, 0x6b, 0xf3, 0x0c, 0xc1, 0xf0, 0x79, 0x19, 0x17, 0x86, 0xc8, 0x89, 0xf5,
-            0x3c, 0x7b, 0xbf, 0x60, 0x27, 0x41, 0x02, 0x1b, 0x61, 0x99, 0x70, 0x45, 0x4b, 0xa4,
-            0x32, 0xc0, 0x58, 0xa8, 0x27, 0xa0, 0xb4, 0xd6, 0xb2, 0x0f,
+            0x47, 0x4c, 0x32, 0x54, 0x45, 0x53, 0x54, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x37, 0xd7, 0xa4, 0x2b, 0x68, 0xb6, 0x6b, 0x29, 0xbd, 0xfc, 0x2d, 0xed,
+            0x12, 0x62, 0x20, 0xf2, 0xcf, 0x1c, 0xd6, 0x64, 0x7d, 0x58, 0x6d, 0xa5, 0x36, 0xe9,
+            0x9a, 0xa9, 0xbd, 0xd1, 0x61, 0x19, 0x5e, 0xdd, 0x10, 0x30, 0xf2, 0x40, 0xbf, 0x16,
+            0xa4, 0x87, 0x25, 0x5b, 0x9a, 0x45, 0x6b, 0x18, 0xd2, 0x1c, 0x55, 0x42, 0x12, 0x8c,
+            0x33, 0xd1, 0xd7, 0xaa, 0x58, 0xa0, 0x1e, 0xd0, 0x7a, 0x45,
         ];
         const SLOT: [u8; 56] = [
-            0x0e, 0xbe, 0xe6, 0x9f, 0x3e, 0x56, 0x64, 0x1a, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x9c, 0x9a, 0x09, 0x23, 0xc5, 0x92, 0x2a, 0x1a, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc4, 0xd7, 0x26, 0x2c, 0x18, 0xf7, 0x80, 0x0d,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf7, 0xfd, 0xb2, 0x92, 0x19, 0xca, 0xe5, 0x47,
         ];
         const MARKER_PREFIX: [u8; 48] = [
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x30, 0x29, 0xd6, 0x5f, 0x03, 0x34, 0x57, 0xdd, 0x41, 0xa5, 0x45, 0xa2,
-            0x61, 0xd5, 0x63, 0xb6, 0x27, 0x9c, 0x70, 0x3e, 0x58, 0x8a, 0xdb, 0xa1, 0xa4, 0xa5,
-            0x5a, 0xca, 0x70, 0xf9, 0x89, 0x00,
+            0x00, 0x00, 0x0b, 0x42, 0x24, 0xad, 0x75, 0x04, 0x01, 0xe1, 0xa9, 0xf7, 0x99, 0xeb,
+            0xbd, 0x65, 0xc6, 0x9b, 0x80, 0x09, 0x18, 0x70, 0x67, 0xbf, 0xd9, 0xff, 0x88, 0x09,
+            0x07, 0x38, 0xf8, 0x32, 0xd0, 0x86,
         ];
-        const RECORD_PREFIX: [u8; 62] = [
+        const RECORD_PREFIX: [u8; 86] = [
             0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x56, 0x72, 0x68,
-            0x58, 0xbf, 0xa5, 0x55, 0x2e, 0xf6, 0x6b, 0xf0, 0x34, 0xa0, 0x18, 0xd9, 0x88, 0x9c,
-            0x4f, 0xbc, 0xaa, 0x03, 0x10, 0x48, 0xaf, 0x49, 0xaf, 0xd1, 0x6f, 0x53, 0xd6, 0x39,
-            0x72, 0x31, 0x62, 0x6f, 0x64, 0x79,
+            0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x2d, 0xbf, 0xff, 0x13, 0xa0, 0x36, 0xa6, 0x06, 0xc8, 0x2e,
+            0x34, 0xf1, 0xaf, 0xc3, 0x47, 0x28, 0x52, 0x17, 0x17, 0xbc, 0xb3, 0x82, 0x71, 0xd5,
+            0xa2, 0xcf, 0x46, 0x53, 0x7d, 0xa3, 0x5f, 0x03, 0x72, 0x31, 0x62, 0x6f, 0x64, 0x79,
+            0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
         ];
         const HEADER_OFFSET: usize = 0;
         const MARKER_OFFSET: usize = 4 * 1024;
-        const SLOT_OFFSET: usize = 32 * 1024;
+        const SLOT_OFFSET: usize = 24 * 1024;
         const RECORD_OFFSET: usize = 45_056;
         const CLEAN_TAIL: u64 = 49_152;
 
@@ -685,7 +751,14 @@ mod tests {
         let minimum_record_bytes = disk.format.minimum_record_bytes() as usize;
         assert_eq!(last_sequence_point, None);
         let slot = writer
-            .append("db/object", b"r1", b"body", point(17), Some(point(19)))
+            .append(
+                "db/object",
+                b"r1",
+                b"body",
+                point(17),
+                Some(point(19)),
+                &parts(),
+            )
             .await
             .unwrap();
         assert_eq!(slot.record_offset, RECORD_OFFSET as u64);
@@ -733,8 +806,16 @@ mod tests {
         assert_eq!(record.body, b"body");
         assert_eq!(record.current_after, point(17));
         assert_eq!(record.start, Some(point(19)));
+        assert_eq!(record.parts, parts());
         let resumed = writer
-            .append("db/next", b"r2", b"next", point(20), None)
+            .append(
+                "db/next",
+                b"r2",
+                b"next",
+                point(20),
+                None,
+                &PartStarts::default(),
+            )
             .await
             .unwrap();
         assert_eq!(resumed.record_offset, CLEAN_TAIL);
@@ -804,6 +885,57 @@ mod tests {
         advance(&cache, "db/object", b"r1", point(20));
         let record = cache.lookup(Arc::from("db/object")).await.unwrap();
         assert_eq!(record.current_after, point(30));
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_evicted_state_goes_in_only_while_its_path_does_not_change() {
+        let dir = TempDir::new().unwrap();
+        let cache = open(&dir, id(1)).await;
+        let evicted = |owner: &Arc<PathChanges>| {
+            let owner: Arc<dyn PathChangeOwner> = owner.clone();
+            move || {
+                Some((
+                    owner,
+                    EncodedBody {
+                        revision: b"r1".to_vec(),
+                        body: b"body".to_vec(),
+                        current_after: point(8),
+                        start: Some(point(10)),
+                        parts: parts(),
+                    },
+                ))
+            }
+        };
+        let admit = |path: &str, owner: &Arc<PathChanges>| {
+            let path = Arc::<str>::from(path);
+            cache.record_present_hit(&path, owner.clone());
+            cache.admit_evicted(path, evicted(owner))
+        };
+
+        let kept = Arc::new(PathChanges::default());
+        assert!(admit("db/kept", &kept));
+        // A change of the path after the eviction can make the state obsolete.
+        let changed = Arc::new(PathChanges::default());
+        assert!(admit("db/changed", &changed));
+        drop(cache.begin_change(changed.clone()).unwrap());
+        // So can a change that is pending at the eviction.
+        let pending = Arc::new(PathChanges::default());
+        cache.record_present_hit(&Arc::from("db/pending"), pending.clone());
+        let change = cache.begin_change(pending.clone()).unwrap();
+        assert!(!cache.admit_evicted(Arc::from("db/pending"), evicted(&pending)));
+        drop(change);
+
+        let record = cache.lookup(Arc::from("db/kept")).await.unwrap();
+        assert_eq!(record.body, b"body");
+        assert_eq!(record.start, Some(point(10)));
+        assert_eq!(record.parts, parts());
+        assert!(cache.lookup(Arc::from("db/changed")).await.is_none());
+        assert!(cache.lookup(Arc::from("db/pending")).await.is_none());
+
+        // A path with no hit stays out.
+        let unused = Arc::new(PathChanges::default());
+        assert!(!cache.admit_evicted(Arc::from("db/unused"), evicted(&unused)));
         cache.shutdown().await;
     }
 
@@ -893,6 +1025,7 @@ mod tests {
             b"a".to_vec(),
             point(8),
             None,
+            PartStarts::default(),
             change,
         );
         assert!(cache.advance_watermark(path.clone(), owner, b"r1".to_vec(), point(30)));
@@ -1382,6 +1515,7 @@ mod tests {
             b"old".to_vec(),
             point(1),
             None,
+            PartStarts::default(),
             older,
         );
         cache.replace(
@@ -1390,6 +1524,7 @@ mod tests {
             b"new".to_vec(),
             point(2),
             None,
+            PartStarts::default(),
             newer,
         );
 
@@ -1417,7 +1552,14 @@ mod tests {
         .await
         .unwrap();
         let old_slot = writer
-            .append("db/object", b"r1", b"body", point(1), None)
+            .append(
+                "db/object",
+                b"r1",
+                b"body",
+                point(1),
+                None,
+                &PartStarts::default(),
+            )
             .await
             .unwrap();
         writer.sync().await.unwrap();
@@ -1443,7 +1585,14 @@ mod tests {
         );
         assert_eq!(recovered.active_segment, None);
         let recovered_slot = recovered
-            .append("db/new", b"r2", b"new", point(2), None)
+            .append(
+                "db/new",
+                b"r2",
+                b"new",
+                point(2),
+                None,
+                &PartStarts::default(),
+            )
             .await
             .unwrap();
         assert_ne!(recovered.active_segment, Some(old_segment));

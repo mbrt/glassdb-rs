@@ -10,7 +10,7 @@ use glassdb_concurr::rt;
 use glassdb_data::DatabaseId;
 
 use crate::cache_stats::CacheMetrics;
-use crate::timeline::SequencePoint;
+use crate::timeline::{PartStarts, SequencePoint};
 
 use super::admission::HitFilter;
 use super::format::{CacheFormat, CacheGeometry};
@@ -48,6 +48,8 @@ pub(super) struct Record {
     /// than the watermark in the record, after an advance.
     pub(super) current_after: SequencePoint,
     pub(super) start: Option<SequencePoint>,
+    /// The carried starts of the parts of the state (ADR-115).
+    pub(super) parts: PartStarts,
     pub(super) digest: [u8; 32],
 }
 
@@ -310,19 +312,20 @@ impl WriterState {
         body: &[u8],
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: &PartStarts,
     ) -> io::Result<Slot> {
         let record_bytes = self
             .disk
             .format
-            .record_bytes(revision.len(), body.len())
+            .record_bytes(revision.len(), body.len(), parts.len())
             .ok_or_else(CacheFormat::invalid_record)?;
         self.ensure_space(record_bytes).await?;
         let segment = self.active_segment.expect("ensure_space selects a segment");
         let generation = self.disk.segment_generations[segment].load(Ordering::Acquire);
-        let record = self
-            .disk
-            .format
-            .encode_record(path, revision, body, current_after, start)?;
+        let record =
+            self.disk
+                .format
+                .encode_record(path, revision, body, current_after, start, parts)?;
         debug_assert_eq!(record.len() as u64, record_bytes);
         let slot = Slot {
             fingerprint: self.disk.path_fingerprint(path),

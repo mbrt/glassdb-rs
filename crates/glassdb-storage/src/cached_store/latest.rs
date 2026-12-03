@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use crate::error::StorageError;
-use crate::timeline::{SequencePoint, Timeline};
+use crate::timeline::{PartStarts, SequencePoint, Timeline};
 
 use super::earlier::EarlierStates;
-use super::entry::{DecodedCache, ErasedValue, LatestState, downcast};
+use super::entry::{DecodedCache, ErasedValue, LatestState, downcast, encoder};
 use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision};
 
 /// The type-erased result shared by compatible readers of one flight.
@@ -22,6 +22,12 @@ impl FetchResult {
     /// persistent cache stores next to the watermark.
     pub(super) fn start(&self) -> Option<SequencePoint> {
         self.evidence.start()
+    }
+
+    /// The carried starts of the parts of the installed state (ADR-115),
+    /// which the persistent cache stores next to the start.
+    pub(super) fn part_starts(&self) -> PartStarts {
+        self.evidence.part_starts()
     }
 
     /// Records that the persistent cache receives this state with watermark `t`.
@@ -236,6 +242,7 @@ impl LatestStates {
             size,
             revision,
             evidence,
+            ..
         }) = self.cache.latest(key.object_path())
         {
             downcast::<C>(key.object_path(), value.clone())?;
@@ -284,6 +291,7 @@ impl LatestStates {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_persistent<C: Codec>(
         &self,
         path: &ObjectKey,
@@ -292,16 +300,18 @@ impl LatestStates {
         revision: Revision,
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: PartStarts,
     ) -> PresentSeed {
         let erased: ErasedValue = value;
         // The load is not an observation of this open, so it does not mark a
         // start. The state keeps the start that an earlier observation gave it.
-        let incoming = Evidence::new(current_after);
+        let incoming = Evidence::with_parts(current_after, parts);
         if let Some(start) = start {
             incoming.observed_by_completion(start);
         }
         incoming.persisted_at(current_after);
-        let evidence = self.install_present(path, erased.clone(), size, revision.clone(), incoming);
+        let evidence =
+            self.install_present::<C>(path, erased.clone(), size, revision.clone(), incoming);
         evidence.persisted_at(current_after);
         PresentSeed {
             value: erased,
@@ -464,16 +474,18 @@ impl LatestStates {
         revision: Revision,
         incoming: Evidence,
     ) -> Evidence {
-        let installed = self.install_present(path, value, size, revision, incoming);
+        let installed = self.install_present::<C>(path, value, size, revision, incoming);
         installed.observed_by_completion(self.timeline.now());
         installed
     }
 
     /// Installs a present state, merging evidence when the latest state has
-    /// the same revision. A different revision replaces the latest state. When
-    /// a stale view read the path, the replaced state goes to the earlier
-    /// states of the path in the same cache update (ADR-103).
-    fn install_present(
+    /// the same revision. A different revision replaces the latest state, and
+    /// the new state carries the starts of the parts that it shares with the
+    /// replaced state (ADR-115). When a stale view read the path, the
+    /// replaced state goes to the earlier states of the path in the same
+    /// cache update (ADR-103).
+    fn install_present<C: Codec>(
         &self,
         path: &ObjectKey,
         value: ErasedValue,
@@ -487,6 +499,7 @@ impl LatestStates {
                 size: old_size,
                 revision: old_revision,
                 evidence,
+                encode,
             }) if old_revision == revision => {
                 evidence.advance(incoming.get());
                 let installed = evidence.clone();
@@ -495,10 +508,23 @@ impl LatestStates {
                     size: old_size,
                     revision: old_revision,
                     evidence,
+                    encode,
                 };
                 (state, None, installed)
             }
             old => {
+                if let Some(LatestState::Present {
+                    value: old_value,
+                    evidence: old_evidence,
+                    ..
+                }) = &old
+                    && let (Some(old_value), Some(new_value)) = (
+                        old_value.downcast_ref::<C::Value>(),
+                        value.downcast_ref::<C::Value>(),
+                    )
+                {
+                    incoming.carry_parts(old_evidence, &C::same_parts(old_value, new_value));
+                }
                 let earlier = old
                     .zip(kept)
                     .map(|(replaced, kept)| self.earlier.after_replace(replaced, &kept));
@@ -508,6 +534,7 @@ impl LatestStates {
                     size,
                     revision,
                     evidence: incoming,
+                    encode: encoder::<C>(),
                 };
                 (state, earlier, installed)
             }

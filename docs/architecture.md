@@ -531,7 +531,12 @@ size limit and eviction order. A point read of a view uses the
 interval of its key, not of its leaf state: the leaf states that show the key
 with the same writer, or an absent key with the same membership generation,
 never have the key changed between them. So a write of another key of the leaf
-does not end the interval. A range scan of a view uses the membership interval
+does not end the interval. When a leaf state replaces another one, each key
+with the same writer, the generation of the absent keys, and an unchanged key
+membership carry their start to the new state, also into the persistent cache
+([ADR-115](adr/115-a-leaf-state-carries-the-starts-of-its-unchanged-parts.md)).
+So an interval keeps its start after the cache evicts the earlier states. A
+range scan of a view uses the membership interval
 of each covered leaf: the leaf states with the same membership generation and
 range, no membership writer, and no drain
 ([ADR-114](adr/114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
@@ -921,7 +926,10 @@ of the writer. Eviction does not revoke observations that readers or
 transactions already hold.
 
 The optional L2 stores encoded bodies, revisions, and currentness points on
-disk. One bounded worker task owns all its file I/O. It runs each file call on
+disk. It admits a body that a backend read returned, and a state that L1
+evicts when reads used it and L2 has no copy of it
+([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
+One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB
 skips L2 instead of queuing blocking tasks without limit. Open and shutdown have
 deadlines and fail open. A shutdown that times out aborts the worker task, but a

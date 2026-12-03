@@ -6,14 +6,14 @@
 //! implementation. Do not widen them to the storage crate or add
 //! transformations for typed stores.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use glassdb_backend as backend;
 use glassdb_data::ObjectPath;
 
 use super::ObjectKey;
-use crate::timeline::{CurrentnessBarrier, Requirement, SequencePoint};
+use crate::timeline::{CurrentnessBarrier, PartStarts, Requirement, SequencePoint};
 
 /// The cached store's opaque content revision, wrapping the backend revision.
 ///
@@ -155,6 +155,11 @@ struct StateCell {
     /// cache. It is unknown for a state that the persistent cache supplied
     /// without one.
     start: AtomicU64,
+    /// The carried start of each part of the state (ADR-115). The install
+    /// that makes the state the latest state of its path sets them once,
+    /// from the state that it replaces, or the persistent cache restores
+    /// them. They are not set for a state that replaced no known state.
+    parts: OnceLock<PartStarts>,
     /// The newest watermark that the persistent copy of the state has, or
     /// that queued work writes there. It is not evidence. It lets eviction
     /// and shutdown skip a persistent write that would not advance the copy,
@@ -170,9 +175,20 @@ const NOT_PERSISTED: u64 = 0;
 
 impl Evidence {
     pub(super) fn new(t: SequencePoint) -> Self {
+        Self::with_parts(t, PartStarts::default())
+    }
+
+    /// The evidence of a state with watermark `t` and the carried starts
+    /// `parts` that the persistent cache stored for it (ADR-115).
+    pub(super) fn with_parts(t: SequencePoint, parts: PartStarts) -> Self {
+        let carried = OnceLock::new();
+        if parts.len() > 0 {
+            let _ = carried.set(parts);
+        }
         Evidence(Arc::new(StateCell {
             watermark: AtomicU64::new(t.raw()),
             start: AtomicU64::new(UNKNOWN_START),
+            parts: carried,
             persisted: AtomicU64::new(NOT_PERSISTED),
         }))
     }
@@ -204,10 +220,50 @@ impl Evidence {
         (start != UNKNOWN_START).then(|| SequencePoint::from_raw(start))
     }
 
+    /// Carries the starts of the parts of this state from `replaced`, the
+    /// state that it replaces (ADR-115). `same` gives, for each part slot of
+    /// this state, the slot of the part of `replaced` with the same value.
+    /// Such a part did not change from the start of `replaced` until this
+    /// state, because its value never comes back after it changes. The
+    /// starts that the state already has stay.
+    ///
+    /// The decoded cache weighs an entry with its carried starts, so the
+    /// starts of a state that an entry already holds must not change. Only a
+    /// cell with no other holder, which is a new state, takes them.
+    pub(super) fn carry_parts(&self, replaced: &Self, same: &[Option<usize>]) {
+        if same.is_empty() || Arc::strong_count(&self.0) != 1 {
+            return;
+        }
+        self.0.parts.get_or_init(|| {
+            PartStarts::from_fn(same.len(), |slot| replaced.part_start(same[slot]?))
+        });
+    }
+
+    /// The carried starts of the parts of this state.
+    pub(super) fn part_starts(&self) -> PartStarts {
+        self.0.parts.get().cloned().unwrap_or_default()
+    }
+
+    /// The earliest known start of the part in `slot`: its carried start, or
+    /// the start of the state.
+    pub(super) fn part_start(&self, slot: usize) -> Option<SequencePoint> {
+        let carried = self.0.parts.get().and_then(|parts| parts.get(slot));
+        match (self.start(), carried) {
+            (Some(start), Some(carried)) => Some(start.min(carried)),
+            (start, carried) => start.or(carried),
+        }
+    }
+
     /// Records that the persistent cache has a copy of this state with
     /// watermark `t`, or that work to write `t` is queued.
     pub(super) fn persisted_at(&self, t: SequencePoint) {
         self.0.persisted.fetch_max(t.raw(), Ordering::SeqCst);
+    }
+
+    /// Reports whether the persistent cache has a copy of this state, or
+    /// queued work writes one.
+    pub(super) fn is_persisted(&self) -> bool {
+        self.0.persisted.load(Ordering::SeqCst) != NOT_PERSISTED
     }
 
     /// The watermark, when the persistent cache has a copy of this state with

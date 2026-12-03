@@ -8,7 +8,10 @@ use crate::error::StorageError;
 use crate::node::Node;
 use crate::stale_view::MonotonicFloor;
 
-use super::{LeafObservation, LeafObservationCheck, NodeStore, key_state, membership_state};
+use super::{
+    LeafObservation, LeafObservationCheck, NodeStore, key_part, key_state, membership_part,
+    membership_state,
+};
 
 /// The leaf states that a cut search uses, and the part of each state that
 /// must not change until the cut point.
@@ -79,7 +82,7 @@ impl<'a> NodeCut<'a> {
         let cut = self
             .store
             .nodes
-            .add_part_to_cut(search, observed, |node| key_state(node, key))?;
+            .add_part_to_cut(search, observed, |node| key_part(node, key))?;
         self.parts
             .push((observed.clone(), Part::Key(key.to_vec(), cut)));
         Ok(())
@@ -96,7 +99,7 @@ impl<'a> NodeCut<'a> {
         let cut = self
             .store
             .nodes
-            .add_part_to_cut(search, observed, membership_state)?;
+            .add_part_to_cut(search, observed, membership_part)?;
         self.parts.push((observed.clone(), Part::Membership(cut)));
         Ok(())
     }
