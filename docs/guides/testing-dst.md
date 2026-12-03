@@ -63,7 +63,10 @@ database instances, so one input exercises both concurrent coordinator rounds
 inside an instance and independent instances over one backend. Each instance
 owns its caches, backend transport, and crash/restart lifetime: a crash
 interrupts the streams of that instance, and a restart continues each stream
-after its last attempted operation. The optional cycle observer uses a separate
+after its last attempted operation. In a quarter of the runs, the seed gives
+the instances and the observer a small decoded cache, so that they evict
+states. The default size holds every decoded state of a workload. The optional
+cycle observer uses a separate
 instance and a faultless transport. Generated streams can be empty, and
 per-client operation counts are bounded, so small cases stay easy to generate
 and minimize and the exact-history checker stays affordable. This fixed pairing

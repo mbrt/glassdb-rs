@@ -6,6 +6,11 @@ use crate::{Collection, Error, Transaction};
 pub(super) const COLLECTION_SLOTS: usize = 2;
 const CHILD_NAME: &[u8] = b"nested";
 const VALUE_KEY: &[u8] = b"value";
+/// Keys that hold a copy of the value of their collection. With the value,
+/// they are more keys than one leaf of the tiny node size policy holds, so a
+/// collection splits before a drop fences its nodes. A read checks that the
+/// copies agree with the value, so a partial commit of one collection shows.
+const COPY_KEYS: [&[u8]; 3] = [b"value-copy-0", b"value-copy-1", b"value-copy-2"];
 
 pub(super) type Catalog = [Option<CollectionState>; COLLECTION_SLOTS];
 
@@ -269,7 +274,7 @@ async fn update(
         };
     }
     let before = read_value(tx, &collection).await?;
-    tx.writer()?.write(&collection, VALUE_KEY, &[value])?;
+    write_value(tx.writer()?, &collection, value)?;
     Ok(Some(before))
 }
 
@@ -285,8 +290,26 @@ fn membership(catalog: &Catalog) -> Vec<u8> {
         .collect()
 }
 
+fn write_value(tx: &Transaction, collection: &Collection, value: u8) -> Result<(), Error> {
+    tx.write(collection, VALUE_KEY, &[value])?;
+    for key in COPY_KEYS {
+        tx.write(collection, key, &[value])?;
+    }
+    Ok(())
+}
+
 async fn read_value(tx: &HistoryTx, collection: &Collection) -> Result<Option<u8>, Error> {
-    match tx.read(collection, VALUE_KEY).await? {
+    let value = tx.read(collection, VALUE_KEY).await?;
+    for key in COPY_KEYS {
+        let copy = tx.read(collection, key).await?;
+        crate::ensure_tx!(
+            copy == value,
+            Error::internal(format!(
+                "history collection copy {copy:?} disagrees with value {value:?}"
+            ))
+        );
+    }
+    match value {
         Some(value) if value.len() == 1 => Ok(Some(value[0])),
         None => Ok(None),
         Some(value) => Err(Error::internal(format!(
@@ -362,7 +385,7 @@ async fn execute_change(
         }
         C::Write(value) => {
             let (collection, _) = tx.create_collection_if_absent(&root, &name).await?;
-            tx.write(&collection, VALUE_KEY, &[value])?;
+            write_value(tx, &collection, value)?;
         }
         C::Drop => {
             let collection = tx.open_collection(&root, &name).await?;
@@ -375,7 +398,7 @@ async fn execute_change(
         C::WriteNested(value) => {
             let (parent, _) = tx.create_collection_if_absent(&root, &name).await?;
             let (child, _) = tx.create_collection_if_absent(&parent, CHILD_NAME).await?;
-            tx.write(&child, VALUE_KEY, &[value])?;
+            write_value(tx, &child, value)?;
         }
         C::DropNested => {
             let parent = tx.open_collection(&root, &name).await?;

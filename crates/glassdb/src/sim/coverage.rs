@@ -8,7 +8,7 @@ use glassdb_concurr::rt;
 
 use crate::{Database, Error};
 
-use super::SimMedia;
+use super::SimCaches;
 use super::harness::{FaultConfig, InstanceId, PctSeeds, SimWorkload, pct_assert};
 
 /// The percentage of the checked runs of a [`Covered::pct_sweep`] that must
@@ -125,11 +125,8 @@ impl<W: SimWorkload> SimWorkload for Covered<W> {
         }
     }
 
-    async fn open_db(
-        backend: &Arc<dyn Backend>,
-        media: Option<SimMedia>,
-    ) -> Result<Database, Error> {
-        W::open_db(backend, media).await
+    async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
+        W::open_db(backend, caches).await
     }
 
     async fn seed(&self, db: &Database) {
@@ -185,8 +182,8 @@ impl<W: SimWorkload> SimWorkload for Covered<W> {
         &self,
         backbone: &Arc<dyn Backend>,
         state: &Arc<CoveredState<W::State>>,
-        media: Option<SimMedia>,
+        caches: SimCaches,
     ) -> Option<rt::JoinHandle<()>> {
-        self.workload.spawn_observer(backbone, &state.inner, media)
+        self.workload.spawn_observer(backbone, &state.inner, caches)
     }
 }

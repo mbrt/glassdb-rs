@@ -45,7 +45,7 @@ pub use cycle::CycleWorkload;
 pub use glassdb_storage::sim::{MediaFaultProfile, MediaPause, SimMedia};
 use glassdb_storage::{NodeSizePolicy, PersistentCacheConfig};
 pub use harness::{
-    FaultConfig, InstanceId, SimWorkload, run_and_assert, run_and_assert_with_faults,
+    FaultConfig, InstanceId, SimCaches, SimWorkload, run_and_assert, run_and_assert_with_faults,
     run_and_record, run_and_record_with_faults,
 };
 #[cfg(sim)]

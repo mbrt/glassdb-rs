@@ -8,16 +8,19 @@ use glassdb_backend::Backend;
 use glassdb_concurr::rt;
 use tokio_util::sync::CancellationToken;
 
-use crate::sim::SimMedia;
 use crate::{Database, Error};
 
 use super::super::CLIENTS_PER_INSTANCE;
-use super::{FaultConfig, InstanceId, RunMedia, SimWorkload, client_error_is_admissible};
+use super::{
+    FaultConfig, InstanceId, RunCaches, SimCaches, SimWorkload, client_error_is_admissible,
+};
 
 // A stalled request must not prevent checks of completed and in-doubt work.
 // This bounds foreground execution only; final consistency verification still
-// runs through a fresh database instance.
-const FOREGROUND_LIMIT: Duration = Duration::from_secs(10);
+// runs through a fresh database instance. Without transport failures, the
+// limit is well above the time of the slowest run of each workload, so only a
+// stuck or very slow run reaches it.
+const FOREGROUND_LIMIT: Duration = Duration::from_secs(20);
 
 #[derive(PartialEq, Eq)]
 enum InstanceExit {
@@ -37,7 +40,7 @@ impl ClientRunner {
     pub(super) fn spawn<W: SimWorkload>(
         client_ops: Vec<Vec<W::Op>>,
         instance_backends: Vec<Arc<dyn Backend>>,
-        run_media: Option<&RunMedia>,
+        caches: &RunCaches,
         state: &Arc<W::State>,
         faults: FaultConfig,
     ) -> Self {
@@ -69,7 +72,7 @@ impl ClientRunner {
                     backend,
                     signal,
                     state: state.clone(),
-                    media: run_media.map(|media| media.instances[instance].clone()),
+                    caches: caches.instance(instance),
                     faults,
                     next_instance: next_instance.clone(),
                 }
@@ -112,7 +115,7 @@ struct InstanceTask<W: SimWorkload> {
     backend: Arc<dyn Backend>,
     signal: CancellationToken,
     state: Arc<W::State>,
-    media: Option<SimMedia>,
+    caches: SimCaches,
     faults: FaultConfig,
     /// Shared by every instance task of the run, so each open gets a new
     /// identifier.
@@ -125,7 +128,7 @@ impl<W: SimWorkload> InstanceTask<W> {
         if exit == InstanceExit::Finished {
             return false;
         }
-        if let Some(media) = &self.media {
+        if let Some(media) = &self.caches.media {
             // All client handles and the owning database must be dropped before
             // the shared cache medium can crash and reopen.
             media.crash();
@@ -144,7 +147,7 @@ impl<W: SimWorkload> InstanceTask<W> {
 
     /// Runs one database instance until its streams finish or it crashes.
     async fn run_until_stopped(&self, signal: CancellationToken) -> InstanceExit {
-        let db = match W::open_db(&self.backend, self.media.clone()).await {
+        let db = match W::open_db(&self.backend, self.caches.clone()).await {
             Ok(db) => db,
             Err(error) => {
                 Self::assert_admissible_error(self.faults, "opening client database", error);
@@ -655,11 +658,8 @@ mod sim_tests {
             }
         }
 
-        async fn open_db(
-            backend: &Arc<dyn Backend>,
-            media: Option<SimMedia>,
-        ) -> Result<Database, Error> {
-            HistoryWorkload::open_db(backend, media).await
+        async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
+            HistoryWorkload::open_db(backend, caches).await
         }
 
         async fn seed(&self, db: &Database) {
@@ -784,12 +784,12 @@ mod sim_tests {
                             }],
                         }];
                         let state = Arc::new(workload.new_state());
-                        let media = cached.then(|| RunMedia::new(0, 2));
+                        let caches = RunCaches::new(0, 2, cached);
                         // Use the ordinary public backend interface for injection.
                         // No transaction record, fence, cache, or monitor state
                         // participates in error classification or verification.
                         let seed_backend: Arc<dyn Backend> = workload.backend.clone();
-                        let seed = RecoveryWorkload::open_db(&seed_backend, None)
+                        let seed = RecoveryWorkload::open_db(&seed_backend, SimCaches::default())
                             .await
                             .unwrap();
                         workload.seed(&seed).await;
@@ -797,17 +797,16 @@ mod sim_tests {
                         let mut clients = ClientRunner::spawn::<RecoveryWorkload>(
                             workload.history.clients.clone(),
                             vec![seed_backend.clone(), seed_backend.clone()],
-                            media.as_ref(),
+                            &caches,
                             &state,
                             FaultConfig::failures(0),
                         );
                         assert!(
                             !clients.join().await,
-                            "foreground limit reached: peer={peer}, failure={failure:?}, cached={}, public outcomes={:?}",
-                            media.is_some(),
+                            "foreground limit reached: peer={peer}, failure={failure:?}, cached={cached}, public outcomes={:?}",
                             state.outcomes.lock().unwrap()
                         );
-                        let verify = RecoveryWorkload::open_db(&seed_backend, None)
+                        let verify = RecoveryWorkload::open_db(&seed_backend, SimCaches::default())
                             .await
                             .unwrap();
                         workload.verify(&verify, &state, true).await;

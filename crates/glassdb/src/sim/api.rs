@@ -18,7 +18,7 @@ mod oracle;
 pub use model::ApiAcct;
 
 use super::harness::{InstanceId, SimWorkload, open_det_db};
-use super::{CLIENT_COUNT, SimMedia, tiny_node_size_policy};
+use super::{CLIENT_COUNT, SimCaches, tiny_node_size_policy};
 use executor::StepResult;
 // ===========================================================================
 // Transaction API workload (inspired by FoundationDB FuzzApiCorrectness).
@@ -145,15 +145,12 @@ impl SimWorkload for ApiWorkload {
         Mutex::new(ApiAcct::new(self.clients.len()))
     }
 
-    async fn open_db(
-        backend: &Arc<dyn Backend>,
-        media: Option<SimMedia>,
-    ) -> Result<Database, Error> {
+    async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
         open_det_db(
             backend,
             tiny_node_size_policy(),
             glassdb_storage::InlinePolicy::default(),
-            media,
+            caches,
         )
         .await
     }
