@@ -14,7 +14,7 @@ use glassdb_proto as pb;
 use prost::Message;
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, Converged, CutSearch, CutTarget, Decision,
+    CachedStore, CasResult, CasRetries, Codec, Converged, CutSearch, CutTarget, Decision, NoParts,
     Observation, Requirement,
 };
 use crate::error::StorageError;
@@ -278,6 +278,7 @@ impl Default for CollectionRecord {
 
 impl Codec for CollectionRecord {
     type Value = CollectionRecord;
+    type Parts = NoParts;
 
     fn decode(_path: &ObjectPath, body: &[u8]) -> Result<Self::Value, StorageError> {
         CollectionRecord::decode(body)

@@ -7,7 +7,7 @@ use glassdb_data::{CollectionAddress, ObjectPath};
 use glassdb_proto as pb;
 use prost::Message;
 
-use crate::cached_store::{CachedStore, CasResult, Codec, Observation, TypedCachedStore};
+use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, Observation, TypedCachedStore};
 use crate::error::StorageError;
 use crate::timeline::Requirement;
 use crate::wire_time::{proto_ts_to_system, system_to_proto_ts};
@@ -93,6 +93,7 @@ impl YieldRequests {
 
 impl Codec for YieldRequests {
     type Value = YieldRequests;
+    type Parts = NoParts;
 
     fn decode(_path: &ObjectPath, body: &[u8]) -> Result<Self::Value, StorageError> {
         YieldRequests::decode(body)

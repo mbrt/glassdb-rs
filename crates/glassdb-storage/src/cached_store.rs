@@ -170,6 +170,25 @@ impl From<&String> for ObjectKey {
     }
 }
 
+/// The parts of a value that a stale view cuts with intervals of their own,
+/// such as the keys of a leaf (ADR-115). The value of a part never comes back
+/// after it changes.
+pub(crate) trait ValueParts<V> {
+    /// Returns, for each part slot of `new`, the slot of the part of `old`
+    /// that has the same value, or `None`. So `new` carries the starts of
+    /// these parts from `old`. A value with no parts returns no slot.
+    fn same_parts(old: &V, new: &V) -> Vec<Option<usize>>;
+}
+
+/// The parts of a value that has none.
+pub(crate) struct NoParts;
+
+impl<V> ValueParts<V> for NoParts {
+    fn same_parts(_old: &V, _new: &V) -> Vec<Option<usize>> {
+        Vec::new()
+    }
+}
+
 /// Encoding, decoding, and decoded-size accounting for one physical object type.
 ///
 /// Each typed store supplies its own codec; the cache holds the decoded value
@@ -177,6 +196,9 @@ impl From<&String> for ObjectKey {
 pub(crate) trait Codec: Send + Sync + 'static {
     /// The decoded, immutable value cached for this object type.
     type Value: Send + Sync + 'static;
+
+    /// The parts of the decoded value.
+    type Parts: ValueParts<Self::Value>;
 
     /// Decodes an object body into its cached value.
     fn decode(path: &ObjectPath, bytes: &[u8]) -> Result<Self::Value, StorageError>;
@@ -193,15 +215,6 @@ pub(crate) trait Codec: Send + Sync + 'static {
 
     /// Describes this physical object type in diagnostics.
     fn name() -> &'static str;
-
-    /// Returns, for each part slot of `new`, the slot of the part of `old`
-    /// that has the same value, or `None` (ADR-115). A part is a piece of a
-    /// value that a stale view cuts with an interval of its own, and its
-    /// value never comes back after it changes. So `new` carries the starts
-    /// of these parts from `old`. A value with no parts returns no slot.
-    fn same_parts(_old: &Self::Value, _new: &Self::Value) -> Vec<Option<usize>> {
-        Vec::new()
-    }
 }
 
 /// The decoded object cache over a [`Backend`] (ADR-036). Reads and mutations of
@@ -917,7 +930,7 @@ impl<C: Codec> TypedCachedStore<C> {
     /// Adds the interval of the part of `observed` that `part` selects to a cut
     /// search, from every known state of its path and their carried starts
     /// (ADR-103, ADR-115). `part` returns the value of the part in a state and
-    /// its slot in the [`Codec::same_parts`] of the state, and it must select a
+    /// its slot in the [`ValueParts`] of the state, and it must select a
     /// value that never comes back after it changes. Without an interval of
     /// the part, the search uses the interval of `observed`.
     pub(crate) fn add_part_to_cut<S: PartialEq>(
@@ -1054,6 +1067,7 @@ mod tests {
 
     impl Codec for Bytes {
         type Value = Vec<u8>;
+        type Parts = NoParts;
         fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
             Ok(bytes.to_vec())
         }
@@ -1168,6 +1182,7 @@ mod tests {
 
     impl Codec for Ints {
         type Value = u64;
+        type Parts = NoParts;
         fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<u64, StorageError> {
             let arr: [u8; 8] = bytes
                 .try_into()
@@ -4146,6 +4161,7 @@ mod tests {
 
     impl Codec for Kept {
         type Value = Vec<u8>;
+        type Parts = BytesAtPositions;
         fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
             Ok(bytes.to_vec())
         }
@@ -4161,6 +4177,12 @@ mod tests {
         fn name() -> &'static str {
             "kept"
         }
+    }
+
+    /// The parts of a [`Kept`] value: each byte, in the slot of its position.
+    struct BytesAtPositions;
+
+    impl ValueParts<Vec<u8>> for BytesAtPositions {
         fn same_parts(old: &Vec<u8>, new: &Vec<u8>) -> Vec<Option<usize>> {
             (0..new.len())
                 .map(|slot| (old.get(slot) == new.get(slot)).then_some(slot))

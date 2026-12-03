@@ -8,7 +8,7 @@ use crate::timeline::{SequencePoint, Timeline};
 
 use super::earlier::EarlierStates;
 use super::entry::{DecodedCache, ErasedValue, LatestState, downcast, encoder};
-use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision};
+use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision, ValueParts};
 
 /// The type-erased result shared by compatible readers of one flight.
 #[derive(Clone)]
@@ -510,7 +510,7 @@ impl LatestStates {
                         value.downcast_ref::<C::Value>(),
                     )
                 {
-                    incoming.carry_parts(old_evidence, &C::same_parts(old_value, new_value));
+                    incoming.carry_parts(old_evidence, &C::Parts::same_parts(old_value, new_value));
                 }
                 let earlier = old
                     .zip(kept)
