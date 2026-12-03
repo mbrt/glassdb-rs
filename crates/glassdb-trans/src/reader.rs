@@ -211,8 +211,6 @@ impl Reader {
                 Err(error) => return Err(trans_to_storage(error)),
             };
             if cv.status != TxCommitStatus::Committed {
-                // Barrier: after the proving read (the status read that shows
-                // the record deleted).
                 // The resolver names only a committed writer: the current
                 // writer of the entry, or a holder whose status it read as
                 // committed. So another status means that GC deleted the
@@ -224,6 +222,8 @@ impl Reader {
                 // validation compares only the writer, so it would accept the
                 // read.
                 reclaimed = Some(writer);
+                // Barrier: after the proving read (the status read that shows
+                // the record deleted).
                 requirement = Requirement::after(self.timeline.currentness_barrier());
                 rt::yield_now().await;
                 continue;

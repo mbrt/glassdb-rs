@@ -26,9 +26,8 @@ records, the cache, evidence types, and the on-the-wire format.
   [coordinator rules](caching.md#coordinator-mutation-evidence).
 - For changes to a module whose module documentation names
   [storage evidence rules](storage-consistency.md), identify which of these
-  rules each change affects. This
-  includes visibility, exports, conversions, tests, and moves. Check that the
-  forbidden transformations stay impossible.
+  rules each change affects. This includes visibility, exports, conversions,
+  tests, and moves. Check that the forbidden transformations stay impossible.
 - For changes to a backend, check the backend contract: per-object
   linearizability and conditional operations that apply exactly once.
 
@@ -134,6 +133,12 @@ These rules add the problems that reviews of GlassDB found most often.
 - Do not mention issue trackers, local paths, or anything that a reader of
   this repository cannot see. Public URLs are OK.
 - Check every claim against the code, not against the earlier text of the doc.
+- A doc names the kinds and the rules. The code names which one applies at
+  each site. Do not list call sites in a doc, because the list drifts from the
+  code.
+- `crates/glassdb/tests/architecture_seams.rs` checks some rules of
+  `architecture.md` and `caching.md`. When a change breaks one of these rules
+  on purpose, change the doc and the check together.
 
 ## Verification
 
