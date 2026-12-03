@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Database, Error, PersistentCacheConfig, ProtocolTiming};
 
-use self::client::ClientRunner;
+use self::client::{ClientProgress, ClientRunner};
 use self::nemesis::{FaultTransports, NemesisRunner};
 #[cfg(sim)]
 pub(crate) use self::scheduling::PctSeeds;
@@ -305,6 +305,7 @@ fn spawn_nemeses(
     seed: u64,
     streams: &[Vec<u8>; FAULT_STREAMS],
     signals: &[CancellationToken],
+    progress: &Arc<ClientProgress>,
     transports: &FaultTransports,
 ) -> NemesisRunner {
     let mut nemeses = NemesisRunner::new();
@@ -312,9 +313,9 @@ fn spawn_nemeses(
         return nemeses;
     }
     let crash_tape = Tape::new(streams[CRASH_STREAM].clone(), seed ^ 0x00C0_FFEE_C0DE_BEEF);
-    nemeses.spawn_crash(signals, faults.intensity, crash_tape);
+    nemeses.spawn_crash(signals, progress, faults.intensity, crash_tape);
     let outage_tape = Tape::new(streams[OUTAGE_STREAM].clone(), seed ^ 0xFEED_FACE_DEAD_5EED);
-    nemeses.spawn_outage(transports, faults.intensity, outage_tape);
+    nemeses.spawn_outage(transports, progress, faults.intensity, outage_tape);
     nemeses
 }
 
@@ -617,10 +618,12 @@ async fn run_generic<W: SimWorkload>(
         context.seed,
         &context.fault_streams,
         clients.signals(),
+        clients.progress(),
         &context.transports,
     );
 
     let timed_out = clients.join().await;
+    clients.progress().finish();
     // Only transport failures can keep a client from finishing. A slow
     // mutation delays one operation by a few lease periods, far below the
     // foreground limit.

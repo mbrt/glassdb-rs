@@ -13,6 +13,8 @@ use glassdb_backend::middleware::{FaultBackend, FaultOptions};
 use glassdb_concurr::{Tape, rt};
 use tokio_util::sync::CancellationToken;
 
+use super::client::ClientProgress;
+
 /// Owns the fault-injecting transports and ordered instance backend views.
 pub(super) struct FaultTransports {
     injected: Vec<Arc<FaultBackend>>,
@@ -74,16 +76,34 @@ impl NemesisRunner {
     }
 
     /// Starts deterministic instance-crash injection.
-    pub(super) fn spawn_crash(&mut self, signals: &[CancellationToken], intensity: u8, tape: Tape) {
+    pub(super) fn spawn_crash(
+        &mut self,
+        signals: &[CancellationToken],
+        progress: &Arc<ClientProgress>,
+        intensity: u8,
+        tape: Tape,
+    ) {
         debug_assert!(self.crash.is_none());
-        self.crash = Some(rt::spawn(crash_nemesis(signals.to_vec(), intensity, tape)));
+        self.crash = Some(rt::spawn(crash_nemesis(
+            signals.to_vec(),
+            progress.clone(),
+            intensity,
+            tape,
+        )));
     }
 
     /// Starts deterministic sustained-outage injection.
-    pub(super) fn spawn_outage(&mut self, transports: &FaultTransports, intensity: u8, tape: Tape) {
+    pub(super) fn spawn_outage(
+        &mut self,
+        transports: &FaultTransports,
+        progress: &Arc<ClientProgress>,
+        intensity: u8,
+        tape: Tape,
+    ) {
         debug_assert!(self.outage.is_none());
         self.outage = Some(rt::spawn(outage_nemesis(
             transports.injected.clone(),
+            progress.clone(),
             intensity,
             tape,
         )));
@@ -100,30 +120,75 @@ impl NemesisRunner {
     }
 }
 
-/// Cancels selected instances at deterministic virtual times. Each instance owner
-/// restarts once without replaying an in-doubt operation.
-async fn crash_nemesis(signals: Vec<CancellationToken>, intensity: u8, mut tape: Tape) {
+/// Cancels selected instances when selected client operations start, so that
+/// a crash can land in any part of a run. Each instance owner restarts once
+/// without replaying an in-doubt operation, so a crash selects among the
+/// instances that still run and did not crash yet.
+async fn crash_nemesis(
+    signals: Vec<CancellationToken>,
+    progress: Arc<ClientProgress>,
+    intensity: u8,
+    mut tape: Tape,
+) {
     let crashes = (intensity as usize % 3).min(signals.len());
-    for _ in 0..crashes {
-        let gap = tape.below(40) + 1;
-        rt::sleep(Duration::from_millis(gap)).await;
-        let instance = tape.below(signals.len() as u64) as usize;
-        signals[instance].cancel();
+    let mut points: Vec<_> = (0..crashes)
+        .map(|_| operation_point(&progress, &mut tape))
+        .collect();
+    points.sort_unstable();
+    for point in points {
+        if !progress.wait_for(point).await {
+            return;
+        }
+        let candidates: Vec<_> = progress
+            .running_instances()
+            .into_iter()
+            .filter(|instance| !signals[*instance].is_cancelled())
+            .collect();
+        if let Some(instance) = select(&candidates, &mut tape) {
+            signals[instance].cancel();
+        }
     }
 }
 
+/// Selects one of `candidates`, or `None` when there are none.
+fn select(candidates: &[usize], tape: &mut Tape) -> Option<usize> {
+    (!candidates.is_empty()).then(|| candidates[tape.below(candidates.len() as u64) as usize])
+}
+
+/// Selects the number of client operations that start before a nemesis acts:
+/// at least one, so that the instance has begun its work.
+fn operation_point(progress: &ClientProgress, tape: &mut Tape) -> usize {
+    tape.below(progress.total().max(1) as u64) as usize + 1
+}
+
 /// Takes selected instance transports down for sustained windows and heals them.
-async fn outage_nemesis(transports: Vec<Arc<FaultBackend>>, intensity: u8, mut tape: Tape) {
+async fn outage_nemesis(
+    transports: Vec<Arc<FaultBackend>>,
+    progress: Arc<ClientProgress>,
+    intensity: u8,
+    mut tape: Tape,
+) {
     if transports.is_empty() {
         return;
     }
-    for _ in 0..outage_count(intensity) {
-        let gap = tape.below(30) + 1;
-        rt::sleep(Duration::from_millis(gap)).await;
-        let instance = tape.below(transports.len() as u64) as usize;
+    let mut outages: Vec<_> = (0..outage_count(intensity))
+        .map(|_| {
+            let point = operation_point(&progress, &mut tape);
+            // The span keeps retries failing long enough to reach lease recovery.
+            let span = tape.below(80) + 20;
+            (point, span)
+        })
+        .collect();
+    outages.sort_unstable();
+    for (point, span) in outages {
+        if !progress.wait_for(point).await {
+            return;
+        }
+        // An outage of an instance that finished would change nothing.
+        let Some(instance) = select(&progress.running_instances(), &mut tape) else {
+            continue;
+        };
         transports[instance].down();
-        // The span keeps retries failing long enough to reach lease recovery.
-        let span = tape.below(80) + 20;
         rt::sleep(Duration::from_millis(span)).await;
         transports[instance].heal();
     }

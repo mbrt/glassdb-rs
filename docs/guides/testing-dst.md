@@ -301,7 +301,9 @@ This is the current approach's clearest win, and the reason it exists.
   the seeds target depth 3, and the rest depth 4 or 5. They run
   written workloads, and workloads that the `Arbitrary` decoders generate from
   each seed. The seed also selects the faults: which ops delay, drop, or lose
-  their ack, when instances crash, and when outages open. A **schedule tape**
+  their ack, and the client operation at which an instance crashes or an
+  outage opens. A crash or an outage can thus land in any part of a run,
+  whatever its length. A **schedule tape**
   (`tape[pos] % ready.len()` chooses the next task) and a **fault tape** let a
   test fix one interleaving and one fault schedule. All replay byte-for-byte.
   Coverage-guided fuzzing over the same tapes was removed: on reintroduced bugs
