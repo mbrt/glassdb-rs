@@ -155,6 +155,16 @@ impl Default for EngineConfig {
     }
 }
 
+/// A stale view: a staleness bound and the monotonic floor that orders the
+/// stale read-only transactions of the view. Clones share the floor, so they
+/// share the order of the view (ADR-102), and read at the floor while it is
+/// within the bound (ADR-103).
+#[derive(Clone)]
+pub struct StaleView {
+    max_staleness: Duration,
+    floor: MonotonicFloor,
+}
+
 /// An opaque transaction handle owned by [`Engine`]. It lives across all body
 /// replays and identity renewals of one transaction.
 pub struct EngineTransaction(Handle);
@@ -275,11 +285,14 @@ impl Engine {
         }
     }
 
-    /// Creates the monotonic floor of a new stale view. While the view lives,
-    /// the decoded cache keeps the earlier states that its floor can use
-    /// (ADR-103).
-    pub fn new_view_floor(&self) -> MonotonicFloor {
-        self.objects.view_floors().new_floor()
+    /// Creates a stale view with the staleness bound `max_staleness`. While
+    /// the view lives, the decoded cache keeps the earlier states that its
+    /// floor can use (ADR-103).
+    pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
+        StaleView {
+            max_staleness,
+            floor: self.objects.view_floors().new_floor(),
+        }
     }
 
     /// Loads a logical snapshot of a collection's direct-child directory.
@@ -300,15 +313,14 @@ impl Engine {
         EngineTransaction(self.algo.begin(accesses, catalog_accesses))
     }
 
-    /// Starts a stale read-only transaction that accepts a cut point no older
-    /// than `max_staleness` before this call (ADR-097), and not before
-    /// `floor`, the monotonic floor of its stale view (ADR-102).
-    pub fn begin_stale_transaction(
-        &self,
-        max_staleness: Duration,
-        floor: MonotonicFloor,
-    ) -> EngineTransaction {
-        EngineTransaction(self.algo.begin_stale(max_staleness, floor))
+    /// Starts a stale read-only transaction of `view`. It accepts a cut point
+    /// no older than the staleness bound of the view before this call
+    /// (ADR-097), and not before the monotonic floor of the view (ADR-102).
+    pub fn begin_stale_transaction(&self, view: &StaleView) -> EngineTransaction {
+        EngineTransaction(
+            self.algo
+                .begin_stale(view.max_staleness, view.floor.clone()),
+        )
     }
 
     /// Replaces the logical accesses of an uncommitted transaction.

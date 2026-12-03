@@ -282,11 +282,18 @@ impl NodeSizePolicy {
         self.node_max_bytes - self.split_headroom_bytes
     }
 
-    /// Returns this policy with room for stages of up to `bytes` bytes. The
-    /// database computes the value from its transaction limits when it opens.
+    /// Returns this policy with room for stages of up to `bytes` bytes.
     pub fn with_largest_stage(mut self, bytes: usize) -> Self {
         self.largest_stage = bytes;
         self
+    }
+
+    /// Returns this policy with room for the largest stage of a transaction
+    /// that accesses at most `entries` keys with at most `key_bytes` bytes in
+    /// total (ADR-093). The database applies its transaction limits when it
+    /// opens.
+    pub fn with_stage_limits(self, entries: usize, key_bytes: usize) -> Self {
+        self.with_largest_stage(Node::worst_case_stage_len(entries, key_bytes))
     }
 
     /// The leaf content above which a stage that adds leaf entries waits for a
@@ -860,7 +867,7 @@ impl Node {
 
     /// Returns an upper bound of the leaf content that one stage adds when it
     /// accesses at most `entries` keys with at most `key_bytes` bytes in total.
-    pub fn worst_case_stage_len(entries: usize, key_bytes: usize) -> usize {
+    pub(crate) fn worst_case_stage_len(entries: usize, key_bytes: usize) -> usize {
         // The fixed part of an entry grows with its key length, so the
         // longest possible key gives the bound for every entry.
         let fixed = Node::worst_case_leaf_entry_len(key_bytes) - key_bytes;
