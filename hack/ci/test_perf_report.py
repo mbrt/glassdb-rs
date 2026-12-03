@@ -524,7 +524,7 @@ class PerfReportTest(unittest.TestCase):
         # The seed of an experiment can take another path in some runs
         # (hack/perf/investigations.md, 2026-12-01).
         name = "example/combined: writeBodyBytes"
-        for runs, reported, warned in (
+        for runs, reported, collapsed in (
             ([2], False, False),
             ([1, 3, 5], False, True),
             ([1, 2, 3, 4, 5], True, False),
@@ -539,7 +539,59 @@ class PerfReportTest(unittest.TestCase):
                 )
                 report = self.report()
                 self.assertEqual(f"| {name} |" in report, reported)
-                self.assertEqual(f"- {name}: noisy or inconclusive" in report, warned)
+                self.assertEqual(f"- {name}: base [" in report, collapsed)
+                self.assertNotIn("Measurement warnings", report)
+
+    def test_the_same_paths_in_other_proportions_are_not_a_warning(self):
+        # The write body bytes of `stale-reads-shared-leaves-counters` in
+        # PR 191, a change that did not change the engine.
+        for side, values in (
+            ("main", (772.0, 771.9, 638.1, 638.1, 771.9)),
+            ("pr", (638.1, 772.0, 638.1, 638.1, 638.1)),
+        ):
+            for run, value in enumerate(values, 1):
+                self.update_cell(
+                    "counters",
+                    "example",
+                    lambda cell, value=value: cell["costs"]["workload"].update(
+                        writeBodyBytes=value
+                    ),
+                    runs=[run],
+                    sides=(side,),
+                )
+        report = self.report()
+        self.assertNotIn("Measurement warnings", report)
+        self.assertIn(
+            "No conclusive changes; some noisy metrics remain inconclusive.", report
+        )
+        self.assertIn(
+            "<summary>Counters that take the same paths in other proportions: 1</summary>",
+            report,
+        )
+        self.assertIn(
+            "- example/workload: writeBodyBytes: base [638.100, 638.100, 771.900,"
+            " 771.900, 772.000]; candidate [638.100, 638.100, 638.100, 638.100,"
+            " 772.000]",
+            report,
+        )
+
+    def test_a_path_that_moves_is_a_warning(self):
+        # One path is the same on both sides, and the other path moves.
+        name = "example/combined: writeBodyBytes"
+        for side, changed, value in (("main", [1], 500), ("pr", [1, 3, 5], 600)):
+            self.update_cell(
+                "counters",
+                "example",
+                lambda cell, value=value: cell["costs"]["combined"].update(
+                    writeBodyBytes=value
+                ),
+                runs=changed,
+                sides=(side,),
+            )
+        report = self.report()
+        warnings = report[report.index("## Measurement warnings") :]
+        self.assertIn(f"- {name}: noisy or inconclusive", warnings)
+        self.assertNotIn("Counters that take the same paths", report)
 
     def test_two_medians_of_the_same_two_paths_are_not_a_change(self):
         # The write body bytes of `stale-reads-single-counters` in PR 186,
@@ -553,8 +605,9 @@ class PerfReportTest(unittest.TestCase):
         comparison = perf_report.compare(base, candidate)
         self.assertFalse(comparison.report)
         # A change smaller than the gap between the paths can hide in the
-        # overlap.
+        # overlap, but the two sides take the same paths.
         self.assertTrue(comparison.uncertain)
+        self.assertTrue(comparison.noisy)
 
     def test_a_change_of_every_run_is_visible_when_the_runs_vary(self):
         base = perf_report.Metric("bytes/tx", "cost")

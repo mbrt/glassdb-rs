@@ -154,8 +154,16 @@ has no margin, and a byte count needs a gap of more than 1%: the size of a
 record with a timestamp changes by a byte with the start time of the process.
 The seed of some experiments takes another path in some runs (see
 [investigations.md](investigations.md), 2026-12-01). If the ranges overlap but
-the medians differ, the counter is a warning: a change smaller than the gap
-between the paths can hide in the overlap. The timing runs compare the p50 latency, the p90 latency, and
+the medians differ, a change smaller than the gap between the paths can hide in
+the overlap. If each run of one side has the value of a run of the other side,
+within the same margin, the two sides take the same paths in other
+proportions: the report lists the counter in a collapsed list, not in the
+warnings. Only one side must meet this condition, because five runs of a side
+can miss a path. Thus a path that is new in three or four runs of the
+candidate is not a warning. Otherwise, a path moved and the counter is a
+warning.
+
+The timing runs compare the p50 latency, the p90 latency, and
 the throughput of each shape. Each run is an independent sample of the latency
 jitter, so the report compares the 32 runs of each side with a simultaneous 95%
 interval of the change. It shows a change whose interval excludes zero and
