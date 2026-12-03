@@ -555,6 +555,7 @@ mod tests {
         TreeRouter,
     };
 
+    use crate::RetryTiming;
     use crate::monitor::Monitor;
     use crate::reader::Reader;
 
@@ -592,8 +593,7 @@ mod tests {
             tx_records,
             timeline.clone(),
             Arc::downgrade(&bg),
-            RetrySchedule::default(),
-            RetrySchedule::default(),
+            RetryTiming::uniform(RetrySchedule::default()),
             crate::monitor::ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );

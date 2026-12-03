@@ -699,8 +699,7 @@ mod tests {
             transactions.clone(),
             timeline.clone(),
             Arc::downgrade(&background),
-            RetrySchedule::default(),
-            RetrySchedule::default(),
+            RetryTiming::uniform(RetrySchedule::default()),
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );
@@ -1076,8 +1075,7 @@ mod tests {
             transactions.clone(),
             timeline.clone(),
             Arc::downgrade(&background),
-            RetrySchedule::default(),
-            RetryTiming::default().holder_poll,
+            RetryTiming::default(),
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );

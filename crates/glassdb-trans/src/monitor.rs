@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use glassdb_concurr::{Background, Backoff, RetrySchedule, rt, shard::Sharded};
+use glassdb_concurr::{Background, Backoff, rt, shard::Sharded};
 use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, TxId};
 use glassdb_storage::transaction::{
     TxCollectionChange, TxCommitStatus, TxLifecycleRelation, TxLock, TxRecord, TxRecordState,
@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 
 use crate::error::TransError;
 use crate::gc::GcHints;
+use crate::retry_timing::RetryTiming;
 
 mod final_status;
 mod holder_wait;
@@ -621,10 +622,7 @@ struct Inner {
     // the [`Background`] alive across DB shutdown. `Engine` is the single
     // strong owner.
     background: Weak<Background>,
-    retry: RetrySchedule,
-    // Polls of a foreign transaction record, and the waits for a lock holder
-    // between two reads of its object (ADR-024).
-    holder_poll: RetrySchedule,
+    retry: RetryTiming,
     timing: ProtocolTiming,
     // Reports the wounds whose lock sets GC must release.
     gc_hints: GcHints,
@@ -875,15 +873,16 @@ impl TxStatusEvidence {
 
 impl Monitor {
     /// Creates a monitor with retry-backoff and transaction-liveness timing.
-    /// `retry` tunes the backoff of the writes of transaction records.
-    /// `holder_poll` tunes the polls of the commit status of a peer
-    /// transaction, and the waits for a lock holder (ADR-024).
+    /// The `wait` schedule of `retry` tunes the writes of transaction records,
+    /// and `holder_poll` tunes the polls of the commit status of a peer
+    /// transaction and the waits for a lock holder (ADR-024). The
+    /// `contention` schedule tunes the wounds that the refresh of a live owner
+    /// rejected.
     pub fn with_config(
         tx_records: TxRecordStore,
         timeline: Timeline,
         background: Weak<Background>,
-        retry: RetrySchedule,
-        holder_poll: RetrySchedule,
+        retry: RetryTiming,
         timing: ProtocolTiming,
         gc_hints: GcHints,
     ) -> Self {
@@ -894,7 +893,6 @@ impl Monitor {
                 final_status: Mutex::new(FinalStatusCache::new(FINAL_STATUS_CACHE_SIZE)),
                 background,
                 retry,
-                holder_poll,
                 timing,
                 gc_hints,
                 shards: Sharded::new(|_| Mutex::new(State::default())),
@@ -1196,7 +1194,7 @@ impl Monitor {
                     .await?
             }
         };
-        let mut backoff = self.inner.retry.backoff();
+        let mut backoff = self.inner.retry.wait.backoff();
         loop {
             if transition == AbortTransition::WoundIfPresent && status.observation.is_absent() {
                 return Err(in_doubt(format!(
@@ -1253,7 +1251,8 @@ impl Monitor {
             .map_err(|e| {
                 TransError::Storage(e.context(format!("reading status of wound target {tid}")))
             })?;
-        let mut backoff = self.inner.retry.backoff();
+        let mut rejected = self.inner.retry.contention.backoff();
+        let mut unavailable = self.inner.retry.wait.backoff();
         loop {
             let settled = self
                 .advance_abort_transition(tid, &status.observation, transition)
@@ -1277,10 +1276,12 @@ impl Monitor {
             // Lease expiry must stop here because the refresh proves liveness.
             // Wound-wait is authorized by priority instead, so the wound is
             // sent again. A live owner refreshes its record during the wait,
-            // so the next wound expects a status read after the wait.
-            rt::sleep(backoff.next_delay()).await;
+            // so the next wound expects a status read after the wait. The
+            // refresh is a short write of a writer that is still live, so the
+            // wait uses the contention schedule.
+            rt::sleep(rejected.next_delay()).await;
             status = self
-                .read_tx_status_retrying_unavailable(tid, &mut backoff)
+                .read_tx_status_retrying_unavailable(tid, &mut unavailable)
                 .await?;
         }
     }
@@ -1519,7 +1520,7 @@ impl Monitor {
         // The block keeps every early return inside it, so every error reports
         // a create that may still land.
         let result: Result<(), TransError> = async {
-            let mut backoff = self.inner.retry.backoff();
+            let mut backoff = self.inner.retry.wait.backoff();
             loop {
                 let started_at = rt::Instant::now();
                 let attempt = match &expected {
@@ -1611,7 +1612,7 @@ impl Monitor {
         transition: AbortTransition,
     ) -> Result<(TxStatus, bool), TransError> {
         let mut expected = expected.clone();
-        let mut backoff = self.inner.retry.backoff();
+        let mut backoff = self.inner.retry.wait.backoff();
         loop {
             let current = TxStatus::from_observation(expected.clone());
             let record_state = TxRecordState::try_from_observation(&current.observation)?;
@@ -2035,7 +2036,7 @@ impl Monitor {
     }
 
     async fn persist_pending_tx(&self, tid: &TxId) -> Result<(), TransError> {
-        let mut backoff = self.inner.retry.backoff();
+        let mut backoff = self.inner.retry.wait.backoff();
         loop {
             let write = self
                 .pending_write_snapshot(tid, false)?
@@ -2503,7 +2504,7 @@ impl Monitor {
     /// status just before it registered, so the first fetch comes after one
     /// backoff.
     async fn poll_tx_status_with_liveness(&self, tid: &TxId) {
-        let mut backoff = self.inner.holder_poll.backoff();
+        let mut backoff = self.inner.retry.holder_poll.backoff();
         let finalized = loop {
             rt::sleep(backoff.next_delay()).await;
             if !self.retain_live_waiters(tid) {
@@ -2797,6 +2798,7 @@ mod tests {
 
     use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, RecordingBackend};
     use glassdb_backend::{Backend, BackendError, memory::MemoryBackend};
+    use glassdb_concurr::RetrySchedule;
     use glassdb_data::{CollectionAddress, CollectionId, CollectionName, DbPrefix};
     use glassdb_storage::transaction::{TxCollectionOp, TxWrite};
     use glassdb_storage::{CachedStore, LockType, Timeline};
@@ -3092,6 +3094,14 @@ mod tests {
         b: Arc<dyn Backend>,
         timing: ProtocolTiming,
     ) -> (Monitor, TestCtx) {
+        new_test_monitor_with_retry(b, RetryTiming::uniform(RetrySchedule::default()), timing)
+    }
+
+    fn new_test_monitor_with_retry(
+        b: Arc<dyn Backend>,
+        retry: RetryTiming,
+        timing: ProtocolTiming,
+    ) -> (Monitor, TestCtx) {
         let timeline = Timeline::new();
         let objects = CachedStore::new(b, 1 << 20, timeline.clone(), None);
         let tx_records = TxRecordStore::new(objects.clone(), DbPrefix::try_from("test").unwrap());
@@ -3100,8 +3110,7 @@ mod tests {
             tx_records.clone(),
             timeline,
             Arc::downgrade(&bg),
-            RetrySchedule::default(),
-            RetrySchedule::default(),
+            retry,
             timing,
             crate::gc::GcHints::default(),
         );
@@ -4711,6 +4720,75 @@ mod tests {
         assert_eq!(preempted.unwrap(), TxFinalStatus::Aborted);
         assert_eq!(wound_writes.load(Ordering::SeqCst), 2);
         assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    }
+
+    /// A refresh of the live owner rejects the first wound. The wound is sent
+    /// again after a delay of the contention schedule, not of the long wait
+    /// schedule.
+    #[tokio::test(start_paused = true)]
+    async fn preempt_tx_sends_a_rejected_wound_again_on_the_contention_schedule() {
+        let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let backend = HookBackend::new(memory.clone());
+        let retry = RetryTiming {
+            contention: RetrySchedule {
+                initial_interval: Duration::from_millis(10),
+                max_interval: Duration::from_millis(10),
+            },
+            wait: RetrySchedule {
+                initial_interval: Duration::from_secs(60),
+                max_interval: Duration::from_secs(60),
+            },
+            ..RetryTiming::default()
+        };
+        let (mon, _wounder) =
+            new_test_monitor_with_retry(backend.clone(), retry, ProtocolTiming::default());
+        let (_owner_mon, owner) = new_test_monitor(memory);
+        let tx = tx_id(b"refresh-rejects-wound");
+        let pending = owner
+            .tx_records
+            .set(&TxRecord::new(tx, TxCommitStatus::Pending))
+            .await
+            .unwrap();
+        let mut refreshed = TxRecord::new(tx, TxCommitStatus::Pending);
+        refreshed.timestamp = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        let refresh = Arc::new(Mutex::new(Some((
+            owner.tx_records.clone(),
+            refreshed,
+            pending,
+        ))));
+        let wound_writes = Arc::new(AtomicUsize::new(0));
+        backend.set_before({
+            let wound_writes = wound_writes.clone();
+            move |operation| {
+                let is_wound = matches!(
+                    operation,
+                    BackendOp::WriteIf { value, .. }
+                        if glassdb_storage::txrecord::status(value)
+                            .is_ok_and(|status| status == TxCommitStatus::Wounded)
+                );
+                let refresh = if is_wound {
+                    wound_writes.fetch_add(1, Ordering::SeqCst);
+                    refresh.lock().unwrap().take()
+                } else {
+                    None
+                };
+                Box::pin(async move {
+                    if let Some((tx_records, record, expected)) = refresh {
+                        tx_records.set_if(&record, &expected).await.unwrap();
+                    }
+                    Ok(())
+                }) as HookFuture
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(mon.preempt_tx(&tx).await.unwrap(), TxFinalStatus::Aborted);
+        assert_eq!(wound_writes.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the rejected wound waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

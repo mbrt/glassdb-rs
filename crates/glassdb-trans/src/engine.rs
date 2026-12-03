@@ -428,8 +428,7 @@ impl AssemblyFoundation {
             tx_records.clone(),
             timeline.clone(),
             Arc::downgrade(&background),
-            config.retry.wait,
-            config.retry.holder_poll,
+            config.retry,
             config.protocol_timing,
             gc_hints.clone(),
         );
@@ -507,8 +506,7 @@ impl AssemblyFixture {
             self.tx_records.clone(),
             self.timeline.clone(),
             Arc::downgrade(background),
-            retry,
-            retry,
+            RetryTiming::uniform(retry),
             protocol_timing,
             self.foundation.gc_hints.clone(),
         )
