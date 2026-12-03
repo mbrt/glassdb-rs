@@ -673,9 +673,7 @@ impl CachedStore {
             key.encoded().clone(),
             &revision,
             bytes,
-            invoked,
-            fetched.start(),
-            fetched.part_starts(),
+            fetched.to_persisted(invoked),
         ) {
             fetched.persisted_at(invoked);
         }
@@ -1043,10 +1041,10 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    #[cfg(sim)]
-    use crate::disk_cache::PathChanges;
-    use crate::disk_cache::PersistentCacheConfig;
     use crate::disk_cache::sim_media::{MediaFaultProfile, SimMedia};
+    #[cfg(sim)]
+    use crate::disk_cache::{EncodedBody, PathChanges};
+    use crate::disk_cache::{PersistedEvidence, PersistentCacheConfig};
     use crate::stale_view::MonotonicFloor;
     use crate::timeline::{PartStarts, StalenessCutoff, TimeSource};
 
@@ -1381,11 +1379,15 @@ mod tests {
                     .unwrap();
                 persistent.replace(
                     Arc::from("p"),
-                    vec![0xff],
-                    b"untrusted".to_vec(),
-                    SequencePoint::from_raw(1),
-                    None,
-                    PartStarts::default(),
+                    EncodedBody {
+                        revision: vec![0xff],
+                        body: b"untrusted".to_vec(),
+                        evidence: PersistedEvidence {
+                            current_after: SequencePoint::from_raw(1),
+                            start: None,
+                            parts: PartStarts::default(),
+                        },
+                    },
                     change,
                 );
 
@@ -4115,9 +4117,11 @@ mod tests {
             v(b"a"),
             1,
             revision,
-            point(5),
-            None,
-            PartStarts::default(),
+            PersistedEvidence {
+                current_after: point(5),
+                start: None,
+                parts: PartStarts::default(),
+            },
         );
         latest.install_absent_result(&ObjectKey::from("gone"), point(7));
         assert_eq!(
@@ -4384,9 +4388,11 @@ mod tests {
             v(b"a2"),
             2,
             second.revision().unwrap().clone(),
-            second.evidence.get(),
-            second.evidence.start(),
-            parts,
+            PersistedEvidence {
+                current_after: second.evidence.get(),
+                start: second.evidence.start(),
+                parts,
+            },
         );
         let loaded = latest
             .to_observation::<Kept>(ObjectKey::from("p"), latest.result_from_seed(seed))
@@ -4408,18 +4414,22 @@ mod tests {
             v(b"a"),
             1,
             revision.clone(),
-            point(5),
-            None,
-            PartStarts::default(),
+            PersistedEvidence {
+                current_after: point(5),
+                start: None,
+                parts: PartStarts::default(),
+            },
         );
         latest.install_persistent::<Bytes>(
             &ObjectKey::from("same"),
             v(b"a"),
             1,
             revision.clone(),
-            point(5),
-            None,
-            PartStarts::default(),
+            PersistedEvidence {
+                current_after: point(5),
+                start: None,
+                parts: PartStarts::default(),
+            },
         );
         // The persistent cache has no copy of a fetched state until its
         // publication.
@@ -4600,7 +4610,7 @@ mod tests {
         typed.read(&neighbor, Requirement::ANY).await.unwrap();
         let persisted = cache.lookup(Arc::from("p")).await.unwrap();
         assert_eq!(persisted.body, b"two");
-        assert_eq!(persisted.start, written.evidence.start());
+        assert_eq!(persisted.evidence.start, written.evidence.start());
         clear(&log);
 
         let restored = typed.read("p", Requirement::ANY).await.unwrap();

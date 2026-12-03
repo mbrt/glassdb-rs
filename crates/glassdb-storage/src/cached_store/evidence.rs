@@ -13,6 +13,7 @@ use glassdb_backend as backend;
 use glassdb_data::ObjectPath;
 
 use super::ObjectKey;
+use crate::disk_cache::PersistedEvidence;
 use crate::timeline::{CurrentnessBarrier, PartStarts, Requirement, SequencePoint};
 
 /// The cached store's opaque content revision, wrapping the backend revision.
@@ -175,22 +176,47 @@ const NOT_PERSISTED: u64 = 0;
 
 impl Evidence {
     pub(super) fn new(t: SequencePoint) -> Self {
-        Self::with_parts(t, PartStarts::default())
-    }
-
-    /// The evidence of a state with watermark `t` and the carried starts
-    /// `parts` that the persistent cache stored for it (ADR-115).
-    pub(super) fn with_parts(t: SequencePoint, parts: PartStarts) -> Self {
-        let carried = OnceLock::new();
-        if parts.len() > 0 {
-            let _ = carried.set(parts);
-        }
         Evidence(Arc::new(StateCell {
             watermark: AtomicU64::new(t.raw()),
             start: AtomicU64::new(UNKNOWN_START),
-            parts: carried,
+            parts: OnceLock::new(),
             persisted: AtomicU64::new(NOT_PERSISTED),
         }))
+    }
+
+    /// The evidence of a state that the persistent cache supplied. The load
+    /// is not an observation of this open, so it records no completion: the
+    /// state keeps the start and the carried starts that earlier
+    /// observations gave it, and the persistent cache has a copy of it.
+    pub(super) fn from_persisted(persisted: PersistedEvidence) -> Self {
+        let PersistedEvidence {
+            current_after,
+            start,
+            parts,
+        } = persisted;
+        // A state with no stored carried starts can still carry them from the
+        // state that it replaces.
+        let parts = if parts.len() > 0 {
+            OnceLock::from(parts)
+        } else {
+            OnceLock::new()
+        };
+        Evidence(Arc::new(StateCell {
+            watermark: AtomicU64::new(current_after.raw()),
+            start: AtomicU64::new(start.map_or(UNKNOWN_START, SequencePoint::raw)),
+            parts,
+            persisted: AtomicU64::new(current_after.raw()),
+        }))
+    }
+
+    /// The evidence of this state that the persistent cache stores with its
+    /// body, with watermark `current_after`.
+    pub(super) fn to_persisted(&self, current_after: SequencePoint) -> PersistedEvidence {
+        PersistedEvidence {
+            current_after,
+            start: self.start(),
+            parts: self.part_starts(),
+        }
     }
 
     pub(super) fn get(&self) -> SequencePoint {

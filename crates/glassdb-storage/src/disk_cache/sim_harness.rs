@@ -12,7 +12,10 @@ use glassdb_data::DatabaseId;
 use sha2::{Digest, Sha256};
 
 use super::sim_media::{MediaFaultProfile, SimMedia};
-use super::{PartStarts, PathChanges, PersistentCache, PersistentCacheConfig, SequencePoint};
+use super::{
+    EncodedBody, PartStarts, PathChanges, PersistedEvidence, PersistentCache,
+    PersistentCacheConfig, SequencePoint,
+};
 
 const CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_COMMANDS: usize = 48;
@@ -193,11 +196,15 @@ impl HarnessState {
                 });
             current.replace(
                 path,
-                revision,
-                body,
-                SequencePoint::from_raw(sequence_point),
-                start.map(SequencePoint::from_raw),
-                parts,
+                EncodedBody {
+                    revision,
+                    body,
+                    evidence: PersistedEvidence {
+                        current_after: SequencePoint::from_raw(sequence_point),
+                        start: start.map(SequencePoint::from_raw),
+                        parts,
+                    },
+                },
                 change,
             );
         }
@@ -224,19 +231,20 @@ impl HarnessState {
                     records.iter().any(|known| {
                         known.revision == record.revision
                             && known.body == record.body
-                            && known.sequence_point == record.current_after.raw()
-                            && known.start == record.start.map(SequencePoint::raw)
-                            && known.parts == record.parts.raw()
+                            && known.sequence_point == record.evidence.current_after.raw()
+                            && known.start == record.evidence.start.map(SequencePoint::raw)
+                            && known.parts == record.evidence.parts.raw()
                     })
                 });
             assert!(valid, "cache returned a fabricated or mixed record");
             if let Some((first_after_open, recovered)) = self.opened_at
-                && record.current_after.raw() < first_after_open
+                && record.evidence.current_after.raw() < first_after_open
             {
                 let latest = record
+                    .evidence
                     .start
-                    .map_or(record.current_after, |start| {
-                        start.max(record.current_after)
+                    .map_or(record.evidence.current_after, |start| {
+                        start.max(record.evidence.current_after)
                     })
                     .raw();
                 assert!(
@@ -247,9 +255,9 @@ impl HarnessState {
             digest_record(
                 &record.revision,
                 &record.body,
-                record.current_after.raw(),
-                record.start.map_or(0, SequencePoint::raw),
-                record.parts.raw(),
+                record.evidence.current_after.raw(),
+                record.evidence.start.map_or(0, SequencePoint::raw),
+                record.evidence.parts.raw(),
             )
         });
         self.events.push(DiskCacheEvent::Lookup {

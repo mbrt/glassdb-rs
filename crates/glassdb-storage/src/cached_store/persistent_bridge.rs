@@ -12,9 +12,8 @@ use super::path_lane::{PathCoordinator, PathState};
 use super::{Codec, Evidence, ObjectKey, Revision};
 use crate::cache_stats::CacheMetrics;
 use crate::disk_cache::{
-    EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistentCache,
+    EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistedEvidence, PersistentCache,
 };
-use crate::timeline::{PartStarts, SequencePoint};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -162,15 +161,7 @@ impl PersistentBridge {
         let size = C::size(&decoded);
         let value = Arc::new(decoded);
         let revision = Revision::from_backend(backend::Revision::new(token));
-        let seed = latest.install_persistent::<C>(
-            key,
-            value,
-            size,
-            revision,
-            encoded.current_after,
-            encoded.start,
-            encoded.parts,
-        );
+        let seed = latest.install_persistent::<C>(key, value, size, revision, encoded.evidence);
         cache.record_present_hit(key.encoded(), owner);
         Some(seed)
     }
@@ -202,9 +193,7 @@ impl EvictionSink for PersistentBridge {
                 let record = EncodedBody {
                     revision: revision.serialize().as_bytes().to_vec(),
                     body: body()?,
-                    current_after: watermark,
-                    start: evidence.start(),
-                    parts: evidence.part_starts(),
+                    evidence: evidence.to_persisted(watermark),
                 };
                 Some((owner, record))
             });
@@ -265,22 +254,17 @@ impl PersistentChange {
         path: Arc<str>,
         revision: &Revision,
         body: Vec<u8>,
-        current_after: SequencePoint,
-        start: Option<SequencePoint>,
-        parts: PartStarts,
+        evidence: PersistedEvidence,
     ) -> bool {
         let Some(active) = self.active.take() else {
             return false;
         };
-        active.cache.replace(
-            path,
-            revision.serialize().as_bytes().to_vec(),
+        let encoded = EncodedBody {
+            revision: revision.serialize().as_bytes().to_vec(),
             body,
-            current_after,
-            start,
-            parts,
-            active.change,
-        )
+            evidence,
+        };
+        active.cache.replace(path, encoded, active.change)
     }
 
     /// Clears every persistent candidate for the changed path.

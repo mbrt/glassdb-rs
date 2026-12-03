@@ -12,7 +12,7 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::cache_stats::CacheMetrics;
-use crate::timeline::{PartStarts, SequencePoint};
+use crate::timeline::SequencePoint;
 
 use super::admission::{Admission, OptionalReservation, PayloadReservation, PromotionReservation};
 use super::change::{PathChangeOwner, PathChanges, PendingChange, PendingChangeLimit};
@@ -342,11 +342,7 @@ pub(super) enum Work {
     },
     Replace {
         path: Arc<str>,
-        revision: Vec<u8>,
-        body: Vec<u8>,
-        current_after: SequencePoint,
-        start: Option<SequencePoint>,
-        parts: PartStarts,
+        encoded: EncodedBody,
         // Drop ends the path change only after publication finishes.
         change: PendingChange,
         payload: PayloadReservation,
@@ -401,13 +397,7 @@ async fn lookup(shared: &Shared, path: &str) -> Option<EncodedBody> {
     match shared.disk.lookup(path).await {
         Ok(Some(record)) => {
             shared.metrics.l2_hit();
-            Some(EncodedBody {
-                revision: record.revision,
-                body: record.body,
-                current_after: record.current_after,
-                start: record.start,
-                parts: record.parts,
-            })
+            Some(record.encoded)
         }
         Ok(None) => {
             shared.metrics.l2_miss();
@@ -465,28 +455,10 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
         } => handle_lookup(shared, path, completion, optional).await,
         Work::Replace {
             path,
-            revision,
-            body,
-            current_after,
-            start,
-            parts,
+            encoded,
             change,
             payload,
-        } => {
-            handle_replace(
-                shared,
-                writer,
-                path,
-                revision,
-                body,
-                current_after,
-                start,
-                parts,
-                change,
-                payload,
-            )
-            .await
-        }
+        } => handle_replace(shared, writer, path, encoded, change, payload).await,
         Work::Invalidate { path, change } => handle_invalidate(shared, writer, path, change).await,
         Work::Promote {
             owner,
@@ -575,25 +547,18 @@ async fn handle_lookup(
     ControlFlow::Continue(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_replace(
     shared: &Shared,
     writer: &mut WriterState,
     path: Arc<str>,
-    revision: Vec<u8>,
-    body: Vec<u8>,
-    current_after: SequencePoint,
-    start: Option<SequencePoint>,
-    parts: PartStarts,
+    encoded: EncodedBody,
     change: PendingChange,
     payload: PayloadReservation,
 ) -> ControlFlow<()> {
     // Payload pressure bounds queued bytes, not the worker's active append.
     drop(payload);
     let result = if shared.enabled.load(Ordering::Acquire) && change.is_latest() {
-        let result = writer
-            .append(&path, &revision, &body, current_after, start, &parts)
-            .await;
+        let result = writer.append(&path, &encoded).await;
         if let Ok(slot) = result {
             let earned = slot.record_bytes / PROMOTION_EARN_DIVISOR;
             let cap = writer.disk.format.maximum_record_bytes() / PROMOTION_CAP_DIVISOR;
@@ -738,16 +703,7 @@ async fn promote(
     {
         return Ok(());
     }
-    let promoted = writer
-        .append(
-            path,
-            &record.revision,
-            &record.body,
-            record.current_after,
-            record.start,
-            &record.parts,
-        )
-        .await?;
+    let promoted = writer.append(path, &record.encoded).await?;
     writer.promotion_tokens -= promoted.record_bytes;
     Ok(())
 }
@@ -788,17 +744,7 @@ async fn admit_evicted(
     if path_changes.snapshot() != (latest, false) {
         return Ok(());
     }
-    writer
-        .append(
-            path,
-            &record.revision,
-            &record.body,
-            record.current_after,
-            record.start,
-            &record.parts,
-        )
-        .await
-        .map(|_| ())
+    writer.append(path, record).await.map(|_| ())
 }
 
 #[cfg(test)]
@@ -807,9 +753,11 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::super::PersistedEvidence;
     use super::super::format::COMPACT_GEOMETRY;
     use super::super::sim_media::{MediaFaultProfile, SimMedia};
     use super::*;
+    use crate::timeline::PartStarts;
 
     const TEST_CAPACITY: u64 = 2 * 1024 * 1024;
     // Tests that reopen the directory must not depend on disk speed: a timed-out
@@ -919,11 +867,15 @@ mod tests {
         let payload = shared.admission.reserve_payload(123).unwrap();
         fixture.inner.enqueue_required(Work::Replace {
             path: Arc::from("db/replace"),
-            revision: b"r1".to_vec(),
-            body: b"body".to_vec(),
-            current_after: point(1),
-            start: None,
-            parts: PartStarts::default(),
+            encoded: EncodedBody {
+                revision: b"r1".to_vec(),
+                body: b"body".to_vec(),
+                evidence: PersistedEvidence {
+                    current_after: point(1),
+                    start: None,
+                    parts: PartStarts::default(),
+                },
+            },
             change,
             payload,
         });
@@ -961,11 +913,15 @@ mod tests {
                 &mut replace,
                 Work::Replace {
                     path: Arc::from("db/replace"),
-                    revision: b"r1".to_vec(),
-                    body: b"body".to_vec(),
-                    current_after: point(1),
-                    start: None,
-                    parts: PartStarts::default(),
+                    encoded: EncodedBody {
+                        revision: b"r1".to_vec(),
+                        body: b"body".to_vec(),
+                        evidence: PersistedEvidence {
+                            current_after: point(1),
+                            start: None,
+                            parts: PartStarts::default()
+                        }
+                    },
                     change,
                     payload,
                 },
@@ -1049,11 +1005,15 @@ mod tests {
             &mut replace,
             Work::Replace {
                 path: Arc::from("db/replace"),
-                revision: b"r1".to_vec(),
-                body: b"body".to_vec(),
-                current_after: point(1),
-                start: None,
-                parts: PartStarts::default(),
+                encoded: EncodedBody {
+                    revision: b"r1".to_vec(),
+                    body: b"body".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: point(1),
+                        start: None,
+                        parts: PartStarts::default(),
+                    },
+                },
                 change,
                 payload,
             },
@@ -1115,11 +1075,15 @@ mod tests {
         let active_payload = shared.admission.reserve_payload(111).unwrap();
         fixture.inner.enqueue_required(Work::Replace {
             path: Arc::from("db/active"),
-            revision: b"r1".to_vec(),
-            body: b"body".to_vec(),
-            current_after: point(1),
-            start: None,
-            parts: PartStarts::default(),
+            encoded: EncodedBody {
+                revision: b"r1".to_vec(),
+                body: b"body".to_vec(),
+                evidence: PersistedEvidence {
+                    current_after: point(1),
+                    start: None,
+                    parts: PartStarts::default(),
+                },
+            },
             change: active_change,
             payload: active_payload,
         });
@@ -1143,11 +1107,15 @@ mod tests {
         let replace_payload = shared.admission.reserve_payload(123).unwrap();
         fixture.inner.enqueue_required(Work::Replace {
             path: Arc::from("db/replace"),
-            revision: b"r2".to_vec(),
-            body: b"queued".to_vec(),
-            current_after: point(2),
-            start: None,
-            parts: PartStarts::default(),
+            encoded: EncodedBody {
+                revision: b"r2".to_vec(),
+                body: b"queued".to_vec(),
+                evidence: PersistedEvidence {
+                    current_after: point(2),
+                    start: None,
+                    parts: PartStarts::default(),
+                },
+            },
             change: replace_change,
             payload: replace_payload,
         });
