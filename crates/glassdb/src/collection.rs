@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use glassdb_data::{CollectionAddress, CollectionName, DatabaseId};
 
-use crate::db::{DbInner, StaleViewState};
+use glassdb_trans::StaleView;
+
+use crate::db::DbInner;
 use crate::error::Error;
 use crate::iter::CollectionIter;
 use crate::scan::{KeyPage, KeyScan};
@@ -192,7 +194,7 @@ impl Collection {
     pub fn stale(&self, max_staleness: Duration) -> StaleCollectionView {
         StaleCollectionView {
             collection: self.clone(),
-            state: StaleViewState::new(&self.db.engine, max_staleness),
+            state: self.db.engine.new_stale_view(max_staleness),
         }
     }
 
@@ -255,7 +257,7 @@ impl Collection {
 #[derive(Clone)]
 pub struct StaleCollectionView {
     collection: Collection,
-    state: StaleViewState,
+    state: StaleView,
 }
 
 impl StaleCollectionView {
@@ -300,7 +302,7 @@ struct CollectionReads<'a> {
     collection: &'a Collection,
     /// `None` runs each helper as a strong transaction, so that the strong
     /// helpers of [`Collection`] share these bodies.
-    stale: Option<&'a StaleViewState>,
+    stale: Option<&'a StaleView>,
 }
 
 impl CollectionReads<'_> {

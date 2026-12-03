@@ -1,4 +1,7 @@
-//! The leaf states of one cut search (ADR-097, ADR-103, ADR-112).
+//! The leaf states of one cut search (ADR-097, ADR-103, ADR-114).
+//!
+//! Changes to this module require the review in
+//! `docs/guides/storage-consistency.md` (E5).
 
 use crate::cached_store::{CutPart, CutSearch, CutTarget, Requirement};
 use crate::error::StorageError;
@@ -11,7 +14,7 @@ use super::{LeafObservation, LeafObservationCheck, NodeStore, key_state, members
 /// must not change until the cut point.
 ///
 /// A leaf state can stand for one key (ADR-103), for the key membership of a
-/// leaf that a range scan covered (ADR-112), or for the whole state.
+/// leaf that a range scan covered (ADR-114), or for the whole state.
 pub struct NodeCut<'a> {
     store: &'a NodeStore,
     floor: Option<&'a MonotonicFloor>,
@@ -84,7 +87,7 @@ impl<'a> NodeCut<'a> {
 
     /// Adds the membership interval of a leaf that a range scan covered to
     /// `search`, from the leaf states of the path of `observed` that show the
-    /// same key membership (ADR-112).
+    /// same key membership (ADR-114).
     pub fn add_coverage(
         &mut self,
         search: &mut CutSearch,

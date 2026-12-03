@@ -4,7 +4,10 @@
 //!
 //! A floor point orders the calls of a view and selects the states that a
 //! read uses. It is not currentness evidence: do not convert it to a barrier
-//! or a requirement (`docs/guides/storage-consistency.md`).
+//! or a requirement.
+//!
+//! Changes to this module require the review in
+//! `docs/guides/storage-consistency.md` (E1, E5).
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};

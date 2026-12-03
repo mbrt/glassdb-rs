@@ -696,7 +696,7 @@ fn validate_node_path(path: &ObjectPath) -> Result<(), StorageError> {
 /// The key membership of a leaf state: its membership generation and its
 /// range. Returns `None` for a state that is not a leaf, for a drained leaf,
 /// and for a leaf whose membership lock has an exclusive holder, because the
-/// status of the holder at a past point is unknown (ADR-112).
+/// status of the holder at a past point is unknown (ADR-114).
 ///
 /// A range scan returns keys only, and only a membership writer changes the
 /// key membership (ADR-077), so the generation covers the keys and the gaps of

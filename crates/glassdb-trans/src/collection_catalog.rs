@@ -51,10 +51,9 @@ impl CollectionCatalog {
                 .load_resolved(parent, Some(own), requirement, PendingHolders::Skip)
         };
         let (record, observed) = match load(Requirement::ANY).await {
-            // A missing record can be a cached absence, and validation does
-            // not check it again. Load it again after a new barrier
-            // (missing-object retries), so that only a bounded absence reports
-            // a dropped collection.
+            // Barrier: fresh state (a missing record can be a cached absence,
+            // and validation does not check it again). Only a bounded absence
+            // reports a dropped collection.
             Err(TransError::Storage(StorageError::NotFound | StorageError::StaleCollection)) => {
                 load(Requirement::after(self.timeline.currentness_barrier())).await?
             }

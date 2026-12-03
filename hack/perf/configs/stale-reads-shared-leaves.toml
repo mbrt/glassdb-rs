@@ -94,7 +94,7 @@ shapes = { stale-view-single = 1, stale-view-multi = 1 }
 loads = { stale-writer = 1 }
 
 # `stale-view-scan` beside the writer. The writer overwrites keys, so the
-# membership interval of each covered leaf starts at the seed (ADR-112). Its
+# membership interval of each covered leaf starts at the seed (ADR-114). Its
 # case has the window of 10 s of the other counter files.
 [workloads.stale-view-scan-shared-leaves.groups.all]
 instances = 1

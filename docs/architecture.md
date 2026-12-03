@@ -107,7 +107,8 @@ flowchart TD
     Engine["Engine<br/>runtime owner"]
     Accesses["AccessSet<br/>access facts"]
     Algo["Algo<br/>commit policy"]
-    Reader["Reader / KeyResolver<br/>reads and validation"]
+    Reader["Reader / KeyResolver<br/>reads"]
+    Validator["ReadValidator<br/>read certification and validation"]
     Locker["Locker<br/>lock policy"]
     Direct["DirectCommit"]
     Monitor["Monitor<br/>transaction-record lifecycle"]
@@ -122,7 +123,9 @@ flowchart TD
     Accesses --> Algo
     Accesses --> Locker
     Accesses --> Direct
-    Algo -->|"validate"| Reader
+    Algo -->|"certify · validate"| Validator
+    Validator -->|"resolve again"| Reader
+    Validator -->|"status"| Monitor
     Algo -->|"lock access set"| Locker
     Algo -->|"status"| Monitor
     Algo -->|"direct candidate"| Direct
@@ -143,6 +146,7 @@ flowchart TD
 
   API --> Engine
   Reader --> Stores
+  Validator --> Stores
   Monitor --> Stores
   Coord -->|"node CAS"| Stores
   Restructurer --> Stores
@@ -151,8 +155,9 @@ flowchart TD
   Stores --> Backend
 ```
 
-`Engine` also owns and wires `Locker`, `Monitor`, `Restructurer`,
-`LeafCoordinator`, and `Gc`. The diagram leaves out those edges.
+`Engine` also owns and wires `Locker`, `Monitor`, `ReadValidator`,
+`Restructurer`, `LeafCoordinator`, and `Gc`. The diagram leaves out those
+edges.
 
 ### Separate policy from mechanism
 
@@ -165,7 +170,8 @@ not depend on. These limits keep a change to one policy from spreading.
 | `glassdb` (`tx_impl`) | admission, body execution, body replay, public handles and errors | stores, locks, nodes, transaction records, identity renewal |
 | `Engine` | runtime construction, lifetime, shutdown order, read entry points | transaction bodies, body-replay policy |
 | `AccessSet` | normalization, deterministic order, merged point facts, direct-commit shape | routing, locking, I/O, commit policy |
-| `Algo` | identity lifecycle, direct or locked commit, commit orchestration, locked validation, conflict policy | leaf routing, CAS details, caching, GC execution |
+| `Algo` | identity lifecycle, direct or locked commit, commit orchestration, when to validate and with which locks, conflict policy | leaf routing, CAS details, caching, how reads are certified, GC execution |
+| `ReadValidator` | whether reads hold at a cut point or at a validation barrier | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
 | `Locker::keys` | key-to-leaf grouping, parallel and serial acquisition, hold-and-wait | collection directory semantics |
@@ -248,12 +254,13 @@ The calls between `Algo` and `Locker` carry only logical data:
   keeps the leaf locks that it has. After sustained parallel conflict, `Algo`
   renews the identity and changes to serial acquisition.
 
-Validation is not part of this boundary. After locking, `Algo` resolves the
-effective writer of each read again and compares it with what the body saw. It
-uses the same routine as optimistic validation, so validation logic exists in
-one place only. The deadlock timeout, the serial fallback, and backoff are also
-policy and stay in `Algo`. The locker has only an internal CAS retry budget, and
-it reports sustained contention as a conflict instead of retrying without limit.
+Validation is not part of this boundary. After locking, `Algo` asks
+`ReadValidator` to resolve the effective writer of each read again and compare
+it with what the body saw. Optimistic validation uses the same routine, so
+validation logic exists in one place only. The deadlock timeout, the serial
+fallback, and backoff are also policy and stay in `Algo`. The locker has only an
+internal CAS retry budget, and it reports sustained contention as a conflict
+instead of retrying without limit.
 
 ## Backend contract
 
@@ -527,7 +534,7 @@ never have the key changed between them. So a write of another key of the leaf
 does not end the interval. A range scan of a view uses the membership interval
 of each covered leaf: the leaf states with the same membership generation and
 range, no membership writer, and no drain
-([ADR-112](adr/112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
+([ADR-114](adr/114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
 A scan returns keys only, so an overwrite does not end it. When the floor is
 older than the bound, or a read key or a covered key membership changed after
 it, the call reads the cached states. After the cut, the floor rises to the

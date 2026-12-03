@@ -1,6 +1,6 @@
 //! Cut-point search over the currentness intervals of retained observations
 //! (ADR-097), of the keys that they show (ADR-103), and of the key membership
-//! of the leaves that scans covered (ADR-112).
+//! of the leaves that scans covered (ADR-114).
 //!
 //! Changes to this module require the review in
 //! `docs/guides/storage-consistency.md` (E5).
@@ -25,7 +25,7 @@ pub struct CutSearch {
 }
 
 /// The interval of one part of a leaf state in a cut search: of a read key
-/// (ADR-103), or of the key membership of a covered leaf (ADR-112). It spans
+/// (ADR-103), or of the key membership of a covered leaf (ADR-114). It spans
 /// every known state of the leaf that shows the part unchanged.
 #[derive(Debug, Clone, Copy)]
 pub struct CutPart {
@@ -138,6 +138,7 @@ impl CutSearch {
         };
         Some(CutTarget {
             target,
+            // Barrier: after the work (the body).
             barrier: self.timeline.currentness_barrier(),
             latest_start: self.latest_start,
             floor_stays_expired: floor.is_some_and(|floor| floor.is_expired(cutoff))

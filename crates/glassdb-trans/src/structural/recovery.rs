@@ -756,6 +756,7 @@ impl StructuralRecovery {
     }
 
     async fn scan(&self) -> Result<RecoverySweep, StorageError> {
+        // Barrier: fresh state (a cached absence of an intent body).
         // Only absent discovery bodies need this bound; present candidates
         // use their exact revisions and phase rules. Ready classification
         // still needs its own barrier after observing the intent.
@@ -794,6 +795,7 @@ impl StructuralRecovery {
         &self,
         intents: Vec<(StructuralIntentId, Observation<StructuralIntent>)>,
     ) -> impl Iterator<Item = (StructuralIntentId, DiscoveredIntent)> {
+        // Barrier: after the proving read (the intents of the batch).
         // Every Ready body is already in hand and stays fixed until deletion.
         // One post-discovery barrier can therefore cover this entire batch.
         // Later discoveries must pass through here again, including intents
@@ -899,9 +901,11 @@ impl StructuralRecovery {
                 return Ok(ParticipantSettlementStep::Recover(recovery));
             }
 
-            // Present discovery bodies already use ANY. Advancing this bound
-            // rechecks insufficient absence after intervening recovery and
-            // also supplies the background departure proof below.
+            // Barrier: after the work (the final status of the participant
+            // and the recovery of the intents listed before). Present
+            // discovery bodies already use ANY. Advancing this bound rechecks
+            // insufficient absence after intervening recovery and also
+            // supplies the background departure proof below.
             let requirement = Requirement::after(self.timeline.currentness_barrier());
             let intents = self
                 .intent_store
@@ -1093,6 +1097,7 @@ impl StructuralRecovery {
                 .await?;
             return Ok(IntentRecoveryPhase::Delete);
         }
+        // Barrier: after the proving read (the drained source).
         // The absorb sets the reservation, and it lands before the drain. A
         // state of the target from before the drained source can be after
         // `barrier` and still have no reservation. With no reservation to
@@ -1135,6 +1140,7 @@ impl StructuralRecovery {
         // did not reach a linked node, a read of the node that follows the
         // descent shows the loss. A read before the descent can miss a merge
         // that lands between the two reads.
+        // Barrier: after the proving read (the descent).
         let after_descent = Requirement::after(self.timeline.currentness_barrier());
         let node = match self.nodes.load_node(collection, id, after_descent).await {
             Ok((node, _)) => node,

@@ -236,7 +236,8 @@ impl CollectionLocker {
                 && let Some(holder) = lock.holders().iter().find(|holder| *holder != id).cloned()
             {
                 return match resolve_tx_conflict(wait, id, &holder).await? {
-                    // The holder can have left the record already (ADR-024).
+                    // Barrier: fresh state (the holder can have left the
+                    // record already, ADR-024).
                     None => Ok(Decision::Reload(Requirement::after(
                         self.state.timeline.currentness_barrier(),
                     ))),
@@ -247,9 +248,9 @@ impl CollectionLocker {
                             .await?
                         {
                             HelpedWriteBack::Applied => Ok(Decision::Wait(Requirement::ANY)),
-                            // As in `load_resolved`: GC can reclaim the
-                            // log after another instance removed the
-                            // holder.
+                            // Barrier: fresh state (GC can reclaim the log
+                            // after another instance removed the holder, as in
+                            // `load_resolved`).
                             HelpedWriteBack::Reclaimed => Ok(Decision::Wait(Requirement::after(
                                 self.state.timeline.currentness_barrier(),
                             ))),
@@ -288,9 +289,8 @@ impl CollectionLocker {
         };
         let mut locked = converge(Requirement::ANY).await?;
         if matches!(locked, Converged::Missing) {
-            // A missing record can be a cached absence. Read it again after a
-            // new barrier (missing-object retries), so that only a bounded
-            // absence reports a dropped collection.
+            // Barrier: fresh state (a missing record can be a cached
+            // absence). Only a bounded absence reports a dropped collection.
             locked = converge(Requirement::after(
                 self.state.timeline.currentness_barrier(),
             ))
@@ -460,8 +460,8 @@ impl CollectionStateResolver {
             TxFinalStatus::Committed => {
                 match self.help_committed_write_back(parent, &holder).await? {
                     HelpedWriteBack::Applied => Ok(Err(Decision::Reload(Requirement::ANY))),
-                    // GC can reclaim a log after another instance removes its
-                    // directory holder. A cached record must reload.
+                    // Barrier: fresh state (GC can reclaim a log after another
+                    // instance removes its directory holder).
                     HelpedWriteBack::Reclaimed => Ok(Err(Decision::Wait(Requirement::after(
                         self.timeline.currentness_barrier(),
                     )))),
@@ -484,6 +484,8 @@ impl CollectionStateResolver {
     ) -> Result<CollectionRecord, Decision<CollectionRecord, T>> {
         match pending {
             PendingHolders::Skip => Ok(record),
+            // Barrier: fresh state (the pending holder can have left the
+            // record during the wait, ADR-024).
             PendingHolders::Wait => Err(Decision::Reload(Requirement::after(
                 self.timeline.currentness_barrier(),
             ))),

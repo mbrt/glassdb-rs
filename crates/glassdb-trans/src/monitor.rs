@@ -2141,6 +2141,8 @@ impl Monitor {
     /// preceding CAS or validation barrier to reuse, so the monitor must create
     /// the lower bound itself.
     fn current_requirement(&self) -> Requirement {
+        // Barrier: fresh state (the record of a holder that another instance
+        // can change).
         Requirement::after(self.inner.timeline.currentness_barrier())
     }
 

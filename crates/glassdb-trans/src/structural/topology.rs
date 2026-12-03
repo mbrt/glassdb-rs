@@ -125,9 +125,8 @@ impl TopologyMembership {
         };
         let mut joined = converge(Requirement::ANY).await?;
         if matches!(joined, Converged::Missing) {
-            // A missing record can be a cached absence. Read it again after a
-            // new barrier (missing-object retries), so that only a bounded
-            // absence reports a dropped collection.
+            // Barrier: fresh state (a missing record can be a cached
+            // absence). Only a bounded absence reports a dropped collection.
             joined = converge(Requirement::after(self.timeline.currentness_barrier())).await?;
         }
         match joined {

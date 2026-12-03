@@ -9,12 +9,10 @@ use std::time::Duration;
 use glassdb_backend::Backend;
 use glassdb_concurr::rt;
 use glassdb_data::{DatabaseId, DbPrefix};
-use glassdb_storage::{
-    InlinePolicy, MonotonicFloor, NodeSizePolicy, PersistentCacheConfig, PersistentCacheMedia,
-};
+use glassdb_storage::{InlinePolicy, NodeSizePolicy, PersistentCacheConfig, PersistentCacheMedia};
 use glassdb_trans::{
     AccessSet, BodyDecision, CatalogAccesses, Engine, EngineConfig, EngineTransaction, GcLimits,
-    GcReport, ProtocolTiming, RetryTiming, TopologyPolicy, TransError,
+    GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
 };
 use tokio::sync::Notify;
 
@@ -181,9 +179,7 @@ impl DatabaseBuilder {
         .await?;
         let database_id = metadata.id;
         engine_config.set_node_size_policy(
-            metadata
-                .node_size_policy(node_size_policy)?
-                .with_largest_stage(transaction_limits.largest_stage()),
+            transaction_limits.size_policy(metadata.node_size_policy(node_size_policy)?),
         );
         engine_config.set_protocol_timing(metadata.timing);
         let engine = Engine::open(&name, database_id, backend, engine_config)
@@ -408,7 +404,7 @@ impl Database {
     pub fn stale(&self, max_staleness: Duration) -> StaleDatabaseView {
         StaleDatabaseView {
             inner: self.inner.clone(),
-            state: StaleViewState::new(&self.inner.engine, max_staleness),
+            state: self.inner.engine.new_stale_view(max_staleness),
         }
     }
 
@@ -498,7 +494,7 @@ impl Database {
 #[derive(Clone)]
 pub struct StaleDatabaseView {
     inner: Arc<DbInner>,
-    state: StaleViewState,
+    state: StaleView,
 }
 
 impl StaleDatabaseView {
@@ -577,31 +573,13 @@ impl StaleDatabaseView {
     }
 }
 
-/// The staleness bound and the monotonic floor of one stale view. Clones
-/// share the floor, so they share the order of the view (ADR-102), and read
-/// at the floor while it is within the bound (ADR-103).
-#[derive(Clone)]
-pub(crate) struct StaleViewState {
-    max_staleness: Duration,
-    floor: MonotonicFloor,
-}
-
-impl StaleViewState {
-    pub(crate) fn new(engine: &Engine, max_staleness: Duration) -> Self {
-        Self {
-            max_staleness,
-            floor: engine.new_view_floor(),
-        }
-    }
-}
-
 /// The collection helpers of one database, as strong transactions or as
 /// stale read-only transactions.
 struct DatabaseReads<'a> {
     inner: &'a Arc<DbInner>,
     /// `None` runs each helper as a strong transaction, so that the strong
     /// helpers of [`Database`] share these bodies.
-    stale: Option<&'a StaleViewState>,
+    stale: Option<&'a StaleView>,
 }
 
 impl DatabaseReads<'_> {
@@ -738,7 +716,7 @@ impl DbInner {
 
     pub(crate) async fn tx_with<T, F, Fut>(
         self: &Arc<Self>,
-        stale: Option<&StaleViewState>,
+        stale: Option<&StaleView>,
         f: F,
     ) -> Result<T, Error>
     where
@@ -766,7 +744,7 @@ impl DbInner {
 
     async fn tx_impl<T, F, Fut>(
         self: &Arc<Self>,
-        stale: Option<&StaleViewState>,
+        stale: Option<&StaleView>,
         mut f: F,
         stats: &mut TransactionStats,
     ) -> Result<T, Error>
@@ -841,9 +819,9 @@ struct TransactionDriver<'a> {
 }
 
 impl<'a> TransactionDriver<'a> {
-    fn new(engine: &'a Engine, stale: Option<&StaleViewState>) -> Self {
+    fn new(engine: &'a Engine, stale: Option<&StaleView>) -> Self {
         let handle = match stale {
-            Some(stale) => engine.begin_stale_transaction(stale.max_staleness, stale.floor.clone()),
+            Some(stale) => engine.begin_stale_transaction(stale),
             None => engine.begin_transaction(AccessSet::default(), CatalogAccesses::default()),
         };
         Self { engine, handle }

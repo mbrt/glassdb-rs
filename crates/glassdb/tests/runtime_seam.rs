@@ -69,28 +69,12 @@ const EXEMPT_SEAM_GLOBS: &[&str] = &[
     "crates/glassdb-storage/src/disk_cache/file_media.rs",
 ];
 
-// The source scanner recognizes inline `#[cfg(test)] mod tests` blocks, but an
-// out-of-line test module has no distinguishing syntax in its own file. Keep
-// this list exact so a production file named `tests.rs` cannot evade the guard.
-const OUT_OF_LINE_TEST_MODULES: &[&str] = &["crates/glassdb-trans/src/algo/direct_commit/tests.rs"];
-
 fn is_exempt_seam_file(path: &Path) -> bool {
     EXEMPT_SEAM_GLOBS.iter().any(|glob| {
         Pattern::new(glob)
             .expect("valid exempt seam glob")
             .matches_path(path)
     })
-}
-
-fn is_out_of_line_test_module(path: &Path) -> bool {
-    OUT_OF_LINE_TEST_MODULES
-        .iter()
-        .any(|test_module| path == Path::new(test_module))
-}
-
-fn is_in_test_directory(path: &Path) -> bool {
-    path.components()
-        .any(|component| component.as_os_str() == "tests")
 }
 
 fn unclassified_tokio_use(line: &str) -> Option<&str> {
@@ -154,27 +138,11 @@ fn sim_controlled_code_uses_only_reviewed_runtime_apis() {
 
     let mut violations = Vec::new();
     for source in sources {
-        if is_in_test_directory(&source.path)
-            || is_exempt_seam_file(&source.path)
-            || is_out_of_line_test_module(&source.path)
-        {
+        if source.is_test_code() || is_exempt_seam_file(&source.path) {
             continue;
         }
-        let lines: Vec<_> = source.text.lines().collect();
-        let mut test_attribute = false;
-        for (idx, line) in lines.iter().copied().enumerate() {
+        for (line_number, line) in source.production_lines() {
             let trimmed = line.trim_start();
-            if trimmed == "#[cfg(test)]" {
-                test_attribute = true;
-                continue;
-            }
-            if test_attribute && trimmed.starts_with("#[") {
-                continue;
-            }
-            if test_attribute && trimmed.starts_with("mod tests") {
-                break;
-            }
-            test_attribute = false;
             if trimmed.starts_with("//") {
                 continue;
             }
@@ -182,13 +150,13 @@ fn sim_controlled_code_uses_only_reviewed_runtime_apis() {
                 violations.push(format!(
                     "{}:{} contains `{pattern}`",
                     source.path.display(),
-                    idx + 1
+                    line_number
                 ));
             } else if let Some(usage) = unclassified_tokio_use(trimmed) {
                 violations.push(format!(
                     "{}:{} contains unclassified `{usage}`",
                     source.path.display(),
-                    idx + 1
+                    line_number
                 ));
             }
         }

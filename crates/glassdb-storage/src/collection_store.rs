@@ -491,8 +491,9 @@ impl CollectionStore {
     /// expected: a write of that state again changes only the record sequence,
     /// and a lost write is a change too.
     async fn fence(&self, path: &ObjectPath, expected: &Observation<CollectionRecord>) -> bool {
-        // Only a definitive result fences the CAS. A failed read or rewrite
-        // tells nothing about the CAS, so it stays in doubt.
+        // Barrier: after the work (the in-doubt CAS). Only a definitive
+        // result fences the CAS. A failed read or rewrite tells nothing about
+        // the CAS, so it stays in doubt.
         let fresh = Requirement::after(self.records.currentness_barrier());
         let loaded = match self.records.read(path.clone(), fresh).await {
             Ok(loaded) => loaded,

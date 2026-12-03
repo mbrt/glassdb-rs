@@ -16,7 +16,7 @@ use glassdb_storage::{
 };
 
 use crate::access::AccessSet;
-use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle};
+use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
@@ -155,6 +155,16 @@ impl Default for EngineConfig {
     }
 }
 
+/// A stale view: a staleness bound and the monotonic floor that orders the
+/// stale read-only transactions of the view. Clones share the floor, so they
+/// share the order of the view (ADR-102), and read at the floor while it is
+/// within the bound (ADR-103).
+#[derive(Clone)]
+pub struct StaleView {
+    max_staleness: Duration,
+    floor: MonotonicFloor,
+}
+
 /// An opaque transaction handle owned by [`Engine`]. It lives across all body
 /// replays and identity renewals of one transaction.
 pub struct EngineTransaction(Handle);
@@ -275,11 +285,14 @@ impl Engine {
         }
     }
 
-    /// Creates the monotonic floor of a new stale view. While the view lives,
-    /// the decoded cache keeps the earlier states that its floor can use
-    /// (ADR-103).
-    pub fn new_view_floor(&self) -> MonotonicFloor {
-        self.objects.view_floors().new_floor()
+    /// Creates a stale view with the staleness bound `max_staleness`. While
+    /// the view lives, the decoded cache keeps the earlier states that its
+    /// floor can use (ADR-103).
+    pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
+        StaleView {
+            max_staleness,
+            floor: self.objects.view_floors().new_floor(),
+        }
     }
 
     /// Loads a logical snapshot of a collection's direct-child directory.
@@ -300,15 +313,14 @@ impl Engine {
         EngineTransaction(self.algo.begin(accesses, catalog_accesses))
     }
 
-    /// Starts a stale read-only transaction that accepts a cut point no older
-    /// than `max_staleness` before this call (ADR-097), and not before
-    /// `floor`, the monotonic floor of its stale view (ADR-102).
-    pub fn begin_stale_transaction(
-        &self,
-        max_staleness: Duration,
-        floor: MonotonicFloor,
-    ) -> EngineTransaction {
-        EngineTransaction(self.algo.begin_stale(max_staleness, floor))
+    /// Starts a stale read-only transaction of `view`. It accepts a cut point
+    /// no older than the staleness bound of the view before this call
+    /// (ADR-097), and not before the monotonic floor of the view (ADR-102).
+    pub fn begin_stale_transaction(&self, view: &StaleView) -> EngineTransaction {
+        EngineTransaction(
+            self.algo
+                .begin_stale(view.max_staleness, view.floor.clone()),
+        )
     }
 
     /// Replaces the logical accesses of an uncommitted transaction.
@@ -655,8 +667,15 @@ impl DormantEngine {
             monitor.clone(),
             node_size_policy,
         );
-        let algo = Algo::new(
+        let validator = ReadValidator::new(
             nodes,
+            records,
+            resolver.clone(),
+            monitor.clone(),
+            timeline.clone(),
+        );
+        let algo = Algo::new(
+            validator,
             timeline,
             retry.wait,
             locker.clone(),
@@ -666,13 +685,11 @@ impl DormantEngine {
             gc_hints,
             managed_retirement.then_some(background_weak),
             router,
-            resolver.clone(),
             node_size_policy,
             collection_reservation_limit,
             inline_policy,
             restructurer.hint_sink(),
             restructurer.landed_splits(),
-            records,
         );
         let engine = Engine {
             backend,
@@ -747,6 +764,8 @@ async fn check_permanent_collection(
     foundation: &AssemblyFoundation,
 ) -> Result<(), StorageError> {
     let collection = CollectionAddress::from_db_prefix(db_prefix.clone(), CollectionId::root());
+    // Barrier: fresh state (the persistent cache can hold a record from an
+    // earlier open).
     let requirement = Requirement::after(foundation.timeline.currentness_barrier());
     match foundation
         .records

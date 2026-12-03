@@ -1,6 +1,6 @@
 //! Configurable limits on transaction admission.
 
-use glassdb_storage::Node;
+use glassdb_storage::NodeSizePolicy;
 
 use crate::Error;
 
@@ -48,10 +48,10 @@ impl TransactionLimits {
         check_limit("value bytes", value.len(), self.max_value_bytes)
     }
 
-    /// The most leaf content that one stage of a transaction within these
-    /// limits can add (ADR-093).
-    pub(crate) fn largest_stage(&self) -> usize {
-        Node::worst_case_stage_len(self.max_operations, self.max_key_access_bytes)
+    /// Returns `policy` with room for the largest stage of a transaction
+    /// within these limits (ADR-093).
+    pub(crate) fn size_policy(&self, policy: NodeSizePolicy) -> NodeSizePolicy {
+        policy.with_stage_limits(self.max_operations, self.max_key_access_bytes)
     }
 }
 
@@ -79,8 +79,6 @@ fn check_limit(resource: &'static str, size: usize, limit: usize) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use glassdb_storage::NodeSizePolicy;
-
     use super::*;
 
     // ADR-093: the default hard cap has room for the largest stage of the
@@ -88,8 +86,7 @@ mod tests {
     // cap floor, a leaf whose soft cap split waits would reject large stages.
     #[test]
     fn default_limits_keep_the_create_limit_over_the_soft_cap() {
-        let largest_stage = TransactionLimits::default().largest_stage();
-        let policy = NodeSizePolicy::default().with_largest_stage(largest_stage);
+        let policy = TransactionLimits::default().size_policy(NodeSizePolicy::default());
 
         assert!(policy.create_limit() > policy.node_soft_max_bytes());
     }

@@ -140,6 +140,8 @@ impl ParentReconciler {
         ParentReconciliation {
             collection: collection.clone(),
             routes: routes.into_iter().collect(),
+            // Barrier: after the work or the proving read (the split or merge
+            // that the caller landed or observed).
             start: self.timeline.currentness_barrier(),
             retries_remaining: PARENT_RETRIES,
         }

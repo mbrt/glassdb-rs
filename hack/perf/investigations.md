@@ -44,7 +44,7 @@ Calls with no check cost about 4 µs (`stale-view-single`) and 0.27 ms (the scan
 So one call with a check costs as much as about 2,700 calls of
 `stale-view-single`.
 
-With ADR-112, the scan checks about as many leaves as with the earliest
+With ADR-114, the scan checks about as many leaves as with the earliest
 watermark (566 and 655), but one leaf in most calls with a check (468 of 504).
 `stale-view-single` has a floor older than the bound in 5,040 plans, and only 8
 of these calls check a leaf. With the earliest watermark on an expiry, the
@@ -57,7 +57,7 @@ loss.
 
 | Variant | Scan calls | Scan calls with a check | `stale-view-single` calls | `stale-view-multi` calls |
 | --- | ---: | ---: | ---: | ---: |
-| ADR-112 | 16,128 | 504 | 1,537,133 | 170,946 |
+| ADR-114 | 16,128 | 504 | 1,537,133 | 170,946 |
 | Earliest watermark on an expiry | 20,645 | 393 | 1,141,109 | 163,237 |
 | Check every leaf of the call on an expiry | 25,563 | 237 | 1,531,149 | 152,967 |
 | Also check the recent leaves of the view | 34,020 | 55 | 1,941,446 | 178,160 |
@@ -78,7 +78,7 @@ loss.
 
 ### The grid
 
-Mean latency in ms over the two runs, ADR-112 → the change:
+Mean latency in ms over the two runs, ADR-114 → the change:
 
 | Shape | 1 | 50 | 100 | 200 |
 | --- | --- | --- | --- | --- |
@@ -106,12 +106,12 @@ Mean latency in ms over the two runs, ADR-112 → the change:
 ### The cost on `scan-view`
 
 At 50 writers, with the rule for scans only, `scan-view` took 2.596 and
-2.593 ms (ADR-112: 2.560 and 2.562). With the rule for point reads only, it
+2.593 ms (ADR-114: 2.560 and 2.562). With the rule for point reads only, it
 took 2.563 and 2.562 ms. So the cost comes from the rule of the scan, not from
 the shared model cores. The p50 did not change (2.557 ms).
 
 The batches are rare: 1 to 3 in each window, with 9 to 48 recent leaves. With
-ADR-112, about 11,700 calls of `scan-view` have a floor older than the bound,
+ADR-114, about 11,700 calls of `scan-view` have a floor older than the bound,
 and 2 to 5 of them check a leaf, because 50 writers in the instance keep the
 scanned leaves fresher than the bound of 5 s. After a batch, about 2,000 more
 calls cut at a floor within the bound, and about 9% of these calls check a leaf
@@ -132,7 +132,7 @@ a median of −4.5% for `stale-view-multi`, with a 95% bootstrap interval of
 
 Temporary timing in `NodeCut::refresh`, with the warm-up included:
 
-| | ADR-112, 500 ms | First rule, 500 ms | ADR-112, 2 s | First rule, 2 s |
+| | ADR-114, 500 ms | First rule, 500 ms | ADR-114, 2 s | First rule, 2 s |
 | --- | ---: | ---: | ---: | ---: |
 | Calls of `stale-view-multi` with a check | 37 | 35 | 71 | 62 |
 | Lagging leaves for each check | 4.2 | 4.9 | 4.2 | 4.5 |
@@ -146,7 +146,7 @@ Temporary timing in `NodeCut::refresh`, with the warm-up included:
   recent leaves. It has more leaves than the parallelism of 16, so it takes two
   round trips. At 500 ms, the extra 85 ms in checks is about 1,570 calls of
   `stale-view-multi`, and the loss was 1,664 calls.
-- With ADR-112, the floor of `stale-view-multi` seldom stays older than the
+- With ADR-114, the floor of `stale-view-multi` seldom stays older than the
   bound. One of its 10 keys usually changed within the bound, so the raise to
   the latest start brings the floor back.
 
@@ -154,7 +154,7 @@ Variants, calls of `stale-view-multi` in `stale-reads-view-counters`:
 
 | Variant | 500 ms | 1 s | 2 s | 5 s | 10 s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ADR-112 | 9,243 | 17,749 | 35,874 | 89,974 | 170,946 |
+| ADR-114 | 9,243 | 17,749 | 35,874 | 89,974 | 170,946 |
 | First rule | 7,579 | 16,853 | 31,940 | 86,492 | 178,160 |
 | Batch of one round trip, the call waits | 8,734 | 14,362 | 29,782 | 81,214 | 163,398 |
 | The call waits only for its lagging leaves | 8,754 | 17,191 | 32,367 | 79,611 | 158,192 |
@@ -170,7 +170,7 @@ Variants, calls of `stale-view-multi` in `stale-reads-view-counters`:
 - The last variant is the change. It adds one condition: every interval of the
   cut started before the staleness cutoff.
 
-The change against ADR-112:
+The change against ADR-114:
 
 | Case | Result |
 | --- | --- |
@@ -184,14 +184,14 @@ The change against ADR-112:
   case decides.
 - In the `stale-reads` grid, the view shapes were faster or equal at 50 to 200
   writers, `scan-view` was about 1% slower from 50 writers up, and
-  `ro-multi-stale` took 0.71 ms at 100 writers (ADR-112: 0.62 ms). That shape
+  `ro-multi-stale` took 0.71 ms at 100 writers (ADR-114: 0.62 ms). That shape
   uses a new view for each call, so this change does not run for it. It uses
   the states that the views keep, as "The grid" shows. No cell had failures.
 
 ## 2026-11-30: a stale view cuts a range scan with the membership interval
 
 Status: the change of
-[ADR-112](../../docs/adr/112-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)
+[ADR-114](../../docs/adr/114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)
 makes a scan of 640 keys through a stale view cost 2.6 ms at every writer
 count of the `stale-reads` grid. Before, it cost about 50 ms under writers,
 as much as `Database::tx`. With a bound of 250 ms, a scan of 64 keys commits
@@ -256,7 +256,7 @@ and a window of 10 s
 Temporary counters in `CutSearch::plan` and in `Algo::certify_at_cut` gave
 the floor and check counts. The counts include the warm-up.
 
-| | Before ADR-112 | ADR-112 |
+| | Before ADR-114 | ADR-114 |
 | --- | --- | --- |
 | Calls | 19,946 | 16,128 |
 | Mean latency | 0.50 ms | 0.62 ms |
@@ -282,7 +282,7 @@ The cutoff moves with each call, so a leaf needs a check each time the cutoff
 passes its last confirmation. The leaves pass at different times, so a call
 seldom checks more than one: 612 lagging leaves in 547 calls. A call with a
 check costs one backend round trip, whatever the number of leaves that it
-checks. Before ADR-112, a leaf state that the writer had just replaced gave a
+checks. Before ADR-114, a leaf state that the writer had just replaced gave a
 recent `latest_start`, which brought the floor back within the bound for most
 of a bound.
 
@@ -290,7 +290,7 @@ Variants of the floor raise, same window:
 
 | Variant | Scan calls | `stale-view-single` calls | `stale-view-multi` calls |
 | --- | --- | --- | --- |
-| ADR-112 (raise to `latest_start`) | 16,128 | 1,537,133 | 170,946 |
+| ADR-114 (raise to `latest_start`) | 16,128 | 1,537,133 | 170,946 |
 | Raise to the target | 16,128 | - | - |
 | Raise to the earliest watermark of the cut on each call | 1,423 | - | - |
 | Raise to the earliest watermark only when the floor is older than the bound | 21,835 | 1,086,645 | 161,210 |
@@ -304,11 +304,11 @@ Variants of the floor raise, same window:
   `stale-reads` grid, the same variant made `ro-multi-view` faster: 1.37 to
   0.67 ms at 50 writers, and 1.89 to 0.23 ms at 200 writers, in one run each.
   The cause of the loss is not known. In the scan case, this variant checked
-  694 lagging leaves in 434 calls, and ADR-112 checked 612 in 547.
+  694 lagging leaves in 434 calls, and ADR-114 checked 612 in 547.
 - The start of the leaf state fixes the short bound, but in the `stale-reads`
   grid `scan-view` goes back to 44 ms, because the floor follows the present.
 - `stale-single`, `stale-multi`, `stale-view-single`, and `stale-view-multi`
-  have the same counters with and without ADR-112.
+  have the same counters with and without ADR-114.
 
 ## 2026-12-01: the seed race of the stale-reads leaves is frequent
 

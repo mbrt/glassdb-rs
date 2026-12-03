@@ -30,7 +30,9 @@ pub use collections::{
     CatalogAccesses, CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead,
     DirectoryReadKind, DirectorySnapshot,
 };
-pub use engine::{Engine, EngineConfig, EngineDiagnostics, EngineStats, EngineTransaction};
+pub use engine::{
+    Engine, EngineConfig, EngineDiagnostics, EngineStats, EngineTransaction, StaleView,
+};
 pub use error::TransError;
 pub use gc::{GcDiagnostics, GcLimits, GcReport, GcStats};
 pub use key_resolver::ScanResult;

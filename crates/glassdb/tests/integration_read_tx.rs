@@ -524,7 +524,7 @@ async fn pair_and_view_after_it(reader: &Database) -> (Collection, Collection, S
 }
 
 /// An overwrite of a key gives a scanned leaf a new state, but the leaf keeps
-/// its key membership, so the view keeps its cut point (ADR-112).
+/// its key membership, so the view keeps its cut point (ADR-114).
 #[tokio::test(start_paused = true)]
 async fn a_view_keeps_its_cut_point_when_a_scanned_leaf_only_overwrites_a_key() {
     let backend = mem();
@@ -548,7 +548,7 @@ async fn a_view_keeps_its_cut_point_when_a_scanned_leaf_only_overwrites_a_key() 
 }
 
 /// A check that finds a new state of a scanned leaf with the same key
-/// membership keeps the cut at the floor (ADR-112).
+/// membership keeps the cut at the floor (ADR-114).
 #[tokio::test(start_paused = true)]
 async fn a_view_keeps_its_cut_point_when_a_check_finds_a_scanned_leaf_only_overwritten() {
     let backend = mem();

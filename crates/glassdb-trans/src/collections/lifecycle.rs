@@ -76,6 +76,7 @@ impl CollectionLifecycle {
     /// Returns the requirement of a read after a bounded wait for a holder
     /// that can have left the object (ADR-024).
     fn fresh(&self) -> Requirement {
+        // Barrier: fresh state (a holder that can have left the object).
         Requirement::after(self.timeline.currentness_barrier())
     }
 

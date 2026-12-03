@@ -1,4 +1,4 @@
-# ADR-112: A stale view cuts a range scan with the membership interval
+# ADR-114: A stale view cuts a range scan with the membership interval
 
 ## Status
 
