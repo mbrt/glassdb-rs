@@ -18,6 +18,7 @@
 - Follow the standards in [docs/guides/change-standards.md](docs/guides/change-standards.md) when you write a change
 - Use `make format` to auto-format the code
 - Use `make test` to run format checks, linting, and ordinary and simulation tests. Also run `make test-bench` for changes to benchmarks or CI comparison tools
+- When committing, include a `Reference: GLA-x` footer with the Linear issue, if available. Otherwise skip it.
 
 ## Verification
 
