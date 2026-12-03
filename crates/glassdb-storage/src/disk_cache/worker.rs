@@ -12,7 +12,7 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::cache_stats::CacheMetrics;
-use crate::timeline::SequencePoint;
+use crate::timeline::{PartStarts, SequencePoint};
 
 use super::admission::{Admission, OptionalReservation, PayloadReservation, PromotionReservation};
 use super::change::{PathChangeOwner, PathChanges, PendingChange, PendingChangeLimit};
@@ -346,6 +346,7 @@ pub(super) enum Work {
         body: Vec<u8>,
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: PartStarts,
         // Drop ends the path change only after publication finishes.
         change: PendingChange,
         payload: PayloadReservation,
@@ -396,6 +397,7 @@ async fn lookup(shared: &Shared, path: &str) -> Option<EncodedBody> {
                 body: record.body,
                 current_after: record.current_after,
                 start: record.start,
+                parts: record.parts,
             })
         }
         Ok(None) => {
@@ -458,6 +460,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
             body,
             current_after,
             start,
+            parts,
             change,
             payload,
         } => {
@@ -469,6 +472,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
                 body,
                 current_after,
                 start,
+                parts,
                 change,
                 payload,
             )
@@ -552,6 +556,7 @@ async fn handle_replace(
     body: Vec<u8>,
     current_after: SequencePoint,
     start: Option<SequencePoint>,
+    parts: PartStarts,
     change: PendingChange,
     payload: PayloadReservation,
 ) -> ControlFlow<()> {
@@ -559,7 +564,7 @@ async fn handle_replace(
     drop(payload);
     let result = if shared.enabled.load(Ordering::Acquire) && change.is_latest() {
         let result = writer
-            .append(&path, &revision, &body, current_after, start)
+            .append(&path, &revision, &body, current_after, start, &parts)
             .await;
         if let Ok(slot) = result {
             let earned = slot.record_bytes / PROMOTION_EARN_DIVISOR;
@@ -712,6 +717,7 @@ async fn promote(
             &record.body,
             record.current_after,
             record.start,
+            &record.parts,
         )
         .await?;
     writer.promotion_tokens -= promoted.record_bytes;
@@ -864,6 +870,7 @@ mod tests {
             body: b"body".to_vec(),
             current_after: point(1),
             start: None,
+            parts: PartStarts::default(),
             change,
             payload,
         });
@@ -905,6 +912,7 @@ mod tests {
                     body: b"body".to_vec(),
                     current_after: point(1),
                     start: None,
+                    parts: PartStarts::default(),
                     change,
                     payload,
                 },
@@ -992,6 +1000,7 @@ mod tests {
                 body: b"body".to_vec(),
                 current_after: point(1),
                 start: None,
+                parts: PartStarts::default(),
                 change,
                 payload,
             },
@@ -1057,6 +1066,7 @@ mod tests {
             body: b"body".to_vec(),
             current_after: point(1),
             start: None,
+            parts: PartStarts::default(),
             change: active_change,
             payload: active_payload,
         });
@@ -1084,6 +1094,7 @@ mod tests {
             body: b"queued".to_vec(),
             current_after: point(2),
             start: None,
+            parts: PartStarts::default(),
             change: replace_change,
             payload: replace_payload,
         });

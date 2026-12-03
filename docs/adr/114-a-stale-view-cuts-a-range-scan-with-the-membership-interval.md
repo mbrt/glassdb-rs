@@ -8,6 +8,8 @@ Changes [ADR-103](103-a-stale-view-keeps-its-cut-point.md): the cut of a view
 call uses the membership interval of each leaf that a range scan covered, not
 the interval of the leaf state. Depends on
 [ADR-077](077-scans-decide-key-membership-from-the-leaf.md).
+[ADR-115](115-a-leaf-state-carries-the-starts-of-its-unchanged-parts.md)
+carries the start of an unchanged key membership to the next leaf state.
 
 ## Context
 

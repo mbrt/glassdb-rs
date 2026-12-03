@@ -179,6 +179,44 @@ impl Codec for Node {
     fn name() -> &'static str {
         "node"
     }
+
+    /// The parts of a leaf state are its keys with a committed writer, the
+    /// membership generation that its absent keys share, and its key
+    /// membership, as [`key_part`] and [`membership_part`] select them. An
+    /// index node has none.
+    fn same_parts(old: &Node, new: &Node) -> Vec<Option<usize>> {
+        let (Some(old_leaf), Some(new_leaf)) = (old.as_leaf(), new.as_leaf()) else {
+            return Vec::new();
+        };
+        let old_slots = LeafSlots::of(old_leaf);
+        let mut same = Vec::with_capacity(LeafSlots::of(new_leaf).len());
+        // Both leaves iterate in key order, so one pass finds each key of
+        // `new` in `old`.
+        let mut old_entries = old_leaf.entries().enumerate().peekable();
+        for entry in new_leaf.entries() {
+            while old_entries
+                .next_if(|(_, old_entry)| old_entry.key < entry.key)
+                .is_some()
+            {}
+            let slot = old_entries
+                .peek()
+                .filter(|(_, old_entry)| old_entry.key == entry.key)
+                .map(|(slot, _)| *slot)
+                .filter(|_| {
+                    let state = key_state(new, &entry.key);
+                    state.is_some_and(|(writer, _)| writer.is_some())
+                        && key_state(old, &entry.key) == state
+                });
+            same.push(slot);
+        }
+        same.push((absent_key_state(old) == absent_key_state(new)).then(|| old_slots.generation()));
+        same.push(
+            membership_state(new)
+                .filter(|state| membership_state(old).as_ref() == Some(state))
+                .map(|_| old_slots.membership()),
+        );
+        same
+    }
 }
 
 impl NodeReads {
@@ -703,7 +741,7 @@ fn validate_node_path(path: &ObjectPath) -> Result<(), StorageError> {
 /// the leaf. The range is part of the state because an abandoned merge
 /// restores the range of a leaf without a new generation. A drain keeps the
 /// generation and the range, but the keys of the range move to the target.
-fn membership_state(node: &Node) -> Option<(u64, Vec<u8>, Option<Vec<u8>>)> {
+fn membership_state(node: &Node) -> Option<MembershipState> {
     if node.as_leaf().is_none() || node.is_drained() {
         return None;
     }
@@ -718,6 +756,57 @@ fn membership_state(node: &Node) -> Option<(u64, Vec<u8>, Option<Vec<u8>>)> {
     ))
 }
 
+/// The key membership of a leaf state, as [`membership_state`] gives it.
+type MembershipState = (u64, Vec<u8>, Option<Vec<u8>>);
+
+/// The state of a key in a leaf state, as [`key_state`] gives it.
+type KeyState = (Option<TxId>, Option<u64>);
+
+/// The part slots of a leaf state (ADR-115): one for each entry, in key
+/// order, then one for the membership generation, which the absent keys
+/// share, and one for the key membership.
+struct LeafSlots {
+    entries: usize,
+}
+
+impl LeafSlots {
+    fn of(leaf: &LeafBody) -> Self {
+        Self {
+            entries: leaf.len(),
+        }
+    }
+
+    fn generation(&self) -> usize {
+        self.entries
+    }
+
+    fn membership(&self) -> usize {
+        self.entries + 1
+    }
+
+    fn len(&self) -> usize {
+        self.entries + 2
+    }
+}
+
+/// The key membership of a leaf state and its part slot.
+fn membership_part(node: &Node) -> Option<(MembershipState, usize)> {
+    let state = membership_state(node)?;
+    Some((state, LeafSlots::of(node.as_leaf()?).membership()))
+}
+
+/// The state of `key` in a leaf state and its part slot: the slot of its entry for a key with a writer, and the slot of
+/// the membership generation for a key with none.
+fn key_part(node: &Node, key: &[u8]) -> Option<(KeyState, usize)> {
+    let state = key_state(node, key)?;
+    let leaf = node.as_leaf()?;
+    let slot = match state {
+        (Some(_), _) => leaf.entries().position(|entry| entry.key == key)?,
+        (None, _) => LeafSlots::of(leaf).generation(),
+    };
+    Some((state, slot))
+}
+
 /// The state of `key` in one leaf state, for the key interval of a read
 /// (ADR-103): its committed writer, or the membership generation of the leaf
 /// for a key with no writer. A writer does not come back after the key
@@ -725,7 +814,7 @@ fn membership_state(node: &Node) -> Option<(u64, Vec<u8>, Option<Vec<u8>>)> {
 /// key state show the key unchanged between them. It is `None` when the leaf
 /// state does not hold the key, or when an exclusive holder can change the key
 /// without a new leaf state.
-fn key_state(node: &Node, key: &[u8]) -> Option<(Option<TxId>, Option<u64>)> {
+fn key_state(node: &Node, key: &[u8]) -> Option<KeyState> {
     let leaf = node.as_leaf()?;
     if node.is_below_range(key) || !node.covers(key) {
         return None;
@@ -739,8 +828,14 @@ fn key_state(node: &Node, key: &[u8]) -> Option<(Option<TxId>, Option<u64>)> {
     }
     match entry.and_then(|entry| entry.current.writer()) {
         Some(writer) => Some((Some(*writer), None)),
-        None => Some((None, Some(node.membership_generation()))),
+        None => Some((None, Some(absent_key_state(node)))),
     }
+}
+
+/// The state that every absent key of a leaf state shares: its membership
+/// generation, which changes with each create or delete in the leaf.
+fn absent_key_state(node: &Node) -> u64 {
+    node.membership_generation()
 }
 
 #[cfg(test)]
@@ -839,6 +934,45 @@ mod tests {
         let mut write_locked = written;
         write_locked.replace_write_lock(holder);
         assert_eq!(key_state(&leaf(vec![write_locked]), b"a"), None);
+    }
+
+    #[test]
+    fn a_leaf_carries_the_parts_that_keep_their_value() {
+        let writer = |n: u8| TxId::with_priority(u64::from(n), &[n]);
+        let entry = |key: &[u8], n: u8| {
+            LeafEntry::new(key.to_vec()).with_current(CurrentState::External { writer: writer(n) })
+        };
+        let leaf = |entries: Vec<LeafEntry>| {
+            Node::leaf(LeafBody::from_entries(entries)).with_high_key(Some(b"m".to_vec()))
+        };
+        let old = leaf(vec![entry(b"a", 1), entry(b"b", 2)]);
+        let new = leaf(vec![entry(b"a", 1), entry(b"b", 3), entry(b"c", 4)]);
+        // The slots of `old` are a, b, the generation, and the membership.
+        assert_eq!(
+            Node::same_parts(&old, &new),
+            vec![Some(0), None, None, Some(2), Some(3)]
+        );
+        assert_eq!(key_part(&new, b"a"), Some(((Some(writer(1)), None), 0)));
+        // An absent key uses the slot of the generation.
+        let generation = new.membership_generation();
+        assert_eq!(key_part(&new, b"d"), Some(((None, Some(generation)), 3)));
+        assert_eq!(membership_part(&new).map(|(_, slot)| slot), Some(4));
+
+        // A key with an exclusive holder does not carry its start.
+        let mut locked = entry(b"a", 1);
+        locked.replace_write_lock(writer(5));
+        assert_eq!(Node::same_parts(&old, &leaf(vec![locked]))[0], None);
+
+        // A new generation ends the start of the absent keys and of the key
+        // membership.
+        let mut grown = old.clone();
+        let mut locks = grown.locks().clone();
+        locks.advance_membership_generation();
+        grown.set_locks(locks);
+        assert_eq!(
+            Node::same_parts(&old, &grown),
+            vec![Some(0), Some(1), None, None]
+        );
     }
 
     #[test]

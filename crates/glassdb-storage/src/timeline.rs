@@ -37,6 +37,55 @@ impl SequencePoint {
     }
 }
 
+/// The carried starts of the parts of one state (ADR-115): for each part
+/// slot of the state, the earliest start among the earlier states of its path
+/// that showed the part with the same value, if one is known.
+///
+/// The persistent cache stores them with the start of the state, under the
+/// same rules as sequence points.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PartStarts(Arc<[u64]>);
+
+// The timeline never allocates point 0, so 0 stands for a slot with no
+// carried start.
+const NO_PART_START: u64 = 0;
+
+impl PartStarts {
+    /// Builds the starts of `slots` slots from `start`, which returns the
+    /// carried start of each slot.
+    pub(crate) fn from_fn(slots: usize, start: impl Fn(usize) -> Option<SequencePoint>) -> Self {
+        Self(
+            (0..slots)
+                .map(|slot| start(slot).map_or(NO_PART_START, SequencePoint::raw))
+                .collect(),
+        )
+    }
+
+    /// The number of slots.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The carried start of `slot`, if one is known.
+    pub(crate) fn get(&self, slot: usize) -> Option<SequencePoint> {
+        self.0
+            .get(slot)
+            .copied()
+            .filter(|raw| *raw != NO_PART_START)
+            .map(SequencePoint::from_raw)
+    }
+
+    /// The raw slots, for persistent-cache encoding.
+    pub(crate) fn raw(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// Restores the starts from their persistent-cache encoding.
+    pub(crate) fn from_raw(raw: impl IntoIterator<Item = u64>) -> Self {
+        Self(raw.into_iter().collect())
+    }
+}
+
 /// A database-local bound separating completed work from subsequent operations.
 ///
 /// Capture it after prerequisite work completes and before the operations used

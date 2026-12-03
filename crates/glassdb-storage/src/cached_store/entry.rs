@@ -78,14 +78,18 @@ impl CacheEntry {
 
 impl Weighable for CacheEntry {
     fn size(&self) -> usize {
-        // A present state weighs its decoded size plus the revision token; an
-        // absent state costs a small fixed bookkeeping amount.
+        // A present state weighs its decoded size plus the revision token and
+        // its carried starts; an absent state costs a small fixed bookkeeping
+        // amount.
         const OVERHEAD: usize = std::mem::size_of::<CacheEntry>();
         const EARLIER_OVERHEAD: usize = std::mem::size_of::<EarlierState>();
         match self {
-            CacheEntry::Latest(LatestState::Present { size, revision, .. }) => {
-                size + revision.serialize().len() + OVERHEAD
-            }
+            CacheEntry::Latest(LatestState::Present {
+                size,
+                revision,
+                evidence,
+                ..
+            }) => size + revision.serialize().len() + part_bytes(evidence) + OVERHEAD,
             CacheEntry::Latest(LatestState::Absent { .. }) => OVERHEAD,
             CacheEntry::Earlier(states) => {
                 OVERHEAD
@@ -93,12 +97,20 @@ impl Weighable for CacheEntry {
                         .0
                         .iter()
                         .map(|state| {
-                            state.size + state.revision.serialize().len() + EARLIER_OVERHEAD
+                            state.size
+                                + state.revision.serialize().len()
+                                + part_bytes(&state.evidence)
+                                + EARLIER_OVERHEAD
                         })
                         .sum::<usize>()
             }
         }
     }
+}
+
+/// The bytes that the carried starts of a state take (ADR-115).
+fn part_bytes(evidence: &Evidence) -> usize {
+    evidence.part_starts().len() * std::mem::size_of::<u64>()
 }
 
 /// The shared decoded cache: the latest state and the earlier states of each

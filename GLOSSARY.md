@@ -371,12 +371,16 @@ _Avoid_: Validity window, version lifetime
 An observed state of one object that a newer observed state replaced in the decoded cache, kept with its currentness interval.
 _Avoid_: Version, history entry, old revision
 
+**Carried start**:
+The start that a leaf state keeps for one of its parts, such as a key with the same committed writer, from the state that it replaced: the earliest start that the part had with the same value.
+_Avoid_: Key start, inherited start
+
 **Key interval**:
-The span of sequence points over which one logical key is known to have kept one committed writer: from the earliest start to the latest currentness watermark among the known leaf states that show the key with that writer.
+The span of sequence points over which one logical key is known to have kept one committed writer: from the earliest start or carried start to the latest currentness watermark among the known leaf states that show the key with that writer.
 _Avoid_: Key version lifetime
 
 **Membership interval**:
-The span of sequence points over which one leaf is known to have kept one key membership: from the earliest start to the latest currentness watermark among the known states of the leaf that have the same membership generation and range, no membership writer, and no drain.
+The span of sequence points over which one leaf is known to have kept one key membership: from the earliest start or carried start to the latest currentness watermark among the known states of the leaf that have the same membership generation and range, no membership writer, and no drain.
 _Avoid_: Scan interval
 
 **Stale read-only transaction**:

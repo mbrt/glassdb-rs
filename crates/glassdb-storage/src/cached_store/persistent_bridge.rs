@@ -14,7 +14,7 @@ use crate::cache_stats::CacheMetrics;
 use crate::disk_cache::{
     EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistentCache,
 };
-use crate::timeline::SequencePoint;
+use crate::timeline::{PartStarts, SequencePoint};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -169,6 +169,7 @@ impl PersistentBridge {
             revision,
             encoded.current_after,
             encoded.start,
+            encoded.parts,
         );
         cache.record_present_hit(key.encoded(), owner);
         Some(seed)
@@ -239,6 +240,7 @@ impl PersistentChange {
         body: Vec<u8>,
         current_after: SequencePoint,
         start: Option<SequencePoint>,
+        parts: PartStarts,
     ) -> bool {
         let Some(active) = self.active.take() else {
             return false;
@@ -249,6 +251,7 @@ impl PersistentChange {
             body,
             current_after,
             start,
+            parts,
             active.change,
         );
         true

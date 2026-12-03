@@ -193,6 +193,15 @@ pub(crate) trait Codec: Send + Sync + 'static {
 
     /// Describes this physical object type in diagnostics.
     fn name() -> &'static str;
+
+    /// Returns, for each part slot of `new`, the slot of the part of `old`
+    /// that has the same value, or `None` (ADR-115). A part is a piece of a
+    /// value that a stale view cuts with an interval of its own, and its
+    /// value never comes back after it changes. So `new` carries the starts
+    /// of these parts from `old`. A value with no parts returns no slot.
+    fn same_parts(_old: &Self::Value, _new: &Self::Value) -> Vec<Option<usize>> {
+        Vec::new()
+    }
 }
 
 /// The decoded object cache over a [`Backend`] (ADR-036). Reads and mutations of
@@ -666,6 +675,7 @@ impl CachedStore {
             bytes,
             invoked,
             fetched.start(),
+            fetched.part_starts(),
         ) {
             fetched.persisted_at(invoked);
         }
@@ -907,14 +917,16 @@ impl<C: Codec> TypedCachedStore<C> {
     }
 
     /// Adds the interval of the part of `observed` that `part` selects to a cut
-    /// search, from every known state of its path (ADR-103). `part` must
-    /// select a value that never comes back after it changes. Without an
-    /// interval of the part, the search uses the interval of `observed`.
+    /// search, from every known state of its path and their carried starts
+    /// (ADR-103, ADR-115). `part` returns the value of the part in a state and
+    /// its slot in the [`Codec::same_parts`] of the state, and it must select a
+    /// value that never comes back after it changes. Without an interval of
+    /// the part, the search uses the interval of `observed`.
     pub(crate) fn add_part_to_cut<S: PartialEq>(
         &self,
         search: &mut CutSearch,
         observed: &Observation<C::Value>,
-        part: impl Fn(&C::Value) -> Option<S>,
+        part: impl Fn(&C::Value) -> Option<(S, usize)>,
     ) -> Result<CutPart, StorageError> {
         Self::check_path(&observed.key)?;
         match self
@@ -1036,7 +1048,7 @@ mod tests {
     use crate::disk_cache::PersistentCacheConfig;
     use crate::disk_cache::sim_media::{MediaFaultProfile, SimMedia};
     use crate::stale_view::MonotonicFloor;
-    use crate::timeline::{StalenessCutoff, TimeSource};
+    use crate::timeline::{PartStarts, StalenessCutoff, TimeSource};
 
     // A trivial identity codec so the concurrency layer can be exercised in
     // isolation from any real object type.
@@ -1373,6 +1385,7 @@ mod tests {
                     b"untrusted".to_vec(),
                     SequencePoint::from_raw(1),
                     None,
+                    PartStarts::default(),
                     change,
                 );
 
@@ -4098,6 +4111,7 @@ mod tests {
             revision,
             point(5),
             None,
+            PartStarts::default(),
         );
         latest.install_absent_result(&ObjectKey::from("gone"), point(7));
         assert_eq!(
@@ -4121,6 +4135,7 @@ mod tests {
     }
 
     /// A codec of plain byte values, for the tests of earlier states (ADR-103).
+    /// Each byte is a part, in the slot of its position (ADR-115).
     struct Kept;
 
     impl Codec for Kept {
@@ -4140,6 +4155,16 @@ mod tests {
         fn name() -> &'static str {
             "kept"
         }
+        fn same_parts(old: &Vec<u8>, new: &Vec<u8>) -> Vec<Option<usize>> {
+            (0..new.len())
+                .map(|slot| (old.get(slot) == new.get(slot)).then_some(slot))
+                .collect()
+        }
+    }
+
+    /// The part of a [`Kept`] value at `slot`.
+    fn byte_at(slot: usize) -> impl Fn(&Vec<u8>) -> Option<(u8, usize)> {
+        move |value| value.get(slot).map(|byte| (*byte, slot))
     }
 
     /// Installs `value` at `path` with a new revision, as a fetch invoked at
@@ -4287,8 +4312,7 @@ mod tests {
         let first = fetch_kept(&latest, &timeline, "p", b"a1");
         let _floor = floor_at(&views, &first);
         let second = fetch_kept(&latest, &timeline, "p", b"a2");
-        let head = |value: &Vec<u8>| Some(value[0]);
-        let tail = |value: &Vec<u8>| Some(value[1]);
+        let head = byte_at(0);
 
         let interval = earlier
             .part_interval::<Kept, _>(&second, head)
@@ -4300,15 +4324,72 @@ mod tests {
         // The part that changed starts with the newer state, and the cached
         // state shows the change to the older one.
         let interval = earlier
-            .part_interval::<Kept, _>(&second, tail)
+            .part_interval::<Kept, _>(&second, byte_at(1))
             .unwrap()
             .unwrap();
         assert_eq!(interval.start, second.evidence.start().unwrap());
         let interval = earlier
-            .part_interval::<Kept, _>(&first, tail)
+            .part_interval::<Kept, _>(&first, byte_at(1))
             .unwrap()
             .unwrap();
         assert!(interval.cached_changed);
+    }
+
+    #[test]
+    fn a_replacement_carries_the_start_of_each_unchanged_part() {
+        let timeline = Timeline::new();
+        let (latest, earlier) =
+            decoded_states(1 << 20, timeline.clone(), ViewFloors::default(), None);
+        // No stale view read the path, so the cache keeps no earlier state.
+        let first = fetch_kept(&latest, &timeline, "p", b"a1");
+        let second = fetch_kept(&latest, &timeline, "p", b"a2");
+        let third = fetch_kept(&latest, &timeline, "p", b"a3");
+
+        let interval = earlier
+            .part_interval::<Kept, _>(&third, byte_at(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(interval.start, first.evidence.start().unwrap());
+        // The part that changed starts with the state that changed it.
+        let interval = earlier
+            .part_interval::<Kept, _>(&third, byte_at(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(interval.start, third.evidence.start().unwrap());
+        assert!(second.evidence.start() < third.evidence.start());
+    }
+
+    #[test]
+    fn the_persistent_cache_restores_the_carried_starts() {
+        let timeline = Timeline::new();
+        let (latest, earlier) =
+            decoded_states(1 << 20, timeline.clone(), ViewFloors::default(), None);
+        let first = fetch_kept(&latest, &timeline, "p", b"a1");
+        let second = fetch_kept(&latest, &timeline, "p", b"a2");
+        let parts = second.evidence.part_starts();
+        assert_eq!(parts.get(0), first.evidence.start());
+
+        // A new open loads the second state from the persistent cache.
+        let (latest, earlier_reopened) =
+            decoded_states(1 << 20, timeline.clone(), ViewFloors::default(), None);
+        drop(earlier);
+        let seed = latest.install_persistent::<Kept>(
+            &ObjectKey::from("p"),
+            v(b"a2"),
+            2,
+            second.revision().unwrap().clone(),
+            second.evidence.get(),
+            second.evidence.start(),
+            parts,
+        );
+        let loaded = latest
+            .to_observation::<Kept>(ObjectKey::from("p"), latest.result_from_seed(seed))
+            .unwrap();
+        let interval = earlier_reopened
+            .part_interval::<Kept, _>(&loaded, byte_at(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(interval.start, first.evidence.start().unwrap());
     }
 
     #[test]
@@ -4323,6 +4404,7 @@ mod tests {
             revision.clone(),
             point(5),
             None,
+            PartStarts::default(),
         );
         latest.install_persistent::<Bytes>(
             &ObjectKey::from("same"),
@@ -4331,6 +4413,7 @@ mod tests {
             revision.clone(),
             point(5),
             None,
+            PartStarts::default(),
         );
         // The persistent cache has no copy of a fetched state until its
         // publication.

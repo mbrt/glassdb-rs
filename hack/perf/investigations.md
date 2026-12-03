@@ -9,6 +9,74 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-03: a leaf state carries the starts of its unchanged parts
+
+Status: accepted
+([ADR-115](../../docs/adr/115-a-leaf-state-carries-the-starts-of-its-unchanged-parts.md)).
+When a leaf state replaces another one, each key with the same writer, the
+generation of the absent keys, and an unchanged key membership keep the
+earliest start that they had. With a new view for each call,
+`stale-reads-shared-leaves-counters` then commits 8,530 calls of `stale-multi`,
+not 843. A view that lives across calls does not change.
+
+### Setup
+
+The counter runs used the options of `make bench` with one run, no latency
+jitter, and a window of 10 s
+(`--set cell.measure.duration="10s" --set cell.measure.max-duration="10s"`).
+One binary ran both variants, and an environment variable turned the carry off.
+Temporary counters gave the share of key intervals that start before their own
+state, and the number of lagging keys in the cuts. Each variant ran twice, and
+the runs repeated exactly.
+
+### A new view for each call
+
+`stale-multi` reads ten keys with a new view for each call, beside a writer on
+the same leaves.
+
+| Variant | `stale-multi` calls | Backend reads | Lagging keys |
+| --- | ---: | ---: | ---: |
+| No carry | 843 | 2,257 | 3,131 |
+| Carry | 8,530 | 2,126 | 2,962 |
+
+A new view has no earlier state of the leaves that it reads. Without the carry,
+each key interval starts at the latest state of its leaf, and a write to
+another key of the leaf makes that start recent. The target of the cut then
+follows the latest write, and the other keys of the call lag behind it. With
+the carry, 89% of the key intervals start before their own state.
+
+### A view that lives across calls
+
+In `stale-reads-view-counters`, the carry makes 87% of the key intervals start
+before their own state, but the calls and the lagging keys do not change. A
+read through the view uses the earlier state that covers the floor, and that
+state already starts before the floor.
+
+A gain was expected with a small decoded cache and the persistent cache.
+A temporary perfbench option set the decoded cache to 128 KiB, which holds the
+working set with little room for earlier states, and a persistent cache of
+160 MiB. Each run used one CPU, so that the decoded cache had one shard: with
+more shards, each shard has a part of the limit, and one large transaction
+record can evict the leaves of its shard on each access.
+
+| Variant | `stale-view-multi` calls | Backend reads |
+| --- | ---: | ---: |
+| Default decoded cache | 181,589 | 1,136 |
+| 128 KiB, no carry | 154,439–157,801 | 1,327–1,477 |
+| 128 KiB, carry | 161,224 | 1,267 |
+
+Most of the loss comes from evictions of the latest leaf states. A state that
+a CAS of this instance installed has no persistent copy (ADR-045), so after its
+eviction a read fetches it from the backend, with a new start and no carried
+start. The carry cannot fix that.
+
+### Cost
+
+With the default decoded cache, `rmw-shared-leaf-counters`,
+`read-warm-counters`, `stale-reads-single-counters`,
+`stale-reads-view-counters`, and `stale-reads-view-scan-counters` give the same
+counts with and without the carry.
+
 ## 2026-12-02: a stale view checks its recent leaves when its floor expires
 
 Status: accepted
