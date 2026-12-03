@@ -29,15 +29,14 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use glassdb_concurr::{Background, Backoff, RetrySchedule, rt};
-use glassdb_data::{LogicalKey, TxId};
+use glassdb_data::TxId;
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
 use glassdb_storage::{
-    CollectionRecord, CollectionStore, CurrentnessBarrier, InlinePolicy, LeafObservation,
-    LeafObservationCheck, LockType, MonotonicFloor, NodeSizePolicy, NodeStore, Observation,
-    Requirement, StalenessCutoff, StorageError, Timeline, TreeRouter, ViewRead,
+    CurrentnessBarrier, InlinePolicy, MonotonicFloor, NodeSizePolicy, Requirement, StalenessCutoff,
+    StorageError, Timeline, TreeRouter, ViewRead,
 };
 
-use crate::access::{AccessSet, LeafCoverage, ReadAccess, WriteOp};
+use crate::access::{AccessSet, WriteOp};
 use crate::collection_commit::{
     CollectionCommit, CollectionHandleState, CollectionReservations, IdentityCollectionResources,
 };
@@ -45,7 +44,6 @@ use crate::collection_coordination::DirectoryLocks;
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::gc::GcHints;
-use crate::key_resolver::KeyResolver;
 use crate::leaf_coord::LeafCoordinator;
 use crate::monitor::{Monitor, OwnerAbortOutcome};
 use crate::structural::{LandedSplits, StructuralHintSink};
@@ -53,10 +51,13 @@ use crate::tlocker::{LockOutcome, LockedTx, Locker};
 
 mod direct_commit;
 mod handle_state;
+mod validation;
 
 pub use direct_commit::DirectCommitStats;
 use direct_commit::{DirectCommit, DirectOutcome};
 use handle_state::HandleState;
+pub(crate) use validation::ReadValidator;
+use validation::{ReadCertification, ValidationContext};
 
 /// Threshold for escalating to serial acquisition (ADR-020).
 /// [`Handle::should_acquire_serially`] treats this many [`HandleState::renewals`]
@@ -379,120 +380,11 @@ enum Acquired {
     },
 }
 
-/// Describes whether validation runs before locks are acquired or while the
-/// transaction's own locks are visible in the coordination tree.
-#[derive(Clone, Copy)]
-enum ValidationContext<'a> {
-    Optimistic,
-    LocksHeldBy {
-        tx_id: &'a TxId,
-        locked: &'a LockedTx,
-    },
-}
-
-impl<'a> ValidationContext<'a> {
-    /// Identifies the lock holder that scan resolution must treat as the
-    /// validating transaction itself rather than as a concurrent writer.
-    fn own_lock_holder(self) -> Option<&'a TxId> {
-        match self {
-            Self::Optimistic => None,
-            Self::LocksHeldBy { tx_id, .. } => Some(tx_id),
-        }
-    }
-
-    fn lock_validation(self) -> Option<&'a LockedTx> {
-        match self {
-            Self::Optimistic => None,
-            Self::LocksHeldBy { locked, .. } => Some(locked),
-        }
-    }
-}
-
-/// How a read-only pass certifies its reads.
-enum ReadCertification {
-    /// A cut point covers every read (ADR-097).
-    AtCutPoint,
-    /// Optimistic validation must certify the reads at this barrier.
-    ValidateAt(CurrentnessBarrier),
-}
-
-/// The observed states that the reads of a read-only pass
-/// depend on, when no holder can change what the reads found (ADR-097).
-struct CutStates {
-    /// The leaf state and the key of each point read.
-    keys: Vec<(LeafObservation, Vec<u8>)>,
-    /// The leaf states of the scan coverage.
-    leaves: Vec<LeafObservation>,
-    records: Vec<Observation<CollectionRecord>>,
-}
-
-impl CutStates {
-    /// Returns `None` when a read depends on a holder or found a missing
-    /// collection, which needs a fresh barrier. Every directory read needs its
-    /// record, also a binding read that a key access covers: that coverage
-    /// needs a lock or a CAS (ADR-092), and a cut has neither.
-    fn collect(
-        accesses: &AccessSet,
-        catalog: &CatalogAccesses,
-    ) -> Result<Option<Self>, TransError> {
-        // The body can read a binding at a past cut point and then find that
-        // the bound collection is missing now. The cut point does not explain
-        // that absence, so only a fresh barrier can certify it.
-        if catalog.missing_collection {
-            return Ok(None);
-        }
-        let mut keys = Vec::new();
-        for read in accesses.point_reads() {
-            if read_observation_has_exclusive_holder(read)? {
-                return Ok(None);
-            }
-            keys.push((read.observation().clone(), read.key().key().to_vec()));
-        }
-        let mut leaves = Vec::new();
-        for scan in accesses.range_scans() {
-            for coverage in scan.covered() {
-                if !coverage.pending_membership.is_empty() {
-                    return Ok(None);
-                }
-                leaves.push(coverage.observation.clone());
-            }
-        }
-        let mut records = Vec::new();
-        for read in &catalog.reads {
-            let Some(record) = &read.evidence.0 else {
-                return Ok(None);
-            };
-            records.push(record.clone());
-        }
-        Ok(Some(Self {
-            keys,
-            leaves,
-            records,
-        }))
-    }
-}
-
-/// Reports whether the observed leaf contains an exclusive holder whose final
-/// state can change the effective writer without rewriting the leaf.
-fn read_observation_has_exclusive_holder(read: &ReadAccess) -> Result<bool, TransError> {
-    let raw_key = read.key().key();
-    let Some(node) = read.observation().value().map(AsRef::as_ref) else {
-        return Ok(false);
-    };
-    let leaf = node
-        .as_leaf()
-        .ok_or_else(|| TransError::other("read observation contains a non-leaf node"))?;
-    Ok(leaf.lookup(raw_key).is_some_and(|entry| {
-        matches!(entry.lock_type(), LockType::Write | LockType::Create)
-            && !entry.lock_holders().is_empty()
-    }))
-}
-
-/// Coordinates transactions: read validation, locking, commit, and write-back.
+/// Coordinates transactions: when to validate reads, locking, commit, and
+/// write-back.
 #[derive(Clone)]
 pub struct Algo {
-    nodes: NodeStore,
-    resolver: KeyResolver,
+    validator: ReadValidator,
     locker: Locker,
     direct_commit: DirectCommit,
     structural_hints: StructuralHintSink,
@@ -510,8 +402,6 @@ pub struct Algo {
     // Weak so a captured `Algo` clone inside a spawned retirement task does not
     // keep [`Background`] alive past DB shutdown.
     background: Option<Weak<Background>>,
-    /// The collection records behind the directory reads of a cut.
-    records: CollectionStore,
 }
 
 impl Algo {
@@ -521,7 +411,7 @@ impl Algo {
     /// share the process-wide model-time domain.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        nodes: NodeStore,
+        validator: ReadValidator,
         timeline: Timeline,
         acquisition_retry: RetrySchedule,
         locker: Locker,
@@ -531,13 +421,11 @@ impl Algo {
         gc_hints: GcHints,
         background: Option<Weak<Background>>,
         router: TreeRouter,
-        resolver: KeyResolver,
         node_size_policy: NodeSizePolicy,
         collection_reservation_limit: usize,
         inline_policy: InlinePolicy,
         structural_hints: StructuralHintSink,
         landed_splits: LandedSplits,
-        records: CollectionStore,
     ) -> Self {
         let direct_commit = DirectCommit::new(
             router,
@@ -553,8 +441,7 @@ impl Algo {
             background: background.clone(),
         });
         Algo {
-            nodes,
-            resolver,
+            validator,
             locker,
             direct_commit,
             structural_hints,
@@ -568,7 +455,6 @@ impl Algo {
             collection_commit,
             retirement,
             background,
-            records,
         }
     }
 
@@ -659,66 +545,6 @@ impl Algo {
                 Err(error) => return self.replay_changed_catalog(tx, error).await,
             }
         }
-    }
-
-    /// Certifies the reads of a read-only pass at a cut point, or returns the
-    /// barrier for optimistic validation (ADR-097, ADR-099).
-    ///
-    /// A pass whose planned cut finds a changed state validates at the barrier
-    /// of that cut, so the states that the cut search already checked need no
-    /// second check.
-    async fn certify_at_cut(&self, tx: &Handle) -> Result<ReadCertification, TransError> {
-        // Barrier: after the work (the body).
-        let fresh = || {
-            Ok(ReadCertification::ValidateAt(
-                self.timeline.currentness_barrier(),
-            ))
-        };
-        let Some(CutStates {
-            keys,
-            mut leaves,
-            records,
-        }) = CutStates::collect(&tx.accesses, tx.collections.accesses())?
-        else {
-            return fresh();
-        };
-        let mut search = self.nodes.cut_search();
-        let mut nodes = self.nodes.cut(tx.floor.as_ref());
-        // A stale view cuts a point read with the interval of its key, which
-        // spans the writes of the other keys of the leaf (ADR-103), and a
-        // covered leaf with the interval of its key membership, which spans
-        // the writes that do not create or delete keys (ADR-114).
-        if tx.floor.is_some() {
-            for (observed, key) in &keys {
-                nodes.add_key(&mut search, observed, key)?;
-            }
-            for observed in &leaves {
-                nodes.add_coverage(&mut search, observed)?;
-            }
-        } else {
-            leaves.extend(keys.into_iter().map(|(observed, _)| observed));
-            nodes.add_leaves(&mut search, &leaves)?;
-        }
-        self.records.add_records_to_cut(&mut search, &records)?;
-        let Some(target) = search.plan(tx.staleness_cutoff, tx.floor.as_ref()) else {
-            return fresh();
-        };
-        // A cached leaf state already shows that a part changed after its
-        // interval, so no check can make the part reach the target. A replay
-        // reads the cached states with no check.
-        if nodes.cached_changed(&target) {
-            return Err(TransError::Retry);
-        }
-        let (leaves_reach, records_reach) = futures::future::join(
-            nodes.refresh(&target),
-            self.records.refresh_records_for_cut(&records, &target),
-        )
-        .await;
-        if !(leaves_reach? && records_reach?) {
-            return Ok(ReadCertification::ValidateAt(target.barrier()));
-        }
-        nodes.raise_floor(&target);
-        Ok(ReadCertification::AtCutPoint)
     }
 
     /// Raises the monotonic floor of the stale view after a stale read-only
@@ -910,7 +736,16 @@ impl Algo {
                 }
                 return outcome;
             }
-            return match self.certify_at_cut(tx).await? {
+            return match self
+                .validator
+                .certify_at_cut(
+                    &tx.accesses,
+                    tx.collections.accesses(),
+                    tx.staleness_cutoff,
+                    tx.floor.as_ref(),
+                )
+                .await?
+            {
                 ReadCertification::AtCutPoint => {
                     tx.commit();
                     Ok(PassOutcome::Complete)
@@ -979,11 +814,21 @@ impl Algo {
         }
         // The transaction body has finished and no CAS has yet certified its
         // reads, so optimistic validation must establish its own lower bound.
-        let barrier = match self.certify_at_cut(tx).await? {
+        let barrier = match self
+            .validator
+            .certify_at_cut(
+                &tx.accesses,
+                tx.collections.accesses(),
+                tx.staleness_cutoff,
+                tx.floor.as_ref(),
+            )
+            .await?
+        {
             ReadCertification::AtCutPoint => return Ok(PassOutcome::Complete),
             ReadCertification::ValidateAt(barrier) => barrier,
         };
         if self
+            .validator
             .validate(&tx.accesses, ValidationContext::Optimistic, barrier)
             .await?
             && self
@@ -1030,6 +875,7 @@ impl Algo {
         barrier: CurrentnessBarrier,
     ) -> Result<PassOutcome, TransError> {
         if self
+            .validator
             .validate(&tx.accesses, ValidationContext::Optimistic, barrier)
             .await?
             && self
@@ -1113,6 +959,7 @@ impl Algo {
         // held. An invalidated read replays the body under the same id while the
         // acquired locks prevent another change in the validation-to-commit gap.
         if !self
+            .validator
             .validate(
                 &tx.accesses,
                 ValidationContext::LocksHeldBy {
@@ -1211,6 +1058,7 @@ impl Algo {
         };
         self.mon.add_tx_locks(&tx.id, locked.locked_paths());
         if self
+            .validator
             .validate(
                 &tx.accesses,
                 ValidationContext::LocksHeldBy {
@@ -1387,229 +1235,6 @@ impl Algo {
         )
     }
 
-    /// Reports whether the transaction's snapshot still holds: every read's
-    /// effective writer is unchanged (ADR-024) **and** every range scan's
-    /// membership dependencies are unchanged (ADR-032 phantom prevention).
-    /// When locks are already held, scan resolution ignores this transaction's
-    /// own holder ID so it is not mistaken for a concurrent membership change.
-    /// Locked validation accepts an exact physical shortcut only from this
-    /// transaction's own successful lock CAS, and only when that CAS left the
-    /// leaf with the membership the scan observed. When the leaf has moved, logical
-    /// validation compares the observed writer or membership against current
-    /// state satisfying the same pre-lock bound; evidence advanced by another
-    /// operation can therefore avoid I/O without deciding logical validity.
-    async fn validate(
-        &self,
-        accesses: &AccessSet,
-        context: ValidationContext<'_>,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        let lock_validation = context.lock_validation();
-        let own_lock_holder = context.own_lock_holder();
-        let (physical_reads_valid, physical_scans_valid) = self
-            .validate_observations(accesses, barrier, lock_validation)
-            .await?;
-        let reads_valid = physical_reads_valid
-            || self
-                .validate_reads_inner(accesses, own_lock_holder, barrier)
-                .await?;
-        if !reads_valid {
-            return Ok(false);
-        }
-        let scans_valid = physical_scans_valid
-            || self
-                .validate_scans_inner(accesses, own_lock_holder, barrier)
-                .await?;
-        Ok(scans_valid)
-    }
-
-    /// Reports whether the point reads, and then the range scans, are still
-    /// in the leaf states that they observed. Without lock validation, it
-    /// checks the leaf states of both in one batch, so a leaf that a read and
-    /// a scan share needs one check.
-    async fn validate_observations(
-        &self,
-        accesses: &AccessSet,
-        barrier: CurrentnessBarrier,
-        lock_validation: Option<&LockedTx>,
-    ) -> Result<(bool, bool), TransError> {
-        let covered = accesses
-            .range_scans()
-            .iter()
-            .flat_map(|scan| scan.covered());
-        let Some(locked) = lock_validation else {
-            let reads = accesses.point_reads();
-            let observations: Vec<_> = reads
-                .iter()
-                .map(|read| read.observation().clone())
-                .chain(covered.clone().map(|coverage| coverage.observation.clone()))
-                .collect();
-            let mut checks = self
-                .nodes
-                .check_leaves_current(&observations, Requirement::after(barrier))
-                .await;
-            let scan_checks = checks.split_off(reads.len());
-            let reads_valid = self.reads_unchanged(reads, checks)?;
-            let scans = covered.zip(scan_checks).map(|(coverage, check)| {
-                let unchanged = check.map(|check| matches!(check, LeafObservationCheck::Current));
-                (coverage, unchanged)
-            });
-            return Ok((reads_valid, self.scans_unchanged(scans, barrier).await?));
-        };
-        let scans = covered.map(|coverage| {
-            let unchanged = locked.certifies_membership(
-                &coverage.observation,
-                coverage.membership_generation,
-                barrier,
-            );
-            (coverage, Ok(unchanged))
-        });
-        Ok((false, self.scans_unchanged(scans, barrier).await?))
-    }
-
-    /// Reports whether every point read is still in the leaf state it
-    /// observed, from the check of each state.
-    fn reads_unchanged(
-        &self,
-        reads: &[ReadAccess],
-        checks: Vec<Result<LeafObservationCheck, StorageError>>,
-    ) -> Result<bool, TransError> {
-        for (read, check) in reads.iter().zip(checks) {
-            if !matches!(check?, LeafObservationCheck::Current) {
-                return Ok(false);
-            }
-            if read_observation_has_exclusive_holder(read)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Reports whether every covered leaf is still in the exact state the scan
-    /// observed, which needs no re-resolution of the page. `covered` gives
-    /// each covered leaf with the result of the check of its state.
-    ///
-    /// This is stronger than ADR-032's membership-generation condition, so it also
-    /// covers what that generation cannot: a split does not bump it, but a split
-    /// rewrites the leaf it shrinks, and new leaves enter a range only through
-    /// such a rewrite. Exact per-leaf state equality therefore leaves the
-    /// covered leaf set unchanged, and the set comparison stays in the logical
-    /// fallback.
-    async fn scans_unchanged<'a>(
-        &self,
-        covered: impl Iterator<Item = (&'a LeafCoverage, Result<bool, StorageError>)>,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        for (coverage, unchanged) in covered {
-            if !unchanged? || self.any_committed([coverage], barrier).await? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Re-resolves every read's effective writer and reports whether they all
-    /// still match what the transaction observed (a consistent snapshot exists).
-    /// The read set is resolved in one leaf-batched pass (each touched leaf is
-    /// loaded once) rather than one leaf load per key.
-    async fn validate_reads_inner(
-        &self,
-        accesses: &AccessSet,
-        own_lock_holder: Option<&TxId>,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        if accesses.point_reads().is_empty() {
-            return Ok(true);
-        }
-        let keys: Vec<LogicalKey> = accesses
-            .point_reads()
-            .iter()
-            .map(|read| read.key().clone())
-            .collect();
-        let current = self
-            .resolver
-            .effective_point_states(&keys, own_lock_holder, Requirement::after(barrier))
-            .await?;
-        for (r, state) in accesses.point_reads().iter().zip(current) {
-            if !r.validates(state.writer.as_ref(), state.membership_generation) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Re-scans every range the transaction listed and reports whether each
-    /// still covers the same leaves at the same membership generations (ADR-032).
-    /// Pending membership writers observed by the original scan are rechecked
-    /// because their commit transition does not itself bump the membership
-    /// generation.
-    /// If physical coverage changed, status-aware resolution distinguishes a
-    /// harmless split from a logical page change.
-    async fn validate_scans_inner(
-        &self,
-        accesses: &AccessSet,
-        own_lock_holder: Option<&TxId>,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        for scan in accesses.range_scans() {
-            let current = self
-                .resolver
-                .scan_coverage(
-                    scan.collection(),
-                    scan.range(),
-                    scan.frontier(),
-                    own_lock_holder,
-                    Requirement::after(barrier),
-                )
-                .await?;
-            let unchanged = current.len() == scan.covered().len()
-                && !current.iter().zip(scan.covered()).any(|(now, observed)| {
-                    now.path != observed.path
-                        || now.membership_generation != observed.membership_generation
-                });
-            if unchanged && !self.any_committed(scan.covered(), barrier).await? {
-                continue;
-            }
-
-            let resolved = self
-                .resolver
-                .scan_keys_at(
-                    scan.collection(),
-                    scan.range(),
-                    scan.overlay(),
-                    own_lock_holder,
-                    scan.frontier(),
-                    Requirement::after(barrier),
-                )
-                .await?;
-            if resolved.keys() != scan.keys() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Reports whether any recorded membership holder has committed.
-    async fn any_committed<'a>(
-        &self,
-        covered: impl IntoIterator<Item = &'a LeafCoverage>,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        for leaf in covered {
-            for holder in &leaf.pending_membership {
-                if self
-                    .mon
-                    .tx_status_at(holder, Requirement::after(barrier))
-                    .await?
-                    == TxCommitStatus::Committed
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Builds and writes the committed transaction record (the commit point).
     /// Records `locks` (the held lock set) alongside `writes` so the object
     /// carries its full recovery manifest for the GC check (ADR-022).
@@ -1644,15 +1269,15 @@ impl Algo {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::access::{ScanRange, WriteAccess};
+    use crate::access::{ReadAccess, ScanRange, WriteAccess};
     use crate::collections::{
         CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
     };
     use crate::engine::{AssemblyFixture, Engine, EngineConfig, EngineFixture, engine_fixture};
+    use crate::key_resolver::KeyResolver;
     use crate::key_state_resolver::KeyStateResolver;
     use crate::monitor::{ProtocolTiming, TxRecoveryManifest};
     use crate::reader::Reader;
@@ -1662,13 +1287,13 @@ mod tests {
     use glassdb_backend::{Backend, StatsBackend, memory::MemoryBackend};
     use glassdb_concurr::RetrySchedule;
     use glassdb_data::{
-        CollectionAddress, CollectionId, CollectionName, DatabaseId, DbPrefix, LeafRef, NodeId,
-        ObjectPath,
+        CollectionAddress, CollectionId, CollectionName, DatabaseId, DbPrefix, LeafRef, LogicalKey,
+        NodeId, ObjectPath,
     };
     use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
     use glassdb_storage::{
-        CachedStore, CollectionRecord, CollectionStore, CurrentState, LeafBody, LeafEntry, Node,
-        NodeStore, StorageError, TreeRouter,
+        CachedStore, CollectionRecord, CollectionStore, CurrentState, LeafBody, LeafEntry,
+        LockType, Node, NodeStore, StorageError, TreeRouter,
     };
     use tokio::sync::Notify;
 
@@ -3305,7 +2930,8 @@ mod tests {
 
         let barrier = tctx.timeline.currentness_barrier();
         assert!(
-            tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap(),
             "opaque evidence accepts its current value"
@@ -3315,7 +2941,8 @@ mod tests {
         commit_writes(&peer, vec![wa(&keyp, b"v2")]).await;
         let barrier = tctx.timeline.currentness_barrier();
         assert!(
-            !tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            !tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap(),
             "opaque evidence rejects a superseded value"
@@ -3344,7 +2971,8 @@ mod tests {
             })]));
         assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
         assert!(
-            tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap(),
             "representing an unrelated absence does not change membership"
@@ -3364,7 +2992,8 @@ mod tests {
         edit.set_locks(locks);
         assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
         assert!(
-            !tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            !tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap(),
             "create-delete-reclaim returning to unmarked absence changes its generation"
@@ -3415,300 +3044,11 @@ mod tests {
         assert!(external.commit_leaf(edit).await.unwrap().is_applied());
 
         assert!(
-            !tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            !tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap()
         );
-    }
-
-    #[tokio::test]
-    async fn point_read_re_resolves_writer_at_validation_barrier() {
-        let (tm, tctx) = new_algo().await;
-        let keyp = logical_key(b"k");
-        let previous = *commit_writes(&tm, vec![wa(&keyp, b"v1")]).await.id();
-
-        let holder = TxId::with_priority(1, b"holder");
-        tctx.tmon.begin_tx(&holder);
-        let holder_data = AccessSet::new(Vec::new(), vec![wa(&keyp, b"v2")], Vec::new());
-        let locked = match tctx
-            .locker
-            .keys()
-            .lock_at(
-                &holder,
-                &holder_data,
-                false,
-                Requirement::after(tctx.timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap()
-        {
-            LockOutcome::Locked(locked) => locked,
-            _ => panic!("holder lock must succeed"),
-        };
-
-        let read = do_read(&tctx, &keyp).await;
-        assert!(read.validates(Some(&previous), 0));
-        let accesses = AccessSet::new(vec![read], Vec::new(), Vec::new());
-        let barrier = tctx.timeline.currentness_barrier();
-
-        // Finalize only the transaction record. The leaf still contains the
-        // same pending lock, so leaf validation alone cannot detect that the
-        // effective writer moved.
-        let mut record = TxRecord::new(holder, TxCommitStatus::Committed);
-        record.locks = locked.locked_paths();
-        record.writes.push(TxWrite {
-            key: keyp,
-            value: Arc::from(b"v2".as_slice()),
-            deleted: false,
-        });
-        tctx.tmon.commit_tx(record).await.unwrap();
-
-        assert!(
-            !tm.validate_observations(&accesses, barrier, None)
-                .await
-                .unwrap()
-                .0,
-            "an exclusive holder prevents the leaf-only shortcut"
-        );
-        assert!(
-            !tm.validate(&accesses, ValidationContext::Optimistic, barrier)
-                .await
-                .unwrap(),
-            "writer resolution at the validation barrier observes the committed holder"
-        );
-    }
-
-    #[tokio::test]
-    async fn point_read_accepts_aborted_holder_at_validation_barrier() {
-        let (tm, tctx) = new_algo().await;
-        let keyp = logical_key(b"k");
-        let previous = *commit_writes(&tm, vec![wa(&keyp, b"v1")]).await.id();
-
-        let holder = TxId::with_priority(1, b"holder");
-        tctx.tmon.begin_tx(&holder);
-        let holder_data = AccessSet::new(Vec::new(), vec![wa(&keyp, b"v2")], Vec::new());
-        match tctx
-            .locker
-            .keys()
-            .lock_at(
-                &holder,
-                &holder_data,
-                false,
-                Requirement::after(tctx.timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap()
-        {
-            LockOutcome::Locked(_) => {}
-            _ => panic!("holder lock must succeed"),
-        }
-
-        let read = do_read(&tctx, &keyp).await;
-        assert!(read.validates(Some(&previous), 0));
-        let accesses = AccessSet::new(vec![read], Vec::new(), Vec::new());
-        let barrier = tctx.timeline.currentness_barrier();
-
-        // Aborting the holder leaves the previously observed writer effective.
-        // The exclusive holder prevents a physical shortcut, then writer
-        // resolution at the validation barrier accepts the unchanged value.
-        tctx.tmon.abort_owned_tx(&holder).await.unwrap();
-        assert!(
-            !tm.validate_observations(&accesses, barrier, None)
-                .await
-                .unwrap()
-                .0
-        );
-        assert!(
-            tm.validate(&accesses, ValidationContext::Optimistic, barrier)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn locked_validation_requires_its_own_cas_receipt() {
-        let (tm, tctx) = new_algo().await;
-        let ka = logical_key(b"a");
-        let kb = logical_key(b"b");
-        commit_writes(&tm, vec![wa(&ka, b"a0"), wa(&kb, b"b0")]).await;
-
-        // `commit_writes` publishes current states in a background task. This test is
-        // about the next lock CAS's receipt, so first wait until that unrelated
-        // setup CAS has left the shared leaf quiescent; otherwise it can change
-        // the exact observation between `do_read` and the lock under test.
-        let mut settled = false;
-        for _ in 0..100 {
-            if entry(&tctx, b"a")
-                .await
-                .is_some_and(|entry| entry.lock_holders().is_empty())
-            {
-                settled = true;
-                break;
-            }
-            rt::yield_now().await;
-        }
-        assert!(settled, "setup write-back must settle before receipt test");
-
-        let read = do_read(&tctx, &ka).await;
-        let observed = read.observation().clone();
-        let observed_membership = observed.value().unwrap().membership_generation();
-        let barrier = tctx.timeline.currentness_barrier();
-
-        // Another transaction's disjoint lock CAS validates the same pre-CAS
-        // leaf after our barrier and therefore advances its shared evidence.
-        let other = TxId::with_priority(1, b"other");
-        tctx.tmon.begin_tx(&other);
-        let other_data = AccessSet::new(Vec::new(), vec![wa(&kb, b"b1")], Vec::new());
-        let other_locked = match tctx
-            .locker
-            .keys()
-            .lock_at(
-                &other,
-                &other_data,
-                false,
-                Requirement::after(tctx.timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap()
-        {
-            LockOutcome::Locked(locked) => locked,
-            _ => panic!("disjoint lock acquisition must succeed"),
-        };
-        assert!(other_locked.certifies_membership(&observed, observed_membership, barrier));
-
-        // Our later lock CAS starts from the leaf containing `other`'s lock. It
-        // cannot use `other`'s earlier receipt to certify our original read.
-        let current = TxId::with_priority(2, b"current");
-        tctx.tmon.begin_tx(&current);
-        let current_data = AccessSet::new(vec![read], Vec::new(), Vec::new());
-        let current_locked = match tctx
-            .locker
-            .keys()
-            .lock_at(
-                &current,
-                &current_data,
-                false,
-                Requirement::after(tctx.timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap()
-        {
-            LockOutcome::Locked(locked) => locked,
-            _ => panic!("disjoint read lock acquisition must succeed"),
-        };
-        assert!(!current_locked.certifies_membership(&observed, observed_membership, barrier));
-        assert!(
-            !tm.validate_observations(&current_data, barrier, Some(&current_locked))
-                .await
-                .unwrap()
-                .0
-        );
-
-        tctx.locker
-            .keys()
-            .release_leaf(&current, &test_root_path(), Requirement::ANY)
-            .await
-            .unwrap();
-        tctx.locker
-            .keys()
-            .release_leaf(&other, &test_root_path(), Requirement::ANY)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn newer_shared_evidence_runs_logical_validation_without_io() {
-        let (tm, tctx, log) = new_recording_algo_big_cache().await;
-        let ka = logical_key(b"a");
-        let kb = logical_key(b"b");
-        commit_writes(&tm, vec![wa(&ka, b"a0"), wa(&kb, b"b0")]).await;
-
-        let read = do_read(&tctx, &ka).await;
-        let barrier = tctx.timeline.currentness_barrier();
-
-        // A separate database instance rewrites the shared leaf for B. Its cache is
-        // independent, so it cannot advance the retained observation of A in
-        // this database.
-        let external_timeline = Timeline::new();
-        let external = NodeStore::new(
-            CachedStore::new(
-                tctx.backend.clone(),
-                1 << 20,
-                external_timeline.clone(),
-                None,
-            ),
-            std::num::NonZeroUsize::MIN,
-        );
-        let leaf_path = test_root_path();
-        let loaded = external
-            .load_leaf(
-                &leaf_path,
-                Requirement::after(external_timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap();
-        let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
-            .entries()
-            .entries()
-            .cloned()
-            .map(|entry| (entry.key.clone(), entry))
-            .collect();
-        entries.get_mut(b"b".as_slice()).unwrap().current = CurrentState::External {
-            writer: TxId::with_priority(3, b"external"),
-        };
-        let mut edit = loaded.into_edit();
-        edit.set_entries(LeafBody::from_entries(entries.into_values()));
-        assert!(external.commit_leaf(edit).await.unwrap().is_applied());
-
-        // A local disjoint lock observes that external state and publishes a
-        // still newer state after our barrier. The original physical revision
-        // no longer matches, but A's effective writer remains unchanged.
-        let other = TxId::with_priority(4, b"other");
-        tctx.tmon.begin_tx(&other);
-        let other_data = AccessSet::new(Vec::new(), vec![wa(&kb, b"b1")], Vec::new());
-        let other_locked = match tctx
-            .locker
-            .keys()
-            .lock_at(
-                &other,
-                &other_data,
-                false,
-                Requirement::after(tctx.timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap()
-        {
-            LockOutcome::Locked(locked) => locked,
-            _ => panic!("disjoint lock acquisition must succeed"),
-        };
-
-        let accesses = AccessSet::new(vec![read], Vec::new(), Vec::new());
-        log.lock().unwrap().clear();
-        assert!(
-            !tm.validate_observations(&accesses, barrier, None)
-                .await
-                .unwrap()
-                .0,
-            "the retained physical revision changed"
-        );
-        assert!(
-            tm.validate(&accesses, ValidationContext::Optimistic, barrier)
-                .await
-                .unwrap(),
-            "logical validation accepts the unchanged writer"
-        );
-        assert_eq!(
-            leaf_reads(&log),
-            (0, 0),
-            "post-bound current evidence satisfies both validation steps locally"
-        );
-
-        tctx.locker
-            .keys()
-            .release_leaf(&other, &test_root_path(), Requirement::ANY)
-            .await
-            .unwrap();
-        drop(other_locked);
     }
 
     #[tokio::test]
@@ -3893,7 +3233,8 @@ mod tests {
 
         let barrier = tctx.timeline.currentness_barrier();
         assert!(
-            tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap(),
             "opaque evidence accepts its current membership"
@@ -3902,7 +3243,8 @@ mod tests {
         commit_writes(&tm, vec![wa(&logical_key(b"b"), b"1")]).await;
         let barrier = tctx.timeline.currentness_barrier();
         assert!(
-            !tm.validate(&accesses, ValidationContext::Optimistic, barrier)
+            !tm.validator
+                .validate(&accesses, ValidationContext::Optimistic, barrier)
                 .await
                 .unwrap(),
             "opaque evidence rejects a changed membership"

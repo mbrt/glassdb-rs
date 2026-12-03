@@ -16,7 +16,7 @@ use glassdb_storage::{
 };
 
 use crate::access::AccessSet;
-use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle};
+use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
@@ -655,8 +655,15 @@ impl DormantEngine {
             monitor.clone(),
             node_size_policy,
         );
-        let algo = Algo::new(
+        let validator = ReadValidator::new(
             nodes,
+            records,
+            resolver.clone(),
+            monitor.clone(),
+            timeline.clone(),
+        );
+        let algo = Algo::new(
+            validator,
             timeline,
             retry.wait,
             locker.clone(),
@@ -666,13 +673,11 @@ impl DormantEngine {
             gc_hints,
             managed_retirement.then_some(background_weak),
             router,
-            resolver.clone(),
             node_size_policy,
             collection_reservation_limit,
             inline_policy,
             restructurer.hint_sink(),
             restructurer.landed_splits(),
-            records,
         );
         let engine = Engine {
             backend,

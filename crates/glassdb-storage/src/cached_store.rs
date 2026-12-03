@@ -258,7 +258,7 @@ impl CachedStore {
     }
 
     /// Starts a cut search on the timeline of this cache (ADR-097).
-    pub fn cut_search(&self) -> CutSearch {
+    fn cut_search(&self) -> CutSearch {
         CutSearch::new(self.inner.timeline.clone())
     }
 
