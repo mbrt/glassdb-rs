@@ -181,18 +181,20 @@ impl EvictionSink for PersistentBridge {
         let (revision, evidence) = (state.revision(), state.evidence());
         let path = state.key().encoded().clone();
         if !evidence.is_persisted() {
+            if !cache.wants(&path) {
+                return;
+            }
+            let Some(body) = state.body() else {
+                return;
+            };
+            let owner = PathOwner::shared(&self.coordinator.state(&path));
             let watermark = evidence.get();
-            let admitted = cache.admit_evicted(path.clone(), || {
-                let owner: Arc<dyn PathChangeOwner> =
-                    PathOwner::shared(&self.coordinator.state(&path));
-                let record = EncodedBody {
-                    revision: revision.serialize().as_bytes().to_vec(),
-                    body: state.body()?,
-                    evidence: evidence.to_persisted(watermark),
-                };
-                Some((owner, record))
-            });
-            if admitted {
+            let encoded = EncodedBody {
+                revision: revision.serialize().as_bytes().to_vec(),
+                body,
+                evidence: evidence.to_persisted(watermark),
+            };
+            if cache.store(path, owner, encoded) {
                 evidence.persisted_at(watermark);
             }
             return;

@@ -366,12 +366,12 @@ pub(super) enum Work {
         current_after: SequencePoint,
         optional: OptionalReservation,
     },
-    /// The body of a state that the decoded cache evicted (ADR-116).
-    AdmitEvicted {
+    /// A record that [`super::PersistentCache::store`] queued (ADR-116).
+    Store {
         path: Arc<str>,
         owner: Arc<dyn PathChangeOwner>,
         latest: u64,
-        record: EncodedBody,
+        encoded: EncodedBody,
         optional: OptionalReservation,
         payload: PayloadReservation,
     },
@@ -493,11 +493,11 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
             disable_after_work_error(shared, &result);
             ControlFlow::Continue(())
         }
-        Work::AdmitEvicted {
+        Work::Store {
             path,
             owner,
             latest,
-            record,
+            encoded,
             optional,
             payload,
         } => {
@@ -505,7 +505,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
             drop(optional);
             drop(payload);
             let result = if shared.enabled.load(Ordering::Acquire) {
-                admit_evicted(writer, &path, owner.path_changes(), latest, &record).await
+                store_if_unchanged(writer, &path, owner.path_changes(), latest, &encoded).await
             } else {
                 Ok(())
             };
@@ -732,19 +732,19 @@ async fn advance(
     writer.advance(path, location, current_after).await
 }
 
-/// Writes the body of an evicted state, when no change of the path started
-/// since the eviction.
-async fn admit_evicted(
+/// Writes `encoded` as the record of `path`, when no change of the path
+/// started since the work was queued.
+async fn store_if_unchanged(
     writer: &mut WriterState,
     path: &str,
     path_changes: &PathChanges,
     latest: u64,
-    record: &EncodedBody,
+    encoded: &EncodedBody,
 ) -> io::Result<()> {
     if path_changes.snapshot() != (latest, false) {
         return Ok(());
     }
-    writer.append(path, record).await.map(|_| ())
+    writer.append(path, encoded).await.map(|_| ())
 }
 
 #[cfg(test)]
