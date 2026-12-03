@@ -4079,19 +4079,15 @@ mod tests {
 
     #[test]
     fn eviction_reports_each_evicted_present_state() {
+        use entry::EvictedState;
+
         struct Recorder(Mutex<Vec<(String, SequencePoint)>>);
         impl EvictionSink for Recorder {
-            fn evicted(
-                &self,
-                key: &ObjectKey,
-                _: &Revision,
-                evidence: &Evidence,
-                _: &dyn Fn() -> Option<Vec<u8>>,
-            ) {
+            fn evicted(&self, state: &EvictedState<'_>) {
                 self.0
                     .lock()
                     .unwrap()
-                    .push((key.as_str().to_owned(), evidence.get()));
+                    .push((state.key().as_str().to_owned(), state.evidence().get()));
             }
         }
         let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));

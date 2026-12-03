@@ -23,16 +23,37 @@ pub(super) fn encoder<C: Codec>() -> Encoder {
 
 /// Receives each present state that the decoded cache evicts for capacity,
 /// so that the persistent cache can keep its newest watermark (ADR-097), or
-/// the state itself when it has no copy of it (ADR-116). `body` encodes the
-/// state.
+/// the state itself when it has no copy of it (ADR-116).
 pub(super) trait EvictionSink: Send + Sync {
-    fn evicted(
-        &self,
-        key: &ObjectKey,
-        revision: &Revision,
-        evidence: &Evidence,
-        body: &dyn Fn() -> Option<Vec<u8>>,
-    );
+    fn evicted(&self, state: &EvictedState<'_>);
+}
+
+/// A latest present state that the decoded cache evicted for capacity.
+pub(super) struct EvictedState<'a> {
+    key: &'a ObjectKey,
+    value: &'a ErasedValue,
+    revision: &'a Revision,
+    evidence: &'a Evidence,
+    encode: Encoder,
+}
+
+impl EvictedState<'_> {
+    pub(super) fn key(&self) -> &ObjectKey {
+        self.key
+    }
+
+    pub(super) fn revision(&self) -> &Revision {
+        self.revision
+    }
+
+    pub(super) fn evidence(&self) -> &Evidence {
+        self.evidence
+    }
+
+    /// Encodes the state with the codec that installed it.
+    pub(super) fn body(&self) -> Option<Vec<u8>> {
+        (self.encode)(self.key.object_path(), self.value)
+    }
 }
 
 /// The latest known state of a path: either a present decoded value or a
@@ -155,8 +176,13 @@ impl DecodedCache {
                                 ..
                             }) = entry
                         {
-                            let body = || encode(key.object_path(), &value);
-                            sink.evicted(key, &revision, &evidence, &body);
+                            sink.evicted(&EvictedState {
+                                key,
+                                value: &value,
+                                revision: &revision,
+                                evidence: &evidence,
+                                encode,
+                            });
                         }
                     });
                 Cache::with_eviction(max_size, hook)
