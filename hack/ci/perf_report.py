@@ -5,9 +5,10 @@ Each revision has a directory with two results. `counters.json` comes from the
 experiments with the tag `ci/counters`, in five runs without latency jitter:
 their counters usually repeat. A counter changes only if the ranges of the
 runs of the two sides do not overlap, and it is inconclusive if they overlap
-but the medians differ. `timing.json` comes from the experiments with
-the tag `ci/timing`, in several runs with latency jitter: each run is one
-independent sample of the latency.
+but the medians differ. An inconclusive counter whose runs on one side take
+only the paths of the other side is noisy, not a warning. `timing.json` comes
+from the experiments with the tag `ci/timing`, in several runs with latency
+jitter: each run is one independent sample of the latency.
 """
 
 from __future__ import annotations
@@ -285,12 +286,20 @@ class Comparison:
     # The smallest change that the report shows, for a timing metric.
     floor: float | None = None
     spread: Spread | None = None
+    # For a counter: each run of one side has the value of a run of the other
+    # side, so the two sides take the same paths in other proportions.
+    shared_paths: bool = False
 
     @property
     def noisy(self) -> bool:
-        """The runs cannot resolve the change, and the spread test detects no
-        change of their spread. With 32 runs, the test detects a spread that
-        grows by 3 times for most metrics, but by 2 times only for some."""
+        """The runs cannot resolve the change, and the change is expected noise.
+
+        For a timing metric, the spread test detects no change of the spread.
+        With 32 runs, the test detects a spread that grows by 3 times for most
+        metrics, but by 2 times only for some. For a counter, the two sides
+        take the same paths."""
+        if self.shared_paths:
+            return self.uncertain
         return self.uncertain and self.spread is not None and not self.spread.report
 
 
@@ -353,7 +362,17 @@ def compare(base: Metric, candidate: Metric, family_size: int = 1) -> Comparison
             or min(base.values) - max(candidate.values) > noise
         )
         uncertain = not apart and abs(after - before) > noise
-        return Comparison(relative, None, apart, uncertain)
+        # The seed race of an experiment gives a few values, and with five
+        # runs a side can miss one of them. If each value of one side is
+        # within the noise of a value of the other side, no path changed.
+        # A value that the other side does not have is a path that moved.
+        def within(values, others):
+            return all(any(abs(v - o) <= noise for o in others) for v in values)
+
+        shared = within(base.values, candidate.values) or within(
+            candidate.values, base.values
+        )
+        return Comparison(relative, None, apart, uncertain, shared_paths=shared)
 
     # Each run is one independent sample, so the two sides are compared with
     # an unpaired interval of the change of the log mean (Welch).
@@ -384,6 +403,11 @@ def compare(base: Metric, candidate: Metric, family_size: int = 1) -> Comparison
         floor,
         compare_spread(a, b, family_size),
     )
+
+
+def runs(metric: Metric) -> str:
+    """Return the values of the runs of a counter, in increasing order."""
+    return "[" + ", ".join(f"{value:,.3f}" for value in sorted(metric.values)) + "]"
 
 
 def escape(text: str) -> str:
@@ -436,7 +460,7 @@ def render_report(
 ) -> str:
     result = analyze(base_dir, candidate_dir)
     warnings = [*(warnings or []), *result.warnings]
-    rows, spreads, noisy = [], [], []
+    rows, spreads, noisy, paths = [], [], [], []
     for name, (a, b, comparison) in sorted(result.metrics.items()):
         interval = (
             f"[{comparison.interval[0]:+.1%}, {comparison.interval[1]:+.1%}]"
@@ -456,7 +480,9 @@ def render_report(
             detail = f" {interval}" if comparison.interval is not None else ""
             if comparison.floor is not None:
                 detail += f" (floor {floor})"
-            if comparison.noisy:
+            if comparison.noisy and comparison.shared_paths:
+                paths.append(f"{name}: base {runs(a)}; candidate {runs(b)}")
+            elif comparison.noisy:
                 noisy.append(f"{name}:{detail}")
             else:
                 warnings.append(f"{name}: noisy or inconclusive{detail}")
@@ -500,7 +526,7 @@ def render_report(
     elif not spreads:
         if warnings:
             headline = "No conclusive changes; some measurements remain unresolved."
-        elif noisy:
+        elif noisy or paths:
             headline = "No conclusive changes; some noisy metrics remain inconclusive."
         else:
             headline = "No meaningful changes detected in complete measurements."
@@ -524,6 +550,19 @@ def render_report(
             f"<summary>Inconclusive metrics with no detected change of spread: {len(noisy)}</summary>",
             "",
             *[f"- {escape(line)}" for line in noisy],
+            "",
+            "</details>",
+            "",
+        ]
+    if paths:
+        # The seed race of an experiment is frequent (hack/perf/investigations.md,
+        # 2026-12-01), and a list of its counters in the warnings hides the
+        # other warnings.
+        lines += [
+            "<details>",
+            f"<summary>Counters that take the same paths in other proportions: {len(paths)}</summary>",
+            "",
+            *[f"- {escape(line)}" for line in paths],
             "",
             "</details>",
             "",
