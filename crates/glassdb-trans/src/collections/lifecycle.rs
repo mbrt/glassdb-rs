@@ -16,7 +16,6 @@ use glassdb_storage::{
 use super::{CollectionChange, CollectionOp};
 use crate::error::TransError;
 use crate::monitor::HolderWait;
-use crate::monitor::OwnerOperation;
 use crate::monitor::{Monitor, TxFinalStatus};
 use crate::wound_wait::{Reclaim, resolve_tx_conflict, try_reclaim};
 
@@ -118,14 +117,12 @@ impl CollectionLifecycle {
         Ok(())
     }
 
-    /// Installs drop intents on all nodes of every staged drop. The topology
-    /// freezes and the drop intents name the identity of `owner`.
+    /// Installs drop intents on all nodes of every staged drop.
     pub(crate) async fn install_drop_intents(
         &self,
-        owner: &OwnerOperation,
+        id: &TxId,
         changes: &[CollectionChange],
     ) -> Result<(), TransError> {
-        let id = owner.id();
         for collection in changes
             .iter()
             .filter(|change| change.op == CollectionOp::Drop)
@@ -826,10 +823,7 @@ mod tests {
             .await
             .unwrap();
         owner_lifecycle
-            .install_drop_intents(
-                &OwnerOperation::internal(&first),
-                std::slice::from_ref(&change),
-            )
+            .install_drop_intents(&first, std::slice::from_ref(&change))
             .await
             .unwrap();
         match status {
@@ -904,10 +898,7 @@ mod tests {
         });
         operations.lock().unwrap().clear();
         let result = peer_lifecycle
-            .install_drop_intents(
-                &OwnerOperation::internal(&second),
-                std::slice::from_ref(&change),
-            )
+            .install_drop_intents(&second, std::slice::from_ref(&change))
             .await;
         hooks.clear_before();
         let recorded = std::mem::take(&mut *operations.lock().unwrap());
@@ -936,10 +927,7 @@ mod tests {
         }
         if status != TxCommitStatus::Committed {
             peer_lifecycle
-                .install_drop_intents(
-                    &OwnerOperation::internal(&second),
-                    std::slice::from_ref(&change),
-                )
+                .install_drop_intents(&second, std::slice::from_ref(&change))
                 .await
                 .unwrap();
             let replay = std::mem::take(&mut *operations.lock().unwrap());
@@ -1214,10 +1202,7 @@ mod tests {
 
         let dropping = tokio::spawn(async move {
             lifecycle
-                .install_drop_intents(
-                    &OwnerOperation::internal(&drop_id),
-                    std::slice::from_ref(&drop),
-                )
+                .install_drop_intents(&drop_id, std::slice::from_ref(&drop))
                 .await
         });
         // The steps of the wait grow to the cap before the holder leaves.

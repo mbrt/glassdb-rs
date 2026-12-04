@@ -99,7 +99,7 @@ async fn a_wounded_worker_takes_no_structural_gate() {
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
     let worker = TxId::with_priority(1, b"wounded-worker");
-    let owner = sp.changes.structural_nodes.begin_worker(&worker);
+    sp.changes.structural_nodes.begin_worker(&worker);
     assert_eq!(
         mon.preempt_tx(&worker).await.unwrap(),
         TxFinalStatus::Aborted
@@ -108,7 +108,7 @@ async fn a_wounded_worker_takes_no_structural_gate() {
     let gated = sp
         .changes
         .structural_nodes
-        .acquire_structural_gate(&collection(), None, &owner, GateAcquisition::WoundWait)
+        .acquire_structural_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
         .await
         .unwrap();
 
@@ -118,7 +118,7 @@ async fn a_wounded_worker_takes_no_structural_gate() {
         .await
         .unwrap();
     assert!(!root.structural_gate().contains(&worker));
-    sp.changes.structural_nodes.finalize_worker(owner).await;
+    sp.changes.structural_nodes.finalize_worker(&worker).await;
 }
 
 #[tokio::test]
@@ -141,12 +141,7 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
     let (node, observation) = sp
         .changes
         .structural_nodes
-        .acquire_structural_gate(
-            &collection(),
-            None,
-            &OwnerOperation::internal(&worker),
-            GateAcquisition::WoundWait,
-        )
+        .acquire_structural_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
         .await
         .unwrap()
         .expect("the root leaf can acquire its structural gate");
@@ -823,11 +818,13 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
                 .begin(&collection(), &participant)
                 .await
                 .unwrap();
+            let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
             sp.changes
                 .topology
-                .join(&collection(), &[&OwnerOperation::internal(&participant)])
+                .join(&collection(), &[&joining])
                 .await
                 .unwrap();
+            joining.complete();
             s.write_structural_intent(
                 "L7",
                 &StructuralIntent {
@@ -1435,7 +1432,7 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
     let crate::tlocker::LockOutcome::Locked(locked) = other_locker
         .keys()
         .lock_at(
-            &OwnerOperation::internal(&holder),
+            &holder,
             &accesses,
             false,
             Requirement::after(other.timeline.currentness_barrier()),

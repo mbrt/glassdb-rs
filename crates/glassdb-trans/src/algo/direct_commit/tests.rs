@@ -283,11 +283,10 @@ async fn direct_commit_merges_with_disjoint_acquire() {
         AccessSet::new(Vec::new(), vec![wa(&kap, b"v2")], Vec::new()),
     );
     let txa = *ha.id();
-    let txb_owner = OwnerOperation::internal(&txb);
     let (acquire, committed) = tokio::join!(
         tctx.locker
             .keys()
-            .lock_at(&txb_owner, &data_b, false, lock_requirement),
+            .lock_at(&txb, &data_b, false, lock_requirement),
         tm.commit(&mut ha),
     );
     let acquire = acquire.unwrap();
@@ -354,11 +353,10 @@ async fn direct_commit_batched_in_doubt_recovers() {
     let txa = *ha.id();
     let data_b = AccessSet::new(Vec::new(), vec![wa(&kbp, b"vb2")], Vec::new());
     let requirement = Requirement::after(tctx.timeline.currentness_barrier());
-    let txb_owner = OwnerOperation::internal(&txb);
     let (acquire, committed) = tokio::join!(
         tctx.locker
             .keys()
-            .lock_at(&txb_owner, &data_b, false, requirement),
+            .lock_at(&txb, &data_b, false, requirement),
         tm.commit(&mut ha),
     );
 
@@ -458,7 +456,7 @@ async fn a_landed_direct_commit_survives_a_later_rejection_in_its_round() {
         let requirement = Requirement::after(tctx.timeline.currentness_barrier());
         tctx.locker
             .keys()
-            .lock_at(&OwnerOperation::internal(&txb), &data_b, false, requirement)
+            .lock_at(&txb, &data_b, false, requirement)
             .await
     });
 
@@ -1548,11 +1546,10 @@ async fn direct_commit_same_key_round_loser_replays_its_body() {
     let data_b = AccessSet::new(Vec::new(), vec![wa(&kbp, b"vb2")], Vec::new());
     let requirement = Requirement::after(tctx.timeline.currentness_barrier());
     log.lock().unwrap().clear();
-    let driver_owner = OwnerOperation::internal(&driver);
     let (acquire, r1, r2) = tokio::join!(
         tctx.locker
             .keys()
-            .lock_at(&driver_owner, &data_b, false, requirement),
+            .lock_at(&driver, &data_b, false, requirement),
         tm.commit(&mut h1),
         tm.commit(&mut h2),
     );

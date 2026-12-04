@@ -41,9 +41,10 @@ impl TopologyMembership {
 
     /// Opens the owner operation of the owned participant `id` for one attempt
     /// of its change, before the attempt publishes `id` anywhere. While the
-    /// operation is open, a wound of `id` stays pinned. The attempt completes
-    /// the operation when no write of `id` can still land, and drops it
-    /// otherwise, so that the abort of `id` stays pinned (ADR-059, ADR-106).
+    /// operation is open, a wound of `id` stays pinned. The attempt settles
+    /// the operation as complete when no write of `id` can still land, and as
+    /// unresolved otherwise, so that the abort of `id` stays pinned (ADR-059,
+    /// ADR-106).
     pub(super) fn begin_attempt(&self, id: &TxId) -> Result<OwnerOperation, TransError> {
         self.mon.begin_owner_operation(id)
     }
@@ -68,7 +69,9 @@ impl TopologyMembership {
     }
 
     /// Admits the identities of `participants` as topology participants of
-    /// `collection`, with one CAS for all of them.
+    /// `collection`, with one CAS for all of them. Each participant joins
+    /// under its owner operation, so that a wound during the CAS stays pinned
+    /// (ADR-059, ADR-106).
     pub(super) async fn join(
         &self,
         collection: &CollectionAddress,

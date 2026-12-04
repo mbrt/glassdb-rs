@@ -4,7 +4,6 @@ use crate::collections::TopologySettler;
 use crate::engine::{AssemblyFixture, EngineConfig};
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{LeafCoordinator, NoStructuralHints};
-use crate::monitor::OwnerOperation;
 use crate::monitor::{Monitor, OwnerAbortOutcome};
 use crate::retry_timing::RetryTiming;
 use crate::tlocker::LockOutcome;
@@ -79,10 +78,7 @@ async fn lock_directory(
         other => panic!("collections take no {other:?} lock"),
     };
     locker
-        .lock(
-            &OwnerOperation::internal(id),
-            &DirectoryLocks::needed(&reads, &changes),
-        )
+        .lock(id, &DirectoryLocks::needed(&reads, &changes))
         .await
         .unwrap();
 }
@@ -1331,7 +1327,7 @@ async fn aborted_entry_release_refreshes_leaves_without_refreshing_indexes() {
             .locker
             .keys()
             .lock_at(
-                &operation,
+                &id,
                 &accesses,
                 true,
                 Requirement::after(owner.timeline.currentness_barrier()),
@@ -1670,7 +1666,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
     let LockOutcome::Locked(locked) = locker
         .keys()
         .lock_at(
-            &operation,
+            &id,
             &accesses,
             true,
             Requirement::after(owner.timeline.currentness_barrier()),
@@ -2314,12 +2310,12 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         .await
         .unwrap();
     lifecycle
-        .install_drop_intents(&operation, std::slice::from_ref(&change))
+        .install_drop_intents(&id, std::slice::from_ref(&change))
         .await
         .unwrap();
     locker
         .lock(
-            &operation,
+            &id,
             &DirectoryLocks::needed(&[], std::slice::from_ref(&change)),
         )
         .await
@@ -2929,7 +2925,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         lock_directory(&locker, &target, &id, LockType::Read).await;
     }
     lifecycle
-        .install_drop_intents(&operation, std::slice::from_ref(&change))
+        .install_drop_intents(&id, std::slice::from_ref(&change))
         .await
         .unwrap();
     operation.complete();
@@ -3221,7 +3217,7 @@ async fn lock_acquisition_resolves_a_wound_that_gc_leaves_alone() {
         .locker
         .keys()
         .lock_at(
-            &OwnerOperation::internal(&contender),
+            &contender,
             &accesses,
             false,
             Requirement::after(ctx.timeline.currentness_barrier()),
@@ -3359,12 +3355,7 @@ async fn gc_release_merges_into_live_acquire_round() {
     let acquire = tokio::spawn(async move {
         locker
             .keys()
-            .lock_at(
-                &OwnerOperation::internal(&live2),
-                &accesses,
-                false,
-                lock_requirement,
-            )
+            .lock_at(&live2, &accesses, false, lock_requirement)
             .await
     });
 

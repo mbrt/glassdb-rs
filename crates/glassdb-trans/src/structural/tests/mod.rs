@@ -1,5 +1,4 @@
 use super::*;
-use crate::monitor::OwnerOperation;
 
 use super::candidates::SWEEP_INTERVAL;
 use super::change::ChangeAttemptResult;

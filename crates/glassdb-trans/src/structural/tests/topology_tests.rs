@@ -159,11 +159,10 @@ async fn admission_reads_past_a_cached_absence() {
     let record = CollectionRecord::new();
     assert!(a.records.create_record(&collection, &record).await.unwrap());
     let participant = tx_id(b"participant");
+    let joining = topology.begin_attempt(&participant).unwrap();
 
-    topology
-        .join(&collection, &[&OwnerOperation::internal(&participant)])
-        .await
-        .unwrap();
+    topology.join(&collection, &[&joining]).await.unwrap();
+    joining.complete();
     let (record, _) = a
         .records
         .load_record(

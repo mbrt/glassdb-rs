@@ -76,12 +76,14 @@ async fn recover_peer_participant(committed: bool, case: ParticipantReclamation)
             .prepare_intent(&collection(), None, ChangeKind::Split, &id)
             .await
             .unwrap();
+        let joining = owner.changes.topology.begin_attempt(&id).unwrap();
         owner
             .changes
             .topology
-            .join(&collection(), &[&OwnerOperation::internal(&id)])
+            .join(&collection(), &[&joining])
             .await
             .unwrap();
+        joining.complete();
         assert_eq!(
             owner.mon.abort_owned_tx(&id).await.unwrap(),
             crate::monitor::OwnerAbortOutcome::Acknowledged
@@ -371,11 +373,13 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
         .prepare_intent(&collection(), None, ChangeKind::Split, &participant)
         .await
         .unwrap();
+    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
     sp.changes
         .topology
-        .join(&collection(), &[&OwnerOperation::internal(&participant)])
+        .join(&collection(), &[&joining])
         .await
         .unwrap();
+    joining.complete();
     sp.mon.abort_owned_tx(&participant).await.unwrap();
 
     operations.lock().unwrap().clear();
@@ -437,10 +441,7 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
     let attempt = sp.changes.coordinate(change, &worker, intent).await;
     assert!(matches!(attempt.result, Err(TransError::Retry)));
     assert!(matches!(attempt.state, ChangeAttemptResult::RetryCleanly));
-    sp.changes
-        .structural_nodes
-        .finalize_worker(OwnerOperation::internal(&worker))
-        .await;
+    sp.changes.structural_nodes.finalize_worker(&worker).await;
     assert!(
         s.list_nodes(COLL, Requirement::after(s.timeline.currentness_barrier()))
             .await
@@ -924,11 +925,13 @@ async fn check_recovery_batch_reuses_source_reads(explicit: bool) {
         .begin(&collection(), &participant)
         .await
         .unwrap();
+    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
     sp.changes
         .topology
-        .join(&collection(), &[&OwnerOperation::internal(&participant)])
+        .join(&collection(), &[&joining])
         .await
         .unwrap();
+    joining.complete();
 
     // Two failed attempts leave different Ready intents for the same source.
     // Releasing each gate prevents its recorded publication CAS from landing.
@@ -1050,11 +1053,13 @@ async fn later_participant_discovery_checks_sources_after_its_own_ready_intents(
             .begin(&collection(), &participant)
             .await
             .unwrap();
+        let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
         sp.changes
             .topology
-            .join(&collection(), &[&OwnerOperation::internal(&participant)])
+            .join(&collection(), &[&joining])
             .await
             .unwrap();
+        joining.complete();
         let first_worker = TxId::with_priority(1, b"first-worker");
         stage_recovery_split(&s, &participant, &first_worker, "R").await;
         let (mut source, observed) = s.load_node(COLL, "L", Requirement::ANY).await.unwrap();
@@ -1923,8 +1928,8 @@ async fn a_late_wound_of_a_retired_worker_can_be_acknowledged() {
         crate::monitor::ProtocolTiming::default(),
     );
     let worker = tx_id(b"worker");
-    let owner = sp.changes.structural_nodes.begin_worker(&worker);
-    sp.changes.structural_nodes.finalize_worker(owner).await;
+    sp.changes.structural_nodes.begin_worker(&worker);
+    sp.changes.structural_nodes.finalize_worker(&worker).await;
     // A peer with an old view of the worker's gate wounds it after that.
     assert_eq!(
         peer_mon.preempt_tx(&worker).await.unwrap(),
