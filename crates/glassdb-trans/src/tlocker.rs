@@ -387,23 +387,6 @@ struct AcquireOperation {
 #[async_trait]
 impl MemberPolicy for AcquireOperation {
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
-        // An older member of the same round can drop the locks of this
-        // transaction, when this instance knows it as wounded, before this
-        // member resolves (ADR-028). A stage would then keep a key lock after
-        // the membership lock of this transaction is gone (ADR-077). A wounded
-        // transaction never commits, so it stages no lock. Its caller sees a
-        // conflict, and then the wound.
-        // Proof: stable fact (transaction lifecycle). A final record never
-        // becomes pending again. A wound that this instance does not know yet
-        // only leaves the stage below as before.
-        if matches!(
-            ctx.tmon.known_final_status(&self.id),
-            Some(TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
-        ) {
-            return Ok(Step::Skip {
-                outcome: MemberOutcome::Conflict,
-            });
-        }
         let mut draft = staged.draft();
         let reconciler = NodeLockReconciler::new(ctx.key_state, ctx.tmon, &self.id);
         if let Some(holder) = reconciler.admit_non_structural(draft.locks_mut()).await? {
@@ -476,6 +459,10 @@ impl MemberPolicy for AcquireOperation {
         self.intents
             .iter()
             .all(|i| matches!(i.desired, Desired::Read))
+    }
+
+    fn adds_holders(&self) -> bool {
+        true
     }
 
     fn exhausted_outcome(&self, in_doubt: bool) -> MemberOutcome {

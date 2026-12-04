@@ -87,6 +87,40 @@ async fn root_reclamation_can_avoid_an_actionable_split() {
     assert_eq!(gc_hints.pending(), vec![first, second]);
 }
 
+// A worker that this instance knows as wounded takes no structural gate on a
+// leaf, which the shared coordinator round gates, so the gate never names an
+// identity that does not finish its change.
+#[tokio::test]
+async fn a_wounded_worker_takes_no_structural_gate() {
+    let s = store();
+    s.create_root(COLL, &leaf_node(&[b"a"], None, None))
+        .await
+        .unwrap();
+    let bg = Arc::new(Background::new());
+    let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
+    let worker = TxId::with_priority(1, b"wounded-worker");
+    let owner = sp.changes.structural_nodes.begin_worker(&worker);
+    assert_eq!(
+        mon.preempt_tx(&worker).await.unwrap(),
+        TxFinalStatus::Aborted
+    );
+
+    let gated = sp
+        .changes
+        .structural_nodes
+        .acquire_structural_gate(&collection(), None, &owner, GateAcquisition::WoundWait)
+        .await
+        .unwrap();
+
+    assert!(gated.is_none());
+    let (root, _) = s
+        .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
+        .await
+        .unwrap();
+    assert!(!root.structural_gate().contains(&worker));
+    sp.changes.structural_nodes.finalize_worker(owner).await;
+}
+
 #[tokio::test]
 async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
     let recorder = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
