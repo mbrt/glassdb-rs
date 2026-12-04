@@ -1,4 +1,7 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use glassdb_backend::BackendError;
 
 use super::*;
 
@@ -156,11 +159,10 @@ async fn admission_reads_past_a_cached_absence() {
     let record = CollectionRecord::new();
     assert!(a.records.create_record(&collection, &record).await.unwrap());
     let participant = tx_id(b"participant");
+    let joining = topology.begin_attempt(&participant).unwrap();
 
-    topology
-        .join(&collection, std::slice::from_ref(&participant))
-        .await
-        .unwrap();
+    topology.join(&collection, &[&joining]).await.unwrap();
+    joining.complete();
     let (record, _) = a
         .records
         .load_record(
@@ -170,4 +172,145 @@ async fn admission_reads_past_a_cached_absence() {
         .await
         .unwrap();
     assert!(record.topology_participants().any(|id| *id == participant));
+}
+
+/// Returns the participant that `op` joins to the collection record at
+/// `record`, when `op` is a join CAS.
+fn joined_participant(op: &BackendOp<'_>, record: &str) -> Option<TxId> {
+    let BackendOp::WriteIf { path, value, .. } = op else {
+        return None;
+    };
+    if *path != record {
+        return None;
+    }
+    CollectionRecord::decode(value)
+        .ok()?
+        .topology_participants()
+        .next()
+        .copied()
+}
+
+/// Returns the status of the transaction record of `id`, as `store` reads it.
+async fn stored_status(store: &TestStore, id: &TxId) -> TxCommitStatus {
+    let record = store
+        .foundation
+        .tx_records
+        .get_at(id, Requirement::after(store.timeline.currentness_barrier()))
+        .await
+        .unwrap();
+    record.value().unwrap().status
+}
+
+fn record_path() -> String {
+    ObjectPath::CollectionRecord {
+        collection: collection(),
+    }
+    .to_string()
+}
+
+async fn split_fixture(hooks: &Arc<HookBackend>) -> (TestStore, Restructurer, Monitor) {
+    let s = store_with_backend(hooks.clone());
+    let root = Node::leaf(LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c")]));
+    s.create_root(COLL, &root).await.unwrap();
+    let bg = Arc::new(Background::new());
+    let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
+    (s, sp, mon)
+}
+
+// The join CAS of a split stays in doubt, and this instance wounds the worker
+// of the split while the CAS is in flight. The abort of the worker must stay
+// pinned, so that GC keeps its record while the CAS can still land
+// (ADR-106).
+#[tokio::test(start_paused = true)]
+async fn a_wound_during_an_in_doubt_join_stays_pinned() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let peer = store_with_backend(memory);
+    let (_s, sp, mon) = split_fixture(&hooks).await;
+    let worker = Arc::new(Mutex::new(None));
+    // The first join CAS gets no reply, and every later operation on the
+    // collection record fails too, so the fence cannot decide the CAS.
+    hooks.set_before({
+        let worker = worker.clone();
+        let record = record_path();
+        move |op| {
+            let joined = joined_participant(op, &record);
+            let mut known = worker.lock().unwrap();
+            let wound = known.is_none().then_some(joined).flatten();
+            if let Some(id) = wound {
+                *known = Some(id);
+            }
+            let fail = op.path() == record && known.is_some();
+            let mon = mon.clone();
+            Box::pin(async move {
+                if let Some(id) = wound {
+                    assert_eq!(mon.preempt_tx(&id).await.unwrap(), TxFinalStatus::Aborted);
+                }
+                if fail {
+                    return Err(BackendError::Unavailable("no reply".into()));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    assert!(
+        split_path(&sp, &root_path(), &SplitReason::SoftCap)
+            .await
+            .is_err()
+    );
+
+    let worker = worker.lock().unwrap().expect("the split sent a join CAS");
+    assert!(matches!(
+        stored_status(&peer, &worker).await,
+        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+    ));
+}
+
+// This instance wounds the worker of a split after its join landed, while the
+// split writes its nodes. The node writes name the worker, so the wound must
+// stay pinned until the attempt ends, and the owner then acknowledges it
+// (ADR-059).
+#[tokio::test(start_paused = true)]
+async fn a_wound_during_the_node_writes_of_a_change_stays_pinned() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let peer = Arc::new(store_with_backend(memory));
+    let (_s, sp, mon) = split_fixture(&hooks).await;
+    let worker = Arc::new(Mutex::new(None));
+    let wounded = Arc::new(Mutex::new(None));
+    hooks.set_before({
+        let (worker, wounded, peer) = (worker.clone(), wounded.clone(), peer.clone());
+        let record = record_path();
+        move |op| {
+            let mut known = worker.lock().unwrap();
+            if known.is_none() {
+                *known = joined_participant(op, &record);
+            }
+            let node_write = matches!(
+                op,
+                BackendOp::WriteIf { .. } | BackendOp::WriteIfNotExists { .. }
+            ) && op.path().contains("/_n/");
+            let wound = (*known).filter(|_| node_write && wounded.lock().unwrap().is_none());
+            let (mon, wounded, peer) = (mon.clone(), wounded.clone(), peer.clone());
+            Box::pin(async move {
+                if let Some(id) = wound {
+                    assert_eq!(mon.preempt_tx(&id).await.unwrap(), TxFinalStatus::Aborted);
+                    *wounded.lock().unwrap() = Some(stored_status(&peer, &id).await);
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let _ = split_path(&sp, &root_path(), &SplitReason::SoftCap).await;
+
+    assert!(matches!(
+        *wounded.lock().unwrap(),
+        Some(TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
+    ));
+    // After the attempt ends, no write of the worker can land, so its owner
+    // acknowledges the wound, and GC can delete the record.
+    let worker = worker.lock().unwrap().expect("the split sent a join CAS");
+    assert_eq!(stored_status(&peer, &worker).await, TxCommitStatus::Aborted);
 }

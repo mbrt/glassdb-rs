@@ -590,10 +590,8 @@ impl Algo {
         self.observe_pass(tx, &result);
         let result = self.resolve_reclaimed_resources(tx, result).await;
         // Completing the guard proves that no old-identity write can land
-        // after retirement. Dropping it records the opposite fact.
-        if !pass_has_pending_writes(&result) {
-            owner_operation.complete();
-        }
+        // after retirement. Leaving it unresolved records the opposite fact.
+        owner_operation.settle(pass_has_pending_writes(&result));
         result
     }
 
@@ -605,10 +603,8 @@ impl Algo {
         self.observe_pass(tx, &result);
         let result = self.resolve_reclaimed_resources(tx, result).await;
         // Completing the guard proves that no old-identity write can land
-        // after retirement. Dropping it records the opposite fact.
-        if !pass_has_pending_writes(&result) {
-            owner_operation.complete();
-        }
+        // after retirement. Leaving it unresolved records the opposite fact.
+        owner_operation.settle(pass_has_pending_writes(&result));
         result
     }
 

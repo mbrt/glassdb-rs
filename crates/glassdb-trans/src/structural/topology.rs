@@ -11,7 +11,7 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
-use crate::monitor::{Monitor, OwnerAbortOutcome, TxRecoveryManifest};
+use crate::monitor::{Monitor, OwnerAbortOutcome, OwnerOperation, TxRecoveryManifest};
 
 /// Adds and removes the topology participants of collection records.
 #[derive(Clone)]
@@ -39,6 +39,16 @@ impl TopologyMembership {
         }
     }
 
+    /// Opens the owner operation of the owned participant `id` for one attempt
+    /// of its change, before the attempt publishes `id` anywhere. While the
+    /// operation is open, a wound of `id` stays pinned. The attempt settles
+    /// the operation as complete when no write of `id` can still land, and as
+    /// unresolved otherwise, so that the abort of `id` stays pinned (ADR-059,
+    /// ADR-106).
+    pub(super) fn begin_attempt(&self, id: &TxId) -> Result<OwnerOperation, TransError> {
+        self.mon.begin_owner_operation(id)
+    }
+
     /// Persists the recovery manifest of a topology participant.
     pub(super) async fn begin(
         &self,
@@ -58,13 +68,17 @@ impl TopologyMembership {
             .await
     }
 
-    /// Admits `ids` as topology participants of `collection`, with one CAS
-    /// for all of them.
+    /// Admits the identities of `participants` as topology participants of
+    /// `collection`, with one CAS for all of them. Each participant joins
+    /// under its owner operation, so that a wound during the CAS stays pinned
+    /// (ADR-059, ADR-106).
     pub(super) async fn join(
         &self,
         collection: &CollectionAddress,
-        ids: &[TxId],
+        participants: &[&OwnerOperation],
     ) -> Result<(), TransError> {
+        let ids: Vec<TxId> = participants.iter().map(|owner| *owner.id()).collect();
+        let ids = &ids[..];
         let decide = |mut record: CollectionRecord, _| async move {
             // Proof: shared local knowledge (same cache, one
             // acquisition, final before foreign removal). An admitted
@@ -175,21 +189,11 @@ impl TopologyMembership {
         }
     }
 
-    /// Aborts `id`, whose join can still land, and keeps the abort pinned
-    /// (ADR-106). GC then keeps its record, so a late join cannot leave a
-    /// participant without one.
+    /// Aborts `id`, whose join can still land. Its attempt left its owner
+    /// operation unresolved, so the abort stays pinned (ADR-106). GC then
+    /// keeps its record, so a late join cannot leave a participant without
+    /// one.
     pub(super) async fn abandon_in_doubt(&self, id: &TxId) {
-        // A dropped owner operation states that a write of `id` can still
-        // land, so the abort below stays pinned.
-        match self.mon.begin_owner_operation(id) {
-            Ok(operation) => drop(operation),
-            Err(e) => tracing::debug!(
-                target: "glassdb::restructurer",
-                participant = %id,
-                error = %e,
-                "marking the join of a topology participant in doubt failed"
-            ),
-        }
         if let Err(e) = self.mon.abort_owned_tx(id).await {
             tracing::debug!(
                 target: "glassdb::restructurer",

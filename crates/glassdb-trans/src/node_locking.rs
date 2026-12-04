@@ -590,6 +590,10 @@ impl MemberPolicy for StructuralGateOperation {
         ))
     }
 
+    fn adds_holders(&self) -> bool {
+        true
+    }
+
     fn reorderable(&self) -> bool {
         false
     }

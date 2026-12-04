@@ -37,6 +37,7 @@ use glassdb_concurr::{
     Backoff, BatchHandle, Dedup, DedupError, DedupKeySnapshot, MergeRequest, Worker, rt,
 };
 use glassdb_data::{ObjectPath, TxId};
+use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
     CasReceipt, CasResult, CurrentnessBarrier, LeafBody, LeafEdit, LeafEntry, LeafObservation,
     LeafObservationCheck, LockType, Node, NodeLocks, NodeSizePolicy, NodeStore, Requirement,
@@ -141,7 +142,9 @@ pub(crate) enum MemberOutcome {
     Wait(TxId),
     /// The bounded CAS budget was exhausted under churn, or a stage that does
     /// not add a user key reached the absolute object limit. Release and
-    /// re-lock while the hinted split makes progress.
+    /// re-lock while the hinted split makes progress. A member that adds
+    /// holders also gets it, with nothing staged, when this instance knows its
+    /// transaction as final.
     Conflict,
     /// A stage that adds leaf entries does not fit the leaf now. Nothing was
     /// staged for this member; retry after the pending split relieves the leaf.
@@ -393,6 +396,14 @@ pub(crate) trait MemberPolicy: Send + Sync {
     /// Whether a leaf write that stages this member is a topology signal.
     fn signals_topology(&self) -> bool {
         true
+    }
+
+    /// Whether a stage of this member can add a holder that names its
+    /// transaction, such as a lock or a structural gate. The coordinator stages
+    /// no such member when this instance knows its transaction as final
+    /// (`exhausted_outcome`).
+    fn adds_holders(&self) -> bool {
+        false
     }
 }
 
@@ -750,6 +761,32 @@ impl CasWorker {
                 plan.members.push(PlannedMember {
                     id: *tx,
                     outcome: member.policy.reroute_outcome(member_in_doubt),
+                    participation: Participation::Skipped,
+                });
+                continue;
+            }
+            // An older member of this round can drop the holds of a
+            // transaction that this instance knows as final, before this
+            // member resolves (ADR-028). A new holder of that transaction
+            // would then outlive its other holds, for example a key lock its
+            // membership lock (ADR-077), and the transaction never commits. So
+            // the round stages no member of it that adds holders.
+            // Proof: stable fact (transaction lifecycle). A final record never
+            // becomes pending again. A final status that this instance does
+            // not know yet only leaves the member to resolve as before.
+            if member.policy.adds_holders()
+                && matches!(
+                    self.core.tmon.known_final_status(tx),
+                    Some(
+                        TxCommitStatus::Aborted
+                            | TxCommitStatus::Wounded
+                            | TxCommitStatus::BlindWounded
+                    )
+                )
+            {
+                plan.members.push(PlannedMember {
+                    id: *tx,
+                    outcome: member.policy.exhausted_outcome(member_in_doubt),
                     participation: Participation::Skipped,
                 });
                 continue;
@@ -1848,6 +1885,10 @@ mod tests {
             false
         }
 
+        fn adds_holders(&self) -> bool {
+            true
+        }
+
         fn exhausted_outcome(&self, _in_doubt: bool) -> MemberOutcome {
             MemberOutcome::Conflict
         }
@@ -2623,6 +2664,47 @@ mod tests {
         assert!(stage_in_leaf_with(10, b"new", StageAdmission::AddsEntries).await);
         assert!(!stage_in_leaf_with(50, b"new", StageAdmission::AddsEntries).await);
         assert!(stage_in_leaf_with(50, b"k000", StageAdmission::ExistingKeys).await);
+    }
+
+    // A round stages no member that adds holders for a transaction that this
+    // instance knows as final.
+    #[tokio::test]
+    async fn a_round_stages_no_holder_for_a_final_transaction() {
+        let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let (coord, nodes, _timeline, _bg) = coord_over(backend).await;
+        store_leaf_entries(
+            &nodes,
+            &leaf(),
+            vec![entry(b"k", LockType::None, None, None)],
+        )
+        .await;
+        let tx = TxId::with_priority(2, b"wounded");
+        let mon = &coord.inner.core.tmon;
+        mon.begin_tx(&tx);
+        assert_eq!(
+            mon.preempt_tx(&tx).await.unwrap(),
+            crate::monitor::TxFinalStatus::Aborted
+        );
+
+        let landed = coord
+            .coordinate(StageLock {
+                key: b"k".to_vec(),
+                tx,
+                admission: StageAdmission::ExistingKeys,
+            })
+            .await
+            .unwrap();
+
+        assert!(!landed);
+        let leaf = nodes.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
+        assert!(
+            leaf.entries()
+                .lookup(b"k")
+                .unwrap()
+                .lock_holders()
+                .is_empty()
+        );
+        coord.close().await;
     }
 
     // A typed operation drives one CAS and translates its exact precondition

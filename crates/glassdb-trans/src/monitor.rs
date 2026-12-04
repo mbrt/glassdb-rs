@@ -662,6 +662,9 @@ pub struct Monitor {
 
 /// Tracks one owner-side protocol execution so a concurrent local wound can
 /// distinguish an acknowledged retirement from work that may still publish.
+/// Dropping the operation without [`Self::settle`], for example when a future
+/// is cancelled, leaves it unresolved.
+#[must_use = "dropping an owner operation leaves it unresolved"]
 pub(crate) struct OwnerOperation {
     monitor: Monitor,
     tid: TxId,
@@ -669,11 +672,26 @@ pub(crate) struct OwnerOperation {
 }
 
 impl OwnerOperation {
+    /// The identity of this operation.
+    pub(crate) fn id(&self) -> &TxId {
+        &self.tid
+    }
+
+    /// Ends the operation. Without `pending_writes`, it records that no write
+    /// of the identity can land after this point. With `pending_writes`, it
+    /// stays unresolved, so a later abort stays pinned.
+    pub(crate) fn settle(mut self, pending_writes: bool) {
+        if !pending_writes {
+            self.monitor.finish_owner_operation(&self.tid, false);
+            self.completed = true;
+        }
+    }
+
     /// Records that the owner operation returned normally, including with a
     /// classified error, so it cannot publish anything after this point.
-    pub(crate) fn complete(mut self) {
-        self.monitor.finish_owner_operation(&self.tid, false);
-        self.completed = true;
+    #[cfg(test)]
+    pub(crate) fn complete(self) {
+        self.settle(false);
     }
 }
 
