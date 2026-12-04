@@ -18,6 +18,7 @@ use glassdb_storage::{LeafObservation, Node, Requirement};
 use tokio::sync::Notify;
 
 use crate::error::TransError;
+use crate::monitor::OwnerOperation;
 use crate::node_locking::GateAcquisition;
 
 use super::merge::{MergeReason, Merger};
@@ -255,9 +256,22 @@ impl ChangeLifecycle {
                 worker: &change.worker,
             })
             .collect();
+        let operations: Vec<_> = attempts
+            .iter()
+            .map(|attempt| self.topology.begin_attempt(attempt.worker))
+            .collect();
         let preparing: Vec<_> = attempts
             .iter()
-            .map(|attempt| attempt.prepare_owned())
+            .zip(&operations)
+            .map(|(attempt, operation)| {
+                let refused = operation.as_ref().err().cloned();
+                async move {
+                    if let Some(error) = refused {
+                        return Err(error);
+                    }
+                    attempt.prepare_owned().await
+                }
+            })
             .collect();
         let prepared = join_all_bounded(preparing, parallelism).await;
 
@@ -315,9 +329,10 @@ impl ChangeLifecycle {
         let finalizing: Vec<_> = attempts
             .iter()
             .zip(settled)
-            .map(|(attempt, (result, departs))| {
+            .zip(operations)
+            .map(|((attempt, (result, departs)), operation)| {
                 let departed = departs.then(|| &left[attempt.change.collection()]);
-                attempt.finalize_owned(result, departed)
+                attempt.finalize_owned(result, departed, operation.ok())
             })
             .collect();
         join_all_bounded(finalizing, parallelism).await
@@ -553,11 +568,13 @@ impl StructuralChangeAttempt<'_> {
     }
 
     /// Gives the owned participant its final status, after its departure
-    /// `departed`, if it could depart.
+    /// `departed`, if it could depart. `operation` is the owner operation of
+    /// this attempt.
     async fn finalize_owned(
         &self,
         result: Result<(), TransError>,
         departed: Option<&Result<(), TransError>>,
+        operation: Option<OwnerOperation>,
     ) -> Result<(), TransError> {
         let lifecycle = self.lifecycle;
         // One departure CAS removes all the participants of a collection, so
@@ -565,9 +582,14 @@ impl StructuralChangeAttempt<'_> {
         // removes a participant with a final status and no intents.
         let departure_failed = departed.is_some_and(|departed| departed.is_err());
         if result.as_ref().is_err_and(TransError::write_may_land) {
-            // The join of the participant can still land (ADR-106).
+            // The join of the participant can still land (ADR-106), so the
+            // owner operation stays unresolved.
+            drop(operation);
             lifecycle.topology.abandon_in_doubt(self.worker).await;
         } else {
+            if let Some(operation) = operation {
+                operation.complete();
+            }
             lifecycle
                 .topology
                 .finalize(self.change.collection(), self.worker)

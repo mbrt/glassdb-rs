@@ -11,7 +11,7 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
-use crate::monitor::{Monitor, OwnerAbortOutcome, TxRecoveryManifest};
+use crate::monitor::{Monitor, OwnerAbortOutcome, OwnerOperation, TxRecoveryManifest};
 
 /// Adds and removes the topology participants of collection records.
 #[derive(Clone)]
@@ -37,6 +37,15 @@ impl TopologyMembership {
             timeline,
             retry,
         }
+    }
+
+    /// Opens the owner operation of the owned participant `id` for one attempt
+    /// of its change, before the attempt publishes `id` anywhere. While the
+    /// operation is open, a wound of `id` stays pinned. The attempt completes
+    /// the operation when no write of `id` can still land, and drops it
+    /// otherwise, so that the abort of `id` stays pinned (ADR-059, ADR-106).
+    pub(super) fn begin_attempt(&self, id: &TxId) -> Result<OwnerOperation, TransError> {
+        self.mon.begin_owner_operation(id)
     }
 
     /// Persists the recovery manifest of a topology participant.
@@ -175,21 +184,11 @@ impl TopologyMembership {
         }
     }
 
-    /// Aborts `id`, whose join can still land, and keeps the abort pinned
-    /// (ADR-106). GC then keeps its record, so a late join cannot leave a
-    /// participant without one.
+    /// Aborts `id`, whose join can still land. Its attempt left its owner
+    /// operation unresolved, so the abort stays pinned (ADR-106). GC then
+    /// keeps its record, so a late join cannot leave a participant without
+    /// one.
     pub(super) async fn abandon_in_doubt(&self, id: &TxId) {
-        // A dropped owner operation states that a write of `id` can still
-        // land, so the abort below stays pinned.
-        match self.mon.begin_owner_operation(id) {
-            Ok(operation) => drop(operation),
-            Err(e) => tracing::debug!(
-                target: "glassdb::restructurer",
-                participant = %id,
-                error = %e,
-                "marking the join of a topology participant in doubt failed"
-            ),
-        }
         if let Err(e) = self.mon.abort_owned_tx(id).await {
             tracing::debug!(
                 target: "glassdb::restructurer",
