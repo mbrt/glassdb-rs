@@ -190,17 +190,6 @@ fn joined_participant(op: &BackendOp<'_>, record: &str) -> Option<TxId> {
         .copied()
 }
 
-/// Returns the status of the transaction record of `id`, as `store` reads it.
-async fn stored_status(store: &TestStore, id: &TxId) -> TxCommitStatus {
-    let record = store
-        .foundation
-        .tx_records
-        .get_at(id, Requirement::after(store.timeline.currentness_barrier()))
-        .await
-        .unwrap();
-    record.value().unwrap().status
-}
-
 fn record_path() -> String {
     ObjectPath::CollectionRecord {
         collection: collection(),
@@ -261,6 +250,109 @@ async fn a_wound_during_an_in_doubt_join_stays_pinned() {
     );
 
     let worker = worker.lock().unwrap().expect("the split sent a join CAS");
+    assert!(matches!(
+        stored_status(&peer, &worker).await,
+        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+    ));
+}
+
+// The gate CAS of a split on the root leaf stays in doubt, and this instance
+// wounds the worker of the split while the CAS is in flight. The gate adds a
+// holder, so the abort of the worker must stay pinned while the CAS can still
+// land (ADR-117).
+#[tokio::test(start_paused = true)]
+async fn a_wound_during_an_in_doubt_gate_stays_pinned() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let peer = store_with_backend(memory);
+    let (_s, sp, mon) = split_fixture(&hooks).await;
+    let worker = Arc::new(Mutex::new(None));
+    // The first gate CAS gets no reply, and every later operation on the root
+    // fails too, so the fence cannot decide the CAS.
+    hooks.set_before({
+        let worker = worker.clone();
+        let root = root_path().to_string();
+        move |op| {
+            let gated = gated_holder(op, &root);
+            let mut known = worker.lock().unwrap();
+            let wound = known.is_none().then_some(gated).flatten();
+            if let Some(id) = wound {
+                *known = Some(id);
+            }
+            let fail = op.path() == root && known.is_some();
+            let mon = mon.clone();
+            Box::pin(async move {
+                if let Some(id) = wound {
+                    assert_eq!(mon.preempt_tx(&id).await.unwrap(), TxFinalStatus::Aborted);
+                }
+                if fail {
+                    return Err(BackendError::Unavailable("no reply".into()));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    assert!(
+        split_path(&sp, &root_path(), &SplitReason::SoftCap)
+            .await
+            .is_err()
+    );
+
+    let worker = worker.lock().unwrap().expect("the split sent a gate CAS");
+    assert!(matches!(
+        stored_status(&peer, &worker).await,
+        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+    ));
+}
+
+// The gate CAS of a split beneath the topology participant of another change,
+// such as a parent split of recovery, stays in doubt. The worker joins no
+// record, but its gate adds a holder. So its abort stays pinned and gives the
+// worker a final status, which a peer that finds a late gate can read
+// (ADR-117).
+#[tokio::test(start_paused = true)]
+async fn an_in_doubt_gate_of_a_joined_split_leaves_a_final_status() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let peer = store_with_backend(memory);
+    let (_s, sp, mon) = split_fixture(&hooks).await;
+    let participant = tx_id(b"participant");
+    mon.begin_tx(&participant);
+    let worker = Arc::new(Mutex::new(None));
+    // The first gate CAS gets no reply, and every later operation on the root
+    // fails too, so the fence cannot decide the CAS.
+    hooks.set_before({
+        let worker = worker.clone();
+        let root = root_path().to_string();
+        move |op| {
+            let mut known = worker.lock().unwrap();
+            if known.is_none() {
+                *known = gated_holder(op, &root);
+            }
+            let fail = op.path() == root && known.is_some();
+            Box::pin(std::future::ready(if fail {
+                Err(BackendError::Unavailable("no reply".into()))
+            } else {
+                Ok(())
+            })) as HookFuture
+        }
+    });
+
+    let split = sp
+        .changes
+        .split_path(
+            &root_path(),
+            &SplitReason::SoftCap,
+            StructuralTopology::Joined(&participant),
+        )
+        .await;
+
+    assert!(
+        matches!(split, Err(TransError::MutationInDoubt(_))),
+        "{split:?}"
+    );
+    let worker = worker.lock().unwrap().expect("the split sent a gate CAS");
     assert!(matches!(
         stored_status(&peer, &worker).await,
         TxCommitStatus::Wounded | TxCommitStatus::BlindWounded

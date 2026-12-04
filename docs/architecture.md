@@ -587,8 +587,11 @@ tombstone reclamation, and only after the leaf changed. Each change of a node
 changes its node sequence, so a state of a node never repeats. Before a
 round plans on a leaf in the state that an in-doubt CAS expected, it writes the
 leaf again to fence that CAS
-([ADR-105](adr/105-a-node-state-never-repeats.md)). Otherwise,
-the transaction can report an in-doubt error.
+([ADR-105](adr/105-a-node-state-never-repeats.md)). Each node convergence
+outside the coordinator fences an in-doubt CAS in the same way, and a CAS that
+adds a holder and stays in doubt pins its owner
+([ADR-117](adr/117-an-in-doubt-node-cas-is-fenced-before-its-owner-decides.md)).
+Otherwise, the transaction can report an in-doubt error.
 If the reads are still valid, the transaction can try a direct commit again. An
 invalidated read causes a body replay. If pruning a holder with a final status
 changed the temporary generation and caused validation to

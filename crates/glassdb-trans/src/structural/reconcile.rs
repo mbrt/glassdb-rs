@@ -192,13 +192,14 @@ impl ParentReconciler {
                 ObjectPath::Node { id, .. } => Some(*id),
                 _ => return Err(TransError::other("router returned a non-node parent path")),
             };
-            let Some((lock_id, locked_parent, observation)) = self
+            let Some((owner, locked_parent, observation)) = self
                 .structure
                 .begin_gated_worker(collection, parent_id.as_ref())
                 .await?
             else {
                 continue;
             };
+            let lock_id = *owner.id();
             let reconciled = self
                 .reconcile_gated_parent(
                     collection,
@@ -212,7 +213,7 @@ impl ParentReconciler {
                 .await;
             let released = self
                 .structure
-                .finish_gated_worker(collection, parent_id.as_ref(), &lock_id)
+                .finish_gated_worker(collection, parent_id.as_ref(), owner)
                 .await;
             let Some(gated) = reconciled? else {
                 let _ = released;

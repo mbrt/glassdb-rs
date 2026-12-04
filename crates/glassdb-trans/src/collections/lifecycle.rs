@@ -411,6 +411,16 @@ impl CollectionLifecycle {
                 },
             )
             .await?;
+        // A drop intent adds a holder, so its owner must know whether it can
+        // still land (ADR-117).
+        let fenced = match fenced {
+            Fenced::Converged(fenced) => fenced,
+            Fenced::InDoubt => {
+                return Err(TransError::MutationInDoubt(format!(
+                    "drop intent of {id} on {path}"
+                )));
+            }
+        };
         match fenced {
             Converged::Written { .. } | Converged::Done(()) => Ok(true),
             Converged::Missing => Ok(false),
@@ -514,7 +524,8 @@ impl CollectionLifecycle {
                     }))
                 },
             )
-            .await?;
+            .await?
+            .or_unavailable()?;
         match cleared {
             Converged::Written { .. } => Ok(Some(true)),
             Converged::Done(()) => Ok(Some(false)),
@@ -1233,6 +1244,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(frozen.topology_freeze(), Some(&drop_id));
+    }
+
+    // ADR-117: a drop intent adds a holder. When its CAS and the fence of the
+    // CAS stay in doubt, the owner learns that the intent can still land, so
+    // that its commit pass keeps the identity pinned.
+    #[tokio::test]
+    async fn an_in_doubt_drop_intent_can_still_land() {
+        let hooks = HookBackend::new(Arc::new(MemoryBackend::new()));
+        let owner = AssemblyFixture::new(
+            hooks.clone(),
+            DbPrefix::try_from("db").unwrap(),
+            &EngineConfig::default(),
+        );
+        let lifecycle = lifecycle(&owner);
+        let collection = CollectionAddress::new("db", CollectionId::from_bytes([17; 16]));
+        let mut change = CollectionChange {
+            parent: CollectionAddress::root("db"),
+            name: CollectionName::new("child").unwrap(),
+            collection: collection.clone(),
+            expected: None,
+            op: CollectionOp::Create,
+        };
+        lifecycle
+            .prepare_collections(std::slice::from_ref(&change))
+            .await
+            .unwrap();
+        change.expected = Some(collection.id());
+        change.op = CollectionOp::Drop;
+        let dropper = tx_id(&[1]);
+        owner.monitor.begin_tx(&dropper);
+        let root = ObjectPath::TreeRoot {
+            collection: collection.clone(),
+        }
+        .to_string();
+        hooks.set_before(move |op| {
+            let refused = matches!(op, BackendOp::WriteIf { path, .. } if *path == root);
+            Box::pin(std::future::ready(if refused {
+                Err(BackendError::Unavailable("no reply".into()))
+            } else {
+                Ok(())
+            })) as HookFuture
+        });
+
+        let installed = lifecycle
+            .install_drop_intents(&dropper, std::slice::from_ref(&change))
+            .await;
+
+        assert!(
+            installed.as_ref().is_err_and(TransError::write_may_land),
+            "{installed:?}"
+        );
     }
 
     #[tokio::test]

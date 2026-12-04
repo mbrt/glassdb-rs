@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+use glassdb_backend::BackendError;
 use glassdb_backend::middleware::HookOutcome;
 
 // Leaves below four live entries are underfull, and a merged leaf may hold at
@@ -709,6 +710,38 @@ async fn a_merge_that_loses_its_drain_abandons_the_absorb() {
         assert_not_merged(&local, &[b"a", b"b"], &[b"m", b"n"]).await;
         assert_eq!(sp.stats_and_reset().merges.completed, 0, "{loss:?}");
     }
+}
+
+// ADR-117: the absorb CAS lands, but its result is lost. The fence of the
+// CAS decides again on the absorbed target, and the merge goes on as after a
+// landed absorb.
+#[tokio::test]
+async fn a_merge_whose_absorb_result_is_lost_still_lands() {
+    let memory = Arc::new(MemoryBackend::new());
+    let peer = store_with_backend(memory.clone());
+    seed_two_leaves(&peer, &[b"a", b"b"], &[b"m", b"n"]).await;
+    let hook = HookBackend::new(memory);
+    let local = store_with_backend(hook.clone());
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&local, &bg, mergeable());
+    let target = node_path("L1").to_string();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    hook.set_after(move |op, outcome: HookOutcome<'_>| {
+        let lose = matches!(op, BackendOp::WriteIf { .. })
+            && op.path() == target
+            && outcome.is_success()
+            && armed.swap(false, Ordering::SeqCst);
+        Box::pin(std::future::ready(if lose {
+            Err(BackendError::Unavailable("ack lost".into()))
+        } else {
+            Ok(())
+        })) as HookFuture
+    });
+
+    merge_l0(&sp).await.unwrap();
+
+    hook.clear_after();
+    assert_merged(&local).await;
 }
 
 // The absorb lands only while the target has the membership generation that

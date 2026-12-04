@@ -598,8 +598,14 @@ impl MemberPolicy for StructuralGateOperation {
         false
     }
 
-    fn exhausted_outcome(&self, _in_doubt: bool) -> MemberOutcome {
-        MemberOutcome::Conflict
+    /// A gate CAS that can still land adds a holder, so its owner must know
+    /// it (ADR-117).
+    fn exhausted_outcome(&self, in_doubt: bool) -> MemberOutcome {
+        if in_doubt {
+            MemberOutcome::InDoubt("the structural gate CAS can still land".into())
+        } else {
+            MemberOutcome::Conflict
+        }
     }
 
     /// The structural change that takes the gate checks the node again
@@ -629,6 +635,16 @@ impl LeafOperation for StructuralGateOperation {
     }
 
     fn complete(&self, outcome: Option<CoordinatedOutcome>) -> Result<Self::Output, TransError> {
+        if let Some(CoordinatedOutcome {
+            outcome: MemberOutcome::InDoubt(reason),
+            ..
+        }) = &outcome
+        {
+            return Err(TransError::MutationInDoubt(format!(
+                "structural gate of {} on {}: {reason}",
+                self.id, self.path
+            )));
+        }
         let Some(CoordinatedOutcome {
             outcome:
                 MemberOutcome::Locked {

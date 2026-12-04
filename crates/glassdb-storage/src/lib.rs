@@ -40,9 +40,9 @@ pub mod sim {
 pub use cache_stats::CacheStats;
 pub use cached_store::{
     CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutSearch, CutTarget, Decision,
-    Observation, ObservationCheck, Revision,
+    Fenced, Observation, ObservationCheck, Revision,
 };
-pub use collection_store::{CollectionRecord, CollectionStore, Fenced};
+pub use collection_store::{CollectionRecord, CollectionStore};
 pub use disk_cache::{
     OpenedPersistentCache, PersistentCache, PersistentCacheConfig, PersistentCacheMedia,
 };

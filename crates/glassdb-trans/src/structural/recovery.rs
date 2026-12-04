@@ -1207,7 +1207,8 @@ impl StructuralRecovery {
                     Ok::<_, TransError>(Decision::Write(node, true))
                 },
             )
-            .await?;
+            .await?
+            .or_unavailable()?;
         match fenced {
             Converged::Written { value, .. } | Converged::Done(value) | Converged::Stop(value) => {
                 Ok(value)

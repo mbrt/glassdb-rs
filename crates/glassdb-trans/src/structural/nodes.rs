@@ -6,14 +6,14 @@ use glassdb_concurr::rt;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, StructuralIntentId, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
 use glassdb_storage::{
-    CasRetries, Converged, Decision, LeafObservation, LockType, MergeTarget, Node, NodeStore,
-    Requirement, StorageError,
+    CasRetries, Converged, Decision, Fenced, LeafObservation, LockType, MergeTarget, Node,
+    NodeStore, Requirement, StorageError,
 };
 
 use crate::error::TransError;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::LeafCoordinator;
-use crate::monitor::Monitor;
+use crate::monitor::{Monitor, OwnerOperation};
 use crate::node_locking::{
     GateAcquisition, NodeLockReconciler, StructuralGateOperation, StructuralGateOutcome,
 };
@@ -51,8 +51,49 @@ impl StructuralNodeAccess {
         self.mon.begin_tx(id);
     }
 
+    /// Registers a worker identity under its owner operation, which
+    /// [`Self::end_worker`] settles. A worker that cannot open the operation
+    /// is retired at once.
+    pub(super) async fn begin_owned_worker(&self, id: &TxId) -> Result<OwnerOperation, TransError> {
+        self.begin_worker(id);
+        match self.mon.begin_owner_operation(id) {
+            Ok(owner) => Ok(owner),
+            Err(error) => {
+                self.finalize_worker(id).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Settles the owner operation of a worker from
+    /// [`Self::begin_owned_worker`] after its work ended with `result`, and
+    /// retires the worker. If a gate CAS of the worker can still land, the
+    /// worker is aborted as pinned, so that a late gate keeps a holder with a
+    /// final status (ADR-117).
+    pub(super) async fn end_worker<T>(
+        &self,
+        owner: OwnerOperation,
+        result: &Result<T, TransError>,
+    ) {
+        let id = *owner.id();
+        let may_land = result.as_ref().is_err_and(TransError::write_may_land);
+        owner.settle(may_land);
+        if !may_land {
+            self.finalize_worker(&id).await;
+            return;
+        }
+        if let Err(error) = self.mon.abort_owned_tx(&id).await {
+            tracing::debug!(
+                target: "glassdb::restructurer",
+                error = %error,
+                "abandoning structural worker failed"
+            );
+        }
+    }
+
     /// Registers a new worker identity and acquires one node's structural gate
-    /// under wound-wait.
+    /// under wound-wait, under the owner operation of the worker, which
+    /// [`Self::finish_gated_worker`] settles.
     ///
     /// `None` reports that the gate was not taken — contention, a wait, or a
     /// lost CAS — and that the identity is already retired, so the caller can
@@ -61,21 +102,17 @@ impl StructuralNodeAccess {
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-    ) -> Result<Option<(TxId, Node, LeafObservation)>, TransError> {
+    ) -> Result<Option<(OwnerOperation, Node, LeafObservation)>, TransError> {
         let id = TxId::new_at(rt::system_now());
-        self.begin_worker(&id);
-        match self
+        let owner = self.begin_owned_worker(&id).await?;
+        let acquired = self
             .acquire_structural_gate(collection, node_id, &id, GateAcquisition::WoundWait)
-            .await
-        {
-            Ok(Some((node, observation))) => Ok(Some((id, node, observation))),
-            Ok(None) => {
-                self.finalize_worker(&id).await;
-                Ok(None)
-            }
-            Err(error) => {
-                self.finalize_worker(&id).await;
-                Err(error)
+            .await;
+        match acquired {
+            Ok(Some((node, observation))) => Ok(Some((owner, node, observation))),
+            acquired => {
+                self.end_worker(owner, &acquired).await;
+                acquired.map(|_| None)
             }
         }
     }
@@ -136,7 +173,8 @@ impl StructuralNodeAccess {
                     }))
                 },
             )
-            .await?;
+            .await?
+            .or_unavailable()?;
         match released {
             Converged::Written { .. } | Converged::Done(()) => Ok(()),
             Converged::Missing => Err(StorageError::NotFound.into()),
@@ -222,18 +260,22 @@ impl StructuralNodeAccess {
 
     /// Releases the structural gate of a worker from
     /// [`Self::begin_gated_worker`] and retires its identity.
+    ///
+    /// A release CAS removes a holder, so it needs no pin, and the owner
+    /// operation ends as complete (ADR-106).
     pub(super) async fn finish_gated_worker(
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-        id: &TxId,
+        owner: OwnerOperation,
     ) -> Result<(), TransError> {
+        let id = *owner.id();
         // Proof: shared local knowledge (same cache, one acquisition). The
         // worker acquired the gate through this cache.
         let release = self
-            .release_structural_gate(collection, node_id, id, Requirement::ANY)
+            .release_structural_gate(collection, node_id, &id, Requirement::ANY)
             .await;
-        self.finalize_worker(id).await;
+        self.end_worker(owner, &release).await;
         release
     }
 
@@ -307,6 +349,16 @@ impl StructuralNodeAccess {
                 },
             )
             .await?;
+        // The gate adds a holder, so its owner must know whether it can still
+        // land (ADR-117).
+        let gated = match gated {
+            Fenced::Converged(gated) => gated,
+            Fenced::InDoubt => {
+                return Err(TransError::MutationInDoubt(format!(
+                    "structural gate of {id} on {path}"
+                )));
+            }
+        };
         Ok(match gated {
             // The CAS receipt holds the gated state itself. A re-read reports
             // whatever revision this database knows of by then, which the caller
@@ -347,7 +399,8 @@ impl StructuralNodeAccess {
                     }))
                 },
             )
-            .await?;
+            .await?
+            .or_unavailable()?;
         match updated {
             Converged::Written { .. } | Converged::Done(()) | Converged::Missing => Ok(()),
             Converged::Stop(()) | Converged::Exhausted => Err(TransError::Retry),

@@ -13,8 +13,8 @@ use glassdb_backend as backend;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, Converged, CutSearch, Decision, Observation,
-    ObservationCheck, Requirement,
+    CachedStore, CasResult, CasRetries, Codec, CutSearch, Decision, Fenced, Observation,
+    ObservationCheck, Requirement, Sequenced,
 };
 use crate::error::StorageError;
 use crate::leaf::LeafBody;
@@ -456,14 +456,20 @@ impl NodeStore {
     /// cache already holds a state that is as new as the premise, for example
     /// because this caller wrote it.
     ///
-    /// An in-doubt CAS is an error.
+    /// Each CAS that comes back in doubt is fenced before the convergence
+    /// decides again (ADR-117), so `decide` must give the same result on a
+    /// state that its own CAS changed, for example "already held". Returns
+    /// [`Fenced::InDoubt`] when the fence of a CAS is in doubt too, so that CAS
+    /// can still land. A caller whose CAS adds a holder must then keep its
+    /// owner pinned. Any other error comes from a read or from `decide`, and
+    /// no CAS of the convergence can land after it.
     pub async fn converge<T, E, F, Fut>(
         &self,
         path: &ObjectPath,
         proof: Requirement,
         retries: CasRetries,
         mut decide: F,
-    ) -> Result<Converged<Node, T>, E>
+    ) -> Result<Fenced<Node, T>, E>
     where
         E: From<StorageError>,
         F: FnMut(Node, LeafObservation) -> Fut,
@@ -471,21 +477,14 @@ impl NodeStore {
     {
         validate_node_path(path)?;
         self.nodes
-            .converge(path.clone(), proof, retries, |node, observation| {
+            .converge_fenced(path.clone(), proof, retries, |node, observation| {
                 let decided = decide(node, observation.clone());
                 async move {
                     let decision = decided.await?;
-                    Ok(match decision {
-                        Decision::Write(node, value) => {
-                            debug_assert!(no_key_lock_outlives_membership(&observation, &node));
-                            Decision::Write(following(&observation, node)?, value)
-                        }
-                        Decision::Advance(node) => {
-                            debug_assert!(no_key_lock_outlives_membership(&observation, &node));
-                            Decision::Advance(following(&observation, node)?)
-                        }
-                        decision => decision,
-                    })
+                    if let Decision::Write(node, _) | Decision::Advance(node) = &decision {
+                        debug_assert!(no_key_lock_outlives_membership(&observation, node));
+                    }
+                    Ok(decision)
                 }
             })
             .await
@@ -699,14 +698,17 @@ fn validate_node_path(path: &ObjectPath) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cached_store::Revision;
+    use crate::cached_store::{Converged, Revision};
     use crate::node::IndexNode;
     use crate::timeline::StalenessCutoff;
     use crate::{LeafEntry, Timeline};
 
     use glassdb_backend::Backend;
+    use glassdb_backend::BackendError;
     use glassdb_backend::memory::MemoryBackend;
-    use glassdb_backend::middleware::{OpLog, RecordingBackend};
+    use glassdb_backend::middleware::{
+        BackendOp, HookBackend, HookFuture, HookOutcome, OpLog, RecordingBackend,
+    };
     use glassdb_data::TxId;
 
     struct TestStore {
@@ -1438,6 +1440,8 @@ mod tests {
             )
             .await
             .unwrap()
+            .or_unavailable()
+            .unwrap()
     }
 
     async fn drop_intent(store: &TestStore) -> Option<TxId> {
@@ -1494,6 +1498,86 @@ mod tests {
         assert_eq!(drop_intent(&peer).await, None);
     }
 
+    /// Installs the drop intent of `owner` on node 1, as a holder does: an
+    /// intent that is already there needs no change.
+    async fn install_intent(nodes: &NodeStore, owner: &TxId) -> Fenced<Node, ()> {
+        nodes
+            .converge(
+                &node_path(1),
+                Requirement::ANY,
+                CasRetries::Bounded(8),
+                |mut node, _| {
+                    std::future::ready(Ok::<_, StorageError>(
+                        if node.drop_intent() == Some(owner) {
+                            Decision::Done(())
+                        } else {
+                            node.set_drop_intent(*owner);
+                            Decision::Write(node, ())
+                        },
+                    ))
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    // ADR-117: a CAS that landed but whose result was lost is fenced. The
+    // convergence then decides again on the state that the CAS installed, and
+    // sees that the holder is in place.
+    #[tokio::test]
+    async fn a_landed_cas_with_a_lost_result_is_decided_again() {
+        let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        seed_empty_leaf(&inner, &node_id(1)).await;
+        let hook = HookBackend::new(inner.clone());
+        let store = store_over(hook.clone());
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        hook.set_after({
+            let lost = lost.clone();
+            move |op, outcome: HookOutcome<'_>| {
+                let lose = matches!(op, BackendOp::WriteIf { .. })
+                    && outcome.is_success()
+                    && !lost.swap(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(std::future::ready(if lose {
+                    Err(BackendError::Unavailable("ack lost".into()))
+                } else {
+                    Ok(())
+                })) as HookFuture
+            }
+        });
+        let owner = TxId::with_priority(0, b"owner");
+
+        assert!(matches!(
+            install_intent(&store, &owner).await,
+            Fenced::Converged(Converged::Done(()))
+        ));
+        assert!(lost.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(drop_intent(&store_over(inner)).await, Some(owner));
+    }
+
+    // ADR-117: when the fence of a CAS is in doubt too, the convergence
+    // reports that the CAS can still land.
+    #[tokio::test]
+    async fn a_cas_whose_fence_is_in_doubt_stays_in_doubt() {
+        let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        seed_empty_leaf(&inner, &node_id(1)).await;
+        let hook = HookBackend::new(inner);
+        let store = store_over(hook.clone());
+        hook.set_before(|op| {
+            let refused = matches!(op, BackendOp::WriteIf { .. });
+            Box::pin(std::future::ready(if refused {
+                Err(BackendError::Unavailable("refused".into()))
+            } else {
+                Ok(())
+            })) as HookFuture
+        });
+        let owner = TxId::with_priority(0, b"owner");
+
+        assert!(matches!(
+            install_intent(&store, &owner).await,
+            Fenced::InDoubt
+        ));
+    }
+
     // A cached absence is a result without a write too. Only the proof
     // requirement makes the step see the node that a peer created.
     #[tokio::test]
@@ -1526,6 +1610,8 @@ mod tests {
                     },
                 )
                 .await
+                .unwrap()
+                .or_unavailable()
                 .unwrap()
         };
 
@@ -1561,6 +1647,8 @@ mod tests {
                 },
             )
             .await
+            .unwrap()
+            .or_unavailable()
             .unwrap();
 
         assert!(matches!(result, Converged::Stop(())));
@@ -1604,6 +1692,8 @@ mod tests {
                 },
             )
             .await
+            .unwrap()
+            .or_unavailable()
             .unwrap();
 
         assert!(matches!(result, Converged::Done(())));
@@ -1640,6 +1730,8 @@ mod tests {
                 },
             )
             .await
+            .unwrap()
+            .or_unavailable()
             .unwrap();
 
         assert!(matches!(result, Converged::Done(())));
@@ -1670,6 +1762,8 @@ mod tests {
                 std::future::ready(Ok::<_, StorageError>(decision))
             })
             .await
+            .unwrap()
+            .or_unavailable()
             .unwrap();
         assert!(matches!(result, Converged::Done(())));
         started.elapsed()
@@ -1709,6 +1803,8 @@ mod tests {
                 },
             )
             .await
+            .unwrap()
+            .or_unavailable()
             .unwrap();
 
         assert!(matches!(result, Converged::Exhausted));

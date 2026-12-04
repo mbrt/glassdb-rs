@@ -593,6 +593,17 @@ pub struct Node {
     node_sequence: u32,
 }
 
+impl crate::cached_store::Sequenced for Node {
+    fn sequence(&self) -> u32 {
+        self.node_sequence
+    }
+
+    fn following(mut self, expected: &Node) -> Self {
+        self.node_sequence = expected.node_sequence.wrapping_add(1);
+        self
+    }
+}
+
 impl Node {
     /// Creates a leaf node that covers the whole key space (high-key +infinity, no
     /// right sibling) from `leaf` — the shape of a brand-new root.
@@ -1008,12 +1019,6 @@ impl Node {
     /// node sequence.
     pub(crate) fn created(mut self) -> Self {
         self.node_sequence = crate::sequence::random_start();
-        self
-    }
-
-    /// Returns the node as the change that follows `expected`.
-    pub(crate) fn following(mut self, expected: &Node) -> Self {
-        self.node_sequence = expected.node_sequence.wrapping_add(1);
         self
     }
 

@@ -787,7 +787,10 @@ impl StructuralChangeAttempt<'_, TxId> {
     /// Makes the change beneath the topology participant of another change.
     async fn run_joined(&self, participant: &TxId) -> Result<(), TransError> {
         let lifecycle = self.lifecycle;
-        lifecycle.structural_nodes.begin_worker(&self.identity);
+        let owner = lifecycle
+            .structural_nodes
+            .begin_owned_worker(&self.identity)
+            .await?;
         let result = match self.prepare_intent(participant).await {
             Ok(prepared) => {
                 let cancellation = prepared.cancellation_witness();
@@ -796,10 +799,7 @@ impl StructuralChangeAttempt<'_, TxId> {
             }
             Err(error) => Err(error),
         };
-        lifecycle
-            .structural_nodes
-            .finalize_worker(&self.identity)
-            .await;
+        lifecycle.structural_nodes.end_worker(owner, &result).await;
         if result.is_err() {
             lifecycle.recovery_wake.notify_one();
         }
