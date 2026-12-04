@@ -141,7 +141,9 @@ pub(crate) enum MemberOutcome {
     Wait(TxId),
     /// The bounded CAS budget was exhausted under churn, or a stage that does
     /// not add a user key reached the absolute object limit. Release and
-    /// re-lock while the hinted split makes progress.
+    /// re-lock while the hinted split makes progress. An acquire also returns
+    /// it, with nothing staged, when this instance knows its transaction as
+    /// final.
     Conflict,
     /// A stage that adds leaf entries does not fit the leaf now. Nothing was
     /// staged for this member; retry after the pending split relieves the leaf.

@@ -387,6 +387,23 @@ struct AcquireOperation {
 #[async_trait]
 impl MemberPolicy for AcquireOperation {
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
+        // An older member of the same round can drop the locks of this
+        // transaction, when this instance knows it as wounded, before this
+        // member resolves (ADR-028). A stage would then keep a key lock after
+        // the membership lock of this transaction is gone (ADR-077). A wounded
+        // transaction never commits, so it stages no lock. Its caller sees a
+        // conflict, and then the wound.
+        // Proof: stable fact (transaction lifecycle). A final record never
+        // becomes pending again. A wound that this instance does not know yet
+        // only leaves the stage below as before.
+        if matches!(
+            ctx.tmon.known_final_status(&self.id),
+            Some(TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
+        ) {
+            return Ok(Step::Skip {
+                outcome: MemberOutcome::Conflict,
+            });
+        }
         let mut draft = staged.draft();
         let reconciler = NodeLockReconciler::new(ctx.key_state, ctx.tmon, &self.id);
         if let Some(holder) = reconciler.admit_non_structural(draft.locks_mut()).await? {
@@ -986,9 +1003,10 @@ fn release_changes(id: &TxId, draft: &mut StageDraft<'_>) {
 pub(crate) enum LockOutcome {
     /// All locks held; drives write-back on commit.
     Locked(LockedTx),
-    /// Lost a CAS-contention race or reached the absolute object limit without
-    /// adding a user key. The caller retains landed same-identity holds and
-    /// retries the complete access set. Sustained parallel contention requests
+    /// Lost a CAS-contention race, reached the absolute object limit without
+    /// adding a user key, or this instance knows the transaction as final.
+    /// The caller retains landed same-identity holds and retries the complete
+    /// access set. Sustained parallel contention requests
     /// owner-level renewal before sorted serial acquisition.
     Conflict,
     /// A stage that adds leaf entries does not fit the leaf now. The caller
@@ -1504,7 +1522,7 @@ mod tests {
     use crate::engine::{AssemblyFixture, EngineConfig};
     use crate::key_state_resolver::KeyStateResolver;
     use crate::leaf_coord::{CoordinatorConfig, NoStructuralHints};
-    use crate::monitor::ProtocolTiming;
+    use crate::monitor::{ProtocolTiming, TxFinalStatus};
     use futures::future::poll_fn;
     use glassdb_backend::middleware::{
         BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend,
@@ -2385,6 +2403,66 @@ mod tests {
             ctx.monitor.tx_status(&young).await.unwrap(),
             TxCommitStatus::BlindWounded
         );
+    }
+
+    // In one round, an older member drops the key and membership locks of a
+    // holder that this instance knows as wounded, and then the member of that
+    // holder resolves against the stage. The member must stage no key lock,
+    // because its membership lock is gone (ADR-077).
+    #[tokio::test(start_paused = true)]
+    async fn a_wounded_member_stages_nothing_after_an_older_member_drops_its_locks() {
+        let window = Duration::from_millis(10);
+        let (locker, ctx) = new_test_locker_with_window(
+            Arc::new(MemoryBackend::new()),
+            NodeSizePolicy::default(),
+            NonZeroUsize::MIN,
+            window,
+        )
+        .await;
+        seed_committed(&ctx, b"k0", b"v0").await;
+        seed_committed(&ctx, b"k1", b"v0").await;
+        let wounded = mk_tid(2, "wounded");
+        ctx.monitor.begin_tx(&wounded);
+        let delete = || KeyIntent {
+            desired: Desired::Delete,
+            ..put_intent(b"k0")
+        };
+        lock_ok(&locker, &wounded, &group_of(b"k0", delete())).await;
+        assert_eq!(
+            ctx.monitor.preempt_tx(&wounded).await.unwrap(),
+            TxFinalStatus::Aborted
+        );
+        let older = mk_tid(1, "older");
+        ctx.monitor.begin_tx(&older);
+        ctx.coord.stats_and_reset();
+
+        let keys = locker.keys();
+        let (deletes, writes) = (
+            group_of(b"k0", delete()),
+            group_of(b"k1", put_intent(b"k1")),
+        );
+        let (deleted, write) = tokio::join!(
+            keys.lock_leaves_at(&older, &deletes, false, Requirement::ANY),
+            keys.lock_leaves_at(&wounded, &writes, false, Requirement::ANY),
+        );
+
+        assert_eq!(ctx.coord.stats_and_reset().rounds, 1);
+        assert!(matches!(deleted.unwrap(), LeafSetOutcome::Locked(_)));
+        assert!(matches!(write.unwrap(), LeafSetOutcome::Conflict));
+        let k1 = entry_of(&ctx, b"k1").await.unwrap();
+        assert!(k1.lock_holders().is_empty());
+        let k0 = entry_of(&ctx, b"k0").await.unwrap();
+        assert_eq!(k0.lock_holders(), std::slice::from_ref(&older));
+        let root = ctx
+            .nodes
+            .load_leaf(
+                &root_path(),
+                Requirement::after(ctx.timeline.currentness_barrier()),
+            )
+            .await
+            .unwrap();
+        let membership = root.node().membership_lock();
+        assert!(membership.contains(&older) && !membership.contains(&wounded));
     }
 
     // A writer that drops an aborted or wounded holder also removes the other
