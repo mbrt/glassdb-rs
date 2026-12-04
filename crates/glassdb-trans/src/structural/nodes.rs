@@ -13,7 +13,7 @@ use glassdb_storage::{
 use crate::error::TransError;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::LeafCoordinator;
-use crate::monitor::Monitor;
+use crate::monitor::{Monitor, OwnerOperation};
 use crate::node_locking::{
     GateAcquisition, NodeLockReconciler, StructuralGateOperation, StructuralGateOutcome,
 };
@@ -46,9 +46,11 @@ impl StructuralNodeAccess {
     }
 
     /// Registers a worker's ephemeral wound-wait identity, which
-    /// [`Self::finalize_worker`] retires.
-    pub(super) fn begin_worker(&self, id: &TxId) {
-        self.mon.begin_tx(id);
+    /// [`Self::finalize_worker`] retires. The worker keeps the internal owner
+    /// lifecycle, so each wound of it stays pinned: its owner commits it and
+    /// never acknowledges a wound.
+    pub(super) fn begin_worker(&self, id: &TxId) -> OwnerOperation {
+        self.mon.begin_internal_tx(id)
     }
 
     /// Registers a new worker identity and acquires one node's structural gate
@@ -61,20 +63,19 @@ impl StructuralNodeAccess {
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-    ) -> Result<Option<(TxId, Node, LeafObservation)>, TransError> {
-        let id = TxId::new_at(rt::system_now());
-        self.begin_worker(&id);
+    ) -> Result<Option<(OwnerOperation, Node, LeafObservation)>, TransError> {
+        let worker = self.begin_worker(&TxId::new_at(rt::system_now()));
         match self
-            .acquire_structural_gate(collection, node_id, &id, GateAcquisition::WoundWait)
+            .acquire_structural_gate(collection, node_id, &worker, GateAcquisition::WoundWait)
             .await
         {
-            Ok(Some((node, observation))) => Ok(Some((id, node, observation))),
+            Ok(Some((node, observation))) => Ok(Some((worker, node, observation))),
             Ok(None) => {
-                self.finalize_worker(&id).await;
+                self.finalize_worker(worker).await;
                 Ok(None)
             }
             Err(error) => {
-                self.finalize_worker(&id).await;
+                self.finalize_worker(worker).await;
                 Err(error)
             }
         }
@@ -87,9 +88,10 @@ impl StructuralNodeAccess {
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-        id: &TxId,
+        owner: &OwnerOperation,
         acquisition: GateAcquisition,
     ) -> Result<Option<(Node, LeafObservation)>, TransError> {
+        let id = owner.id();
         let path = ObjectPath::tree_node(collection, node_id);
         // This read only selects the acquisition path. A missing root only
         // delays the work, so it needs no proof. Publication still needs the
@@ -206,10 +208,15 @@ impl StructuralNodeAccess {
     /// Finalizes a worker's ephemeral wound-wait identity without creating a
     /// transaction record. Structural state, not transaction status, records
     /// the durable outcome of the worker's change.
-    pub(super) async fn finalize_worker(&self, id: &TxId) {
+    pub(super) async fn finalize_worker(&self, worker: OwnerOperation) {
+        let id = *worker.id();
+        // The token of a worker opens no owner operation, so dropping it
+        // changes nothing. A real operation would stay unresolved, which keeps
+        // each wound of the worker pinned.
+        drop(worker);
         if let Err(error) = self
             .mon
-            .commit_tx(TxRecord::new(*id, TxCommitStatus::Committed))
+            .commit_tx(TxRecord::new(id, TxCommitStatus::Committed))
             .await
         {
             tracing::debug!(
@@ -226,14 +233,14 @@ impl StructuralNodeAccess {
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-        id: &TxId,
+        worker: OwnerOperation,
     ) -> Result<(), TransError> {
         // Proof: shared local knowledge (same cache, one acquisition). The
         // worker acquired the gate through this cache.
         let release = self
-            .release_structural_gate(collection, node_id, id, Requirement::ANY)
+            .release_structural_gate(collection, node_id, worker.id(), Requirement::ANY)
             .await;
-        self.finalize_worker(id).await;
+        self.finalize_worker(worker).await;
         release
     }
 

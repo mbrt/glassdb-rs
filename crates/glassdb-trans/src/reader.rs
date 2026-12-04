@@ -250,6 +250,7 @@ mod tests {
     use super::*;
     use crate::engine::{AssemblyFixture, EngineConfig};
     use crate::key_state_resolver::KeyStateResolver;
+    use crate::monitor::OwnerOperation;
     use crate::retry_timing::RetryTiming;
     use glassdb_backend::memory::MemoryBackend;
     use glassdb_data::{CollectionAddress, DbPrefix, TxId};
@@ -387,7 +388,12 @@ mod tests {
                     assert!(matches!(
                         locker
                             .keys()
-                            .lock_at(&writer, &accesses, false, Requirement::ANY)
+                            .lock_at(
+                                &OwnerOperation::internal(&writer),
+                                &accesses,
+                                false,
+                                Requirement::ANY
+                            )
                             .await
                             .unwrap(),
                         LockOutcome::Locked(_)
@@ -549,9 +555,12 @@ mod tests {
                 let locker = new_locker(&local);
                 let outcome = tokio::time::timeout(
                     timeout,
-                    locker
-                        .keys()
-                        .lock_at(&writer, &accesses, false, Requirement::ANY),
+                    locker.keys().lock_at(
+                        &OwnerOperation::internal(&writer),
+                        &accesses,
+                        false,
+                        Requirement::ANY,
+                    ),
                 )
                 .await
                 .expect("the lock of b did not finish")

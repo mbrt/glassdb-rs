@@ -67,13 +67,15 @@ impl TopologyMembership {
             .await
     }
 
-    /// Admits `ids` as topology participants of `collection`, with one CAS
-    /// for all of them.
+    /// Admits the identities of `participants` as topology participants of
+    /// `collection`, with one CAS for all of them.
     pub(super) async fn join(
         &self,
         collection: &CollectionAddress,
-        ids: &[TxId],
+        participants: &[&OwnerOperation],
     ) -> Result<(), TransError> {
+        let ids: Vec<TxId> = participants.iter().map(|owner| *owner.id()).collect();
+        let ids = &ids[..];
         let decide = |mut record: CollectionRecord, _| async move {
             // Proof: shared local knowledge (same cache, one
             // acquisition, final before foreign removal). An admitted

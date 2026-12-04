@@ -107,7 +107,12 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
     let (node, observation) = sp
         .changes
         .structural_nodes
-        .acquire_structural_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
+        .acquire_structural_gate(
+            &collection(),
+            None,
+            &OwnerOperation::internal(&worker),
+            GateAcquisition::WoundWait,
+        )
         .await
         .unwrap()
         .expect("the root leaf can acquire its structural gate");
@@ -786,7 +791,7 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
                 .unwrap();
             sp.changes
                 .topology
-                .join(&collection(), &[participant])
+                .join(&collection(), &[&OwnerOperation::internal(&participant)])
                 .await
                 .unwrap();
             s.write_structural_intent(
@@ -1396,7 +1401,7 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
     let crate::tlocker::LockOutcome::Locked(locked) = other_locker
         .keys()
         .lock_at(
-            &holder,
+            &OwnerOperation::internal(&holder),
             &accesses,
             false,
             Requirement::after(other.timeline.currentness_barrier()),

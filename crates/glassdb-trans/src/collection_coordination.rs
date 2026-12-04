@@ -17,7 +17,7 @@ use glassdb_storage::{
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::monitor::HolderWait;
-use crate::monitor::{Monitor, TxFinalStatus};
+use crate::monitor::{Monitor, OwnerOperation, TxFinalStatus};
 use crate::wound_wait::resolve_tx_conflict;
 
 /// The directory locks of a transaction identity, with their lock types.
@@ -124,10 +124,15 @@ impl CollectionLocker {
     /// address. Equal-priority transactions wait for each other under
     /// wound-wait, and directory locks have no deadlock timeout or serial
     /// fallback. So only an order of all directory locks before all key locks,
-    /// each in address order, prevents a wait cycle.
-    pub(crate) async fn lock(&self, id: &TxId, locks: &DirectoryLocks) -> Result<(), TransError> {
+    /// each in address order, prevents a wait cycle. The locks name the
+    /// identity of `owner`.
+    pub(crate) async fn lock(
+        &self,
+        owner: &OwnerOperation,
+        locks: &DirectoryLocks,
+    ) -> Result<(), TransError> {
         for (parent, typ) in &locks.locks {
-            self.lock_directory(parent, id, *typ).await?;
+            self.lock_directory(parent, owner.id(), *typ).await?;
         }
         Ok(())
     }
@@ -742,11 +747,17 @@ mod tests {
             op: CollectionOp::Create,
         };
         locker
-            .lock(&id, &DirectoryLocks::needed(&[read], &[]))
+            .lock(
+                &OwnerOperation::internal(&id),
+                &DirectoryLocks::needed(&[read], &[]),
+            )
             .await
             .unwrap();
         locker
-            .lock(&id, &DirectoryLocks::needed(&[], &[change]))
+            .lock(
+                &OwnerOperation::internal(&id),
+                &DirectoryLocks::needed(&[], &[change]),
+            )
             .await
             .unwrap();
 
@@ -909,7 +920,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(5),
-            locker.lock(&writer, &write_lock(&parent)),
+            locker.lock(&OwnerOperation::internal(&writer), &write_lock(&parent)),
         )
         .await
         .expect("the older writer waited for the younger reader")
@@ -929,7 +940,8 @@ mod tests {
         let writer = TxId::with_priority(2_000_000_000, b"younger");
         let parent = root_with_reader(&locker, &records, &reader).await;
         let locks = write_lock(&parent);
-        let lock = locker.lock(&writer, &locks);
+        let writer_owner = OwnerOperation::internal(&writer);
+        let lock = locker.lock(&writer_owner, &locks);
         tokio::pin!(lock);
 
         assert!(
@@ -960,7 +972,10 @@ mod tests {
         });
         locker.monitor.commit_tx(record).await.unwrap();
 
-        locker.lock(&writer, &write_lock(&parent)).await.unwrap();
+        locker
+            .lock(&OwnerOperation::internal(&writer), &write_lock(&parent))
+            .await
+            .unwrap();
 
         assert_eq!(holders(&records, &parent).await, vec![writer]);
     }
@@ -973,7 +988,10 @@ mod tests {
         let parent = root_with_reader(&locker, &records, &reader).await;
         locker.monitor.abort_owned_tx(&reader).await.unwrap();
 
-        locker.lock(&writer, &write_lock(&parent)).await.unwrap();
+        locker
+            .lock(&OwnerOperation::internal(&writer), &write_lock(&parent))
+            .await
+            .unwrap();
 
         assert_eq!(holders(&records, &parent).await, vec![writer]);
     }
@@ -1050,7 +1068,10 @@ mod tests {
             NonZeroUsize::MIN,
         );
 
-        locker.lock(&writer, &write_lock(&parent)).await.unwrap();
+        locker
+            .lock(&OwnerOperation::internal(&writer), &write_lock(&parent))
+            .await
+            .unwrap();
 
         assert_eq!(holders(&local.records, &parent).await, vec![writer]);
     }
@@ -1121,7 +1142,8 @@ mod tests {
         assert!(owner.records.create_record(&parent, &record).await.unwrap());
 
         let locks = write_lock(&parent);
-        let lock = waiter.locker.lock(&writer, &locks);
+        let writer_owner = OwnerOperation::internal(&writer);
+        let lock = waiter.locker.lock(&writer_owner, &locks);
         tokio::pin!(lock);
         // The steps of the wait grow to the cap before the holder leaves.
         assert!(
@@ -1183,7 +1205,10 @@ mod tests {
         let locks = DirectoryLocks {
             locks: BTreeMap::from([(locked.clone(), LockType::Read)]),
         };
-        b.locker.lock(&id, &locks).await.unwrap();
+        b.locker
+            .lock(&OwnerOperation::internal(&id), &locks)
+            .await
+            .unwrap();
         let (record, _) = a
             .records
             .load_record(

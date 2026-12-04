@@ -45,7 +45,7 @@ use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::gc::GcHints;
 use crate::leaf_coord::LeafCoordinator;
-use crate::monitor::{Monitor, OwnerAbortOutcome};
+use crate::monitor::{Monitor, OwnerAbortOutcome, OwnerOperation};
 use crate::structural::{LandedSplits, StructuralHintSink};
 use crate::tlocker::{LockOutcome, LockedTx, Locker};
 
@@ -585,30 +585,26 @@ impl Algo {
 
     /// Runs one commit pass as one owner operation of the current identity.
     async fn commit_pass(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        let owner_operation = self.mon.begin_owner_operation(&tx.id)?;
-        let result = self.commit_inner(tx).await;
+        let owner = self.mon.begin_owner_operation(&tx.id)?;
+        let result = self.commit_inner(tx, &owner).await;
         self.observe_pass(tx, &result);
         let result = self.resolve_reclaimed_resources(tx, result).await;
-        // Completing the guard proves that no old-identity write can land
-        // after retirement. Dropping it records the opposite fact.
-        if !pass_has_pending_writes(&result) {
-            owner_operation.complete();
-        }
+        // Completing the operation proves that no old-identity write can land
+        // after retirement. Leaving it unresolved records the opposite fact.
+        owner.settle(pass_has_pending_writes(&result));
         result
     }
 
     /// Runs one read-only commit pass as one owner operation of the current
     /// identity.
     async fn validation_pass(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        let owner_operation = self.mon.begin_owner_operation(&tx.id)?;
-        let result = self.validate_handle_reads(tx).await;
+        let owner = self.mon.begin_owner_operation(&tx.id)?;
+        let result = self.validate_handle_reads(tx, &owner).await;
         self.observe_pass(tx, &result);
         let result = self.resolve_reclaimed_resources(tx, result).await;
-        // Completing the guard proves that no old-identity write can land
-        // after retirement. Dropping it records the opposite fact.
-        if !pass_has_pending_writes(&result) {
-            owner_operation.complete();
-        }
+        // Completing the operation proves that no old-identity write can land
+        // after retirement. Leaving it unresolved records the opposite fact.
+        owner.settle(pass_has_pending_writes(&result));
         result
     }
 
@@ -725,11 +721,16 @@ impl Algo {
         tx.renew();
     }
 
-    async fn commit_inner(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+    async fn commit_inner(
+        &self,
+        tx: &mut Handle,
+        owner: &OwnerOperation,
+    ) -> Result<PassOutcome, TransError> {
+        debug_assert_eq!(owner.id(), &tx.id);
         if !tx.accesses.has_writes() && !tx.collections.has_writes() {
             if tx.should_lock_reads() {
                 self.validate_coordination_keys(&tx.accesses)?;
-                let outcome = self.commit_locked(tx).await;
+                let outcome = self.commit_locked(tx, owner).await;
                 if matches!(outcome, Ok(PassOutcome::Complete)) {
                     // Barrier: after the work (the validation).
                     self.raise_floor_after_validation(tx, self.timeline.currentness_barrier());
@@ -787,7 +788,7 @@ impl Algo {
                 DirectOutcome::Locked => {}
             }
         }
-        self.commit_locked(tx).await
+        self.commit_locked(tx, owner).await
     }
 
     /// Reports a commit or validation pass that ended with `outcome` to the
@@ -798,14 +799,19 @@ impl Algo {
         }
     }
 
-    async fn validate_handle_reads(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+    async fn validate_handle_reads(
+        &self,
+        tx: &mut Handle,
+        owner: &OwnerOperation,
+    ) -> Result<PassOutcome, TransError> {
+        debug_assert_eq!(owner.id(), &tx.id);
         if tx.accesses.has_writes() || tx.collections.has_writes() {
             return Err(TransError::other(
                 "cannot validate only reads when writes are present",
             ));
         }
         if tx.should_lock_reads() {
-            let outcome = self.validate_locked_reads(tx).await;
+            let outcome = self.validate_locked_reads(tx, owner).await;
             if matches!(outcome, Ok(PassOutcome::Complete)) {
                 // Barrier: after the work (the validation).
                 self.raise_floor_after_validation(tx, self.timeline.currentness_barrier());
@@ -893,7 +899,11 @@ impl Algo {
 
     /// Locked commit for read-write transactions and read-only transactions that
     /// escalated to locked validation.
-    async fn commit_locked(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+    async fn commit_locked(
+        &self,
+        tx: &mut Handle,
+        owner: &OwnerOperation,
+    ) -> Result<PassOutcome, TransError> {
         let is_new = tx.engage();
         // The key locks of this pass protect its covered binding reads until
         // the commit point, so they need no directory lock (ADR-092).
@@ -930,14 +940,14 @@ impl Algo {
         }
 
         self.collection_commit.prepare(&mut tx.collections).await?;
-        self.lock_directories(tx, directory_locks).await?;
+        self.lock_directories(tx, owner, directory_locks).await?;
 
         // Barrier: after the work (the body). Capture before lock
         // acquisition so every successful lock CAS is eligible to certify the
         // reads it protects against this same bound.
         let barrier = self.timeline.currentness_barrier();
         let requirement = Requirement::after(barrier);
-        let locked = match self.acquire_locks(tx, requirement).await? {
+        let locked = match self.acquire_locks(tx, owner, requirement).await? {
             Acquired::Locked(l) => l,
             // A higher-priority peer aborted us: renew the id and replay the body.
             Acquired::Wounded => return Err(TransError::Wounded),
@@ -978,7 +988,7 @@ impl Algo {
         }
 
         self.collection_commit
-            .fence(&tx.id, &mut tx.collections)
+            .fence(owner, &mut tx.collections)
             .await?;
 
         // Commit point: create-or-flip the transaction record to committed.
@@ -1020,7 +1030,11 @@ impl Algo {
     /// error after escalating to locked validation. The caller will abort
     /// through [`Algo::end`] after a successful validation, so this deliberately
     /// does not commit the handle.
-    async fn validate_locked_reads(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+    async fn validate_locked_reads(
+        &self,
+        tx: &mut Handle,
+        owner: &OwnerOperation,
+    ) -> Result<PassOutcome, TransError> {
         self.validate_coordination_keys(&tx.accesses)?;
         let is_new = tx.engage();
         // As in `commit_locked`, the key locks protect the covered binding
@@ -1045,8 +1059,8 @@ impl Algo {
         // must precede acquisition.
         let barrier = self.timeline.currentness_barrier();
         let requirement = Requirement::after(barrier);
-        self.lock_directories(tx, directory_locks).await?;
-        let locked = match self.acquire_locks(tx, requirement).await? {
+        self.lock_directories(tx, owner, directory_locks).await?;
+        let locked = match self.acquire_locks(tx, owner, requirement).await? {
             Acquired::Locked(locked) => locked,
             Acquired::Wounded => return Err(TransError::Wounded),
             Acquired::RenewForSerial { pending_writes } => {
@@ -1089,6 +1103,7 @@ impl Algo {
     async fn lock_directories(
         &self,
         tx: &mut Handle,
+        owner: &OwnerOperation,
         directory_locks: DirectoryLocks,
     ) -> Result<(), TransError> {
         if tx.directory_locks.covers(&directory_locks) {
@@ -1098,7 +1113,7 @@ impl Algo {
             .add_tx_locks(&tx.id, directory_locks.durable_locks());
         self.locker
             .collections()
-            .lock(&tx.id, &directory_locks)
+            .lock(owner, &directory_locks)
             .await?;
         tx.directory_locks = directory_locks;
         Ok(())
@@ -1143,6 +1158,7 @@ impl Algo {
     async fn acquire_locks(
         &self,
         tx: &mut Handle,
+        owner: &OwnerOperation,
         requirement: Requirement,
     ) -> Result<Acquired, TransError> {
         let serial = tx.should_acquire_serially();
@@ -1161,12 +1177,12 @@ impl Algo {
             let outcome = if serial {
                 self.locker
                     .keys()
-                    .lock_at(&tx.id, &tx.accesses, true, requirement)
+                    .lock_at(owner, &tx.accesses, true, requirement)
                     .await
             } else {
                 let key_locker = self.locker.keys();
                 tokio::select! {
-                    res = key_locker.lock_at(&tx.id, &tx.accesses, false, requirement) => res,
+                    res = key_locker.lock_at(owner, &tx.accesses, false, requirement) => res,
                     _ = rt::sleep(MAX_DEADLOCK_TIMEOUT) => Err(TransError::LockTimeout),
                 }
             };
@@ -1526,7 +1542,12 @@ mod tests {
         let outcome = tctx
             .locker
             .keys()
-            .lock_at(&interrupted, &accesses, false, Requirement::ANY)
+            .lock_at(
+                &OwnerOperation::internal(&interrupted),
+                &accesses,
+                false,
+                Requirement::ANY,
+            )
             .await
             .unwrap();
         assert!(matches!(outcome, LockOutcome::Locked(_)));
@@ -1799,7 +1820,7 @@ mod tests {
         tm.mon.begin_tx(&id);
         assert!(handle.engage());
         tm.collection_commit
-            .fence(&id, &mut handle.collections)
+            .fence(&OwnerOperation::internal(&id), &mut handle.collections)
             .await
             .unwrap();
         handle
@@ -2361,7 +2382,7 @@ mod tests {
         tm.mon.begin_tx(&old_id);
         assert!(handle.engage());
         tm.collection_commit
-            .fence(&old_id, &mut handle.collections)
+            .fence(&OwnerOperation::internal(&old_id), &mut handle.collections)
             .await
             .unwrap();
         tctx.tmon.preempt_tx(&old_id).await.unwrap();
@@ -2425,7 +2446,7 @@ mod tests {
             .locker
             .keys()
             .lock_at(
-                &holder,
+                &OwnerOperation::internal(&holder),
                 &AccessSet::new(Vec::new(), vec![wa(&keyp, b"h")], Vec::new()),
                 false,
                 Requirement::after(tctx.timeline.currentness_barrier()),
@@ -3321,7 +3342,7 @@ mod tests {
             .locker
             .keys()
             .lock_at(
-                &holder,
+                &OwnerOperation::internal(&holder),
                 &holder_data,
                 false,
                 Requirement::after(tctx.timeline.currentness_barrier()),

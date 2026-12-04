@@ -121,7 +121,9 @@ pub(super) enum ChangeAttemptResult {
 struct StructuralChangeAttempt<'a> {
     lifecycle: &'a ChangeLifecycle,
     change: PlannedChange<'a>,
-    worker: &'a TxId,
+    // The owner operation of the structural identity of the change. The
+    // attempt sends each CAS under it.
+    owner: OwnerOperation,
 }
 
 /// The parents that a reconciliation could not make agree with their routes.
@@ -225,7 +227,7 @@ impl ChangeLifecycle {
                 StructuralChangeAttempt {
                     lifecycle: self,
                     change,
-                    worker: &worker,
+                    owner: self.structural_nodes.begin_worker(&worker),
                 }
                 .run_joined(participant)
                 .await
@@ -246,32 +248,27 @@ impl ChangeLifecycle {
         changes: Vec<&SweepChange<'_>>,
         parallelism: NonZeroUsize,
     ) -> Vec<Result<(), TransError>> {
+        // A change whose owner operation cannot open makes no attempt.
+        let mut results: Vec<Option<Result<(), TransError>>> = Vec::with_capacity(changes.len());
+        let mut attempts = Vec::with_capacity(changes.len());
+        for change in changes {
+            match self.topology.begin_attempt(&change.worker) {
+                Ok(owner) => {
+                    results.push(None);
+                    attempts.push(StructuralChangeAttempt {
+                        lifecycle: self,
+                        change: change.change,
+                        owner,
+                    });
+                }
+                Err(error) => results.push(Some(Err(error))),
+            }
+        }
         // The futures are collected before they run, because an iterator of
         // closures over borrowed state held across an await is not `Send`.
-        let attempts: Vec<_> = changes
-            .into_iter()
-            .map(|change| StructuralChangeAttempt {
-                lifecycle: self,
-                change: change.change,
-                worker: &change.worker,
-            })
-            .collect();
-        let operations: Vec<_> = attempts
-            .iter()
-            .map(|attempt| self.topology.begin_attempt(attempt.worker))
-            .collect();
         let preparing: Vec<_> = attempts
             .iter()
-            .zip(&operations)
-            .map(|(attempt, operation)| {
-                let refused = operation.as_ref().err().cloned();
-                async move {
-                    if let Some(error) = refused {
-                        return Err(error);
-                    }
-                    attempt.prepare_owned().await
-                }
-            })
+            .map(|attempt| attempt.prepare_owned())
             .collect();
         let prepared = join_all_bounded(preparing, parallelism).await;
 
@@ -327,15 +324,20 @@ impl ChangeLifecycle {
         let left = leaving.leave(&self.topology, parallelism).await;
 
         let finalizing: Vec<_> = attempts
-            .iter()
+            .into_iter()
             .zip(settled)
-            .zip(operations)
-            .map(|((attempt, (result, departs)), operation)| {
+            .map(|(attempt, (result, departs))| {
                 let departed = departs.then(|| &left[attempt.change.collection()]);
-                attempt.finalize_owned(result, departed, operation.ok())
+                attempt.finalize_owned(result, departed)
             })
             .collect();
-        join_all_bounded(finalizing, parallelism).await
+        let mut finalized = join_all_bounded(finalizing, parallelism).await.into_iter();
+        results
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|| finalized.next().expect("each attempt has a result"))
+            })
+            .collect()
     }
 
     /// Splits the node at `path` when `reason` still calls for it.
@@ -413,7 +415,7 @@ impl ChangeLifecycle {
         StructuralChangeAttempt {
             lifecycle: self,
             change,
-            worker,
+            owner: OwnerOperation::internal(worker),
         }
         .coordinate(prepared)
         .await
@@ -481,9 +483,8 @@ impl ChangeAttemptOutcome {
 
 impl StructuralChangeAttempt<'_> {
     /// Makes the change beneath the topology participant of another change.
-    async fn run_joined(&self, participant: &TxId) -> Result<(), TransError> {
+    async fn run_joined(self, participant: &TxId) -> Result<(), TransError> {
         let lifecycle = self.lifecycle;
-        lifecycle.structural_nodes.begin_worker(self.worker);
         let result = match self.prepare_intent(participant).await {
             Ok(prepared) => {
                 let cancellation = prepared.cancellation_witness();
@@ -492,10 +493,7 @@ impl StructuralChangeAttempt<'_> {
             }
             Err(error) => Err(error),
         };
-        lifecycle
-            .structural_nodes
-            .finalize_worker(self.worker)
-            .await;
+        lifecycle.structural_nodes.finalize_worker(self.owner).await;
         if result.is_err() {
             lifecycle.recovery_wake.notify_one();
         }
@@ -504,28 +502,37 @@ impl StructuralChangeAttempt<'_> {
 
     /// Persists the recovery manifest of the owned topology participant, and
     /// writes the Preparing intent of the change beneath it.
-    async fn prepare_owned(
-        &self,
-    ) -> Result<(PreparedIntent, PreparedIntentCancellation), TransError> {
+    async fn prepare_owned(&self) -> Result<PreparedOwned, TransError> {
         self.lifecycle
             .topology
-            .begin(self.change.collection(), self.worker)
+            .begin(self.change.collection(), self.worker())
             .await?;
-        let prepared = self.prepare_intent(self.worker).await?;
-        let cancellation = prepared.cancellation_witness();
-        Ok((prepared, cancellation))
+        let intent = self.prepare_intent(self.worker()).await?;
+        let cancellation = intent.cancellation_witness();
+        Ok(PreparedOwned {
+            intent,
+            cancellation,
+        })
+    }
+
+    /// The structural identity of the change.
+    fn worker(&self) -> &TxId {
+        self.owner.id()
     }
 
     /// Makes the node writes of the change of an owned participant, after
     /// its collection admission in `joined`.
     async fn write_admitted(
         &self,
-        prepared: Result<(PreparedIntent, PreparedIntentCancellation), TransError>,
+        prepared: Result<PreparedOwned, TransError>,
         joined: &RecordResults<'_>,
     ) -> Result<Written, TransError> {
-        let (prepared, cancellation) = prepared?;
+        let PreparedOwned {
+            intent,
+            cancellation,
+        } = prepared?;
         let coordinated = match &joined[self.change.collection()] {
-            Ok(()) => self.write_nodes(prepared).await,
+            Ok(()) => self.write_nodes(intent).await,
             Err(error) => {
                 Coordinated::Ended(ChangeAttemptOutcome::retry_cleanly(Err(error.clone())))
             }
@@ -568,31 +575,29 @@ impl StructuralChangeAttempt<'_> {
     }
 
     /// Gives the owned participant its final status, after its departure
-    /// `departed`, if it could depart. `operation` is the owner operation of
-    /// this attempt.
+    /// `departed`, if it could depart, and ends the owner operation of the
+    /// attempt.
     async fn finalize_owned(
-        &self,
+        self,
         result: Result<(), TransError>,
         departed: Option<&Result<(), TransError>>,
-        operation: Option<OwnerOperation>,
     ) -> Result<(), TransError> {
         let lifecycle = self.lifecycle;
         // One departure CAS removes all the participants of a collection, so
         // its error does not fail the changes that landed. Garbage collection
         // removes a participant with a final status and no intents.
         let departure_failed = departed.is_some_and(|departed| departed.is_err());
-        if result.as_ref().is_err_and(TransError::write_may_land) {
-            // The join of the participant can still land (ADR-106), so the
-            // owner operation stays unresolved.
-            drop(operation);
-            lifecycle.topology.abandon_in_doubt(self.worker).await;
+        // The join of the participant can still land (ADR-106), so the owner
+        // operation stays unresolved.
+        let may_land = result.as_ref().is_err_and(TransError::write_may_land);
+        let worker = *self.worker();
+        self.owner.settle(may_land);
+        if may_land {
+            lifecycle.topology.abandon_in_doubt(&worker).await;
         } else {
-            if let Some(operation) = operation {
-                operation.complete();
-            }
             lifecycle
                 .topology
-                .finalize(self.change.collection(), self.worker)
+                .finalize(self.change.collection(), &worker)
                 .await;
         }
         if result.is_err() || departure_failed {
@@ -637,7 +642,7 @@ impl StructuralChangeAttempt<'_> {
         }
     }
 
-    /// Gates the source of the change and makes its node writes.
+    /// Gates the source of the change, and makes its node writes.
     async fn write_nodes(&self, prepared: PreparedIntent) -> Coordinated {
         let lifecycle = self.lifecycle;
         let collection = self.change.collection();
@@ -653,7 +658,7 @@ impl StructuralChangeAttempt<'_> {
             .acquire_structural_gate(
                 collection,
                 self.change.source_node_id(),
-                self.worker,
+                &self.owner,
                 acquisition,
             )
             .await
@@ -673,7 +678,7 @@ impl StructuralChangeAttempt<'_> {
                 let planned =
                     lifecycle
                         .splitter
-                        .prepare(target, reason, self.worker, node, &prepared);
+                        .prepare(target, reason, self.worker(), node, &prepared);
                 let (ready, plan) = match self.mark_ready(planned, prepared, &observation).await {
                     Ok(ready) => ready,
                     Err(outcome) => return Coordinated::Ended(outcome),
@@ -725,7 +730,7 @@ impl StructuralChangeAttempt<'_> {
         match self
             .lifecycle
             .recovery
-            .mark_ready(prepared, self.worker, observation, change)
+            .mark_ready(prepared, self.worker(), observation, change)
             .await
         {
             ReadyIntentTransition::Ready(ready) => Ok((ready, plan)),
@@ -788,7 +793,7 @@ impl StructuralChangeAttempt<'_> {
         observation: &LeafObservation,
         reclaimed: &[TxId],
     ) -> ChangeAttemptOutcome {
-        node.remove_structural_gate(self.worker);
+        node.remove_structural_gate(self.worker());
         match self
             .lifecycle
             .structural_nodes
@@ -816,7 +821,7 @@ impl StructuralChangeAttempt<'_> {
             .release_structural_gate(
                 self.change.collection(),
                 self.change.source_node_id(),
-                self.worker,
+                self.worker(),
                 Requirement::ANY,
             )
             .await
@@ -846,19 +851,25 @@ impl StructuralChangeAttempt<'_> {
 
 /// The owned topology participants of one sweep, grouped by collection.
 #[derive(Default)]
-struct Participants<'a> {
-    by_collection: BTreeMap<&'a CollectionAddress, Vec<TxId>>,
+struct Participants<'a, 'w> {
+    by_collection: BTreeMap<&'a CollectionAddress, Vec<&'w OwnerOperation>>,
+}
+
+/// The Preparing intent of the change of an owned participant.
+struct PreparedOwned {
+    intent: PreparedIntent,
+    cancellation: PreparedIntentCancellation,
 }
 
 /// The result of one CAS on the record of each collection.
 type RecordResults<'a> = BTreeMap<&'a CollectionAddress, Result<(), TransError>>;
 
-impl<'a> Participants<'a> {
-    fn add(&mut self, attempt: &StructuralChangeAttempt<'a>) {
+impl<'a, 'w> Participants<'a, 'w> {
+    fn add(&mut self, attempt: &'w StructuralChangeAttempt<'a>) {
         self.by_collection
             .entry(attempt.change.collection())
             .or_default()
-            .push(*attempt.worker);
+            .push(&attempt.owner);
     }
 
     /// Admits the participants of each collection with one CAS.
@@ -870,7 +881,7 @@ impl<'a> Participants<'a> {
         let joins: Vec<_> = self
             .by_collection
             .iter()
-            .map(|(collection, ids)| topology.join(collection, ids))
+            .map(|(collection, workers)| topology.join(collection, workers))
             .collect();
         let results = join_all_bounded(joins, parallelism).await;
         self.by_collection.into_keys().zip(results).collect()
@@ -887,7 +898,10 @@ impl<'a> Participants<'a> {
         let leaves: Vec<_> = self
             .by_collection
             .iter()
-            .map(|(collection, ids)| topology.leave(collection, ids, Requirement::ANY))
+            .map(|(collection, workers)| {
+                let ids: Vec<TxId> = workers.iter().map(|worker| *worker.id()).collect();
+                async move { topology.leave(collection, &ids, Requirement::ANY).await }
+            })
             .collect();
         let results = join_all_bounded(leaves, parallelism).await;
         self.by_collection

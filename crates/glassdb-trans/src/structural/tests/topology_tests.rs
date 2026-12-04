@@ -161,7 +161,7 @@ async fn admission_reads_past_a_cached_absence() {
     let participant = tx_id(b"participant");
 
     topology
-        .join(&collection, std::slice::from_ref(&participant))
+        .join(&collection, &[&OwnerOperation::internal(&participant)])
         .await
         .unwrap();
     let (record, _) = a

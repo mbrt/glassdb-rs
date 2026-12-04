@@ -14,6 +14,7 @@ use glassdb_storage::{
 use super::ValidationContext;
 use crate::access::AccessSet;
 use crate::algo::tests::*;
+use crate::monitor::OwnerOperation;
 use crate::tlocker::LockOutcome;
 
 #[tokio::test]
@@ -29,7 +30,7 @@ async fn point_read_re_resolves_writer_at_validation_barrier() {
         .locker
         .keys()
         .lock_at(
-            &holder,
+            &OwnerOperation::internal(&holder),
             &holder_data,
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),
@@ -88,7 +89,7 @@ async fn point_read_accepts_aborted_holder_at_validation_barrier() {
         .locker
         .keys()
         .lock_at(
-            &holder,
+            &OwnerOperation::internal(&holder),
             &holder_data,
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),
@@ -162,7 +163,7 @@ async fn locked_validation_requires_its_own_cas_receipt() {
         .locker
         .keys()
         .lock_at(
-            &other,
+            &OwnerOperation::internal(&other),
             &other_data,
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),
@@ -184,7 +185,7 @@ async fn locked_validation_requires_its_own_cas_receipt() {
         .locker
         .keys()
         .lock_at(
-            &current,
+            &OwnerOperation::internal(&current),
             &current_data,
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),
@@ -270,7 +271,7 @@ async fn newer_shared_evidence_runs_logical_validation_without_io() {
         .locker
         .keys()
         .lock_at(
-            &other,
+            &OwnerOperation::internal(&other),
             &other_data,
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),

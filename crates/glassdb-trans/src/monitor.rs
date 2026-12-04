@@ -662,25 +662,66 @@ pub struct Monitor {
 
 /// Tracks one owner-side protocol execution so a concurrent local wound can
 /// distinguish an acknowledged retirement from work that may still publish.
+///
+/// Each function that sends a CAS that adds a holder naming an owned identity
+/// takes the operation of that identity, so that the CAS can only be sent
+/// while the operation is open (ADR-059, ADR-106). A callee that copies the
+/// identity out of the operation must not send such a CAS after it returns.
+/// Dropping the operation without [`Self::settle`], for example when a future
+/// is cancelled, leaves it unresolved.
+#[must_use = "dropping an owner operation leaves it unresolved"]
 pub(crate) struct OwnerOperation {
-    monitor: Monitor,
+    // `None` for an operation that tracks nothing (see `Self::internal`).
+    monitor: Option<Monitor>,
     tid: TxId,
     completed: bool,
 }
 
 impl OwnerOperation {
-    /// Records that the owner operation returned normally, including with a
-    /// classified error, so it cannot publish anything after this point.
-    pub(crate) fn complete(mut self) {
-        self.monitor.finish_owner_operation(&self.tid, false);
-        self.completed = true;
+    /// Returns a token for `tid` that opens no owner operation, for tests of
+    /// publishing functions whose owner lifecycle they do not test.
+    #[cfg(test)]
+    pub(crate) fn internal(tid: &TxId) -> Self {
+        Self::untracked(tid)
+    }
+
+    /// Returns a token for `tid` that opens no owner operation, so `tid` keeps
+    /// the internal owner lifecycle. Production code gets it only from
+    /// [`Monitor::begin_internal_tx`].
+    fn untracked(tid: &TxId) -> Self {
+        Self {
+            monitor: None,
+            tid: *tid,
+            completed: true,
+        }
+    }
+
+    /// The identity that this operation publishes.
+    pub(crate) fn id(&self) -> &TxId {
+        &self.tid
+    }
+
+    /// Ends the operation. Without `pending_writes`, it records that no write
+    /// of the identity can land after this point. With `pending_writes`, it
+    /// stays unresolved, so a later abort stays pinned.
+    pub(crate) fn settle(mut self, pending_writes: bool) {
+        if let (false, false, Some(monitor)) = (pending_writes, self.completed, &self.monitor) {
+            monitor.finish_owner_operation(&self.tid, false);
+            self.completed = true;
+        }
+    }
+
+    /// Records that no write of the identity can land after this point.
+    #[cfg(test)]
+    pub(crate) fn complete(self) {
+        self.settle(false);
     }
 }
 
 impl Drop for OwnerOperation {
     fn drop(&mut self) {
-        if !self.completed {
-            self.monitor.finish_owner_operation(&self.tid, true);
+        if let (false, Some(monitor)) = (self.completed, &self.monitor) {
+            monitor.finish_owner_operation(&self.tid, true);
         }
     }
 }
@@ -923,6 +964,17 @@ impl Monitor {
         self.register_tx(tid, TxRecoveryManifest::default());
     }
 
+    /// Registers a new pending local transaction that keeps the internal
+    /// owner lifecycle, and returns its token (see
+    /// [`OwnerOperation::untracked`]). A preemption always pins a wound of it
+    /// (ADR-059). Use it only for an identity whose owner never aborts it with
+    /// [`Self::abort_owned_tx`], because that abort would acknowledge the wound
+    /// while a write of the identity can still land.
+    pub(crate) fn begin_internal_tx(&self, tid: &TxId) -> OwnerOperation {
+        self.begin_tx(tid);
+        OwnerOperation::untracked(tid)
+    }
+
     /// Registers a transaction and makes its recovery manifest durable before
     /// returning.
     pub(crate) async fn begin_persisted_tx(
@@ -989,7 +1041,7 @@ impl Monitor {
         };
         owned.lifecycle.begin_operation()?;
         Ok(OwnerOperation {
-            monitor: self.clone(),
+            monitor: Some(self.clone()),
             tid: *tid,
             completed: false,
         })

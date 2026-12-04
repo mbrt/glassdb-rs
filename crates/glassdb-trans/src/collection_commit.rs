@@ -10,7 +10,7 @@ use glassdb_storage::{CurrentnessBarrier, NodeSizePolicy, Requirement};
 use crate::collection_catalog::CollectionCatalog;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
-use crate::monitor::{Monitor, TxRecoveryManifest};
+use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// Collection accesses and physical resources retained across the body replays
 /// of one transaction identity.
@@ -298,17 +298,18 @@ impl CollectionCommit {
             .await
     }
 
-    /// Installs drop intents for every drop in the current body run.
+    /// Installs drop intents for every drop in the current body run, under the
+    /// identity of `owner`.
     pub(crate) async fn fence(
         &self,
-        id: &TxId,
+        owner: &OwnerOperation,
         handle: &mut CollectionHandleState,
     ) -> Result<(), TransError> {
         // Remember every target before its fencing starts so a partial commit
         // is recoverable by a same-identity body replay or abort.
         handle.drop_intent_targets.extend(handle.active_drops());
         self.lifecycle
-            .install_drop_intents(id, &handle.accesses.changes)
+            .install_drop_intents(owner, &handle.accesses.changes)
             .await
     }
 

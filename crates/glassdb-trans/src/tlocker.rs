@@ -48,7 +48,7 @@ use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
-use crate::monitor::Monitor;
+use crate::monitor::{Monitor, OwnerOperation};
 use crate::node_locking::{NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
 use crate::wound_wait::{Reclaim, try_reclaim};
@@ -1122,17 +1122,17 @@ impl KeyLocker {
     ///
     /// A missing route ends the acquisition only at `scan_requirement`. For a
     /// proven absence, its barrier must follow the body, which learned the
-    /// collections of the keys.
+    /// collections of the keys. The locks name the identity of `owner`.
     pub(crate) async fn lock_at(
         &self,
-        id: &TxId,
+        owner: &OwnerOperation,
         accesses: &AccessSet,
         serial: bool,
         scan_requirement: Requirement,
     ) -> Result<LockOutcome, TransError> {
         let groups = build_groups(&self.router, accesses, scan_requirement).await?;
         let proofs = match self
-            .lock_leaves_at(id, &groups, serial, scan_requirement)
+            .lock_leaves_at(owner, &groups, serial, scan_requirement)
             .await?
         {
             LeafSetOutcome::Locked(proofs) => proofs,
@@ -1318,11 +1318,12 @@ impl KeyLocker {
 
     async fn lock_leaves_at(
         &self,
-        id: &TxId,
+        owner: &OwnerOperation,
         groups: &BTreeMap<ObjectPath, RoutedLockGroup>,
         serial: bool,
         requirement: Requirement,
     ) -> Result<LeafSetOutcome, TransError> {
+        let id = owner.id();
         self.calls.fetch_add(1, Ordering::Relaxed);
         // The first lock for this transaction starts the background refresh so a
         // long-lived holder's pending record is written lazily, keeping its
@@ -1771,7 +1772,7 @@ mod tests {
     ) -> BTreeMap<ObjectPath, LeafHoldProof> {
         match locker
             .keys()
-            .lock_leaves_at(id, groups, false, requirement)
+            .lock_leaves_at(&OwnerOperation::internal(id), groups, false, requirement)
             .await
             .unwrap()
         {
@@ -2060,7 +2061,7 @@ mod tests {
             waiting_locker
                 .keys()
                 .lock_leaves_at(
-                    &waiting_tx,
+                    &OwnerOperation::internal(&waiting_tx),
                     &group_of(b"target", put_intent(b"target")),
                     false,
                     Requirement::ANY,
@@ -2121,7 +2122,7 @@ mod tests {
         let outcome = locker
             .keys()
             .lock_leaves_at(
-                &tx,
+                &OwnerOperation::internal(&tx),
                 &group_of(b"z", put_intent(b"z")),
                 false,
                 Requirement::ANY,
@@ -2251,7 +2252,7 @@ mod tests {
             let outcome = locker
                 .keys()
                 .lock_leaves_at(
-                    &tx,
+                    &OwnerOperation::internal(&tx),
                     &group_of(key, put_intent(key)),
                     false,
                     Requirement::ANY,
@@ -2441,9 +2442,13 @@ mod tests {
             group_of(b"k0", delete()),
             group_of(b"k1", put_intent(b"k1")),
         );
+        let (older_owner, wounded_owner) = (
+            OwnerOperation::internal(&older),
+            OwnerOperation::internal(&wounded),
+        );
         let (deleted, write) = tokio::join!(
-            keys.lock_leaves_at(&older, &deletes, false, Requirement::ANY),
-            keys.lock_leaves_at(&wounded, &writes, false, Requirement::ANY),
+            keys.lock_leaves_at(&older_owner, &deletes, false, Requirement::ANY),
+            keys.lock_leaves_at(&wounded_owner, &writes, false, Requirement::ANY),
         );
 
         assert_eq!(ctx.coord.stats_and_reset().rounds, 1);
@@ -2574,7 +2579,12 @@ mod tests {
         let waiting = tokio::spawn(async move {
             locker2
                 .keys()
-                .lock_leaves_at(&young2, &groups, false, Requirement::ANY)
+                .lock_leaves_at(
+                    &OwnerOperation::internal(&young2),
+                    &groups,
+                    false,
+                    Requirement::ANY,
+                )
                 .await
         });
 
@@ -2623,7 +2633,12 @@ mod tests {
         let waiting = tokio::spawn(async move {
             locker2
                 .keys()
-                .lock_leaves_at(&young2, &groups, false, Requirement::ANY)
+                .lock_leaves_at(
+                    &OwnerOperation::internal(&young2),
+                    &groups,
+                    false,
+                    Requirement::ANY,
+                )
                 .await
         });
 
@@ -2974,7 +2989,7 @@ mod tests {
         let outcome = locker
             .keys()
             .lock_leaves_at(
-                &reader,
+                &OwnerOperation::internal(&reader),
                 &group_of(key, read_intent(key)),
                 false,
                 Requirement::ANY,
@@ -3518,7 +3533,12 @@ mod tests {
         assert!(matches!(
             locker
                 .keys()
-                .lock_leaves_at(&tx, &groups, false, Requirement::ANY)
+                .lock_leaves_at(
+                    &OwnerOperation::internal(&tx),
+                    &groups,
+                    false,
+                    Requirement::ANY
+                )
                 .await,
             Err(TransError::Storage(StorageError::StaleCollection))
         ));
@@ -3533,9 +3553,12 @@ mod tests {
 
         gate.arm();
         let (outcome, widths) = operation_widths(
-            locker
-                .keys()
-                .lock_leaves_at(&tx, &groups, false, Requirement::ANY),
+            locker.keys().lock_leaves_at(
+                &OwnerOperation::internal(&tx),
+                &groups,
+                false,
+                Requirement::ANY,
+            ),
             &gate,
         )
         .await;
@@ -3681,12 +3704,12 @@ mod tests {
         let g2 = group_of(key, read_intent(key));
         let h1 = tokio::spawn(async move {
             l1.keys()
-                .lock_leaves_at(&t1, &g1, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&t1), &g1, false, Requirement::ANY)
                 .await
         });
         let h2 = tokio::spawn(async move {
             l2.keys()
-                .lock_leaves_at(&t2, &g2, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&t2), &g2, false, Requirement::ANY)
                 .await
         });
 
@@ -3741,12 +3764,12 @@ mod tests {
         let g2 = group_of(&kb, put_intent(&kb));
         let h1 = tokio::spawn(async move {
             l1.keys()
-                .lock_leaves_at(&t1, &g1, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&t1), &g1, false, Requirement::ANY)
                 .await
         });
         let h2 = tokio::spawn(async move {
             l2.keys()
-                .lock_leaves_at(&t2, &g2, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&t2), &g2, false, Requirement::ANY)
                 .await
         });
 
@@ -3795,7 +3818,12 @@ mod tests {
         let waiting = tokio::spawn(async move {
             waiting_locker
                 .keys()
-                .lock_leaves_at(&waiting_id, &waiting_group, false, Requirement::ANY)
+                .lock_leaves_at(
+                    &OwnerOperation::internal(&waiting_id),
+                    &waiting_group,
+                    false,
+                    Requirement::ANY,
+                )
                 .await
         });
         rt::sleep(Duration::from_millis(50)).await;
@@ -3898,7 +3926,7 @@ mod tests {
         let hw = tokio::spawn(async move { l1.keys().write_back(&t1, &lt1).await });
         let ha = tokio::spawn(async move {
             l2.keys()
-                .lock_leaves_at(&t2, &g2, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&t2), &g2, false, Requirement::ANY)
                 .await
         });
         rt::sleep(Duration::from_millis(50)).await;
@@ -3962,7 +3990,12 @@ mod tests {
         let acquire = tokio::spawn(async move {
             acquire_locker
                 .keys()
-                .lock_leaves_at(&acquire_id, &acquire_group, false, Requirement::ANY)
+                .lock_leaves_at(
+                    &OwnerOperation::internal(&acquire_id),
+                    &acquire_group,
+                    false,
+                    Requirement::ANY,
+                )
                 .await
         });
         rt::sleep(Duration::from_millis(50)).await;
@@ -4125,12 +4158,12 @@ mod tests {
         let gy = group_of(key, put_intent(key));
         let ho = tokio::spawn(async move {
             lo.keys()
-                .lock_leaves_at(&to, &go, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&to), &go, false, Requirement::ANY)
                 .await
         });
         let hy = tokio::spawn(async move {
             ly.keys()
-                .lock_leaves_at(&ty, &gy, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&ty), &gy, false, Requirement::ANY)
                 .await
         });
 
@@ -4186,12 +4219,12 @@ mod tests {
         let gy = group_of(key, put_intent(key));
         let ho = tokio::spawn(async move {
             lo.keys()
-                .lock_leaves_at(&to, &go, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&to), &go, false, Requirement::ANY)
                 .await
         });
         let hy = tokio::spawn(async move {
             ly.keys()
-                .lock_leaves_at(&ty, &gy, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&ty), &gy, false, Requirement::ANY)
                 .await
         });
 
@@ -4249,12 +4282,12 @@ mod tests {
         let gb = group_of(key, put_intent(key));
         let ha = tokio::spawn(async move {
             la.keys()
-                .lock_leaves_at(&ta, &ga, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&ta), &ga, false, Requirement::ANY)
                 .await
         });
         let hb = tokio::spawn(async move {
             lb.keys()
-                .lock_leaves_at(&tb, &gb, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&tb), &gb, false, Requirement::ANY)
                 .await
         });
 
@@ -4324,7 +4357,7 @@ mod tests {
             let hw = tokio::spawn(async move { lw.keys().write_back(&cw, &lt).await });
             let ha = tokio::spawn(async move {
                 la.keys()
-                    .lock_leaves_at(&ca, &g, false, Requirement::ANY)
+                    .lock_leaves_at(&OwnerOperation::internal(&ca), &g, false, Requirement::ANY)
                     .await
             });
             rt::sleep(Duration::from_millis(50)).await;
@@ -4390,7 +4423,12 @@ mod tests {
                 }
                 locker
                     .keys()
-                    .lock_leaves_at(&peer, &groups, false, Requirement::ANY)
+                    .lock_leaves_at(
+                        &OwnerOperation::internal(&peer),
+                        &groups,
+                        false,
+                        Requirement::ANY,
+                    )
                     .await
             }
         });
@@ -4400,7 +4438,12 @@ mod tests {
                 let groups = group_of(b"read", read_intent(b"read"));
                 locker
                     .keys()
-                    .lock_leaves_at(&scanner, &groups, false, Requirement::ANY)
+                    .lock_leaves_at(
+                        &OwnerOperation::internal(&scanner),
+                        &groups,
+                        false,
+                        Requirement::ANY,
+                    )
                     .await
             }
         });
@@ -4456,7 +4499,7 @@ mod tests {
         let err = locker
             .keys()
             .lock_leaves_at(
-                &tx,
+                &OwnerOperation::internal(&tx),
                 &group_of(b"key2", put_intent(b"key2")),
                 false,
                 Requirement::ANY,
@@ -4485,7 +4528,7 @@ mod tests {
         let g = group_of(key, put_intent(key));
         let waiting = tokio::spawn(async move {
             l.keys()
-                .lock_leaves_at(&y, &g, false, Requirement::ANY)
+                .lock_leaves_at(&OwnerOperation::internal(&y), &g, false, Requirement::ANY)
                 .await
         });
         rt::sleep(Duration::from_millis(50)).await;
@@ -4573,9 +4616,12 @@ mod tests {
         gate.arm();
         let groups = group_of(b"new", put_intent(b"new"));
         let (outcome, widths) = operation_widths(
-            locker
-                .keys()
-                .lock_leaves_at(&writer, &groups, false, Requirement::ANY),
+            locker.keys().lock_leaves_at(
+                &OwnerOperation::internal(&writer),
+                &groups,
+                false,
+                Requirement::ANY,
+            ),
             &gate,
         )
         .await;
@@ -4663,7 +4709,12 @@ mod tests {
             async move {
                 locker
                     .keys()
-                    .lock_leaves_at(&writer, &groups, false, Requirement::ANY)
+                    .lock_leaves_at(
+                        &OwnerOperation::internal(&writer),
+                        &groups,
+                        false,
+                        Requirement::ANY,
+                    )
                     .await
             }
         });

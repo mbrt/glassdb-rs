@@ -79,7 +79,7 @@ async fn recover_peer_participant(committed: bool, case: ParticipantReclamation)
         owner
             .changes
             .topology
-            .join(&collection(), &[id])
+            .join(&collection(), &[&OwnerOperation::internal(&id)])
             .await
             .unwrap();
         assert_eq!(
@@ -373,7 +373,7 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
         .unwrap();
     sp.changes
         .topology
-        .join(&collection(), &[participant])
+        .join(&collection(), &[&OwnerOperation::internal(&participant)])
         .await
         .unwrap();
     sp.mon.abort_owned_tx(&participant).await.unwrap();
@@ -437,7 +437,10 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
     let attempt = sp.changes.coordinate(change, &worker, intent).await;
     assert!(matches!(attempt.result, Err(TransError::Retry)));
     assert!(matches!(attempt.state, ChangeAttemptResult::RetryCleanly));
-    sp.changes.structural_nodes.finalize_worker(&worker).await;
+    sp.changes
+        .structural_nodes
+        .finalize_worker(OwnerOperation::internal(&worker))
+        .await;
     assert!(
         s.list_nodes(COLL, Requirement::after(s.timeline.currentness_barrier()))
             .await
@@ -923,7 +926,7 @@ async fn check_recovery_batch_reuses_source_reads(explicit: bool) {
         .unwrap();
     sp.changes
         .topology
-        .join(&collection(), &[participant])
+        .join(&collection(), &[&OwnerOperation::internal(&participant)])
         .await
         .unwrap();
 
@@ -1049,7 +1052,7 @@ async fn later_participant_discovery_checks_sources_after_its_own_ready_intents(
             .unwrap();
         sp.changes
             .topology
-            .join(&collection(), &[participant])
+            .join(&collection(), &[&OwnerOperation::internal(&participant)])
             .await
             .unwrap();
         let first_worker = TxId::with_priority(1, b"first-worker");
@@ -1920,8 +1923,8 @@ async fn a_late_wound_of_a_retired_worker_can_be_acknowledged() {
         crate::monitor::ProtocolTiming::default(),
     );
     let worker = tx_id(b"worker");
-    sp.changes.structural_nodes.begin_worker(&worker);
-    sp.changes.structural_nodes.finalize_worker(&worker).await;
+    let owner = sp.changes.structural_nodes.begin_worker(&worker);
+    sp.changes.structural_nodes.finalize_worker(owner).await;
     // A peer with an old view of the worker's gate wounds it after that.
     assert_eq!(
         peer_mon.preempt_tx(&worker).await.unwrap(),
