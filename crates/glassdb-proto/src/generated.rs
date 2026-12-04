@@ -94,6 +94,8 @@ pub struct CollectionLocks {
     pub directory_lock: i32,
     #[prost(bool, tag = "4")]
     pub topology_participant: bool,
+    #[prost(message, repeated, tag = "5")]
+    pub structural_gates: ::prost::alloc::vec::Vec<StructuralGateLock>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CollectionChange {
@@ -154,6 +156,24 @@ pub struct MembershipLock {
 }
 /// Nested message and enum types in `MembershipLock`.
 pub mod membership_lock {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Target {
+        /// The fixed tree root object (`_r`). Always encoded as true.
+        #[prost(bool, tag = "1")]
+        Root(bool),
+        /// The node ID of a standalone node object (`_n/<node-id>`).
+        #[prost(bytes, tag = "2")]
+        Node(::prost::alloc::vec::Vec<u8>),
+    }
+}
+/// The structural gate of one node (ADR-117).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StructuralGateLock {
+    #[prost(oneof = "structural_gate_lock::Target", tags = "1, 2")]
+    pub target: ::core::option::Option<structural_gate_lock::Target>,
+}
+/// Nested message and enum types in `StructuralGateLock`.
+pub mod structural_gate_lock {
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Target {
         /// The fixed tree root object (`_r`). Always encoded as true.

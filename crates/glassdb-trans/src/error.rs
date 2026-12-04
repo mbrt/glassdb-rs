@@ -40,10 +40,10 @@ pub enum TransError {
     /// The addressed collection was dropped.
     #[error("stale collection handle")]
     StaleCollection,
-    /// A CAS on a collection record can still land after this error
-    /// (ADR-106). The owner keeps its owner operation unresolved, so its
+    /// A CAS that adds a holder can still land after this error (ADR-106,
+    /// ADR-117). The owner keeps its owner operation unresolved, so its
     /// identity stays pinned.
-    #[error("collection record mutation in doubt: {0}")]
+    #[error("mutation in doubt: {0}")]
     MutationInDoubt(String),
     /// Any other transaction error, with an optional underlying cause.
     #[error("{msg}")]
@@ -76,11 +76,12 @@ impl TransError {
     }
 
     /// Reports whether a write of the identity that got this error can still
-    /// land, so that its owner must keep the identity pinned (ADR-106).
+    /// land, so that its owner must keep the identity pinned (ADR-106,
+    /// ADR-117).
     pub(crate) fn write_may_land(&self) -> bool {
         // Each variant is listed, so a new one needs a decision here.
         match self {
-            // A CAS on a collection record that adds a holder.
+            // A CAS that adds a holder.
             TransError::MutationInDoubt(_) => true,
             TransError::Storage(_)
             | TransError::Retry

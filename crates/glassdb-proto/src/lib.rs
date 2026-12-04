@@ -43,6 +43,9 @@ mod tests {
                     }],
                     directory_lock: 0,
                     topology_participant: false,
+                    structural_gates: vec![StructuralGateLock {
+                        target: Some(structural_gate_lock::Target::Node(vec![2; 16])),
+                    }],
                 }),
             }],
             collection_changes: vec![],

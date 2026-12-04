@@ -139,6 +139,7 @@ impl Codec for TxRecordCodec {
                 .map(|lock| match lock {
                     TxLock::Key { key, .. } => key.key().len(),
                     TxLock::Membership { leaf, .. } => leaf.node_id().map_or(0, |_| ID_BYTES),
+                    TxLock::StructuralGate { node, .. } => node.map_or(0, |_| ID_BYTES),
                     TxLock::Directory { .. } | TxLock::TopologyParticipant { .. } => 0,
                 })
                 .sum::<usize>()
@@ -216,6 +217,10 @@ fn decode_collection_writes(
                     collection: collection.clone(),
                 });
             }
+            locks.extend(decode_structural_gates(
+                &collection,
+                &group_locks.structural_gates,
+            )?);
         }
     }
     Ok((writes, locks))
@@ -267,6 +272,33 @@ fn decode_membership_locks(
             Ok(TxLock::Membership {
                 leaf,
                 typ: parse_lock_type(lock.lock_type),
+            })
+        })
+        .collect()
+}
+
+fn decode_structural_gates(
+    collection: &CollectionAddress,
+    encoded: &[pb::StructuralGateLock],
+) -> Result<Vec<TxLock>, StorageError> {
+    encoded
+        .iter()
+        .map(|lock| {
+            let node = match lock.target.as_ref() {
+                Some(pb::structural_gate_lock::Target::Root(true)) => None,
+                Some(pb::structural_gate_lock::Target::Node(id)) => Some(decode_id(
+                    id,
+                    "transaction record has an invalid structural-gate node ID",
+                )?),
+                _ => {
+                    return Err(StorageError::other(
+                        "transaction record has an invalid structural gate",
+                    ));
+                }
+            };
+            Ok(TxLock::StructuralGate {
+                collection: collection.clone(),
+                node,
             })
         })
         .collect()
@@ -368,9 +400,9 @@ fn append_lock(
     let collection = match lock {
         TxLock::Key { key, .. } => key.collection(),
         TxLock::Membership { leaf, .. } => leaf.collection(),
-        TxLock::Directory { collection, .. } | TxLock::TopologyParticipant { collection } => {
-            collection
-        }
+        TxLock::Directory { collection, .. }
+        | TxLock::TopologyParticipant { collection }
+        | TxLock::StructuralGate { collection, .. } => collection,
     };
     let group = collection_writes
         .entry(collection.clone())
@@ -401,6 +433,15 @@ fn append_lock(
         }
         TxLock::TopologyParticipant { .. } => {
             locks.topology_participant = true;
+        }
+        TxLock::StructuralGate { node, .. } => {
+            let target = match node {
+                Some(id) => pb::structural_gate_lock::Target::Node(id.as_bytes().to_vec()),
+                None => pb::structural_gate_lock::Target::Root(true),
+            };
+            locks.structural_gates.push(pb::StructuralGateLock {
+                target: Some(target),
+            });
         }
     }
 }
@@ -445,9 +486,9 @@ fn validate_database_membership(
         match lock {
             TxLock::Key { key, .. } => check(key.collection())?,
             TxLock::Membership { leaf, .. } => check(leaf.collection())?,
-            TxLock::Directory { collection, .. } | TxLock::TopologyParticipant { collection } => {
-                check(collection)?
-            }
+            TxLock::Directory { collection, .. }
+            | TxLock::TopologyParticipant { collection }
+            | TxLock::StructuralGate { collection, .. } => check(collection)?,
         }
     }
     for change in &record.collection_changes {
@@ -521,6 +562,14 @@ mod tests {
                 },
                 TxLock::TopologyParticipant {
                     collection: created.clone(),
+                },
+                TxLock::StructuralGate {
+                    collection: created.clone(),
+                    node: None,
+                },
+                TxLock::StructuralGate {
+                    collection: created.clone(),
+                    node: Some(NodeId::from_bytes([9; 16])),
                 },
             ],
             collection_changes: vec![
@@ -631,9 +680,9 @@ mod tests {
         assert!(relocated.locks.iter().all(|lock| match lock {
             TxLock::Key { key, .. } => key.collection().db_prefix() == "moved",
             TxLock::Membership { leaf, .. } => leaf.collection().db_prefix() == "moved",
-            TxLock::Directory { collection, .. } | TxLock::TopologyParticipant { collection } => {
-                collection.db_prefix() == "moved"
-            }
+            TxLock::Directory { collection, .. }
+            | TxLock::TopologyParticipant { collection }
+            | TxLock::StructuralGate { collection, .. } => collection.db_prefix() == "moved",
         }));
         assert!(relocated.collection_changes.iter().all(|change| {
             change.parent.db_prefix() == "moved" && change.collection.db_prefix() == "moved"

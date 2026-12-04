@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use glassdb_data::{CollectionAddress, CollectionName, LeafRef, LogicalKey, TxId};
+use glassdb_data::{CollectionAddress, CollectionName, LeafRef, LogicalKey, NodeId, TxId};
 
 use crate::cached_store::Observation;
 use crate::error::StorageError;
@@ -189,6 +189,12 @@ pub enum TxLock {
     TopologyParticipant {
         collection: CollectionAddress,
     },
+    /// The structural gate of the node `node` of `collection`, or of its root
+    /// when `node` is `None` (ADR-117).
+    StructuralGate {
+        collection: CollectionAddress,
+        node: Option<NodeId>,
+    },
 }
 
 impl TxLock {
@@ -198,7 +204,7 @@ impl TxLock {
             TxLock::Key { typ, .. }
             | TxLock::Membership { typ, .. }
             | TxLock::Directory { typ, .. } => *typ,
-            TxLock::TopologyParticipant { .. } => LockType::Write,
+            TxLock::TopologyParticipant { .. } | TxLock::StructuralGate { .. } => LockType::Write,
         }
     }
 }

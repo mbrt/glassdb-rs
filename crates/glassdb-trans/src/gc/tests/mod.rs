@@ -5,6 +5,7 @@ use crate::engine::{AssemblyFixture, EngineConfig};
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{LeafCoordinator, NoStructuralHints};
 use crate::monitor::{Monitor, OwnerAbortOutcome};
+use crate::node_locking::GateLocker;
 use crate::retry_timing::RetryTiming;
 use crate::tlocker::LockOutcome;
 use async_trait::async_trait;
@@ -305,9 +306,16 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         Arc::new(NoStructuralHints),
     );
     let router = TreeRouter::new(nodes.clone(), std::num::NonZeroUsize::MIN);
+    let gates = GateLocker::new(
+        nodes.clone(),
+        coord.clone(),
+        KeyStateResolver::new(mon.clone()),
+        mon.clone(),
+    );
     let locker = Locker::new(
         coord.clone(),
         router,
+        gates,
         CollectionStateResolver::new(
             records.clone(),
             tx_records.clone(),
@@ -1194,6 +1202,42 @@ async fn committed_key_lock_keeps_the_record_and_lock() {
     assert_eq!(ctx.coord.stats_and_reset().submissions, 0);
 }
 
+// A structural worker ended with its gate still on the node. Its record
+// lists the gate, so GC removes the gate before it deletes the record
+// (ADR-117).
+#[tokio::test]
+async fn committed_releases_a_listed_structural_gate() {
+    let ctx = new_ctx().await;
+    let id = tx(1);
+    let mut record = committed(id, PAST_HORIZON, &[], &[]);
+    record.locks.push(TxLock::StructuralGate {
+        collection: collection(),
+        node: None,
+    });
+    ctx.tx_records.set(&record).await.unwrap();
+    store_entry(&ctx, b"k", writer_entry(b"k", &tx(2))).await;
+    let (mut root, _) = ctx
+        .nodes
+        .load_root(&collection(), Requirement::ANY)
+        .await
+        .unwrap();
+    root.set_structural_gate(id);
+    replace_root(&ctx.nodes, &root).await;
+
+    check_hints_and_scan_page(&ctx).await;
+
+    assert!(is_gone(&ctx.tx_records, &id).await);
+    let (root, _) = ctx
+        .nodes
+        .load_root(
+            &collection(),
+            Requirement::after(ctx.timeline.currentness_barrier()),
+        )
+        .await
+        .unwrap();
+    assert!(root.structural_gate().holders().is_empty());
+}
+
 #[tokio::test]
 async fn committed_releases_a_lock_on_a_key_it_did_not_write() {
     let ctx = new_ctx().await;
@@ -1618,9 +1662,16 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
         Arc::new(NoStructuralHints),
     );
     let router = TreeRouter::new(owner.nodes.clone(), std::num::NonZeroUsize::MIN);
+    let gates = GateLocker::new(
+        owner.nodes.clone(),
+        coord.clone(),
+        KeyStateResolver::new(owner.monitor.clone()),
+        owner.monitor.clone(),
+    );
     let locker = Locker::new(
         coord,
         router.clone(),
+        gates,
         CollectionStateResolver::new(
             owner.records.clone(),
             owner.tx_records.clone(),
@@ -4312,7 +4363,7 @@ async fn gc_acknowledges_a_late_wound_of_an_identity_retired_without_record() {
         &EngineConfig::default(),
     );
     let (retired, busy, foreign) = (tx(1), tx(2), tx(3));
-    // A structural worker retires like this: it writes no record.
+    // An identity that retires with no lock and no write writes no record.
     owner.mon.begin_tx(&retired);
     owner
         .mon

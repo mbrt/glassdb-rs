@@ -17,13 +17,13 @@ use glassdb_storage::{
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
-use super::NODE_CAS_ATTEMPTS;
 use super::change::{Applied, ParentRoute, Prepared};
 use super::nodes::StructuralNodeAccess;
 use super::policy::{MergeDecision, TopologyDecisions};
 use super::reclamation::{ReclamationReporter, reclaim_holder_free_tombstones};
 use super::recovery::ReadyChange;
 use super::stats::Stats;
+use crate::node_locking::NODE_CAS_ATTEMPTS;
 
 /// Safety bound on the right-link hops that the search for a merge target
 /// walks past drained nodes, so a malformed chain can never spin the
@@ -405,6 +405,13 @@ impl Merger {
                 Requirement::ANY,
                 CasRetries::Bounded(NODE_CAS_ATTEMPTS),
                 |mut right, _| async move {
+                    // Only this absorb installs the reservation of `intent`, so
+                    // the reservation shows that its CAS landed, also when its
+                    // result was lost (ADR-117). The reclaimed tombstones are
+                    // then unknown, and they only feed the statistics.
+                    if right.locks().merge_reservation() == Some(intent) {
+                        return Ok(Decision::Done(Some(Vec::new())));
+                    }
                     // Recovery advances the generation to fence this absorb after
                     // it deleted the intent. A target whose low key is below the
                     // boundary already holds the range of `left` (ADR-107).
@@ -436,7 +443,8 @@ impl Merger {
                     Ok::<_, TransError>(Decision::Write(right, Some(reclaimed)))
                 },
             )
-            .await?;
+            .await?
+            .or_unavailable()?;
         match absorbed {
             Converged::Written { value, .. } | Converged::Done(value) | Converged::Stop(value) => {
                 Ok(value)

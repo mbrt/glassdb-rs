@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use glassdb_concurr::{Background, Backoff, rt, shard::Sharded};
-use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, TxId};
+use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, NodeId, TxId};
 use glassdb_storage::transaction::{
     TxCollectionChange, TxCommitStatus, TxLifecycleRelation, TxLock, TxRecord, TxRecordState,
     TxRecordStore, TxStatus,
@@ -778,6 +778,7 @@ enum LockTarget {
     Membership(LeafRef),
     Directory(CollectionAddress),
     TopologyParticipant(CollectionAddress),
+    StructuralGate(CollectionAddress, Option<NodeId>),
 }
 
 impl LockTarget {
@@ -788,6 +789,9 @@ impl LockTarget {
             TxLock::Directory { collection, .. } => Self::Directory(collection.clone()),
             TxLock::TopologyParticipant { collection } => {
                 Self::TopologyParticipant(collection.clone())
+            }
+            TxLock::StructuralGate { collection, node } => {
+                Self::StructuralGate(collection.clone(), *node)
             }
         }
     }
@@ -1154,6 +1158,19 @@ impl Monitor {
             self.finish_tx_without_record(&tid);
         }
         Ok(())
+    }
+
+    /// Commits the transaction `tid` from [`Self::begin_persisted_tx`] with no
+    /// writes. Its record keeps the registered recovery manifest, so that GC
+    /// releases each claim before it deletes the record. If `tid` cannot
+    /// commit, this aborts it, and the abort acknowledges a wound (ADR-059).
+    pub(crate) async fn finish_persisted_tx(&self, tid: &TxId) -> Result<(), TransError> {
+        let mut record = TxRecord::new(*tid, TxCommitStatus::Committed);
+        self.apply_recovery(tid, &mut record);
+        match self.commit_tx(record).await {
+            Err(TransError::AlreadyFinalized) => self.abort_owned_tx(tid).await.map(|_| ()),
+            result => result,
+        }
     }
 
     /// Acknowledges the wound `observed` of an identity that retired in this
@@ -1708,15 +1725,21 @@ impl Monitor {
         ) {
             return abort_record;
         }
+        self.apply_recovery(tid, &mut abort_record);
+        abort_record
+    }
+
+    /// Copies the recovery manifest that this owner registered for `tid` into
+    /// `record`.
+    fn apply_recovery(&self, tid: &TxId, record: &mut TxRecord) {
         if let Some(TxRuntimeEntry {
             role: TxRuntimeRole::Owned(owned),
             ..
         }) = self.shard_for(tid).lock().unwrap().transactions.get(tid)
-            && let Some(record) = owned.record.as_ref()
+            && let Some(entry) = owned.record.as_ref()
         {
-            record.recovery.clone().apply_to(&mut abort_record);
+            entry.recovery.clone().apply_to(record);
         }
-        abort_record
     }
 
     /// Reads back an in-doubt commit write, giving up before its record usually

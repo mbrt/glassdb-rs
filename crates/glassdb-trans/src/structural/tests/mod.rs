@@ -466,3 +466,43 @@ fn local_writer(mon: &Monitor) -> TxId {
     mon.begin_owner_operation(&writer).unwrap().complete();
     writer
 }
+
+/// Retires the identity `id`, which wrote no record.
+async fn retire_without_record(mon: &Monitor, id: &TxId) {
+    let _ = mon
+        .commit_tx(TxRecord::new(*id, TxCommitStatus::Committed))
+        .await;
+}
+
+/// Returns the status of the transaction record of `id`, as `store` reads it.
+async fn stored_status(store: &TestStore, id: &TxId) -> TxCommitStatus {
+    let record = store
+        .foundation
+        .tx_records
+        .get_at(id, Requirement::after(store.timeline.currentness_barrier()))
+        .await
+        .unwrap();
+    record.value().unwrap().status
+}
+
+/// Returns the holder of the structural gate in `op`, if `op` is a CAS on the
+/// node at `path` that writes a gate.
+fn gated_holder(op: &BackendOp<'_>, path: &str) -> Option<TxId> {
+    let BackendOp::WriteIf {
+        path: written,
+        value,
+        ..
+    } = op
+    else {
+        return None;
+    };
+    if *written != path {
+        return None;
+    }
+    Node::decode(value)
+        .ok()?
+        .structural_gate()
+        .holders()
+        .first()
+        .copied()
+}

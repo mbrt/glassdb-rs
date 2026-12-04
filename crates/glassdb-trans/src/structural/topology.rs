@@ -3,15 +3,15 @@
 use std::future::ready;
 
 use glassdb_concurr::RetrySchedule;
-use glassdb_data::{CollectionAddress, TxId};
-use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord};
+use glassdb_data::{CollectionAddress, NodeId, TxId};
+use glassdb_storage::transaction::{TxCommitStatus, TxLock};
 use glassdb_storage::{
     CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, Requirement,
     Timeline,
 };
 
 use crate::error::TransError;
-use crate::monitor::{Monitor, OwnerAbortOutcome, OwnerOperation, TxRecoveryManifest};
+use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// Adds and removes the topology participants of collection records.
 #[derive(Clone)]
@@ -49,19 +49,27 @@ impl TopologyMembership {
         self.mon.begin_owner_operation(id)
     }
 
-    /// Persists the recovery manifest of a topology participant.
+    /// Persists the recovery manifest of a topology participant, whose
+    /// change gates the node `source` of `collection` (ADR-117).
     pub(super) async fn begin(
         &self,
         collection: &CollectionAddress,
+        source: Option<&NodeId>,
         id: &TxId,
     ) -> Result<(), TransError> {
         self.mon
             .begin_persisted_tx(
                 id,
                 TxRecoveryManifest {
-                    locks: vec![TxLock::TopologyParticipant {
-                        collection: collection.clone(),
-                    }],
+                    locks: vec![
+                        TxLock::TopologyParticipant {
+                            collection: collection.clone(),
+                        },
+                        TxLock::StructuralGate {
+                            collection: collection.clone(),
+                            node: source.copied(),
+                        },
+                    ],
                     ..TxRecoveryManifest::default()
                 },
             )
@@ -207,29 +215,12 @@ impl TopologyMembership {
     /// Gives a topology participant its final status, so that recovery does
     /// not treat it as in-flight work. If a peer wounded the participant, this
     /// acknowledges the wound, so that GC can delete the record (ADR-059).
-    pub(super) async fn finalize(&self, collection: &CollectionAddress, id: &TxId) {
-        let mut record = TxRecord::new(*id, TxCommitStatus::Committed);
-        record.locks.push(TxLock::TopologyParticipant {
-            collection: collection.clone(),
-        });
-        let result = match self.mon.commit_tx(record).await {
-            Err(TransError::AlreadyFinalized) => match self.mon.abort_owned_tx(id).await {
-                Ok(OwnerAbortOutcome::Pinned) => {
-                    tracing::debug!(
-                        target: "glassdb::restructurer",
-                        participant = %id,
-                        "wound of topology participant stays pinned"
-                    );
-                    Ok(())
-                }
-                result => result.map(|_| ()),
-            },
-            result => result,
-        };
-        if let Err(e) = result {
+    pub(super) async fn finalize(&self, id: &TxId) {
+        if let Err(error) = self.mon.finish_persisted_tx(id).await {
             tracing::debug!(
                 target: "glassdb::restructurer",
-                error = %e,
+                participant = %id,
+                error = %error,
                 "finalizing topology participant failed"
             );
         }

@@ -1,13 +1,15 @@
-//! End-of-run check that no leaf or collection record keeps a stray holder.
+//! End-of-run check that no node or collection record keeps a stray holder.
 //!
 //! A stray holder is a holder whose transaction record GC deleted (ADR-079).
-//! After a full GC, each holder that a leaf or a collection record names, and
+//! After a full GC, each holder that a node or a collection record names, and
 //! whose record existed, must still have it. No CAS that adds a holder can land
-//! after GC deleted the record of its identity (ADR-105, ADR-106), so the check
-//! runs also with transport failures and slow mutations.
+//! after GC deleted the record of its identity (ADR-105, ADR-106, ADR-117), so
+//! the check runs also with transport failures and slow mutations.
 //!
-//! A holder whose identity never wrote a record is not a stray holder. Its owner
-//! crashed before the record, and a later writer wounds it (ADR-024).
+//! A lock holder whose identity never wrote a record is not a stray holder. Its
+//! owner crashed before the record, and a later writer wounds it (ADR-024). A
+//! structural gate and a drop intent always have a record first, because their
+//! holder writes its record before the CAS that adds them (ADR-117).
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -24,23 +26,30 @@ const LIST_PAGE: ListLimit = NonZeroUsize::new(1000).unwrap();
 const GC_PARALLELISM: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// Runs full GCs on `db` until no garbage is left, then panics if a GC check
-/// failed, or if a leaf in `backend` names a lock holder without a transaction
-/// record. With `crashes`, the log of every operation on `backend`, a holder
-/// whose identity never wrote a record is allowed.
+/// failed, or if a node in `backend` names a holder without a transaction
+/// record. `log` is the log of every operation on `backend`. With `crashes`,
+/// a lock holder whose identity never wrote a record is allowed.
 pub(super) async fn assert_no_stray_holders(
     db: &Database,
     backend: &dyn Backend,
     db_name: &str,
-    crashes: Option<&OpLog>,
+    log: &OpLog,
+    crashes: bool,
 ) {
     collect_all_garbage(db).await;
-    let (leaves, records) = stored_holders(backend, db_name).await;
-    let stray = stray_holders(backend, crashes, leaves).await;
+    let stored = stored_holders(backend, db_name).await;
+    let stray = stray_holders(backend, crashes.then_some(log), stored.leaves).await;
     assert!(
         stray.is_empty(),
         "leaves keep lock holders without a transaction record: {stray:?}"
     );
-    let stray = stray_holders(backend, crashes, records).await;
+    let stray = stray_holders(backend, None, stored.structural).await;
+    assert!(
+        stray.is_empty(),
+        "nodes keep structural holders without a transaction record: {stray:?}"
+    );
+    let records = stored.records;
+    let stray = stray_holders(backend, crashes.then_some(log), records).await;
     assert!(
         stray.is_empty(),
         "collection records name holders without a transaction record \
@@ -103,19 +112,24 @@ async fn collect_all_garbage(db: &Database) {
     }
 }
 
-/// Returns the holders that the stored leaves and collection records name, as
-/// `(path, field, holder)`. A leaf holds entry locks and the membership lock. A
-/// collection record holds the directory lock, the topology freeze, and the
-/// topology participants.
-async fn stored_holders(
-    backend: &dyn Backend,
-    db_name: &str,
-) -> (
-    Vec<(ObjectPath, &'static str, TxId)>,
-    Vec<(ObjectPath, &'static str, TxId)>,
-) {
-    let mut leaves = Vec::new();
-    let mut records = Vec::new();
+/// The holders that the stored objects name, as `(path, field, holder)`.
+struct StoredHolders {
+    /// The entry locks and the membership lock of each leaf.
+    leaves: Vec<(ObjectPath, &'static str, TxId)>,
+    /// The structural gate and the drop intent of each node.
+    structural: Vec<(ObjectPath, &'static str, TxId)>,
+    /// The directory lock, the topology freeze, and the topology participants
+    /// of each collection record.
+    records: Vec<(ObjectPath, &'static str, TxId)>,
+}
+
+/// Returns the holders that the stored nodes and collection records name.
+async fn stored_holders(backend: &dyn Backend, db_name: &str) -> StoredHolders {
+    let mut stored = StoredHolders {
+        leaves: Vec::new(),
+        structural: Vec::new(),
+        records: Vec::new(),
+    };
     let mut cursor: Option<ListCursor> = None;
     loop {
         let page = backend
@@ -153,10 +167,21 @@ async fn stored_holders(
                             .topology_participants()
                             .map(|id| ("topology_participants", *id)),
                     );
-                records.extend(holders.map(|(field, id)| (path.clone(), field, id)));
+                stored
+                    .records
+                    .extend(holders.map(|(field, id)| (path.clone(), field, id)));
                 continue;
             }
             let node = Node::decode(&reply.contents).expect("decoding a stored node");
+            let structural = node
+                .structural_gate()
+                .holders()
+                .iter()
+                .map(|id| ("structural_gate", *id))
+                .chain(node.drop_intent().map(|id| ("drop_intent", *id)));
+            stored
+                .structural
+                .extend(structural.map(|(field, id)| (path.clone(), field, id)));
             let Some(leaf) = node.as_leaf() else {
                 continue;
             };
@@ -165,7 +190,7 @@ async fn stored_holders(
                 .flat_map(|entry| entry.lock_holders().iter().copied())
                 .chain(node.membership_lock().holders().iter().copied())
                 .collect();
-            leaves.extend(
+            stored.leaves.extend(
                 holders
                     .into_iter()
                     .map(|holder| (path.clone(), "leaf", holder)),
@@ -173,7 +198,7 @@ async fn stored_holders(
         }
         match page.next {
             Some(next) => cursor = Some(next),
-            None => return (leaves, records),
+            None => return stored,
         }
     }
 }
@@ -183,6 +208,6 @@ fn path_db_prefix(path: &ObjectPath) -> glassdb_data::DbPrefix {
         ObjectPath::TreeRoot { collection }
         | ObjectPath::Node { collection, .. }
         | ObjectPath::CollectionRecord { collection } => collection.db_prefix_component().clone(),
-        _ => unreachable!("only leaves and collection records have holders"),
+        _ => unreachable!("only nodes and collection records have holders"),
     }
 }

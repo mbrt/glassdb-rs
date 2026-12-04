@@ -49,7 +49,7 @@ use crate::leaf_coord::{
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::monitor::Monitor;
-use crate::node_locking::{NodeLockReconciler, leaf_collection};
+use crate::node_locking::{GateLocker, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
 use crate::wound_wait::{Reclaim, try_reclaim};
 
@@ -1027,10 +1027,13 @@ enum LeafOutcome {
 /// The key view hides routing, waits, wound-wait, and CAS retries behind a
 /// policy layer over the shared [`LeafCoordinator`] (ADR-028). The collection
 /// view coordinates collection records independently from B-link nodes.
+/// [`Self::release`] also releases the structural gates that a record lists
+/// (ADR-117).
 #[derive(Clone)]
 pub struct Locker {
     keys: KeyLocker,
     collections: CollectionLocker,
+    gates: GateLocker,
 }
 
 /// Coordinates locks and committed effects on data leaves.
@@ -1060,6 +1063,7 @@ impl Locker {
     pub fn new(
         coord: LeafCoordinator,
         router: TreeRouter,
+        gates: GateLocker,
         collection_state: CollectionStateResolver,
         tmon: Monitor,
         retry: RetryTiming,
@@ -1068,6 +1072,7 @@ impl Locker {
         Locker {
             keys: KeyLocker::new(coord, router, tmon.clone(), retry, parallelism),
             collections: CollectionLocker::new(collection_state, parallelism),
+            gates,
         }
     }
 
@@ -1076,7 +1081,8 @@ impl Locker {
         self.keys.stats_and_reset()
     }
 
-    /// Releases recorded entry, membership, and directory locks held by `id`.
+    /// Releases recorded entry, membership, directory, and structural-gate
+    /// locks held by `id`.
     ///
     /// The caller must establish that these locks can be released safely.
     /// Topology participants require separate structural recovery checks and
@@ -1089,7 +1095,8 @@ impl Locker {
     ) -> Result<bool, TransError> {
         let keys_released = self.keys.release(id, locks, requirement).await?;
         let coll_released = self.collections.release(id, locks, requirement).await?;
-        Ok(keys_released || coll_released)
+        let gates_released = self.gates.release(id, locks, requirement).await?;
+        Ok(keys_released || coll_released || gates_released)
     }
 
     /// Returns the data-leaf locking interface.
@@ -1237,7 +1244,9 @@ impl KeyLocker {
                 TxLock::Membership { leaf, .. } => {
                     leaf_paths.insert(leaf.object_path());
                 }
-                TxLock::Directory { .. } | TxLock::TopologyParticipant { .. } => {}
+                TxLock::Directory { .. }
+                | TxLock::TopologyParticipant { .. }
+                | TxLock::StructuralGate { .. } => {}
             }
         }
         for items in by_collection.into_values() {
@@ -1604,9 +1613,16 @@ mod tests {
             },
             Arc::new(NoStructuralHints),
         );
+        let gates = GateLocker::new(
+            nodes.clone(),
+            coord.clone(),
+            KeyStateResolver::new(mon.clone()),
+            mon.clone(),
+        );
         let locker = Locker::new(
             coord.clone(),
             router,
+            gates,
             CollectionStateResolver::new(
                 records,
                 tx_records,

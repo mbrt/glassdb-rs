@@ -416,6 +416,7 @@ mod tests {
     fn new_locker(local: &AssemblyFixture) -> crate::tlocker::Locker {
         use crate::collection_coordination::CollectionStateResolver;
         use crate::leaf_coord::{CoordinatorConfig, LeafCoordinator, NoStructuralHints};
+        use crate::node_locking::GateLocker;
         use crate::tlocker::Locker;
         let coord = LeafCoordinator::with_hinter(
             local.nodes.clone(),
@@ -432,9 +433,16 @@ mod tests {
             local.monitor.clone(),
             RetrySchedule::default(),
         );
+        let gates = GateLocker::new(
+            local.nodes.clone(),
+            coord.clone(),
+            KeyStateResolver::new(local.monitor.clone()),
+            local.monitor.clone(),
+        );
         Locker::new(
             coord,
             TreeRouter::new(local.nodes.clone(), NonZeroUsize::MIN),
+            gates,
             state,
             local.monitor.clone(),
             RetryTiming::default(),

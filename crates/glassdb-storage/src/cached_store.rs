@@ -52,7 +52,8 @@ mod mutation;
 mod path_lane;
 mod persistent_bridge;
 
-pub use converge::{CasRetries, Converged, Decision};
+pub(crate) use converge::Sequenced;
+pub use converge::{CasRetries, Converged, Decision, Fenced};
 pub use cut::{CutPart, CutSearch, CutTarget};
 use evidence::Evidence;
 pub use evidence::{CasReceipt, CasResult, Observation, ObservationCheck, Revision};

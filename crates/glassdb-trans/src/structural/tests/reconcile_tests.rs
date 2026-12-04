@@ -1,3 +1,7 @@
+use std::sync::Mutex;
+
+use glassdb_backend::BackendError;
+
 use super::*;
 
 #[test]
@@ -450,4 +454,65 @@ async fn shutdown_waits_for_a_started_sweep_reconciliation() {
         "the parent is reconciled"
     );
     assert!(root.structural_gate().holders().is_empty());
+}
+
+// The gate CAS of a parent reconciliation on an index root stays in doubt,
+// and this instance wounds the worker while the CAS is in flight. The gate
+// adds a holder, so the abort of the worker must stay pinned while the CAS
+// can still land (ADR-117).
+#[tokio::test(start_paused = true)]
+async fn a_wound_during_an_in_doubt_index_gate_stays_pinned() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let s = store_with_backend(hooks.clone());
+    let peer = store_with_backend(memory);
+    seed_unpublished_leaf_chain(&s, &[(b"", "L0")]).await;
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, NodeSizePolicy::default());
+    let worker = Arc::new(Mutex::new(None));
+    // The first gate CAS gets no reply, and every later operation on the root
+    // fails too, so the fence cannot decide the CAS.
+    hooks.set_before({
+        let worker = worker.clone();
+        let mon = sp.mon.clone();
+        let root = root_path().to_string();
+        move |op| {
+            let gated = gated_holder(op, &root);
+            let mut known = worker.lock().unwrap();
+            let wound = known.is_none().then_some(gated).flatten();
+            if let Some(id) = wound {
+                *known = Some(id);
+            }
+            let fail = op.path() == root && known.is_some();
+            let mon = mon.clone();
+            Box::pin(async move {
+                if let Some(id) = wound {
+                    assert_eq!(mon.preempt_tx(&id).await.unwrap(), TxFinalStatus::Aborted);
+                }
+                if fail {
+                    return Err(BackendError::Unavailable("no reply".into()));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let mut reconciliation = sp
+        .reconciler
+        .begin(&collection(), [(b"t".to_vec(), test_node_id("L4"))]);
+    let reconciled = sp.reconciler.reconcile(&mut reconciliation).await;
+
+    assert!(
+        matches!(reconciled, Err(TransError::MutationInDoubt(_))),
+        "{:?}",
+        reconciled.err()
+    );
+    let worker = worker
+        .lock()
+        .unwrap()
+        .expect("the reconciliation sent a gate CAS");
+    assert!(matches!(
+        stored_status(&peer, &worker).await,
+        TxCommitStatus::Wounded
+    ));
 }

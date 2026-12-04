@@ -1,24 +1,28 @@
 //! Shared node-lock policy for leaf mutations and structural operations.
 //!
 //! The leaf coordinator owns the shared transaction mutation protocol. This
-//! module owns the wound-wait transitions applied to membership locks and the
+//! module owns the wound-wait transitions applied to membership locks, the
 //! full-node quiescing sequence required before a split or a merge closes the
-//! structural gate.
+//! structural gate, and the acquisition and release of structural gates.
 
 use std::collections::BTreeMap;
+use std::future::ready;
 use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
 use glassdb_concurr::map_all_bounded;
-use glassdb_data::{CollectionAddress, LogicalKey, ObjectPath, TxId};
-use glassdb_storage::transaction::TxCommitStatus;
-use glassdb_storage::{CurrentState, LeafEntry, LeafObservation, LockType, NodeLocks, Requirement};
+use glassdb_data::{CollectionAddress, LogicalKey, NodeId, ObjectPath, TxId};
+use glassdb_storage::transaction::{TxCommitStatus, TxLock};
+use glassdb_storage::{
+    CasRetries, Converged, CurrentState, Decision, Fenced, LeafEntry, LeafObservation, LockType,
+    Node, NodeLocks, NodeStore, Requirement, StorageError,
+};
 
 use crate::error::TransError;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
-    CoordinatedOutcome, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx, StageAdmission,
-    StageDraft, StagedLeaf, Step,
+    CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
+    StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::monitor::Monitor;
 use crate::wound_wait::{Reclaim, try_reclaim};
@@ -27,6 +31,11 @@ use crate::wound_wait::{Reclaim, try_reclaim};
 /// holders of one node lock. A membership read lock can collect many holders
 /// with a final status, and they are resolved while a leaf CAS waits.
 const HOLDER_RESOLUTION_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+/// Bounded compare-and-swap attempts on one contended structural node. When
+/// they run out, the caller stops its step, and a later sweep, recovery
+/// attempt, or GC pass tries again.
+pub(crate) const NODE_CAS_ATTEMPTS: usize = 8;
 
 /// Wound-wait policy over one node's structural gate and membership lock.
 pub(crate) struct NodeLockReconciler<'a> {
@@ -530,6 +539,220 @@ impl<'a> NodeLockReconciler<'a> {
     }
 }
 
+/// Acquires and releases the structural gates of leaves and index nodes.
+#[derive(Clone)]
+pub(crate) struct GateLocker {
+    nodes: NodeStore,
+    /// The shared leaf-mutation mechanism, which gates a leaf in a
+    /// coordinator round.
+    coord: LeafCoordinator,
+    key_state: KeyStateResolver,
+    monitor: Monitor,
+}
+
+impl GateLocker {
+    pub(crate) fn new(
+        nodes: NodeStore,
+        coord: LeafCoordinator,
+        key_state: KeyStateResolver,
+        monitor: Monitor,
+    ) -> Self {
+        Self {
+            nodes,
+            coord,
+            key_state,
+            monitor,
+        }
+    }
+
+    /// Acquires a source node's structural gate. A leaf, including the fixed
+    /// root while it is a leaf, joins the shared coordinator round. An index
+    /// uses the direct structural CAS path.
+    pub(crate) async fn acquire_gate(
+        &self,
+        collection: &CollectionAddress,
+        node_id: Option<&NodeId>,
+        id: &TxId,
+        acquisition: GateAcquisition,
+    ) -> Result<Option<(Node, LeafObservation)>, TransError> {
+        let path = ObjectPath::tree_node(collection, node_id);
+        // This read only selects the acquisition path. A missing root only
+        // delays the work, so it needs no proof. Publication still needs the
+        // gated observation and a source CAS.
+        let (node, _) = match self.nodes.load_node_at(&path, Requirement::ANY).await {
+            Ok(loaded) => loaded,
+            Err(StorageError::NotFound) if node_id.is_none() => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if node.as_leaf().is_some() {
+            return self.acquire_leaf_gate(&path, id, acquisition).await;
+        }
+        self.acquire_index_gate(&path, id, acquisition).await
+    }
+
+    /// Removes the structural gate of `id` from the node `node_id` of
+    /// `collection`. Returns whether a CAS removed it.
+    ///
+    /// A state without the gate ends the release only if it satisfies
+    /// `proof`. [`Requirement::ANY`] is enough when this cache holds a state
+    /// with the gate: the caller acquired it here, or completed a read through
+    /// this cache that showed it. A worker must not acquire the gate again
+    /// after its release.
+    pub(crate) async fn release_gate(
+        &self,
+        collection: &CollectionAddress,
+        node_id: Option<&NodeId>,
+        id: &TxId,
+        proof: Requirement,
+    ) -> Result<bool, TransError> {
+        let released = self
+            .nodes
+            .converge(
+                &ObjectPath::tree_node(collection, node_id),
+                proof,
+                CasRetries::Bounded(NODE_CAS_ATTEMPTS),
+                |mut node, _| {
+                    ready(Ok::<_, TransError>(if node.remove_structural_gate(id) {
+                        Decision::Write(node, ())
+                    } else {
+                        Decision::Done(())
+                    }))
+                },
+            )
+            .await?
+            .or_unavailable()?;
+        match released {
+            Converged::Written { .. } => Ok(true),
+            Converged::Done(()) => Ok(false),
+            Converged::Missing => Err(StorageError::NotFound.into()),
+            Converged::Stop(()) | Converged::Exhausted => Err(TransError::Retry),
+        }
+    }
+
+    /// Removes each structural gate in `locks` that `id` holds, with
+    /// `requirement` as proof (ADR-117). Returns whether a CAS removed a gate.
+    pub(crate) async fn release(
+        &self,
+        id: &TxId,
+        locks: &[TxLock],
+        requirement: Requirement,
+    ) -> Result<bool, TransError> {
+        let mut released = false;
+        // Each holder lists at most one gate, so the gates need no parallel
+        // release.
+        for lock in locks {
+            let TxLock::StructuralGate { collection, node } = lock else {
+                continue;
+            };
+            released |= match self
+                .release_gate(collection, node.as_ref(), id, requirement)
+                .await
+            {
+                // A missing node holds no gate.
+                Err(TransError::Storage(StorageError::NotFound)) => false,
+                result => result?,
+            };
+        }
+        Ok(released)
+    }
+
+    async fn acquire_leaf_gate(
+        &self,
+        path: &ObjectPath,
+        id: &TxId,
+        acquisition: GateAcquisition,
+    ) -> Result<Option<(Node, LeafObservation)>, TransError> {
+        let outcome = self
+            .coord
+            .coordinate(StructuralGateOperation::new(*id, path.clone(), acquisition))
+            .await?;
+        let StructuralGateOutcome::Acquired(observation) = outcome else {
+            return Ok(None);
+        };
+        // Keep the state paired with the gate proof even if a peer changes the
+        // node before this caller resumes. The next mutation checks its revision.
+        let node = observation
+            .value()
+            .ok_or(StorageError::NotFound)?
+            .as_ref()
+            .clone();
+        if node.structural_gate().lock_type() == LockType::Write
+            && node.structural_gate().contains(id)
+        {
+            Ok(Some((node, observation)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Acquires the structural gate of the index node at `path` with a direct
+    /// CAS. An index node has no entries, so only its node locks change.
+    async fn acquire_index_gate(
+        &self,
+        path: &ObjectPath,
+        id: &TxId,
+        acquisition: GateAcquisition,
+    ) -> Result<Option<(Node, LeafObservation)>, TransError> {
+        let reconciler =
+            NodeLockReconciler::with_acquisition(&self.key_state, &self.monitor, id, acquisition);
+        let reconciler = &reconciler;
+        let gated = self
+            .nodes
+            .converge(
+                path,
+                // Proof: conditional mutation. A cached gate of `id` can be
+                // stale, because `fence_source_writer` can remove it. The next
+                // CAS of the source then rejects the stale state.
+                Requirement::ANY,
+                CasRetries::Bounded(NODE_CAS_ATTEMPTS),
+                move |mut node, observation| async move {
+                    let gate = node.structural_gate();
+                    if gate.lock_type() == LockType::Write && gate.contains(id) {
+                        return Ok(Decision::Done(Some((node, observation))));
+                    }
+                    // The read that selected this path showed an index node, and
+                    // an index node never becomes a leaf again.
+                    if node.as_index().is_none() {
+                        return Err(TransError::other(
+                            "an index node became a leaf before its structural gate",
+                        ));
+                    }
+                    let mut locks = node.locks().clone();
+                    if reconciler.gate_locks(&mut locks).await?.is_some() {
+                        return Ok(Decision::Stop(None));
+                    }
+                    node.set_locks(locks);
+                    Ok::<_, TransError>(Decision::Write(node, None))
+                },
+            )
+            .await?;
+        // The gate adds a holder, so its owner must know whether it can still
+        // land (ADR-117).
+        let gated = match gated {
+            Fenced::Converged(gated) => gated,
+            Fenced::InDoubt => {
+                return Err(TransError::MutationInDoubt(format!(
+                    "structural gate of {id} on {path}"
+                )));
+            }
+        };
+        Ok(match gated {
+            // The CAS receipt holds the gated state itself. A re-read reports
+            // whatever revision this database knows of by then, which the caller
+            // would then pair with the body it gated.
+            Converged::Written {
+                state, observation, ..
+            } => Some((state, observation)),
+            Converged::Done(acquired) | Converged::Stop(acquired) => acquired,
+            // A missing root defers the work, as in the read that selected
+            // this path.
+            Converged::Missing if matches!(path, ObjectPath::TreeRoot { .. }) => None,
+            Converged::Missing => return Err(StorageError::NotFound.into()),
+            Converged::Exhausted => None,
+        })
+    }
+}
+
 /// Acquires a leaf structural gate through the shared leaf-mutation engine.
 pub(crate) struct StructuralGateOperation {
     id: TxId,
@@ -598,8 +821,14 @@ impl MemberPolicy for StructuralGateOperation {
         false
     }
 
-    fn exhausted_outcome(&self, _in_doubt: bool) -> MemberOutcome {
-        MemberOutcome::Conflict
+    /// A gate CAS that can still land adds a holder, so its owner must know
+    /// it (ADR-117).
+    fn exhausted_outcome(&self, in_doubt: bool) -> MemberOutcome {
+        if in_doubt {
+            MemberOutcome::InDoubt("the structural gate CAS can still land".into())
+        } else {
+            MemberOutcome::Conflict
+        }
     }
 
     /// The structural change that takes the gate checks the node again
@@ -629,6 +858,16 @@ impl LeafOperation for StructuralGateOperation {
     }
 
     fn complete(&self, outcome: Option<CoordinatedOutcome>) -> Result<Self::Output, TransError> {
+        if let Some(CoordinatedOutcome {
+            outcome: MemberOutcome::InDoubt(reason),
+            ..
+        }) = &outcome
+        {
+            return Err(TransError::MutationInDoubt(format!(
+                "structural gate of {} on {}: {reason}",
+                self.id, self.path
+            )));
+        }
         let Some(CoordinatedOutcome {
             outcome:
                 MemberOutcome::Locked {

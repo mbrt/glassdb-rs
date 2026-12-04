@@ -15,11 +15,11 @@ use glassdb_storage::{
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
-use super::NODE_CAS_ATTEMPTS;
 use super::nodes::StructuralNodeAccess;
 use super::reconcile::{ParentReconciler, ParentReconciliation, ReconciliationOutcome};
 use super::split::SplitReason;
 use super::topology::TopologyMembership;
+use crate::node_locking::NODE_CAS_ATTEMPTS;
 
 /// Owns the durable structural-intent lifecycle and recovery policy.
 #[derive(Clone)]
@@ -445,7 +445,8 @@ impl StructuralRecovery {
                 // cache.
                 let error = match self
                     .structural_nodes
-                    .release_structural_gate(
+                    .gates()
+                    .release_gate(
                         &collection,
                         source_node_id.as_ref(),
                         worker,
@@ -453,7 +454,7 @@ impl StructuralRecovery {
                     )
                     .await
                 {
-                    Ok(()) => TransError::Retry,
+                    Ok(_) => TransError::Retry,
                     Err(error) => error,
                 };
                 ReadyIntentTransition::RetryCleanly(error)
@@ -1207,7 +1208,8 @@ impl StructuralRecovery {
                     Ok::<_, TransError>(Decision::Write(node, true))
                 },
             )
-            .await?;
+            .await?
+            .or_unavailable()?;
         match fenced {
             Converged::Written { value, .. } | Converged::Done(value) | Converged::Stop(value) => {
                 Ok(value)

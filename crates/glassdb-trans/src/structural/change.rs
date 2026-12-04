@@ -140,8 +140,8 @@ impl AttemptWorker for OwnerOperation {
     }
 }
 
-/// A joined worker keeps the internal owner lifecycle, so each wound of it
-/// stays pinned (`StructuralNodeAccess::begin_worker`).
+/// A joined worker runs under an owner operation of its own, so each wound of
+/// it stays pinned (`StructuralNodeAccess::begin_owned_worker`).
 impl AttemptWorker for TxId {
     fn id(&self) -> &TxId {
         self
@@ -589,7 +589,8 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
         };
         let (node, observation) = match lifecycle
             .structural_nodes
-            .acquire_structural_gate(
+            .gates()
+            .acquire_gate(
                 collection,
                 self.change.source_node_id(),
                 self.worker(),
@@ -752,13 +753,15 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
         // worker acquired the gate through this cache.
         self.lifecycle
             .structural_nodes
-            .release_structural_gate(
+            .gates()
+            .release_gate(
                 self.change.collection(),
                 self.change.source_node_id(),
                 self.worker(),
                 Requirement::ANY,
             )
             .await
+            .map(|_| ())
     }
 
     /// Discards the Preparing intent of a change that stopped cleanly.
@@ -787,7 +790,14 @@ impl StructuralChangeAttempt<'_, TxId> {
     /// Makes the change beneath the topology participant of another change.
     async fn run_joined(&self, participant: &TxId) -> Result<(), TransError> {
         let lifecycle = self.lifecycle;
-        lifecycle.structural_nodes.begin_worker(&self.identity);
+        let owner = lifecycle
+            .structural_nodes
+            .begin_owned_worker(
+                &self.identity,
+                self.change.collection(),
+                self.change.source_node_id(),
+            )
+            .await?;
         let result = match self.prepare_intent(participant).await {
             Ok(prepared) => {
                 let cancellation = prepared.cancellation_witness();
@@ -796,10 +806,7 @@ impl StructuralChangeAttempt<'_, TxId> {
             }
             Err(error) => Err(error),
         };
-        lifecycle
-            .structural_nodes
-            .finalize_worker(&self.identity)
-            .await;
+        lifecycle.structural_nodes.end_worker(owner, &result).await;
         if result.is_err() {
             lifecycle.recovery_wake.notify_one();
         }
@@ -815,7 +822,11 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
     ) -> Result<(PreparedIntent, PreparedIntentCancellation), TransError> {
         self.lifecycle
             .topology
-            .begin(self.change.collection(), self.worker())
+            .begin(
+                self.change.collection(),
+                self.change.source_node_id(),
+                self.worker(),
+            )
             .await?;
         let prepared = self.prepare_intent(self.worker()).await?;
         let cancellation = prepared.cancellation_witness();
@@ -863,10 +874,7 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
         if may_land {
             lifecycle.topology.abandon_in_doubt(&worker).await;
         } else {
-            lifecycle
-                .topology
-                .finalize(self.change.collection(), &worker)
-                .await;
+            lifecycle.topology.finalize(&worker).await;
         }
         if result.is_err() || departure_failed {
             lifecycle.recovery_wake.notify_one();

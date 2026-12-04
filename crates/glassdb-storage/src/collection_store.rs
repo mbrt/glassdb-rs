@@ -7,15 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use glassdb_data::{CollectionAddress, CollectionId, CollectionName, ObjectPath, TxId};
 use glassdb_proto as pb;
 use prost::Message;
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, Converged, CutSearch, CutTarget, Decision, NoParts,
-    Observation, Requirement,
+    CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
+    Observation, Requirement, Sequenced,
 };
 use crate::error::StorageError;
 use crate::lock::SharedExclusiveLock;
@@ -37,6 +37,17 @@ pub struct CollectionRecord {
     record_sequence: u32,
 }
 
+impl Sequenced for CollectionRecord {
+    fn sequence(&self) -> u32 {
+        self.record_sequence
+    }
+
+    fn following(mut self, expected: &CollectionRecord) -> Self {
+        self.record_sequence = expected.record_sequence.wrapping_add(1);
+        self
+    }
+}
+
 impl CollectionRecord {
     /// Creates an empty collection record with no child bindings.
     pub fn new() -> Self {
@@ -54,12 +65,6 @@ impl CollectionRecord {
     /// record sequence.
     fn created(mut self) -> Self {
         self.record_sequence = crate::sequence::random_start();
-        self
-    }
-
-    /// Returns the record as the change that follows `expected`.
-    fn following(mut self, expected: &CollectionRecord) -> Self {
-        self.record_sequence = expected.record_sequence.wrapping_add(1);
         self
     }
 
@@ -414,7 +419,8 @@ impl CollectionStore {
     /// Changes the record of `collection` with one writer until `decide` gives
     /// a result, as [`NodeStore::converge`](crate::NodeStore::converge) does
     /// for a node. Each CAS that comes back in doubt is fenced before the
-    /// convergence decides again (ADR-106).
+    /// convergence decides again (ADR-106), so `decide` must give the same
+    /// result on a state that its own CAS changed.
     ///
     /// Returns [`Fenced::InDoubt`] when the fence of a CAS is in doubt too, so
     /// that CAS can still land. Any other error comes from a read or from
@@ -427,8 +433,8 @@ impl CollectionStore {
         collection: &CollectionAddress,
         proof: Requirement,
         retries: CasRetries,
-        mut decide: F,
-    ) -> Result<Fenced<T>, E>
+        decide: F,
+    ) -> Result<Fenced<CollectionRecord, T>, E>
     where
         E: From<StorageError>,
         F: FnMut(CollectionRecord, Observation<CollectionRecord>) -> Fut,
@@ -437,90 +443,9 @@ impl CollectionStore {
         let path = ObjectPath::CollectionRecord {
             collection: collection.clone(),
         };
-        loop {
-            // The state that the last CAS of the convergence expected. A new
-            // decision clears it: the convergence decides again only after its
-            // last CAS was applied or lost.
-            let expected = Mutex::new(None);
-            let converged = self
-                .records
-                .converge(path.clone(), proof, retries, |record, observation| {
-                    *expected.lock().unwrap() = None;
-                    let decided = decide(record, observation.clone());
-                    let expected = &expected;
-                    async move {
-                        let decision = decided.await.map_err(Failure::Decide)?;
-                        let decision = match decision {
-                            Decision::Write(record, value) => {
-                                Decision::Write(following(&observation, record)?, value)
-                            }
-                            Decision::Advance(record) => {
-                                Decision::Advance(following(&observation, record)?)
-                            }
-                            decision => return Ok(decision),
-                        };
-                        *expected.lock().unwrap() = Some(observation);
-                        Ok(decision)
-                    }
-                })
-                .await;
-            let in_doubt = match converged {
-                Ok(converged) => return Ok(Fenced::Converged(converged)),
-                Err(Failure::Decide(error)) => return Err(error),
-                Err(Failure::Storage(StorageError::Unavailable(error))) => {
-                    match expected.into_inner().unwrap() {
-                        Some(expected) => expected,
-                        None => return Err(StorageError::Unavailable(error).into()),
-                    }
-                }
-                Err(Failure::Storage(error)) => return Err(error.into()),
-            };
-            // An error of a read after an applied `Decision::Advance` also gets
-            // here. The fence then finds a changed record sequence.
-            if !self.fence(&path, &in_doubt).await {
-                return Ok(Fenced::InDoubt);
-            }
-        }
-    }
-
-    /// Makes sure that a CAS that expected `expected` can never land. Returns
-    /// `false` when the result is in doubt.
-    ///
-    /// The record sequence of `expected` changes with each change of the
-    /// record, so a loaded record with another record sequence fences the CAS.
-    /// A loaded record with the same one is in the state that the CAS
-    /// expected: a write of that state again changes only the record sequence,
-    /// and a lost write is a change too.
-    async fn fence(&self, path: &ObjectPath, expected: &Observation<CollectionRecord>) -> bool {
-        // Barrier: after the work (the in-doubt CAS). Only a definitive
-        // result fences the CAS. A failed read or rewrite tells nothing about
-        // the CAS, so it stays in doubt.
-        let fresh = Requirement::after(self.records.currentness_barrier());
-        let loaded = match self.records.read(path.clone(), fresh).await {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                tracing::debug!(%path, %error, "fence read failed, the CAS stays in doubt");
-                return false;
-            }
-        };
-        let (Some(expected), Some(current)) = (expected.value(), loaded.value()) else {
-            // A CAS cannot land on a deleted record. A later create of the
-            // path starts a new random record sequence, so it does not bring
-            // the expected state back either (ADR-109), except for a retry of
-            // one create request below GlassDB.
-            return true;
-        };
-        if current.record_sequence != expected.record_sequence {
-            return true;
-        }
-        let again = current.as_ref().clone().following(current);
-        match self.records.replace(&loaded, Arc::new(again)).await {
-            Ok(CasResult::Applied(_) | CasResult::Rejected) | Err(StorageError::NotFound) => true,
-            Err(error) => {
-                tracing::debug!(%path, %error, "fence rewrite failed, the CAS stays in doubt");
-                false
-            }
-        }
+        self.records
+            .converge_fenced(path, proof, retries, decide)
+            .await
     }
 
     /// Creates a collection record if absent.
@@ -564,44 +489,6 @@ impl CollectionStore {
     }
 }
 
-/// The end of a [`CollectionStore::converge`].
-// One value exists for each convergence, and only until its caller reads it.
-#[allow(clippy::large_enum_variant)]
-pub enum Fenced<T> {
-    /// The convergence ended, and none of its CASes can land later.
-    Converged(Converged<CollectionRecord, T>),
-    /// A CAS of the convergence can still land.
-    InDoubt,
-}
-
-impl<T> Fenced<T> {
-    /// Returns the end of the convergence, or [`StorageError::Unavailable`]
-    /// when a CAS can still land. A caller whose CAS adds no holder uses it.
-    /// Such a CAS can land only on the state that it expected, and there it
-    /// makes only the change that its caller decided, so no pin is necessary
-    /// (ADR-106).
-    pub fn or_unavailable(self) -> Result<Converged<CollectionRecord, T>, StorageError> {
-        match self {
-            Fenced::Converged(converged) => Ok(converged),
-            Fenced::InDoubt => Err(StorageError::Unavailable(
-                "a CAS on a collection record stays in doubt".into(),
-            )),
-        }
-    }
-}
-
-/// An error of a convergence: from the store, or from its decision.
-enum Failure<E> {
-    Storage(StorageError),
-    Decide(E),
-}
-
-impl<E> From<StorageError> for Failure<E> {
-    fn from(error: StorageError) -> Self {
-        Failure::Storage(error)
-    }
-}
-
 /// Returns `record` as the change that follows the observed state, so that the
 /// replace never restores an earlier state of the record (ADR-106).
 fn following(
@@ -619,6 +506,9 @@ mod tests {
     use super::*;
 
     use std::future::ready;
+    use std::sync::Mutex;
+
+    use crate::cached_store::Converged;
 
     use glassdb_backend::memory::MemoryBackend;
     use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture};
@@ -991,7 +881,7 @@ mod tests {
         records: &CollectionStore,
         collection: &CollectionAddress,
         reader: TxId,
-    ) -> Result<Fenced<()>, StorageError> {
+    ) -> Result<Fenced<CollectionRecord, ()>, StorageError> {
         records
             .converge(
                 collection,

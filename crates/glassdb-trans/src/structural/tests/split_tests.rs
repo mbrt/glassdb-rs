@@ -99,7 +99,7 @@ async fn a_wounded_worker_takes_no_structural_gate() {
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
     let worker = TxId::with_priority(1, b"wounded-worker");
-    sp.changes.structural_nodes.begin_worker(&worker);
+    mon.begin_tx(&worker);
     assert_eq!(
         mon.preempt_tx(&worker).await.unwrap(),
         TxFinalStatus::Aborted
@@ -108,7 +108,8 @@ async fn a_wounded_worker_takes_no_structural_gate() {
     let gated = sp
         .changes
         .structural_nodes
-        .acquire_structural_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
+        .gates()
+        .acquire_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
         .await
         .unwrap();
 
@@ -118,7 +119,54 @@ async fn a_wounded_worker_takes_no_structural_gate() {
         .await
         .unwrap();
     assert!(!root.structural_gate().contains(&worker));
-    sp.changes.structural_nodes.finalize_worker(&worker).await;
+    retire_without_record(&mon, &worker).await;
+}
+
+// A worker that ends with its gate still held, for example after a failed
+// release, gives its record a final status that still lists the gate. So GC
+// removes the gate before it deletes the record (ADR-117).
+#[tokio::test]
+async fn a_worker_that_keeps_its_gate_lists_it_in_its_final_record() {
+    let s = store();
+    s.create_root(COLL, &leaf_node(&[b"a"], None, None))
+        .await
+        .unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    let nodes = &sp.changes.structural_nodes;
+    let worker = tx_id(b"worker");
+    let owner = nodes
+        .begin_owned_worker(&worker, &collection(), None)
+        .await
+        .unwrap();
+    assert!(
+        nodes
+            .gates()
+            .acquire_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    nodes
+        .end_worker(owner, &Err::<(), _>(TransError::Retry))
+        .await;
+
+    let record = s
+        .foundation
+        .tx_records
+        .get_at(
+            &worker,
+            Requirement::after(s.timeline.currentness_barrier()),
+        )
+        .await
+        .unwrap();
+    let record = record.value().unwrap();
+    assert_eq!(record.status, TxCommitStatus::Committed);
+    assert!(record.locks.contains(&TxLock::StructuralGate {
+        collection: collection(),
+        node: None,
+    }));
 }
 
 #[tokio::test]
@@ -134,14 +182,30 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
     // classifies the node before structural-gate acquisition.
     let s = store_with_backend(recorder);
     let bg = Arc::new(Background::new());
-    let sp = restructurer(&s, &bg, tiny());
+    let mon = s.foundation.monitor_for(
+        &bg,
+        RetrySchedule::default(),
+        crate::monitor::ProtocolTiming::default(),
+    );
+    let coord = LeafCoordinator::with_hinter(
+        s.nodes.clone(),
+        s.foundation.yield_requests.clone(),
+        KeyStateResolver::new(mon.clone()),
+        mon.clone(),
+        CoordinatorConfig::default(),
+        Arc::new(NoStructuralHints),
+    );
+    let gates = crate::node_locking::GateLocker::new(
+        s.nodes.clone(),
+        coord.clone(),
+        KeyStateResolver::new(mon.clone()),
+        mon,
+    );
     operations.lock().unwrap().clear();
 
     let worker = TxId::with_priority(1, b"root-gate");
-    let (node, observation) = sp
-        .changes
-        .structural_nodes
-        .acquire_structural_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
+    let (node, observation) = gates
+        .acquire_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
         .await
         .unwrap()
         .expect("the root leaf can acquire its structural gate");
@@ -149,7 +213,7 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
     assert!(node.structural_gate().contains(&worker));
     assert_eq!(observation.path(), &root_path());
     assert_eq!(
-        sp.changes.structural_nodes.coord.stats_and_reset(),
+        coord.stats_and_reset(),
         crate::leaf_coord::CoordinatorStats {
             submissions: 1,
             rounds: 1,
@@ -166,9 +230,8 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
         .collect();
     assert_eq!(root_operations, ["read", "write_if"]);
 
-    sp.changes
-        .structural_nodes
-        .release_structural_gate(&collection(), None, &worker, Requirement::ANY)
+    gates
+        .release_gate(&collection(), None, &worker, Requirement::ANY)
         .await
         .unwrap();
     let (root, _) = s
@@ -815,7 +878,7 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
             let participant = TxId::with_priority(1, b"interrupted-split");
             sp.changes
                 .topology
-                .begin(&collection(), &participant)
+                .begin(&collection(), None, &participant)
                 .await
                 .unwrap();
             let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
@@ -1390,9 +1453,16 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
         crate::leaf_coord::CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
+    let other_gates = crate::node_locking::GateLocker::new(
+        other.nodes.clone(),
+        other_coord.clone(),
+        KeyStateResolver::new(other_mon.clone()),
+        other_mon.clone(),
+    );
     let other_locker = crate::tlocker::Locker::new(
         other_coord,
         TreeRouter::new(other.nodes.clone(), std::num::NonZeroUsize::MIN),
+        other_gates,
         crate::collection_coordination::CollectionStateResolver::new(
             other.records.clone(),
             other_transactions,

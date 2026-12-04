@@ -8,7 +8,7 @@
 //! "Currentness barriers" in `docs/guides/caching.md`).
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use glassdb_concurr::{RetrySchedule, rt};
 
@@ -68,6 +68,54 @@ pub enum Converged<V, T> {
     Missing,
     /// The [`CasRetries::Bounded`] number of CASes lost.
     Exhausted,
+}
+
+/// The end of a [`TypedCachedStore::converge_fenced`].
+// One value exists for each convergence, and only until its caller reads it.
+#[allow(clippy::large_enum_variant)]
+pub enum Fenced<V, T> {
+    /// The convergence ended, and none of its CASes can land later.
+    Converged(Converged<V, T>),
+    /// A CAS of the convergence can still land.
+    InDoubt,
+}
+
+impl<V, T> Fenced<V, T> {
+    /// Returns the end of the convergence, or [`StorageError::Unavailable`]
+    /// when a CAS can still land. A caller whose CAS adds no holder uses it.
+    /// Such a CAS can land only on the state that it expected, and there it
+    /// makes only the change that its caller decided, so no pin is necessary
+    /// (ADR-106, ADR-117).
+    pub fn or_unavailable(self) -> Result<Converged<V, T>, StorageError> {
+        match self {
+            Fenced::Converged(converged) => Ok(converged),
+            Fenced::InDoubt => Err(StorageError::Unavailable(
+                "a CAS of a convergence stays in doubt".into(),
+            )),
+        }
+    }
+}
+
+/// A value that stores the number of its changes since its creation, so that
+/// a state never comes back while the object exists (ADR-105, ADR-106).
+pub(crate) trait Sequenced {
+    /// The number of changes of the object since its creation.
+    fn sequence(&self) -> u32;
+
+    /// Returns `self` as the change that follows `expected`.
+    fn following(self, expected: &Self) -> Self;
+}
+
+/// An error of a convergence: from the store, or from its decision.
+enum Failure<E> {
+    Storage(StorageError),
+    Decide(E),
+}
+
+impl<E> From<StorageError> for Failure<E> {
+    fn from(error: StorageError) -> Self {
+        Failure::Storage(error)
+    }
 }
 
 /// How many lost CASes a step accepts, and how long it waits after a lost CAS
@@ -180,6 +228,126 @@ where
             }
             // The lost CAS removed the stale state from the cache.
             requirement = Requirement::ANY;
+        }
+    }
+}
+
+impl<C: Codec> TypedCachedStore<C>
+where
+    C::Value: Clone + Sequenced,
+{
+    /// Changes the object at `key` as [`Self::converge`] does, and gives each
+    /// written state the sequence that follows the loaded one. Each CAS that
+    /// comes back in doubt is fenced before the convergence decides again
+    /// (ADR-106, ADR-117). So `decide` must give the same result on a state
+    /// that its own CAS changed, for example "already held".
+    ///
+    /// Returns [`Fenced::InDoubt`] when the fence of a CAS is in doubt too, so
+    /// that CAS can still land. Any other error comes from a read or from
+    /// `decide`, and no CAS of the convergence can land after it.
+    ///
+    /// `retries` applies to each run between two fences. A fence starts a new
+    /// run, so a [`CasRetries::Bounded`] budget can lose more CASes in total.
+    pub(crate) async fn converge_fenced<T, E, F, Fut>(
+        &self,
+        key: impl Into<ObjectKey>,
+        proof: Requirement,
+        retries: CasRetries,
+        mut decide: F,
+    ) -> Result<Fenced<C::Value, T>, E>
+    where
+        E: From<StorageError>,
+        F: FnMut(C::Value, Observation<C::Value>) -> Fut,
+        Fut: Future<Output = Result<Decision<C::Value, T>, E>>,
+    {
+        let key = key.into();
+        loop {
+            // The state that the last CAS of the convergence expected. A new
+            // decision clears it: the convergence decides again only after its
+            // last CAS was applied or lost.
+            let expected = Mutex::new(None);
+            let converged = self
+                .converge(key.clone(), proof, retries, |state, observation| {
+                    *expected.lock().unwrap() = None;
+                    let decided = decide(state, observation.clone());
+                    let expected = &expected;
+                    async move {
+                        let decision = decided.await.map_err(Failure::Decide)?;
+                        let current = || {
+                            observation.value().ok_or_else(|| {
+                                StorageError::other("a replace needs an observed state")
+                            })
+                        };
+                        let decision = match decision {
+                            Decision::Write(state, value) => {
+                                Decision::Write(state.following(current()?), value)
+                            }
+                            Decision::Advance(state) => {
+                                Decision::Advance(state.following(current()?))
+                            }
+                            decision => return Ok(decision),
+                        };
+                        *expected.lock().unwrap() = Some(observation);
+                        Ok(decision)
+                    }
+                })
+                .await;
+            let in_doubt = match converged {
+                Ok(converged) => return Ok(Fenced::Converged(converged)),
+                Err(Failure::Decide(error)) => return Err(error),
+                Err(Failure::Storage(StorageError::Unavailable(error))) => {
+                    match expected.into_inner().unwrap() {
+                        Some(expected) => expected,
+                        None => return Err(StorageError::Unavailable(error).into()),
+                    }
+                }
+                Err(Failure::Storage(error)) => return Err(error.into()),
+            };
+            // An error of a read after an applied `Decision::Advance` also gets
+            // here. The fence then finds a changed sequence.
+            if !self.fence(&key, &in_doubt).await {
+                return Ok(Fenced::InDoubt);
+            }
+        }
+    }
+
+    /// Makes sure that a CAS that expected `expected` can never land. Returns
+    /// `false` when the result is in doubt.
+    ///
+    /// The sequence of `expected` changes with each change of the object, so
+    /// a loaded state with another sequence fences the CAS. A loaded state
+    /// with the same one is the state that the CAS expected: a write of that
+    /// state again changes only the sequence, and a lost write is a change
+    /// too.
+    async fn fence(&self, key: &ObjectKey, expected: &Observation<C::Value>) -> bool {
+        // Barrier: after the work (the in-doubt CAS). Only a definitive
+        // result fences the CAS. A failed read or rewrite tells nothing about
+        // the CAS, so it stays in doubt.
+        let fresh = Requirement::after(self.currentness_barrier());
+        let loaded = match self.read(key.clone(), fresh).await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::debug!(key = key.as_str(), %error, "fence read failed, the CAS stays in doubt");
+                return false;
+            }
+        };
+        let (Some(expected), Some(current)) = (expected.value(), loaded.value()) else {
+            // A CAS cannot land on a deleted object. A later create of the
+            // path starts a new random sequence, so it does not bring the
+            // expected state back either (ADR-109), except for a retry of one
+            // create request below GlassDB.
+            return true;
+        };
+        if current.sequence() != expected.sequence() {
+            return true;
+        }
+        let again = current.as_ref().clone().following(current);
+        match self.replace(&loaded, Arc::new(again)).await {
+            Ok(CasResult::Applied(_) | CasResult::Rejected) | Err(StorageError::NotFound) => true,
+            Err(error) => {
+                tracing::debug!(key = key.as_str(), %error, "fence rewrite failed, the CAS stays in doubt");
+                false
+            }
         }
     }
 }
