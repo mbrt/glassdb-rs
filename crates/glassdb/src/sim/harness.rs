@@ -571,15 +571,16 @@ impl<W: SimWorkload> RunContext<W> {
             )
             .await;
         // No CAS that adds a holder can land after GC deleted the record of
-        // its identity (ADR-105, ADR-106), also with failures and slow
-        // mutations. Only a crash can leave a lock whose owner never wrote a
-        // record.
+        // its identity (ADR-105, ADR-106, ADR-117), also with failures and
+        // slow mutations. Only a crash can leave a lock whose owner never
+        // wrote a record.
         if !timed_out {
             holders::assert_no_stray_holders(
                 &verify_db,
                 self.backbone.as_ref(),
                 DB_NAME,
-                self.faults.failures_enabled().then_some(&self.log),
+                &self.log,
+                self.faults.failures_enabled(),
             )
             .await;
         }
