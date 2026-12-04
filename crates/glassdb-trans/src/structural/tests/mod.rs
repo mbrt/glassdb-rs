@@ -467,6 +467,13 @@ fn local_writer(mon: &Monitor) -> TxId {
     writer
 }
 
+/// Retires the identity `id`, which wrote no record.
+async fn retire_without_record(mon: &Monitor, id: &TxId) {
+    let _ = mon
+        .commit_tx(TxRecord::new(*id, TxCommitStatus::Committed))
+        .await;
+}
+
 /// Returns the status of the transaction record of `id`, as `store` reads it.
 async fn stored_status(store: &TestStore, id: &TxId) -> TxCommitStatus {
     let record = store

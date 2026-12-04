@@ -105,13 +105,16 @@ async fn finalize_acknowledges_a_wound_of_the_participant() {
         RetryTiming::default().contention,
     );
     let participant = tx_id(b"participant");
-    topology.begin(&collection(), &participant).await.unwrap();
+    topology
+        .begin(&collection(), None, &participant)
+        .await
+        .unwrap();
     assert_eq!(
         peer_mon.preempt_tx(&participant).await.unwrap(),
         TxFinalStatus::Aborted
     );
 
-    topology.finalize(&collection(), &participant).await;
+    topology.finalize(&participant).await;
 
     // Only the owner can change the pinned wound, and GC deletes the record
     // only after that change (ADR-059).
@@ -252,7 +255,7 @@ async fn a_wound_during_an_in_doubt_join_stays_pinned() {
     let worker = worker.lock().unwrap().expect("the split sent a join CAS");
     assert!(matches!(
         stored_status(&peer, &worker).await,
-        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+        TxCommitStatus::Wounded
     ));
 }
 
@@ -302,7 +305,7 @@ async fn a_wound_during_an_in_doubt_gate_stays_pinned() {
     let worker = worker.lock().unwrap().expect("the split sent a gate CAS");
     assert!(matches!(
         stored_status(&peer, &worker).await,
-        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+        TxCommitStatus::Wounded
     ));
 }
 
@@ -355,7 +358,7 @@ async fn an_in_doubt_gate_of_a_joined_split_leaves_a_final_status() {
     let worker = worker.lock().unwrap().expect("the split sent a gate CAS");
     assert!(matches!(
         stored_status(&peer, &worker).await,
-        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+        TxCommitStatus::Wounded
     ));
 }
 
@@ -399,10 +402,126 @@ async fn a_wound_during_the_node_writes_of_a_change_stays_pinned() {
 
     assert!(matches!(
         *wounded.lock().unwrap(),
-        Some(TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
+        Some(TxCommitStatus::Wounded)
     ));
     // After the attempt ends, no write of the worker can land, so its owner
     // acknowledges the wound, and GC can delete the record.
     let worker = worker.lock().unwrap().expect("the split sent a join CAS");
     assert_eq!(stored_status(&peer, &worker).await, TxCommitStatus::Aborted);
+}
+
+/// Checks each node write that carries a structural gate: the record of the
+/// gate holder must exist and list the gate (ADR-117). Returns the number of
+/// checked gates and the violations.
+fn check_gate_claims(
+    hooks: &Arc<HookBackend>,
+    peer: TestStore,
+) -> Arc<Mutex<(usize, Vec<String>)>> {
+    let checked = Arc::new(Mutex::new((0, Vec::new())));
+    hooks.set_before({
+        let checked = checked.clone();
+        move |op| {
+            let gated = match op {
+                BackendOp::WriteIf { path, value, .. }
+                | BackendOp::WriteIfNotExists { path, value } => Node::decode(value)
+                    .ok()
+                    .and_then(|node| node.structural_gate().holders().first().copied())
+                    .map(|holder| (path.to_string(), holder)),
+                _ => None,
+            };
+            let (checked, peer) = (checked.clone(), peer.clone());
+            Box::pin(async move {
+                let Some((path, holder)) = gated else {
+                    return Ok(());
+                };
+                let record = peer
+                    .foundation
+                    .tx_records
+                    .get_at(
+                        &holder,
+                        Requirement::after(peer.timeline.currentness_barrier()),
+                    )
+                    .await;
+                let listed = record
+                    .ok()
+                    .and_then(|record| record.value().cloned())
+                    .is_some_and(|record| {
+                        record.locks.iter().any(|lock| match lock {
+                            TxLock::StructuralGate { collection, node } => {
+                                ObjectPath::tree_node(collection, node.as_ref()).to_string() == path
+                            }
+                            _ => false,
+                        })
+                    });
+                let mut checked = checked.lock().unwrap();
+                checked.0 += 1;
+                if !listed {
+                    checked
+                        .1
+                        .push(format!("{holder} gates {path} without a listed claim"));
+                }
+                Ok(())
+            }) as HookFuture
+        }
+    });
+    checked
+}
+
+// An owned split of a leaf gates the leaf, and the reconciliation of its
+// parent gates the parent. The record of each worker lists its gate before
+// the gate CAS, so GC removes the gate before it deletes the record.
+#[tokio::test]
+async fn the_record_of_each_gate_holder_lists_the_gate() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let s = store_with_backend(hooks.clone());
+    s.store_node(
+        COLL,
+        "L",
+        &leaf_node(&[b"a", b"b", b"c", b"d"], None, None),
+        None,
+    )
+    .await
+    .unwrap();
+    let root = Node::index(IndexNode::from_children([(Vec::new(), test_node_id("L"))]));
+    s.create_root(COLL, &root).await.unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    let checked = check_gate_claims(&hooks, store_with_backend(memory));
+
+    split_path(&sp, &node_path("L"), &SplitReason::SoftCap)
+        .await
+        .unwrap();
+
+    let (count, violations) = &*checked.lock().unwrap();
+    assert!(
+        *count >= 2,
+        "the split and the reconciliation each take a gate"
+    );
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+// A split beneath the topology participant of another change has a record
+// of its own, which lists its gate.
+#[tokio::test]
+async fn the_record_of_a_joined_worker_lists_its_gate() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let (_s, sp, mon) = split_fixture(&hooks).await;
+    let participant = tx_id(b"participant");
+    mon.begin_tx(&participant);
+    let checked = check_gate_claims(&hooks, store_with_backend(memory));
+
+    sp.changes
+        .split_path(
+            &root_path(),
+            &SplitReason::SoftCap,
+            StructuralTopology::Joined(&participant),
+        )
+        .await
+        .unwrap();
+
+    let (count, violations) = &*checked.lock().unwrap();
+    assert!(*count >= 1, "the split takes a gate");
+    assert!(violations.is_empty(), "{violations:?}");
 }

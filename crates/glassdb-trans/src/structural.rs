@@ -45,6 +45,7 @@ use crate::gc::GcHints;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{CoordinatorConfig, LeafCoordinator};
 use crate::monitor::Monitor;
+use crate::node_locking::GateLocker;
 
 use candidates::{CandidateCause, MaintenanceCandidate, MaintenanceCandidates};
 use change::{ChangeLifecycle, PlannedChange, StructuralTopology, SweepChange};
@@ -68,11 +69,6 @@ pub(crate) use topology::TopologyMembership;
 
 /// Back off empty structural-intent listings independently of candidates.
 const STRUCTURAL_RECOVERY_IDLE_INTERVAL: Duration = Duration::from_secs(600);
-
-/// Bounded compare-and-swap attempts on one contended structural node. When
-/// they run out, the caller stops its step, and a later sweep or recovery
-/// attempt tries again.
-const NODE_CAS_ATTEMPTS: usize = 8;
 
 /// The maximum number of splits, or of merges, of different nodes that one
 /// sweep makes at the same time.
@@ -309,8 +305,8 @@ impl Restructurer {
         } = parts;
         let stats = Arc::new(Stats::default());
         let router = TreeRouter::new(nodes.clone(), NonZeroUsize::MIN);
-        let structural_nodes =
-            StructuralNodeAccess::new(nodes.clone(), mon.clone(), key_state, coord);
+        let gates = GateLocker::new(nodes.clone(), coord, key_state, mon.clone());
+        let structural_nodes = StructuralNodeAccess::new(nodes.clone(), gates, mon.clone());
         let reconciler = ParentReconciler::new(
             structural_nodes.clone(),
             router.clone(),

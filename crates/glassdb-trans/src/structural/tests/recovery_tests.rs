@@ -68,7 +68,7 @@ async fn recover_peer_participant(committed: bool, case: ParticipantReclamation)
         owner
             .changes
             .topology
-            .begin(&collection(), &id)
+            .begin(&collection(), None, &id)
             .await
             .unwrap();
         owner
@@ -365,7 +365,7 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
 
     sp.changes
         .topology
-        .begin(&collection(), &participant)
+        .begin(&collection(), None, &participant)
         .await
         .unwrap();
     let intent = sp
@@ -441,7 +441,7 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
     let attempt = sp.changes.coordinate(change, &worker, intent).await;
     assert!(matches!(attempt.result, Err(TransError::Retry)));
     assert!(matches!(attempt.state, ChangeAttemptResult::RetryCleanly));
-    sp.changes.structural_nodes.finalize_worker(&worker).await;
+    retire_without_record(&sp.mon, &worker).await;
     assert!(
         s.list_nodes(COLL, Requirement::after(s.timeline.currentness_barrier()))
             .await
@@ -922,7 +922,7 @@ async fn check_recovery_batch_reuses_source_reads(explicit: bool) {
     let participant = TxId::with_priority(1, b"batch-participant");
     sp.changes
         .topology
-        .begin(&collection(), &participant)
+        .begin(&collection(), None, &participant)
         .await
         .unwrap();
     let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
@@ -1050,7 +1050,7 @@ async fn later_participant_discovery_checks_sources_after_its_own_ready_intents(
         let participant = TxId::with_priority(1, b"later-discovery-participant");
         sp.changes
             .topology
-            .begin(&collection(), &participant)
+            .begin(&collection(), None, &participant)
             .await
             .unwrap();
         let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
@@ -1913,44 +1913,4 @@ async fn explicit_settlement_returns_a_parent_split_error() {
         Err(TransError::Retry)
     ));
     drop(bg);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_late_wound_of_a_retired_worker_can_be_acknowledged() {
-    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let s = store_with_backend(memory.clone());
-    let peer = store_with_backend(memory);
-    let bg = Arc::new(Background::new());
-    let sp = restructurer(&s, &bg, tiny());
-    let peer_mon = peer.foundation.monitor_for(
-        &bg,
-        RetrySchedule::default(),
-        crate::monitor::ProtocolTiming::default(),
-    );
-    let worker = tx_id(b"worker");
-    sp.changes.structural_nodes.begin_worker(&worker);
-    sp.changes.structural_nodes.finalize_worker(&worker).await;
-    // A peer with an old view of the worker's gate wounds it after that.
-    assert_eq!(
-        peer_mon.preempt_tx(&worker).await.unwrap(),
-        TxFinalStatus::Aborted
-    );
-
-    // GC of the worker's instance acknowledges the wound for the worker.
-    let wounded = s
-        .foundation
-        .tx_records
-        .get_at(
-            &worker,
-            Requirement::after(s.timeline.currentness_barrier()),
-        )
-        .await
-        .unwrap();
-    let acknowledged = sp
-        .mon
-        .acknowledge_retired_wound(&worker, &wounded)
-        .await
-        .unwrap()
-        .expect("the worker retired with a proof");
-    assert_eq!(acknowledged.status, TxCommitStatus::Aborted);
 }

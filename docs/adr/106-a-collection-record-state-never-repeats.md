@@ -5,7 +5,7 @@
 Accepted — implemented. Refined by
 [ADR-109](109-a-created-object-starts-at-a-random-sequence.md). Its fence is
 extended to nodes by
-[ADR-117](117-an-in-doubt-node-cas-is-fenced-before-its-owner-decides.md).
+[ADR-117](117-a-node-cas-is-fenced-and-a-structural-gate-is-a-listed-claim.md).
 
 Extends [ADR-105](105-a-node-state-never-repeats.md) from nodes to collection
 records. Refines [ADR-059](059-pin-foreign-wounds-until-owner-retirement.md):

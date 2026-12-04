@@ -513,6 +513,6 @@ async fn a_wound_during_an_in_doubt_index_gate_stays_pinned() {
         .expect("the reconciliation sent a gate CAS");
     assert!(matches!(
         stored_status(&peer, &worker).await,
-        TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+        TxCommitStatus::Wounded
     ));
 }

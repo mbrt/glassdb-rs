@@ -589,8 +589,10 @@ round plans on a leaf in the state that an in-doubt CAS expected, it writes the
 leaf again to fence that CAS
 ([ADR-105](adr/105-a-node-state-never-repeats.md)). Each node convergence
 outside the coordinator fences an in-doubt CAS in the same way, and a CAS that
-adds a holder and stays in doubt pins its owner
-([ADR-117](adr/117-an-in-doubt-node-cas-is-fenced-before-its-owner-decides.md)).
+adds a holder and stays in doubt pins its owner. The record of each holder of
+a structural gate lists the gate before the gate CAS, so GC removes the gate
+before it deletes the record
+([ADR-117](adr/117-a-node-cas-is-fenced-and-a-structural-gate-is-a-listed-claim.md)).
 Otherwise, the transaction can report an in-doubt error.
 If the reads are still valid, the transaction can try a direct commit again. An
 invalidated read causes a body replay. If pruning a holder with a final status
@@ -680,9 +682,9 @@ The `Monitor` handles a crash or a dropped transaction future:
    replay. The replay does not depend on the acknowledgement, so the owner
    acknowledges the wound in the background and the replay does not wait.
 
-   An identity that retires without a record, such as a structural worker,
-   can be wounded after it retired, through an old view of one of its
-   holders. Its owner state is gone, so the `Monitor` keeps the retirement
+   An identity that retires without a record can be wounded after it
+   retired, through an old view of one of its holders. Its owner state is
+   gone, so the `Monitor` keeps the retirement
    proof in a bounded set. When GC finds a `Wounded` record of such an
    identity, it acknowledges the wound for the owner. GC does not look for
    these records: it finds them only when it checks records for other

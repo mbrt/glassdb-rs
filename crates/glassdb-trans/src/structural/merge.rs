@@ -17,13 +17,13 @@ use glassdb_storage::{
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
-use super::NODE_CAS_ATTEMPTS;
 use super::change::{Applied, ParentRoute, Prepared};
 use super::nodes::StructuralNodeAccess;
 use super::policy::{MergeDecision, TopologyDecisions};
 use super::reclamation::{ReclamationReporter, reclaim_holder_free_tombstones};
 use super::recovery::ReadyChange;
 use super::stats::Stats;
+use crate::node_locking::NODE_CAS_ATTEMPTS;
 
 /// Safety bound on the right-link hops that the search for a merge target
 /// walks past drained nodes, so a malformed chain can never spin the

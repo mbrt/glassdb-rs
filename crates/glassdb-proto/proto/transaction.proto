@@ -46,6 +46,7 @@ message CollectionLocks {
     repeated MembershipLock membership_locks = 2;
     Lock.LockType directory_lock = 3;
     bool topology_participant = 4;
+    repeated StructuralGateLock structural_gates = 5;
 }
 
 message CollectionChange {
@@ -74,6 +75,16 @@ message MembershipLock {
         bytes node = 2;
     }
     Lock.LockType lock_type = 3;
+}
+
+// The structural gate of one node (ADR-117).
+message StructuralGateLock {
+    oneof target {
+        // The fixed tree root object (`_r`). Always encoded as true.
+        bool root = 1;
+        // The node ID of a standalone node object (`_n/<node-id>`).
+        bytes node = 2;
+    }
 }
 
 message Lock {

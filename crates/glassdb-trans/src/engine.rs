@@ -29,6 +29,7 @@ use crate::leaf_coord::{
     CoordinatorConfig, CoordinatorStats, DEFAULT_BATCHING_WINDOW, LeafCoordinator,
 };
 use crate::monitor::{Monitor, MonitorStats, ProtocolTiming};
+use crate::node_locking::GateLocker;
 use crate::reader::BodyReader;
 use crate::retry_timing::RetryTiming;
 use crate::structural::{Restructurer, TopologyMembership, TopologyPolicy, TopologyStats};
@@ -626,11 +627,18 @@ impl DormantEngine {
             timeline: timeline.clone(),
             wait: retry.wait,
         };
+        let gates = GateLocker::new(
+            nodes.clone(),
+            coord.clone(),
+            key_state.clone(),
+            monitor.clone(),
+        );
         let resolver = KeyResolver::new(router.clone(), key_state, transaction_leaf_parallelism);
         let body = BodyReader::new(resolver.clone(), timeline.clone(), retry.wait);
         let locker = Locker::new(
             coord.clone(),
             TreeRouter::new(nodes.clone(), transaction_leaf_parallelism),
+            gates,
             collection_state,
             monitor.clone(),
             retry,
