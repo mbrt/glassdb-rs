@@ -9,6 +9,10 @@ Refines [ADR-024](024-hold-and-wait-conflict-resolution.md),
 [ADR-065](065-renewed-transaction-identity-on-serial-fallback.md). It needs
 [ADR-089](089-directory-loads-do-not-wait-for-readers.md).
 
+[ADR-118](118-body-loads-do-not-wait-for-a-pending-drop-intent.md) adds the
+wait of a body read for a pending drop intent, which the no-cycle argument
+missed.
+
 ## Context
 
 A locked commit pass takes the directory locks of the transaction, then its key

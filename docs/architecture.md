@@ -753,7 +753,10 @@ as a drop intent on every root, index node, and leaf. Every earlier participant
 must settle before the drop enumerates nodes. A point operation checks only the
 node that it already reads. An aborted intent can be removed, a pending intent
 takes part in wound-wait, and a committed intent reports a stale collection
-handle.
+handle. A load of a transaction body does not wait for a pending intent,
+because a body replay can hold a key lock that the drop waits for. Validation
+waits for it
+([ADR-118](adr/118-body-loads-do-not-wait-for-a-pending-drop-intent.md)).
 
 A later drop replaces the drop intent of an aborted or wounded owner in the same
 CAS that installs its own fence. A final status does not clear the stored

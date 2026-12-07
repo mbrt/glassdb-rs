@@ -6,6 +6,7 @@ use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{CurrentState, LeafEntry, LockType, Node, Requirement, StorageError};
 
+use crate::collection_coordination::PendingHolders;
 use crate::error::{TransError, trans_to_storage};
 use crate::monitor::{CommittedValue, KeyCommitStatus, Monitor, TxFinalStatus};
 
@@ -182,33 +183,52 @@ impl KeyStateResolver {
         }
     }
 
-    /// Rejects a node whose drop intent committed, waiting for a
-    /// pending intent and ignoring an aborted one. `requirement` is the
-    /// requirement of the node observation.
+    /// Rejects a node whose drop intent committed, and ignores an aborted
+    /// intent. `pending` tells what to do with a pending intent.
+    /// `requirement` is the requirement of the node observation.
+    ///
+    /// A wait can close a wait cycle when the identity of the load holds key
+    /// locks, because the drop can wait for one of them (ADR-118). With
+    /// [`PendingHolders::Skip`], the load sees the collection from before the
+    /// pending drop.
     pub(crate) async fn ensure_collection_live(
         &self,
         node: &Node,
+        pending: PendingHolders,
         requirement: Requirement,
     ) -> Result<(), TransError> {
         let Some(holder) = node.drop_intent() else {
             return Ok(());
         };
-        // Unlike the other waits for a holder (ADR-024), this wait has no
-        // bounded step that reads the node again: the callers have no step
-        // that reads it again. A body replay of the drop can clear the intent
-        // before a final status, so the read can wait for the end of the drop.
-        // The holder poll of the monitor bounds the rest of the wait.
-        if self.monitor.await_tx_final(holder).await? == TxFinalStatus::Committed {
-            return Err(TransError::StaleCollection);
+        let status = match pending {
+            // Unlike the other waits for a holder (ADR-024), this wait has no
+            // bounded step that reads the node again: the callers have no step
+            // that reads it again. A body replay of the drop can clear the
+            // intent before a final status, so the read can wait for the end
+            // of the drop. The holder poll of the monitor bounds the rest of
+            // the wait.
+            PendingHolders::Wait => {
+                if self.monitor.await_tx_final(holder).await? == TxFinalStatus::Committed {
+                    return Err(TransError::StaleCollection);
+                }
+                self.monitor.tx_status(holder).await?
+            }
+            PendingHolders::Skip => self.monitor.tx_status(holder).await?,
+        };
+        match status {
+            TxCommitStatus::Committed => Err(TransError::StaleCollection),
+            // GC deletes the nodes of a dropped collection before the record
+            // of the drop. So only a node observation after a blind wound
+            // shows that the drop did not commit (ADR-104).
+            TxCommitStatus::BlindWounded => {
+                let after = self.monitor.no_value_requirement(holder);
+                require_no_value(after, requirement, ObservationUse::Read)
+            }
+            TxCommitStatus::Aborted
+            | TxCommitStatus::Wounded
+            | TxCommitStatus::Pending
+            | TxCommitStatus::Unknown => Ok(()),
         }
-        // GC deletes the nodes of a dropped collection before the record of
-        // the drop. So only a node observation after a blind wound shows that
-        // the drop did not commit (ADR-104).
-        if self.monitor.tx_status(holder).await? == TxCommitStatus::BlindWounded {
-            let after = self.monitor.no_value_requirement(holder);
-            require_no_value(after, requirement, ObservationUse::Read)?;
-        }
-        Ok(())
     }
 
     /// Returns foreign pending membership writers represented by `node`.
@@ -803,38 +823,47 @@ mod tests {
     // A blind wound of the holder of a drop intent does not prove that the
     // drop did not commit. GC deletes the nodes of a dropped collection before
     // the record of the drop, so only a node observation after the wound can
-    // show that the drop did not happen (ADR-104).
+    // show that the drop did not happen (ADR-104). This is also true for a
+    // body load, which does not wait for a pending drop.
     #[tokio::test]
     async fn a_blind_wounded_drop_intent_needs_a_later_node_observation() {
-        let harness = ResolutionHarness::new();
-        let dropper = TxId::with_priority(2, b"dropper");
-        harness
-            .transactions
-            .set(&TxRecord::new(dropper, TxCommitStatus::BlindWounded))
-            .await
-            .unwrap();
-        let mut node = Node::leaf(glassdb_storage::LeafBody::new());
-        node.set_drop_intent(dropper);
-        let (state, _background) = harness.resolver();
+        for pending in [PendingHolders::Wait, PendingHolders::Skip] {
+            let harness = ResolutionHarness::new();
+            let dropper = TxId::with_priority(2, b"dropper");
+            harness
+                .transactions
+                .set(&TxRecord::new(dropper, TxCommitStatus::BlindWounded))
+                .await
+                .unwrap();
+            let mut node = Node::leaf(glassdb_storage::LeafBody::new());
+            node.set_drop_intent(dropper);
+            let (state, _background) = harness.resolver();
 
-        let after = match state.ensure_collection_live(&node, Requirement::ANY).await {
-            Err(TransError::ValidateRetry(after)) => after,
-            other => panic!("an old observation must be checked again: {other:?}"),
-        };
-        state.ensure_collection_live(&node, after).await.unwrap();
+            let after = match state
+                .ensure_collection_live(&node, pending, Requirement::ANY)
+                .await
+            {
+                Err(TransError::ValidateRetry(after)) => after,
+                other => panic!("an old observation must be checked again: {other:?}"),
+            };
+            state
+                .ensure_collection_live(&node, pending, after)
+                .await
+                .unwrap();
 
-        // A committed drop stays a committed drop, from any observation.
-        let committed = TxId::with_priority(3, b"committed-dropper");
-        harness
-            .transactions
-            .set(&TxRecord::new(committed, TxCommitStatus::Committed))
-            .await
-            .unwrap();
-        node.set_drop_intent(committed);
-        assert!(matches!(
-            state.ensure_collection_live(&node, after).await,
-            Err(TransError::StaleCollection)
-        ));
+            // A committed drop stays a committed drop, from any observation.
+            let committed = TxId::with_priority(3, b"committed-dropper");
+            harness
+                .transactions
+                .set(&TxRecord::new(committed, TxCommitStatus::Committed))
+                .await
+                .unwrap();
+            node.set_drop_intent(committed);
+            assert!(matches!(
+                state.ensure_collection_live(&node, pending, after).await,
+                Err(TransError::StaleCollection)
+            ));
+        }
     }
 
     // A blind wound proves only that the holder cannot commit after it. An

@@ -126,7 +126,10 @@ fn a_pct_failure_names_its_seed_even_when_the_process_aborts() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.signal(), Some(SIGABRT), "{stderr}");
-    assert!(stderr.contains("PCT run failed at seed 41"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("PCT run failed at seed 41 in {test} ")),
+        "{stderr}"
+    );
 }
 
 /// Sweeps the failing workload if this process is the child of a test.

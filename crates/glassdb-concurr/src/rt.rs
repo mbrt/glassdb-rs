@@ -18,6 +18,13 @@ pub use native::*;
 #[cfg(sim)]
 pub use sim::*;
 
+/// Returns the name of the current OS thread, if it has one. The test harness
+/// names each test thread after its test, and a simulation runs all its tasks
+/// on that thread.
+pub fn thread_name() -> Option<String> {
+    std::thread::current().name().map(str::to_owned)
+}
+
 /// Error returned when a runtime-seam deadline expires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("operation timed out")]

@@ -2020,6 +2020,99 @@ mod tests {
         );
     }
 
+    // A body replay keeps its key locks (ADR-024), and a younger drop waits
+    // for them when it fences their node. So a body read must not wait for the
+    // drop intent that the drop installed on another node: the two would wait
+    // for each other, and neither wait wounds the other. The read sees the
+    // collection from before the pending drop, and validation checks it
+    // (ADR-118). A deep PCT sweep of
+    // `shared_collection_history_holds_under_contention_and_failures` found
+    // the cycle.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_body_does_not_wait_for_a_pending_drop() {
+        let (tm, tctx) = new_algo().await;
+        let (tm2, _t2) = new_algo_from_backend(tctx.backend.clone()).await;
+        let dropped = CollectionAddress::new(TEST_DB, CollectionId::from_bytes([3; 16]));
+        assert!(
+            tctx.records
+                .create_record(&dropped, &CollectionRecord::new())
+                .await
+                .unwrap()
+        );
+        assert!(
+            tctx.nodes
+                .create_root(&dropped, &Node::leaf(LeafBody::new()))
+                .await
+                .unwrap()
+        );
+        // The writes and the drop of the dropped collection use the instance
+        // of the reads, so that its cache has the current leaf.
+        let dropped_key = LogicalKey::new(dropped.clone(), b"d");
+        commit_writes(&tm, vec![wa(&dropped_key, b"live")]).await;
+        let key = logical_key(b"k");
+        commit_writes(&tm2, vec![wa(&key, b"v1")]).await;
+
+        // The older transaction fails validation and keeps its key lock for
+        // the replay.
+        let stale = do_read(&tctx, &key).await;
+        commit_writes(&tm2, vec![wa(&key, b"v2")]).await;
+        let mut replayed = begin_accesses(
+            &tm,
+            AccessSet::new(vec![stale], vec![wa(&key, b"v3")], Vec::new()),
+        );
+        assert_eq!(
+            tm.commit(&mut replayed).await.unwrap(),
+            BodyDecision::ReplayBody
+        );
+
+        // A younger drop fences the dropped collection and stays pending.
+        let mut drop = tm.begin(
+            AccessSet::default(),
+            CatalogAccesses {
+                reads: Vec::new(),
+                changes: vec![CollectionChange {
+                    parent: test_collection(),
+                    name: CollectionName::new("dropped").unwrap(),
+                    collection: dropped.clone(),
+                    expected: Some(dropped.id()),
+                    op: CollectionOp::Drop,
+                }],
+                missing_collection: false,
+            },
+        );
+        let drop_id = *drop.id();
+        tm.mon.begin_tx(&drop_id);
+        assert!(drop.engage());
+        tm.collection_commit
+            .fence(&drop_id, &mut drop.collections)
+            .await
+            .unwrap();
+
+        let outcome = rt::timeout(Duration::from_secs(1), read_outcome(&tctx, &dropped_key))
+            .await
+            .expect("a body read waited for a pending drop");
+        let (value, _) = outcome.into_parts();
+        assert_eq!(value.unwrap().value.as_ref(), b"live");
+        let resolver = KeyResolver::new(
+            TreeRouter::new(tctx.nodes.clone(), std::num::NonZeroUsize::MIN),
+            KeyStateResolver::new(tctx.tmon.clone()),
+            std::num::NonZeroUsize::MIN,
+        );
+        let page = rt::timeout(
+            Duration::from_secs(1),
+            resolver.scan_keys(&dropped, &ScanRange::all(), &[], None, None),
+        )
+        .await
+        .expect("a body scan waited for a pending drop")
+        .unwrap();
+        assert_eq!(page.keys(), &[b"d".to_vec()]);
+        assert_eq!(
+            tctx.tmon.tx_status(&drop_id).await.unwrap(),
+            TxCommitStatus::Pending
+        );
+        tm.end(&mut replayed).await.unwrap();
+    }
+
     // A replay that needs a directory lock that its identity does not hold
     // would take it after the kept key locks. Directory waits have no deadlock
     // timeout, so that order could make a wait cycle. The replay renews its

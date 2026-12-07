@@ -15,6 +15,7 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, LeafCoverage, ReadAccess};
+use crate::collection_coordination::PendingHolders;
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::key_resolver::KeyResolver;
@@ -424,6 +425,7 @@ impl ReadValidator {
                     scan.overlay(),
                     own_lock_holder,
                     scan.frontier(),
+                    PendingHolders::Wait,
                     Requirement::after(barrier),
                 )
                 .await?;

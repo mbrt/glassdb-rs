@@ -66,13 +66,13 @@ impl DirectoryLocks {
     }
 }
 
-/// What a load of a collection record does with a foreign holder, or a
-/// topology freeze, that has no final status yet.
+/// What a load does with a foreign holder that has no final status yet: a
+/// holder of a collection record, a topology freeze, or a drop intent.
 #[derive(Clone, Copy)]
 pub(crate) enum PendingHolders {
     /// Waits for the final status.
     Wait,
-    /// Returns the record with the pending holder still in it.
+    /// Returns the loaded object with the pending holder still in it.
     Skip,
 }
 
