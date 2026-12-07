@@ -753,10 +753,14 @@ impl Gc {
             .filter(|collection| !active_created.contains(*collection))
             .cloned()
             .collect::<Vec<_>>();
-        // Proof for an absent object of a dropped collection: publication and
-        // lifecycle (created before seen, nodes outlive links). The drop
-        // fenced these objects.
-        changed |= self.reclaim_collections(&dropped, Requirement::ANY).await?;
+        // The drop fenced these objects, but this instance can have cached the
+        // absence of one of them before its create landed. A structural change
+        // names its new nodes before it creates them, and a recovery of the
+        // change can read them. So an absence must meet the barrier, or the
+        // node keeps a drop intent after GC deleted this record.
+        changed |= self
+            .reclaim_collections(&dropped, Requirement::after(barrier))
+            .await?;
         // An in-doubt create of a prepared object can land after this
         // instance cached its absence.
         changed |= self

@@ -1105,7 +1105,10 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   Terminal leaves must meet the GC freshness bound. Collection and node IDs are
   never reused, objects are created before a commit or link publishes them, and
   published nodes stay until the collection is reclaimed. For those reasons a
-  cached absence cannot hide a later live route.
+  cached absence cannot hide a later live route. It can hide an unreachable
+  node: a structural change names a node before it creates it. So when GC
+  lists the nodes of a dropped collection, it reads a cached absence again
+  under its barrier.
 - **GC hints.** `Algo`, `DirectCommit`, and `Restructurer` report candidates
   through `GcHints`. A report never waits for queue space, the backend, or GC. A
   full queue drops the report and counts the loss. A hint wakes GC but does not

@@ -841,6 +841,74 @@ async fn committed_drop_is_recovered_while_the_record_stores_a_live_value() {
     ));
 }
 
+// A structural change names its new nodes before it creates them. A
+// recovery of an abandoned split can read such a node while its create is
+// still in flight, and cache its absence. The create then lands as an
+// unreachable orphan, and a later drop installs its intent on it. GC must not
+// use the cached absence: if it kept the intent and deleted the record, the
+// intent would name an identity without a record. Deep PCT sweeps of
+// `shared_collection_history_holds_under_contention_and_failures` and
+// `updated_collection_history_holds_under_contention_and_failures` found it.
+#[tokio::test(start_paused = true)]
+async fn drop_gc_clears_a_node_whose_absence_it_cached() {
+    for status in [TxCommitStatus::Committed, TxCommitStatus::Aborted] {
+        let memory = Arc::new(MemoryBackend::new());
+        let ctx = new_ctx_with(memory.clone()).await;
+        let id = tx(1);
+        let child = CollectionAddress::new("db", CollectionId::from_bytes([8; 16]));
+        let orphan = node_id(3);
+        assert!(
+            ctx.records
+                .create_record(&child, &CollectionRecord::new())
+                .await
+                .unwrap()
+        );
+        let mut fenced = Node::leaf(LeafBody::new());
+        fenced.set_drop_intent(id);
+        assert!(ctx.nodes.create_root(&child, &fenced).await.unwrap());
+        assert!(matches!(
+            ctx.nodes.load_node(&child, &orphan, Requirement::ANY).await,
+            Err(StorageError::NotFound)
+        ));
+
+        let peer = AssemblyFixture::new(
+            memory,
+            DbPrefix::try_from("db").unwrap(),
+            &EngineConfig::default(),
+        );
+        assert!(
+            peer.nodes
+                .store_node(&child, &orphan, &fenced, None)
+                .await
+                .unwrap()
+        );
+        let mut record = committed(id, PAST_HORIZON, &[], &[]);
+        record.status = status;
+        record.collection_changes.push(TxCollectionChange {
+            parent: collection(),
+            name: collection_name("child"),
+            collection: child.clone(),
+            op: TxCollectionOp::Drop,
+        });
+        ctx.tx_records.set(&record).await.unwrap();
+        ctx.hints.schedule(id);
+
+        check_hints_and_scan_page(&ctx).await;
+
+        // A committed drop deletes the node. An aborted drop clears its intent.
+        let fresh = Requirement::after(peer.timeline.currentness_barrier());
+        match peer.nodes.load_node(&child, &orphan, fresh).await {
+            Err(StorageError::NotFound) => {}
+            Ok((node, _)) => {
+                assert_eq!(status, TxCommitStatus::Aborted);
+                assert_eq!(node.drop_intent(), None);
+            }
+            Err(error) => panic!("{status:?}: {error}"),
+        }
+        assert!(is_gone(&peer.tx_records, &id).await, "{status:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn committed_references_in_a_reclaimed_collection_are_absent() {
     let ctx = new_ctx().await;
