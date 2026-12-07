@@ -9,14 +9,13 @@
 //! with a non-empty queue but no active operation is the visible signature of
 //! that bug class.
 //!
-//! For event-style deduplication breadcrumbs such as
-//! `inline_driver_dropped_handoff`, register a [`tracing`] subscriber on the
-//! `glassdb::dedup` target. Restructurer and explicit backend-logging
-//! middleware events use the stable `glassdb::restructurer`,
-//! `glassdb::write_back`, and `glassdb::backend` targets.
+//! For events, register a [`tracing`] subscriber on the `glassdb::` targets,
+//! for example `glassdb::dedup` for deduplication breadcrumbs such as
+//! `inline_driver_dropped_handoff`. The [debugging guide] lists the targets.
 //!
 //! [`Database::diagnostics`]: crate::Database::diagnostics
 //! [`tracing`]: https://docs.rs/tracing
+//! [debugging guide]: https://github.com/mbrt/glassdb-rs/blob/main/docs/guides/debugging.md
 
 use std::fmt;
 

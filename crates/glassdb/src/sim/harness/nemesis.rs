@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use glassdb_backend::Backend;
-use glassdb_backend::middleware::{FaultBackend, FaultOptions};
+use glassdb_backend::middleware::{BackendLogger, FaultBackend, FaultOptions};
 use glassdb_concurr::{Tape, rt};
 use tokio_util::sync::CancellationToken;
 
@@ -31,11 +31,18 @@ impl FaultTransports {
     ) -> Self {
         let mut injected = Vec::with_capacity(schedules.len());
         let mut instance_backends = Vec::with_capacity(schedules.len());
-        for (tape, seed) in schedules {
+        let log_ops = tracing::enabled!(target: "glassdb::backend", tracing::Level::DEBUG);
+        for (instance, (tape, seed)) in schedules.into_iter().enumerate() {
             let transport = FaultBackend::with_tape(backbone.clone(), tape, seed, options);
             transport.set_active(true);
             injected.push(transport.clone());
-            instance_backends.push(transport as Arc<dyn Backend>);
+            let backend: Arc<dyn Backend> = if log_ops {
+                // The operations as the instance sees them, with the faults.
+                Arc::new(BackendLogger::new(transport, format!("i{instance}")))
+            } else {
+                transport
+            };
+            instance_backends.push(backend);
         }
         Self {
             injected,

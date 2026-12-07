@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use glassdb_concurr::{join_all_bounded, map_all_bounded, rt};
+use glassdb_concurr::{join_all_bounded, map_all_bounded, probe, rt};
 use glassdb_data::{LeafRef, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock};
 use glassdb_storage::{
@@ -1501,7 +1501,16 @@ impl KeyLocker {
                 // timeout bounds the total wait and escalates to the
                 // cannot-deadlock serial order.
                 AcquireOutcome::Wait(holder) => {
-                    wait.final_status(&holder).await?;
+                    let _phase = probe::time!("lock.holder_wait");
+                    let status = wait.final_status(&holder).await?;
+                    tracing::debug!(
+                        target: "glassdb::lock",
+                        tx = %id,
+                        %holder,
+                        path = %group.path,
+                        ?status,
+                        "waited for holder"
+                    );
                 }
                 AcquireOutcome::LeafFull => return Ok(LeafOutcome::LeafFull),
                 AcquireOutcome::Conflict => return Ok(LeafOutcome::Conflict),

@@ -21,7 +21,15 @@ pub(crate) async fn try_reclaim(
     if !requester.older(holder) {
         return Ok(Reclaim::Wait);
     }
-    if monitor.preempt_tx(holder).await? == TxFinalStatus::Aborted {
+    let status = monitor.preempt_tx(holder).await?;
+    tracing::debug!(
+        target: "glassdb::lock",
+        tx = %requester,
+        %holder,
+        ?status,
+        "wounded holder"
+    );
+    if status == TxFinalStatus::Aborted {
         Ok(Reclaim::Wounded)
     } else {
         Ok(Reclaim::Wait)

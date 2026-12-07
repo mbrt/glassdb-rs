@@ -352,6 +352,13 @@ one summary line for each experiment and one for each shape, count of keys, or
 read. Draw the overlays alone with
 `plot_results.py --out DIR --series s3=hack/aws-bench/out/mixed.json --series model=out-model/mixed.json`.
 
+## Phase probes
+
+To see where the model time of a cell goes, build perfbench with
+`--features probe`. Each cell then has a `probes` section.
+[`docs/guides/debugging.md`](../../docs/guides/debugging.md) describes the
+probes and the event logs.
+
 ## CPU profiling
 
 A CPU-profiling recipe. Use it to identify where CPU time goes. The profiler

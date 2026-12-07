@@ -261,6 +261,11 @@ pub(crate) fn now_nanos() -> u64 {
         .now()
 }
 
+/// Returns the virtual time of the running executor, if any.
+pub(crate) fn try_now_nanos() -> Option<u64> {
+    current().map(|h| h.now())
+}
+
 /// Fills `buf` with deterministic simulated entropy from the run's seeded RNG.
 /// Panics if no executor is running.
 pub(crate) fn fill_random(buf: &mut [u8]) {

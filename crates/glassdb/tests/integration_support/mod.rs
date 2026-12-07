@@ -12,6 +12,7 @@ use glassdb_storage::transaction::TxCommitStatus;
 use tokio::sync::{Notify, oneshot};
 
 pub async fn init_db(backend: Arc<dyn Backend>) -> Database {
+    glassdb_concurr::log::init();
     Database::open("example", backend).await.unwrap()
 }
 
@@ -28,6 +29,7 @@ pub async fn open_top(db: &Database, name: &[u8]) -> Collection {
 }
 
 pub fn mem() -> Arc<dyn Backend> {
+    glassdb_concurr::log::init();
     Arc::new(MemoryBackend::new())
 }
 

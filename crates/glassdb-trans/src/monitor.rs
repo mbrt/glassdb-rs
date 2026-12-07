@@ -1146,6 +1146,14 @@ impl Monitor {
                 .as_ref()
                 .is_err_and(|error| matches!(error.error, TransError::AlreadyFinalized));
             self.finish_commit_write(&tid, create_may_land, lost);
+            tracing::debug!(
+                target: "glassdb::monitor",
+                tx = %tid,
+                written = result.is_ok(),
+                create_may_land,
+                lost,
+                "commit record write ended"
+            );
             // `context` preserves the `AlreadyFinalized` sentinel so the commit
             // path can recognize an abort-side final status, as well as any
             // classification of an escaping error.
@@ -1155,6 +1163,7 @@ impl Monitor {
             result.map_err(|error| error.error.context("writing transaction record"))?;
             self.finish_local_tx(&tid);
         } else {
+            tracing::debug!(target: "glassdb::monitor", tx = %tid, "committed without a record");
             self.finish_tx_without_record(&tid);
         }
         Ok(())
@@ -1254,6 +1263,13 @@ impl Monitor {
                 | TxCommitStatus::Unknown => None,
             };
             if let Some(outcome) = outcome {
+                tracing::debug!(
+                    target: "glassdb::monitor",
+                    tx = %tid,
+                    ?transition,
+                    ?outcome,
+                    "owner abort ended"
+                );
                 if outcome == OwnerAbortOutcome::Pinned {
                     self.finish_pinned_tx(tid);
                 } else {

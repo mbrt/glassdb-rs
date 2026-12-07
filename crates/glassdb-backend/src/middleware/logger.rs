@@ -4,12 +4,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use glassdb_concurr::rt;
 
 use crate::{Backend, BackendError, ListCursor, ListLimit, ListPage, ReadReply, Revision};
 
 /// A [`Backend`] decorator that emits a `tracing` debug event on the
 /// `glassdb::backend` target for every operation, tagged with the configured
-/// backend id.
+/// backend id and with the model time that the operation took.
 pub struct BackendLogger {
     inner: Arc<dyn Backend>,
     id: String,
@@ -42,10 +43,12 @@ fn revision_summary(r: &Result<Revision, BackendError>) -> String {
 #[async_trait]
 impl Backend for BackendLogger {
     async fn read(&self, path: &str) -> Result<ReadReply, BackendError> {
+        let started = rt::Instant::now();
         let r = self.inner.read(path).await;
         tracing::debug!(
             target: "glassdb::backend",
             backend_id = %self.id,
+            took = ?started.elapsed(),
             path,
             res = %read_reply_summary(&r),
             "Read"
@@ -58,10 +61,12 @@ impl Backend for BackendLogger {
         path: &str,
         expected: &Revision,
     ) -> Result<ReadReply, BackendError> {
+        let started = rt::Instant::now();
         let r = self.inner.read_if_modified(path, expected).await;
         tracing::debug!(
             target: "glassdb::backend",
             backend_id = %self.id,
+            took = ?started.elapsed(),
             path,
             expv = %format!("{expected:?}"),
             res = %read_reply_summary(&r),
@@ -77,10 +82,12 @@ impl Backend for BackendLogger {
         expected: &Revision,
     ) -> Result<Revision, BackendError> {
         let size = value.len();
+        let started = rt::Instant::now();
         let r = self.inner.write_if(path, value, expected).await;
         tracing::debug!(
             target: "glassdb::backend",
             backend_id = %self.id,
+            took = ?started.elapsed(),
             path,
             args = %format!("val[size]:{size};expv:{expected:?}"),
             res = %revision_summary(&r),
@@ -95,10 +102,12 @@ impl Backend for BackendLogger {
         value: Vec<u8>,
     ) -> Result<Revision, BackendError> {
         let size = value.len();
+        let started = rt::Instant::now();
         let r = self.inner.write_if_not_exists(path, value).await;
         tracing::debug!(
             target: "glassdb::backend",
             backend_id = %self.id,
+            took = ?started.elapsed(),
             path,
             args = %format!("val[size]:{size}"),
             res = %revision_summary(&r),
@@ -108,10 +117,12 @@ impl Backend for BackendLogger {
     }
 
     async fn delete_if(&self, path: &str, expected: &Revision) -> Result<(), BackendError> {
+        let started = rt::Instant::now();
         let r = self.inner.delete_if(path, expected).await;
         tracing::debug!(
             target: "glassdb::backend",
             backend_id = %self.id,
+            took = ?started.elapsed(),
             path,
             expv = %format!("{expected:?}"),
             err = ?r.as_ref().err(),
@@ -126,10 +137,12 @@ impl Backend for BackendLogger {
         cursor: Option<&ListCursor>,
         limit: ListLimit,
     ) -> Result<ListPage, BackendError> {
+        let started = rt::Instant::now();
         let r = self.inner.list(prefix, cursor, limit).await;
         tracing::debug!(
             target: "glassdb::backend",
             backend_id = %self.id,
+            took = ?started.elapsed(),
             path = prefix,
             cursor = ?cursor,
             limit = limit.get(),

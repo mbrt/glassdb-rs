@@ -32,7 +32,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::{BoxFuture, OptionFuture};
 use glassdb_backend::{ListCursor, ListLimit, WriteMeter};
-use glassdb_concurr::{Background, RetrySchedule, ScanCadence, rt};
+use glassdb_concurr::{Background, RetrySchedule, ScanCadence, probe, rt};
 use glassdb_data::{CollectionAddress, LogicalKey, TxId};
 use glassdb_storage::transaction::{
     TxCollectionOp, TxCommitStatus, TxListPage, TxLock, TxRecord, TxRecordState, TxRecordStore,
@@ -562,6 +562,7 @@ impl Gc {
     /// Lists one page of all transaction records of the database. A LIST only
     /// reads, so an outage is retried in place.
     async fn list_all(&self, cursor: Option<ListCursor>) -> Result<TxListPage, TransError> {
+        let _phase = probe::time!("gc.list");
         let mut backoff = self.retry.backoff();
         let mut retries = 0;
         loop {
@@ -587,6 +588,7 @@ impl Gc {
         tid: &TxId,
         barrier: CurrentnessBarrier,
     ) -> Result<GcEligibility, TransError> {
+        let _phase = probe::time!("gc.check");
         // GC needs exact durable evidence for reclamation. A status cached
         // without its record cannot authorize deletion, and absence must not
         // create a wound merely because a scan or hint named an ID.
@@ -686,6 +688,7 @@ impl Gc {
         observed: &Observation<TxRecord>,
         barrier: CurrentnessBarrier,
     ) -> Result<GcOutcome, TransError> {
+        let _phase = probe::time!("gc.reclaim");
         let record = observed
             .value()
             .ok_or_else(|| StorageError::other("GC candidate has no transaction record"))?;
