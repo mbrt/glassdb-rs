@@ -49,7 +49,7 @@ pub use disk_cache::{
 pub use error::StorageError;
 pub use inline::InlinePolicy;
 pub use leaf::{CurrentState, LeafBody, LeafEntry};
-pub use lock::{ExclusiveGate, KeyLockState, LockType, SharedExclusiveLock};
+pub use lock::{ExclusiveGate, GroupLock, KeyLockState, LockType, SharedExclusiveLock};
 pub use node::{
     IndexNode, InvalidNodeSizePolicy, Node, NodeBody, NodeLocks, NodeSizePolicy,
     NodeSizePolicyBuilder,

@@ -1686,7 +1686,7 @@ async fn committed_membership_lock_is_released_before_deletion() {
         .await
         .unwrap();
     let mut locks = loaded.locks().clone();
-    locks.set_membership_writer(id);
+    locks.add_membership_writer(id);
     let mut edit = loaded.into_edit();
     edit.set_locks(locks);
     assert!(ctx.nodes.commit_leaf(edit).await.unwrap().is_applied());

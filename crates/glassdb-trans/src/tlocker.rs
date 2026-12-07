@@ -49,7 +49,7 @@ use crate::leaf_coord::{
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::monitor::Monitor;
-use crate::node_locking::{GateLocker, NodeLockReconciler, leaf_collection};
+use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
 use crate::wound_wait::{Reclaim, try_reclaim};
 
@@ -457,8 +457,14 @@ impl MemberPolicy for AcquireOperation {
 
         if membership != LockType::None {
             let collection = leaf_collection(&self.path)?;
+            // A group scans the leaf when it asks for the read lock.
+            let access = match (self.membership == LockType::Read, membership) {
+                (true, LockType::Write) => MembershipAccess::ReadWrite,
+                (false, LockType::Write) => MembershipAccess::Write,
+                _ => MembershipAccess::Read,
+            };
             if let Some(holder) = reconciler
-                .acquire_membership(&mut draft, membership, collection, ctx.requirement)
+                .acquire_membership(&mut draft, access, collection, ctx.requirement)
                 .await?
             {
                 return Ok(Step::Skip {
@@ -2173,7 +2179,7 @@ mod tests {
         let mut created = LeafEntry::new(b"z");
         created.replace_create_lock(tx);
         let mut node = Node::leaf(LeafBody::from_entries([existing, created]));
-        node.set_membership_writer(tx);
+        node.add_membership_writer(tx);
         let content_limit = node.content_encoded_len() - 1;
         let node_max_bytes = node.encoded_len() + 64;
         let policy = NodeSizePolicy::builder()
@@ -3927,8 +3933,11 @@ mod tests {
         );
     }
 
+    // A group that scans the leaf and creates a key in it holds the
+    // membership lock exclusively (ADR-119). A creator of another key waits
+    // for it, and then shares the lock as a plain writer.
     #[tokio::test(start_paused = true)]
-    async fn disjoint_creates_serialize_on_membership_write() {
+    async fn a_creator_waits_for_a_scanning_creator() {
         let (locker, ctx) = init_tl_test().await;
         let ka = b"key-a".to_vec();
         let kb = same_leaf_sibling(&ka);
@@ -3937,7 +3946,23 @@ mod tests {
         ctx.monitor.begin_tx(&old);
         ctx.monitor.begin_tx(&young);
 
-        lock_ok(&locker, &old, &group_of(&ka, put_intent(&ka))).await;
+        let mut scanning = group_of(&ka, put_intent(&ka));
+        scanning.get_mut(&root_path()).unwrap().membership = LockType::Read;
+        lock_ok(&locker, &old, &scanning).await;
+        let membership =
+            |lock: &glassdb_storage::GroupLock| (lock.holders().to_vec(), lock.is_exclusive());
+        let loaded = ctx
+            .nodes
+            .load_leaf(
+                &root_path(),
+                Requirement::after(ctx.timeline.currentness_barrier()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            membership(loaded.node().membership_lock()),
+            (vec![old], true)
+        );
 
         let (waiting_locker, waiting_id) = (locker.clone(), young);
         let waiting_group = group_of(&kb, put_intent(&kb));
@@ -3955,10 +3980,49 @@ mod tests {
             waiting.await.unwrap().unwrap(),
             LeafSetOutcome::Locked(_)
         ));
+        let loaded = ctx
+            .nodes
+            .load_leaf(
+                &root_path(),
+                Requirement::after(ctx.timeline.currentness_barrier()),
+            )
+            .await
+            .unwrap();
         assert_eq!(
-            entry_of(&ctx, &kb).await.unwrap().lock_holders(),
-            std::slice::from_ref(&young)
+            membership(loaded.node().membership_lock()),
+            (vec![young], false)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disjoint_creates_share_the_membership_write_lock() {
+        let (locker, ctx) = init_tl_test().await;
+        let ka = b"key-a".to_vec();
+        let kb = same_leaf_sibling(&ka);
+        let old = mk_tid(1, "old");
+        let young = mk_tid(2, "young");
+        ctx.monitor.begin_tx(&old);
+        ctx.monitor.begin_tx(&young);
+
+        lock_ok(&locker, &old, &group_of(&ka, put_intent(&ka))).await;
+        // The live creator of another key does not block this create (ADR-119).
+        lock_ok(&locker, &young, &group_of(&kb, put_intent(&kb))).await;
+
+        let loaded = ctx
+            .nodes
+            .load_leaf(
+                &root_path(),
+                Requirement::after(ctx.timeline.currentness_barrier()),
+            )
+            .await
+            .unwrap();
+        let membership = loaded.node().membership_lock();
+        assert_eq!(membership.lock_type(), LockType::Write);
+        let mut expected = vec![old, young];
+        expected.sort();
+        assert_eq!(membership.holders(), expected.as_slice());
+        assert_eq!(entry_of(&ctx, &ka).await.unwrap().lock_holders(), &[old]);
+        assert_eq!(entry_of(&ctx, &kb).await.unwrap().lock_holders(), &[young]);
     }
 
     // Locks + commits `key` for `tx`, leaving the leaf entry holding the write

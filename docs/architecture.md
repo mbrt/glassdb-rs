@@ -387,6 +387,12 @@ pressure, it cancels the split
 ([ADR-062](adr/062-splitter-driven-tombstone-reclamation.md)).
 
 Only a holder of the membership lock of a leaf can create or delete its keys.
+Writers share the membership lock with writers, and readers with readers. A
+reader and a writer exclude each other. So creates and deletes of different
+keys in one leaf commit in parallel, and a range scan still conflicts with each
+of them. A transaction that scans a leaf and also creates or deletes keys in it
+holds the lock exclusively, so that no other writer changes the key membership
+that it read ([ADR-119](adr/119-membership-writers-share-the-membership-lock.md)).
 A transaction that removes a committed holder from that lock help-forwards the
 holder in the same CAS. So a range scan reads the transaction record of a key
 holder only when that holder holds the membership lock

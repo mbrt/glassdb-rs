@@ -1249,7 +1249,7 @@ mod tests {
         let entries = LeafBody::from_entries([LeafEntry::new(b"key".as_slice())]);
         let mut locks = NodeLocks::default();
         let holder = TxId::with_priority(0, b"holder");
-        locks.set_membership_writer(holder);
+        locks.add_membership_writer(holder);
 
         let mut edit = loaded.into_edit();
         assert_eq!(edit.path(), &path);
@@ -1374,7 +1374,7 @@ mod tests {
         let mut held = LeafEntry::new(b"deleted".to_vec());
         held.replace_write_lock(writer);
         let mut node = Node::leaf(LeafBody::from_entries([held.clone()]));
-        node.set_membership_writer(writer);
+        node.add_membership_writer(writer);
         assert!(
             store
                 .store_node(&collection(), &node_id(1), &node, None)
@@ -1423,6 +1423,48 @@ mod tests {
         edit.set_locks(locks);
 
         assert!(store.commit_leaf(edit).await.unwrap().is_applied());
+    }
+
+    // ADR-119: writers share the membership lock, and ADR-077 applies to each
+    // of them. One writer leaves with its key lock, and the other stays.
+    #[tokio::test]
+    async fn one_membership_writer_leaves_while_another_stays() {
+        let store = store_over(Arc::new(MemoryBackend::new()));
+        let leaving = TxId::with_priority(1, b"leaving");
+        let staying = TxId::with_priority(2, b"staying");
+        let mut left = LeafEntry::new(b"a".to_vec());
+        left.replace_write_lock(leaving);
+        let mut kept = LeafEntry::new(b"b".to_vec());
+        kept.replace_write_lock(staying);
+        let mut node = Node::leaf(LeafBody::from_entries([left.clone(), kept.clone()]));
+        node.add_membership_writer(leaving);
+        node.add_membership_writer(staying);
+        assert!(
+            store
+                .store_node(&collection(), &node_id(1), &node, None)
+                .await
+                .unwrap()
+        );
+
+        let mut edit = store
+            .load_leaf(&node_path(1), Requirement::ANY)
+            .await
+            .unwrap()
+            .into_edit();
+        let mut locks = edit.locks().clone();
+        locks.remove_membership_holder(&leaving);
+        left.release_lock(&leaving);
+        edit.set_entries(LeafBody::from_entries([left, kept]));
+        edit.set_locks(locks);
+        assert!(store.commit_leaf(edit).await.unwrap().is_applied());
+
+        let loaded = store
+            .load_leaf(&node_path(1), Requirement::ANY)
+            .await
+            .unwrap();
+        let membership = loaded.node().membership_lock();
+        assert_eq!(membership.lock_type(), LockType::Write);
+        assert_eq!(membership.holders(), &[staying]);
     }
 
     /// The result of the drop-intent removal by `nodes` at `proof`.

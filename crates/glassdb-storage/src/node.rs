@@ -25,7 +25,7 @@ use prost::Message;
 
 use crate::error::StorageError;
 use crate::leaf::{LeafBody, LeafEntry};
-use crate::lock::{ExclusiveGate, LockType, SharedExclusiveLock};
+use crate::lock::{ExclusiveGate, GroupLock, LockType};
 use crate::wire_id::{decode_id, decode_optional_id};
 use crate::wire_size::{length_delimited_field, nonempty_length_delimited_field};
 use glassdb_data::{ID_BYTES, NodeId, StructuralIntentId, TxId};
@@ -428,7 +428,7 @@ impl Default for NodeSizePolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeLocks {
     structure: ExclusiveGate,
-    membership: SharedExclusiveLock,
+    membership: GroupLock,
     membership_generation: u64,
     drop_intent: Option<TxId>,
     merge_reservation: Option<StructuralIntentId>,
@@ -441,7 +441,7 @@ impl NodeLocks {
     }
 
     /// Returns the membership lock guarding a leaf's live key set.
-    pub fn membership(&self) -> &SharedExclusiveLock {
+    pub fn membership(&self) -> &GroupLock {
         &self.membership
     }
 
@@ -525,15 +525,22 @@ impl NodeLocks {
         self.membership.add_reader(id);
     }
 
-    /// Installs an exclusive membership holder and records the activity.
-    pub fn set_membership_writer(&mut self, id: TxId) {
-        if self.membership.lock_type() == LockType::Write
-            && self.membership.holders() == std::slice::from_ref(&id)
-        {
-            return;
+    /// Adds a membership writer and records the activity. Writers share the
+    /// lock (ADR-119), so the caller removes only the foreign readers and a
+    /// foreign exclusive holder first.
+    pub fn add_membership_writer(&mut self, id: TxId) {
+        if self.membership.add_writer(id) {
+            self.membership_generation = self.membership_generation.wrapping_add(1);
         }
-        self.membership.set_writer(id);
-        self.membership_generation = self.membership_generation.wrapping_add(1);
+    }
+
+    /// Makes `id` the exclusive membership holder, a writer that also reads
+    /// the key membership (ADR-119), and records the activity of a new
+    /// writer. The caller removes every foreign holder first.
+    pub fn set_membership_exclusive(&mut self, id: TxId) {
+        if self.membership.set_exclusive(id) {
+            self.membership_generation = self.membership_generation.wrapping_add(1);
+        }
     }
 
     /// Removes one membership holder and records released write activity.
@@ -825,7 +832,7 @@ impl Node {
     }
 
     /// Returns the leaf membership lock.
-    pub fn membership_lock(&self) -> &SharedExclusiveLock {
+    pub fn membership_lock(&self) -> &GroupLock {
         self.locks.membership()
     }
 
@@ -834,9 +841,9 @@ impl Node {
         self.locks.add_membership_reader(id);
     }
 
-    /// Installs a membership-write holder and records the membership activity.
-    pub fn set_membership_writer(&mut self, id: TxId) {
-        self.locks.set_membership_writer(id);
+    /// Adds a membership writer and records the membership activity.
+    pub fn add_membership_writer(&mut self, id: TxId) {
+        self.locks.add_membership_writer(id);
     }
 
     /// Removes a membership-lock holder and records released write activity.
@@ -1064,7 +1071,7 @@ impl Node {
         };
         let structure = ExclusiveGate::from_pb(raw.structural_gate)
             .map_err(|_| StorageError::other("node has an invalid structural gate"))?;
-        let membership = SharedExclusiveLock::from_pb(raw.membership_lock)
+        let membership = GroupLock::from_pb(raw.membership_lock)
             .map_err(|_| StorageError::other("node has invalid membership lock"))?;
         let drop_intent = decode_optional_id(&raw.drop_intent, "node has an invalid drop intent")?;
         let right_sibling =
@@ -1207,7 +1214,7 @@ mod tests {
         let writer = tx_id(&[1]);
         let mut node = Node::leaf(LeafBody::new());
         node.set_structural_gate(gate);
-        node.set_membership_writer(writer);
+        node.add_membership_writer(writer);
 
         let decoded = Node::decode(&node.encode()).unwrap();
         assert_eq!(decoded.structural_gate().holders(), &[gate]);
@@ -1481,9 +1488,9 @@ mod tests {
         assert!(node.remove_membership_holder(&id));
         assert_eq!(node.membership_generation(), 0);
 
-        node.set_membership_writer(id);
+        node.add_membership_writer(id);
         assert_eq!(node.membership_generation(), 1);
-        node.set_membership_writer(id);
+        node.add_membership_writer(id);
         assert_eq!(node.membership_generation(), 1);
         assert!(node.remove_membership_holder(&id));
         assert_eq!(node.membership_generation(), 2);
@@ -1494,7 +1501,7 @@ mod tests {
         assert_eq!(node.membership_generation(), 3);
 
         node.locks.membership_generation = u64::MAX;
-        node.set_membership_writer(id);
+        node.add_membership_writer(id);
         assert_eq!(node.membership_generation(), 0);
     }
 
@@ -2017,7 +2024,7 @@ mod tests {
     fn golden_node_locks_encoding() {
         let mut node = Node::leaf(LeafBody::from_entries([golden_entry()]));
         node.set_structural_gate(TxId::from_bytes([0x11; 16]));
-        node.set_membership_writer(TxId::from_bytes([0x22; 16]));
+        node.add_membership_writer(TxId::from_bytes([0x22; 16]));
 
         let got = node.encode();
         let want = [

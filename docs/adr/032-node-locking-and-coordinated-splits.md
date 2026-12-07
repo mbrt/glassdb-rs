@@ -25,6 +25,10 @@ membership generation the validation generation for unmarked point absence.
 because merges make reachability of a created node non-monotonic, and defines
 the membership generation of a merged leaf.
 
+[ADR-119](119-membership-writers-share-the-membership-lock.md) makes membership
+writers share the membership lock (`W∥W`), except a writer that also scans the
+leaf. Readers and writers still exclude each other.
+
 Supersedes the **"escalate to per-leaf read locks"** membership clause of
 [ADR-031](031-dynamic-range-sharding.md). It **refines** — does not replace —
 ADR-031's split: the source-shrink CAS stays the split's linearization point and

@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
 use glassdb::{Backend, CollectionPath, Database, Error, InlinePolicy, KeyScan};
 use glassdb_storage::Node;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, oneshot};
 
 pub mod integration_support;
 
@@ -711,4 +712,132 @@ async fn a_scan_omits_a_committed_delete_after_a_split_ends_its_membership() {
         scan_from_new_instance(&hold, b"held-split").await,
         [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]
     );
+}
+
+/// Parks the next write of a transaction record until the test releases it.
+struct RecordWriteGate {
+    armed: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+impl RecordWriteGate {
+    fn wrap(inner: Arc<dyn Backend>) -> (Arc<HookBackend>, Arc<Self>) {
+        let gate = Arc::new(Self {
+            armed: std::sync::Mutex::new(None),
+        });
+        let backend = HookBackend::new(inner);
+        backend.set_before({
+            let gate = gate.clone();
+            move |op| {
+                let record = match op {
+                    BackendOp::WriteIfNotExists { path, .. } | BackendOp::WriteIf { path, .. } => {
+                        path.contains("/_t/")
+                    }
+                    _ => false,
+                };
+                let parked = record.then(|| gate.armed.lock().unwrap().take()).flatten();
+                let future: HookFuture = Box::pin(async move {
+                    if let Some((arrived, release)) = parked {
+                        let _ = arrived.send(());
+                        let _ = release.await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        (backend, gate)
+    }
+
+    fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.armed.lock().unwrap() = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
+    }
+}
+
+/// Opens two instances of one database. The first one parks its record
+/// writes on demand. Both see the collection `scan-create`, with a key outside
+/// the range `[k, l)`.
+async fn two_instances() -> (
+    (Database, glassdb::Collection),
+    (Database, glassdb::Collection),
+    Arc<RecordWriteGate>,
+) {
+    let inner = mem();
+    let (parked, gate) = RecordWriteGate::wrap(inner.clone());
+    let first = init_db(parked).await;
+    let coll = first
+        .root_collection()
+        .create_collection_if_absent(b"scan-create")
+        .await
+        .unwrap();
+    coll.write(b"0-seed", b"x").await.unwrap();
+    let second = init_db(inner).await;
+    let coll2 = second.open_collection("scan-create").await.unwrap();
+    ((first, coll), (second, coll2), gate)
+}
+
+/// Creates `key` if the range `[k, l)` is empty. When `after_scan` is set, the
+/// first execution meets it twice after its scan: once to report the scan,
+/// and once to wait for the go.
+fn create_if_range_empty(
+    db: Database,
+    coll: glassdb::Collection,
+    key: &'static [u8],
+    after_scan: Option<Arc<Barrier>>,
+) -> tokio::task::JoinHandle<Result<(), Error>> {
+    tokio::spawn(async move {
+        let first_attempt = Arc::new(AtomicBool::new(true));
+        db.tx(move |tx| {
+            let coll = coll.clone();
+            let after_scan = after_scan.clone();
+            let first_attempt = first_attempt.clone();
+            async move {
+                let page = tx.scan_keys(&coll, KeyScan::range(b"k", b"l")).await?;
+                if let Some(barrier) = after_scan
+                    && first_attempt.swap(false, Ordering::SeqCst)
+                {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                }
+                if page.is_empty() {
+                    tx.write(&coll, key, b"created")?;
+                }
+                Ok(())
+            }
+        })
+        .await
+    })
+}
+
+// ADR-119: a transaction that scans a leaf and creates a key in it holds the
+// membership lock exclusively. Another such transaction of another instance
+// does not join it, so only one create-if-empty commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scanning_creator_excludes_another_scanning_creator() {
+    let ((first, coll), (second, coll2), gate) = two_instances().await;
+
+    // The second transaction scans the empty range and waits.
+    let after_scan = Arc::new(Barrier::new(2));
+    let waiting = create_if_range_empty(second, coll2, b"k-2", Some(after_scan.clone()));
+    after_scan.wait().await;
+
+    // The first one scans, creates, locks, and parks at its record write.
+    let (arrived, release) = gate.arm();
+    let parked = create_if_range_empty(first, coll.clone(), b"k-1", None);
+    arrived.await.unwrap();
+
+    // The second one creates now. It is older, so it wounds the first one
+    // instead of joining its lock, and the first one replays.
+    after_scan.wait().await;
+    waiting.await.unwrap().unwrap();
+    release.send(()).unwrap();
+    parked.await.unwrap().unwrap();
+    let keys = coll
+        .scan_keys(KeyScan::range(b"k", b"l"))
+        .await
+        .unwrap()
+        .into_keys();
+    assert_eq!(keys.len(), 1, "both create-if-empty transactions committed");
 }
