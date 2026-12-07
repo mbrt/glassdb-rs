@@ -211,11 +211,16 @@ impl Disk {
     async fn last_sequence_point(&self) -> io::Result<Option<SequencePoint>> {
         let block_bytes =
             usize::try_from(self.format.block_bytes()).map_err(|_| CacheFormat::overflow())?;
-        let scan_bytes = INDEX_SCAN_BYTES / block_bytes * block_bytes;
-        let scan_bytes = scan_bytes.max(block_bytes);
-        let mut bytes = vec![0; scan_bytes];
         let mut offset = self.format.metadata_bytes();
         let index_end = self.format.data_offset();
+        // A small cache has an index much smaller than one scan, so the buffer
+        // takes only the bytes that the scan reads.
+        let index_bytes =
+            usize::try_from(index_end - offset).map_err(|_| CacheFormat::overflow())?;
+        let scan_bytes = (INDEX_SCAN_BYTES / block_bytes * block_bytes)
+            .max(block_bytes)
+            .min(index_bytes);
+        let mut bytes = vec![0; scan_bytes];
         let mut maximum = None;
         while offset < index_end {
             let remaining =
