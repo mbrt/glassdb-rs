@@ -14,8 +14,10 @@ clean:
 # Run all database checks. Benchmark checks belong to performance CI.
 test: lint test-unit test-sim
 
+# Default features only: the cloud SDKs stay in the test binaries of their
+# backend crates, and probes stay off. Lint still compiles every feature.
 test-unit:
-	cargo test --workspace --exclude glassdb-bench-scale --all-features
+	cargo test --workspace --exclude glassdb-bench-scale
 
 test-bench:
 	python3 -m unittest hack.ci.test_perf_report hack.ci.test_perf_compare

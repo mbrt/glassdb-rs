@@ -170,8 +170,9 @@ pub use crate::__probe_add as add;
 /// `let _phase = probe::time!("coord.load");`.
 pub use crate::__probe_time as time;
 
+// The tests use `Probe` directly, so that they run without the `probe` feature.
 #[cfg(test)]
-#[cfg(all(feature = "probe", not(sim)))]
+#[cfg(not(sim))]
 mod tests {
     use std::time::Duration;
 
@@ -179,14 +180,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn sites_with_one_name_add_up_counts_and_model_time() {
-        count!("test.event");
-        add!("test.event", 2);
+        static EVENT_A: Probe = Probe::new("test.event");
+        static EVENT_B: Probe = Probe::new("test.event");
+        static PHASE_A: Probe = Probe::new("test.phase");
+        static PHASE_B: Probe = Probe::new("test.phase");
+
+        EVENT_A.add(1);
+        EVENT_B.add(2);
         {
-            let _phase = time!("test.phase");
+            let _phase = PHASE_A.start();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         {
-            let _phase = time!("test.phase");
+            let _phase = PHASE_B.start();
         }
 
         let values = snapshot();
