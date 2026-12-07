@@ -308,7 +308,7 @@ mod tests {
             if held {
                 // A committed writer of a key that can change the existence
                 // of the key holds the membership lock too.
-                leaf.set_membership_writer(old);
+                leaf.add_membership_writer(old);
             }
             local.nodes.create_root(&collection, &leaf).await.unwrap();
             let resolver = KeyResolver::new(

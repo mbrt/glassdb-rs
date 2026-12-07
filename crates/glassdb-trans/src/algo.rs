@@ -3731,7 +3731,7 @@ mod tests {
         let creator = TxId::with_priority(2, b"phantom");
         entries.push(LeafEntry::new(b"z").with_current(CurrentState::External { writer: creator }));
         let mut new_s2 = Node::leaf(LeafBody::from_entries(entries));
-        new_s2.set_membership_writer(creator);
+        new_s2.add_membership_writer(creator);
         new_s2.remove_membership_holder(&creator);
         tctx.nodes
             .store_node(&test_collection(), &s2_id, &new_s2, Some(&s2_ver))
@@ -3778,7 +3778,7 @@ mod tests {
         }));
         let mut new_s1 = Node::leaf(LeafBody::from_entries(entries));
         let membership_writer = TxId::with_priority(2, b"membership");
-        new_s1.set_membership_writer(membership_writer);
+        new_s1.add_membership_writer(membership_writer);
         new_s1.remove_membership_holder(&membership_writer);
         tctx.nodes
             .store_node(&test_collection(), &s1_id, &new_s1, Some(&s1_observation))

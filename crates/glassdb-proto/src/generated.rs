@@ -196,6 +196,9 @@ pub mod lock {
         Read = 2,
         Write = 3,
         Create = 4,
+        /// A membership lock of one writer that also reads the key membership
+        /// of its leaf. It excludes every other holder (ADR-119).
+        Exclusive = 5,
     }
     impl LockType {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -209,6 +212,7 @@ pub mod lock {
                 Self::Read => "READ",
                 Self::Write => "WRITE",
                 Self::Create => "CREATE",
+                Self::Exclusive => "EXCLUSIVE",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -219,6 +223,7 @@ pub mod lock {
                 "READ" => Some(Self::Read),
                 "WRITE" => Some(Self::Write),
                 "CREATE" => Some(Self::Create),
+                "EXCLUSIVE" => Some(Self::Exclusive),
                 _ => None,
             }
         }

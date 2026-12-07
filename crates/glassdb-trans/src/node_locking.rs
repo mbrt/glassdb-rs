@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::future::ready;
-use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
 use glassdb_concurr::map_all_bounded;
@@ -19,6 +18,7 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
+use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
@@ -26,11 +26,6 @@ use crate::leaf_coord::{
 };
 use crate::monitor::Monitor;
 use crate::wound_wait::{Reclaim, try_reclaim};
-
-/// The maximum concurrent transaction-record operations to resolve the
-/// holders of one node lock. A membership read lock can collect many holders
-/// with a final status, and they are resolved while a leaf CAS waits.
-const HOLDER_RESOLUTION_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// Bounded compare-and-swap attempts on one contended structural node. When
 /// they run out, the caller stops its step, and a later sweep, recovery
@@ -54,6 +49,18 @@ pub(crate) enum GateAcquisition {
     /// are optional maintenance and must not abort transactions (ADR-073). A
     /// direct commit leaves live holders to the locked commit (ADR-061).
     Polite,
+}
+
+/// What a transaction does with the key membership of one leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MembershipAccess {
+    /// Reads the key membership with a scan. Shares the lock with readers.
+    Read,
+    /// Creates or deletes keys. Shares the lock with writers (ADR-119).
+    Write,
+    /// Scans and creates or deletes keys. Holds the lock exclusively, so that
+    /// no other writer changes the key membership that the scan read.
+    ReadWrite,
 }
 
 /// What keeps a structural gate from being installed.
@@ -268,48 +275,89 @@ impl<'a> NodeLockReconciler<'a> {
     /// to wait for.
     ///
     /// A membership writer that this removes puts the release of its key
-    /// locks into `draft` (see [`Self::remove_membership_writer`]). The keys
+    /// locks into `draft` (see [`Self::remove_membership_writers`]). The keys
     /// of `collection` resolve at `requirement`.
     pub(crate) async fn acquire_membership(
         &self,
         draft: &mut StageDraft<'_>,
-        desired: LockType,
+        access: MembershipAccess,
         collection: &CollectionAddress,
         requirement: Requirement,
     ) -> Result<Option<TxId>, TransError> {
-        let locks = draft.locks();
-        let conflicts = match desired {
-            LockType::Read => {
-                locks.membership().lock_type() == LockType::Write
-                    && !locks.membership().contains(self.id)
-            }
-            LockType::Write => {
-                locks.membership().lock_type() != LockType::Write
-                    || !locks.membership().contains(self.id)
-            }
-            _ => false,
+        let membership = draft.locks().membership();
+        let writers = membership.lock_type() == LockType::Write;
+        let writer = writers && membership.contains(self.id);
+        let exclusive = writer && membership.is_exclusive();
+        let access = match access {
+            // A writer that also reads the key membership must exclude the
+            // other writers (ADR-119).
+            MembershipAccess::Read if writer => MembershipAccess::ReadWrite,
+            access => access,
         };
-        if conflicts
-            && let Some(holder) = self
-                .clear_membership(draft, collection, requirement)
-                .await?
-        {
-            return Ok(Some(holder));
-        }
-        let locks = draft.locks_mut();
-        match desired {
-            LockType::Read if locks.membership().lock_type() != LockType::Write => {
+        match access {
+            MembershipAccess::Read => {
+                if writers
+                    && let Some(holder) = self
+                        .clear_membership(draft, collection, requirement)
+                        .await?
+                {
+                    return Ok(Some(holder));
+                }
+                let locks = draft.locks_mut();
                 self.prune_known_final_readers(locks);
                 locks.add_membership_reader(*self.id);
             }
-            LockType::Write
-                if locks.membership().lock_type() != LockType::Write
-                    || !locks.membership().contains(self.id) =>
-            {
-                locks.set_membership_writer(*self.id);
+            MembershipAccess::Write if writer => {}
+            MembershipAccess::Write => {
+                if let Some(holder) = self
+                    .admit_membership_writer(draft, collection, requirement)
+                    .await?
+                {
+                    return Ok(Some(holder));
+                }
+                draft.locks_mut().add_membership_writer(*self.id);
             }
-            _ => {}
+            MembershipAccess::ReadWrite if exclusive => {}
+            MembershipAccess::ReadWrite => {
+                if let Some(holder) = self
+                    .clear_membership(draft, collection, requirement)
+                    .await?
+                {
+                    return Ok(Some(holder));
+                }
+                draft.locks_mut().set_membership_exclusive(*self.id);
+            }
         }
+        Ok(None)
+    }
+
+    /// Prepares `draft` for a change of the key membership by this
+    /// transaction, or returns a holder to wait for.
+    ///
+    /// Writers share the membership lock (ADR-119), so only foreign readers
+    /// and a foreign exclusive holder block the change. The foreign writers
+    /// with a final status leave the lock in the same CAS, with their key
+    /// locks. The live ones stay.
+    async fn admit_membership_writer(
+        &self,
+        draft: &mut StageDraft<'_>,
+        collection: &CollectionAddress,
+        requirement: Requirement,
+    ) -> Result<Option<TxId>, TransError> {
+        let membership = draft.locks().membership();
+        if membership.lock_type() != LockType::Write || membership.is_exclusive() {
+            return self.clear_membership(draft, collection, requirement).await;
+        }
+        let holders = self.foreign_membership_holders(draft.locks());
+        let statuses = self.holder_statuses(&holders).await?;
+        let removed: Vec<(TxId, bool)> = holders
+            .into_iter()
+            .zip(statuses)
+            .filter(|(_, status)| status.is_final())
+            .map(|(holder, status)| (holder, status == TxCommitStatus::Committed))
+            .collect();
+        self.remove_membership_writers(&removed, draft, collection, requirement)
+            .await?;
         Ok(None)
     }
 
@@ -318,10 +366,11 @@ impl<'a> NodeLockReconciler<'a> {
     ///
     /// It removes holders with a final status from the node locks of `draft`.
     /// When the publication changes the key membership, the membership lock
-    /// must have no live holder, and a membership writer that this removes
-    /// puts the release of its key locks into `draft`. Otherwise, the
-    /// publication does not wait for readers, and its own CAS removes the ones
-    /// known to be final. The keys of `collection` resolve at `requirement`.
+    /// must have no live reader and no live exclusive holder. Live writers
+    /// share the lock with it (ADR-119), and a membership writer that this
+    /// removes puts the release of its key locks into `draft`. Otherwise, the publication does not wait
+    /// for readers, and its own CAS removes the ones known to be final. The
+    /// keys of `collection` resolve at `requirement`.
     pub(crate) async fn admit_publication(
         &self,
         draft: &mut StageDraft<'_>,
@@ -333,49 +382,66 @@ impl<'a> NodeLockReconciler<'a> {
             return Ok(Some(holder));
         }
         if changes_membership {
-            return self.clear_membership(draft, collection, requirement).await;
+            return self
+                .admit_membership_writer(draft, collection, requirement)
+                .await;
         }
         self.prune_known_final_readers(draft.locks_mut());
         Ok(None)
     }
 
-    /// Removes `holder`, which has a final status, from the membership lock of
-    /// `draft`, and puts into `draft` the release of its write locks and
-    /// create locks in the staged leaf. A committed holder is help-forwarded
-    /// on these keys. Keys that `draft` already changes no longer name the
-    /// holder.
+    /// Removes each `(holder, committed)`, which has a final status, from the
+    /// membership lock of `draft`, and puts into `draft` the release of its
+    /// write locks and create locks in the staged leaf. A committed holder is
+    /// help-forwarded on these keys. Keys that `draft` already changes no
+    /// longer name the holder.
     ///
     /// A holder leaves the membership write lock only together with these key
     /// locks, so that a key lock outside the membership lock never changes the
-    /// key membership (ADR-077). The leaf write rejects any other removal.
-    async fn remove_membership_writer(
+    /// key membership (ADR-077). The leaf write rejects any other removal. The
+    /// committed states resolve in parallel.
+    async fn remove_membership_writers(
         &self,
-        holder: &TxId,
-        committed: bool,
+        removed: &[(TxId, bool)],
         draft: &mut StageDraft<'_>,
         collection: &CollectionAddress,
         requirement: Requirement,
     ) -> Result<(), TransError> {
-        let exclusive = draft.locks().membership().lock_type() == LockType::Write;
-        if exclusive {
-            for (key, entry) in draft.staged().entries() {
-                if !matches!(entry.lock_type(), LockType::Write | LockType::Create)
-                    || !entry.is_locked_by(holder)
-                    || draft.drafts(key)
-                {
-                    continue;
+        let mut releases = Vec::new();
+        if draft.locks().membership().lock_type() == LockType::Write {
+            for (holder, committed) in removed {
+                for (key, entry) in draft.staged().entries() {
+                    if matches!(entry.lock_type(), LockType::Write | LockType::Create)
+                        && entry.is_locked_by(holder)
+                        && !draft.drafts(key)
+                    {
+                        releases.push((*holder, *committed, key.clone(), entry.clone()));
+                    }
                 }
+            }
+        }
+        let released = map_all_bounded(
+            releases,
+            HOLDER_RESOLUTION_PARALLELISM,
+            |(holder, committed, key, entry)| async move {
                 let mut released = entry.clone();
                 if committed {
                     released.current = self
-                        .committed_current(holder, key, entry, collection, requirement)
+                        .committed_current(&holder, &key, &entry, collection, requirement)
                         .await?;
                 }
-                released.release_lock(holder);
-                draft.put(key.clone(), released);
-            }
+                released.release_lock(&holder);
+                Ok::<_, TransError>((key, released))
+            },
+        )
+        .await;
+        for result in released {
+            let (key, entry) = result?;
+            draft.put(key, entry);
         }
-        draft.locks_mut().remove_membership_holder(holder);
+        for (holder, _) in removed {
+            draft.locks_mut().remove_membership_holder(holder);
+        }
         Ok(())
     }
 
@@ -474,10 +540,9 @@ impl<'a> NodeLockReconciler<'a> {
             Reclaimed::Final(statuses) => statuses,
             Reclaimed::Wait(holder) => return Ok(Some(holder)),
         };
-        for (holder, committed) in holders.iter().zip(statuses) {
-            self.remove_membership_writer(holder, committed, draft, collection, requirement)
-                .await?;
-        }
+        let removed: Vec<(TxId, bool)> = holders.into_iter().zip(statuses).collect();
+        self.remove_membership_writers(&removed, draft, collection, requirement)
+            .await?;
         Ok(None)
     }
 

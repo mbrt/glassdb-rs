@@ -74,8 +74,8 @@ impl LeafParts {
 
 /// The key membership of a leaf state: its membership generation and its
 /// range. Returns `None` for a state that is not a leaf, for a drained leaf,
-/// and for a leaf whose membership lock has an exclusive holder, because the
-/// status of the holder at a past point is unknown (ADR-114).
+/// and for a leaf whose membership lock has a writer, because the status of
+/// the writer at a past point is unknown (ADR-114).
 ///
 /// A range scan returns keys only, and only a membership writer changes the
 /// key membership (ADR-077), so the generation covers the keys and the gaps of
@@ -282,7 +282,7 @@ mod tests {
         // A membership writer can change the key membership at an unknown
         // point.
         let mut held = node.clone();
-        held.set_membership_writer(holder);
+        held.add_membership_writer(holder);
         assert_eq!(membership_state(&held), None);
 
         // A drain moves the keys of the range to the target of the merge.

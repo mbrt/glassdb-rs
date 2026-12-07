@@ -888,7 +888,7 @@ async fn direct_commit_blocked_after_in_doubt_cas_stays_in_doubt() {
 }
 
 #[tokio::test]
-async fn direct_membership_change_neither_waits_for_nor_wounds_a_live_holder() {
+async fn direct_membership_change_neither_waits_for_nor_wounds_a_live_reader() {
     let (tm, tctx) = new_algo().await;
     let holder = TxId::with_priority(9, b"membership-holder");
     tctx.tmon.begin_tx(&holder);
@@ -900,7 +900,7 @@ async fn direct_membership_change_neither_waits_for_nor_wounds_a_live_holder() {
         b"value",
     );
     let mut locks = NodeLocks::default();
-    locks.set_membership_writer(holder);
+    locks.add_membership_reader(holder);
 
     let outcome =
         resolve_outcome(&direct, &tctx, ReloadCause::Fresh, &BTreeMap::new(), &locks).await;
@@ -909,6 +909,34 @@ async fn direct_membership_change_neither_waits_for_nor_wounds_a_live_holder() {
         tctx.tmon.tx_status(&holder).await.unwrap(),
         TxCommitStatus::Pending,
         "direct commit delegates waiting and wounding to locked commit"
+    );
+}
+
+// Membership writers share the membership lock (ADR-119), so a direct create
+// commits next to a live writer of another key, and does not wound it.
+#[tokio::test]
+async fn direct_membership_change_commits_next_to_a_live_writer() {
+    let (tm, tctx) = new_algo().await;
+    let holder = TxId::with_priority(9, b"membership-holder");
+    tctx.tmon.begin_tx(&holder);
+    let direct = put_policy(
+        &tm,
+        TxId::with_priority(1, b"direct"),
+        logical_key(b"new"),
+        None,
+        b"value",
+    );
+    let mut locks = NodeLocks::default();
+    locks.add_membership_writer(holder);
+
+    let step = resolve_step(&direct, &tctx, ReloadCause::Fresh, &BTreeMap::new(), &locks).await;
+    assert!(
+        matches!(step, Step::Stage(_)),
+        "direct create did not stage next to a live membership writer"
+    );
+    assert_eq!(
+        tctx.tmon.tx_status(&holder).await.unwrap(),
+        TxCommitStatus::Pending
     );
 }
 
@@ -2142,12 +2170,21 @@ async fn an_absence_read_uses_locked_write_back_for_a_membership_writer_with_fin
     let (tm, tctx) = new_algo().await;
     let holder = TxId::with_priority(1, b"membership-holder");
     tctx.tmon.begin_tx(&holder);
-    tctx.tmon
-        .commit_tx(TxRecord::new(holder, TxCommitStatus::Committed))
-        .await
-        .unwrap();
+    // A record with a write persists, so the holder has a final status. A
+    // record without writes leaves the holder pending in the monitor.
+    let mut record = TxRecord::new(holder, TxCommitStatus::Committed);
+    record.writes = vec![glassdb_storage::transaction::TxWrite {
+        key: logical_key(b"elsewhere"),
+        value: Arc::from(&b"v"[..]),
+        deleted: false,
+    }];
+    tctx.tmon.commit_tx(record).await.unwrap();
+    assert_eq!(
+        tctx.tmon.tx_status(&holder).await.unwrap(),
+        TxCommitStatus::Committed
+    );
     let mut locks = NodeLocks::default();
-    locks.set_membership_writer(holder);
+    locks.add_membership_writer(holder);
     let mut direct = put_policy(
         &tm,
         TxId::with_priority(2, b"direct"),

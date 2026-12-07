@@ -1,7 +1,9 @@
 //! Transaction-aware interpretation of already-loaded key and node state.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use glassdb_concurr::map_all_bounded;
 use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{CurrentState, LeafEntry, LockType, Node, Requirement, StorageError};
@@ -157,6 +159,11 @@ fn require_no_value(
     }
 }
 
+/// The maximum concurrent transaction-record operations to resolve the
+/// holders of one node lock. A membership lock can collect many holders, and
+/// they are resolved while a leaf CAS or a scan waits.
+pub(crate) const HOLDER_RESOLUTION_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
 impl KeyStateResolver {
     /// Creates key-state resolution over the transaction monitor.
     pub(crate) fn new(monitor: Monitor) -> Self {
@@ -238,20 +245,29 @@ impl KeyStateResolver {
         own_lock_holder: Option<&TxId>,
         requirement: Requirement,
     ) -> Result<Vec<TxId>, StorageError> {
+        if node.membership_lock().lock_type() != LockType::Write {
+            return Ok(Vec::new());
+        }
+        let holders: Vec<TxId> = node
+            .membership_lock()
+            .holders()
+            .iter()
+            .filter(|holder| own_lock_holder != Some(*holder))
+            .copied()
+            .collect();
+        let statuses = map_all_bounded(
+            holders,
+            HOLDER_RESOLUTION_PARALLELISM,
+            |holder| async move {
+                let status = self.monitor.tx_status_at(&holder, requirement).await;
+                (holder, status)
+            },
+        )
+        .await;
         let mut pending = Vec::new();
-        if node.membership_lock().lock_type() == LockType::Write {
-            for holder in node.membership_lock().holders() {
-                if own_lock_holder == Some(holder) {
-                    continue;
-                }
-                let status = self
-                    .monitor
-                    .tx_status_at(holder, requirement)
-                    .await
-                    .map_err(trans_to_storage)?;
-                if status == TxCommitStatus::Pending {
-                    pending.push(*holder);
-                }
+        for (holder, status) in statuses {
+            if status.map_err(trans_to_storage)? == TxCommitStatus::Pending {
+                pending.push(holder);
             }
         }
         pending.sort();

@@ -267,7 +267,7 @@ An exclusive key lock that a transaction takes to delete a key, or to write a va
 An exclusive key lock that a transaction takes to write a value for a key that is not in the key membership.
 
 **Membership lock**:
-A lock on the key membership of one leaf. Range scans hold it shared, and changes to the key membership hold it exclusively.
+A lock on the key membership of one leaf. Range scans share it with each other, and changes to the key membership share it with each other. A scan and a change exclude each other, and a transaction that both scans the leaf and changes its key membership holds it alone.
 _Avoid_: Membership hold
 
 **Directory lock**:

@@ -94,6 +94,9 @@ message Lock {
         READ = 2;
         WRITE = 3;
         CREATE = 4;
+        // A membership lock of one writer that also reads the key membership
+        // of its leaf. It excludes every other holder (ADR-119).
+        EXCLUSIVE = 5;
     }
 }
 

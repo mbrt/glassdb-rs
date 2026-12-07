@@ -321,9 +321,141 @@ impl SharedExclusiveLock {
     pub(crate) fn is_empty(&self) -> bool {
         self.state.is_empty()
     }
+}
+
+/// A lock scope that readers share with readers and writers share with
+/// writers. A reader and a writer exclude each other. One holder that both
+/// reads and writes holds it exclusively (ADR-119).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupLock {
+    state: LockState,
+    exclusive: bool,
+}
+
+impl GroupLock {
+    /// Returns the held lock type. An exclusive holder is a writer.
+    pub fn lock_type(&self) -> LockType {
+        self.state.lock_type()
+    }
+
+    /// Reports whether one holder that also reads holds the lock, so that it
+    /// excludes every other holder.
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive
+    }
+
+    /// Returns the transactions holding the lock.
+    pub fn holders(&self) -> &[TxId] {
+        self.state.holders()
+    }
+
+    /// Reports whether `id` holds this lock.
+    pub fn contains(&self, id: &TxId) -> bool {
+        self.state.contains(id)
+    }
+
+    /// Adds a reader. The lock must hold no writer other than `id`, which
+    /// becomes a reader.
+    pub(crate) fn add_reader(&mut self, id: TxId) {
+        debug_assert!(self.state.lock_type() != LockType::Write || self.holders() == [id]);
+        if self.state.lock_type() == LockType::Write {
+            self.clear();
+        }
+        self.state.add_reader(id);
+    }
+
+    /// Adds a shared writer, and reports whether it was not a writer before.
+    /// The lock must hold no reader and no exclusive holder other than `id`.
+    pub(crate) fn add_writer(&mut self, id: TxId) -> bool {
+        match self.state.lock_type() {
+            LockType::Write if self.state.contains(&id) => false,
+            LockType::Write => {
+                // An exclusive lock with two holders does not decode, so the
+                // leaf could never load again.
+                assert!(
+                    !self.exclusive,
+                    "a writer cannot join an exclusive membership holder"
+                );
+                self.state.holders.insert(id);
+                true
+            }
+            _ => {
+                debug_assert!(self.holders().iter().all(|holder| *holder == id));
+                self.state.set_writer(id);
+                true
+            }
+        }
+    }
+
+    /// Makes `id` the exclusive holder, and reports whether it was not a
+    /// writer before. The lock must hold no other holder.
+    pub(crate) fn set_exclusive(&mut self, id: TxId) -> bool {
+        debug_assert!(self.holders().iter().all(|holder| *holder == id));
+        let was_writer = self.state.lock_type() == LockType::Write && self.state.contains(&id);
+        self.state.set_writer(id);
+        self.exclusive = true;
+        !was_writer
+    }
+
+    pub(crate) fn remove(&mut self, id: &TxId) -> bool {
+        let removed = self.state.remove(id);
+        if self.state.is_empty() {
+            self.exclusive = false;
+        }
+        removed
+    }
+
+    pub(crate) fn to_pb(&self) -> pb::NodeLock {
+        let mut raw = lock_state_to_pb(&self.state);
+        if self.exclusive {
+            raw.lock_type = pb::lock::LockType::Exclusive as i32;
+        }
+        raw
+    }
+
+    pub(crate) fn from_pb(raw: Option<pb::NodeLock>) -> Result<Self, LockStateError> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        let holders = HolderSet::from_wire(raw.locked_by)?;
+        if raw.lock_type == pb::lock::LockType::Exclusive as i32 {
+            if holders.as_slice().len() != 1 {
+                return Err(LockStateError::InvalidShape);
+            }
+            let state = LockState {
+                typ: LockType::Write,
+                holders,
+            };
+            return Ok(Self {
+                state,
+                exclusive: true,
+            });
+        }
+        let typ = lock_type_from_proto(raw.lock_type);
+        let state = match (typ, holders.as_slice()) {
+            // Writers share the lock, so it can name several of them.
+            (LockType::Write, [_, _, ..]) => LockState { typ, holders },
+            _ => LockState::from_parts(typ, holders)?,
+        };
+        if !matches!(
+            state.lock_type(),
+            LockType::None | LockType::Read | LockType::Write
+        ) {
+            return Err(LockStateError::InvalidShape);
+        }
+        Ok(Self {
+            state,
+            exclusive: false,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
 
     pub(crate) fn clear(&mut self) {
         self.state.clear();
+        self.exclusive = false;
     }
 }
 
@@ -425,5 +557,90 @@ fn lock_state_to_pb(state: &LockState) -> pb::NodeLock {
     pb::NodeLock {
         lock_type,
         locked_by,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tid(n: u8) -> TxId {
+        TxId::with_priority(u64::from(n), &[n])
+    }
+
+    #[test]
+    fn writers_share_a_group_lock() {
+        let mut lock = GroupLock::default();
+        assert!(lock.add_writer(tid(1)));
+        assert!(lock.add_writer(tid(2)));
+        assert!(!lock.add_writer(tid(1)));
+        assert_eq!(lock.lock_type(), LockType::Write);
+        assert_eq!(lock.holders(), &[tid(1), tid(2)]);
+
+        let decoded = GroupLock::from_pb(Some(lock.to_pb())).unwrap();
+        assert_eq!(decoded, lock);
+
+        assert!(lock.remove(&tid(1)));
+        assert_eq!(lock.holders(), &[tid(2)]);
+        assert!(lock.remove(&tid(2)));
+        assert_eq!(lock.lock_type(), LockType::None);
+    }
+
+    #[test]
+    fn an_exclusive_holder_round_trips_and_ends_with_its_holder() {
+        let mut lock = GroupLock::default();
+        lock.add_reader(tid(1));
+        assert!(lock.set_exclusive(tid(1)));
+        assert!(lock.is_exclusive());
+        assert_eq!(lock.lock_type(), LockType::Write);
+        assert_eq!(GroupLock::from_pb(Some(lock.to_pb())).unwrap(), lock);
+
+        assert!(lock.remove(&tid(1)));
+        assert!(!lock.is_exclusive());
+        assert!(lock.add_writer(tid(2)));
+        assert!(!lock.is_exclusive());
+    }
+
+    #[test]
+    fn an_exclusive_lock_names_one_holder() {
+        let raw = pb::NodeLock {
+            lock_type: pb::lock::LockType::Exclusive as i32,
+            locked_by: vec![tid(1).as_bytes().to_vec(), tid(2).as_bytes().to_vec()],
+        };
+        assert_eq!(
+            GroupLock::from_pb(Some(raw)),
+            Err(LockStateError::InvalidShape)
+        );
+    }
+
+    #[test]
+    fn a_sole_reader_becomes_a_writer_and_back() {
+        let mut lock = GroupLock::default();
+        lock.add_reader(tid(1));
+        assert!(lock.add_writer(tid(1)));
+        assert_eq!(lock.lock_type(), LockType::Write);
+        lock.add_reader(tid(1));
+        assert_eq!(lock.lock_type(), LockType::Read);
+        assert_eq!(lock.holders(), &[tid(1)]);
+    }
+
+    // Only the membership lock is shared among writers. Key locks and the
+    // other node locks still have one writer.
+    #[test]
+    fn only_a_group_lock_decodes_several_writers() {
+        let raw = || pb::NodeLock {
+            lock_type: lock_type_to_proto(LockType::Write) as i32,
+            locked_by: vec![tid(1).as_bytes().to_vec(), tid(2).as_bytes().to_vec()],
+        };
+        assert!(GroupLock::from_pb(Some(raw())).is_ok());
+        assert_eq!(
+            SharedExclusiveLock::from_pb(Some(raw())),
+            Err(LockStateError::InvalidShape)
+        );
+        let raw = raw();
+        assert_eq!(
+            KeyLockState::from_wire(raw.lock_type, raw.locked_by),
+            Err(LockStateError::InvalidShape)
+        );
     }
 }
