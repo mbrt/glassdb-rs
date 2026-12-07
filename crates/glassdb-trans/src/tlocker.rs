@@ -574,7 +574,8 @@ struct WriteBackOperation {
     path: ObjectPath,
     intents: Arc<Vec<KeyIntent>>,
     /// The writes of every lock group of the transaction in the collection of
-    /// the leaf. A merge can move the keys of another group into this leaf.
+    /// the leaf, including the writes of `intents`. A merge can move the keys
+    /// of another group into this leaf.
     writes: CollectionWrites,
 }
 
@@ -603,7 +604,7 @@ impl MemberPolicy for WriteBackOperation {
                 outcome: MemberOutcome::Wait(holder),
             });
         }
-        let superseded = writeback_changes(&self.id, &self.intents, &self.writes, &mut draft);
+        let superseded = writeback_changes(&self.id, &self.writes, &mut draft);
         let outcome = MemberOutcome::Released { superseded };
         let locks_changed = draft.locks_mut().release_membership(&self.id);
         if !draft.changes_entries() && !locks_changed {
@@ -636,15 +637,8 @@ impl MemberPolicy for WriteBackOperation {
     }
 
     fn publication_keys(&self) -> Vec<&[u8]> {
-        // The sweep can publish a write of another group in this leaf.
-        let mut keys: BTreeSet<&[u8]> = self.writes.keys().map(Vec::as_slice).collect();
-        keys.extend(
-            self.intents
-                .iter()
-                .filter(|intent| matches!(intent.desired, Desired::Put | Desired::Delete))
-                .map(|intent| intent.raw_key.as_slice()),
-        );
-        keys.into_iter().collect()
+        // The write-back can publish a write of another group in this leaf.
+        self.writes.keys().map(Vec::as_slice).collect()
     }
 }
 
@@ -947,41 +941,27 @@ fn sweep_aborted_holders(tmon: &Monitor, removed: &BTreeSet<TxId>, draft: &mut S
     }
 }
 
-/// Drafts `id`'s write-back on its `intents`: publish the committed current
-/// state (`current_writer` / tombstone) for each key it still holds and remove
-/// its hold (ADR-020). Puts one changed entry per affected key into `draft`;
-/// keys `id` no longer holds are skipped, so re-running is a no-op
-/// (idempotent, ADR-009). Publishing only `id`'s own monotonic current state,
-/// this never conflicts with another member. Returns the transaction-object
-/// references that the changes superseded (GC candidates, ADR-022).
+/// Drafts `id`'s write-back on one leaf: for each key that it still holds,
+/// publish the committed current state (`current_writer` / tombstone) if
+/// `writes` names the key, and remove its hold (ADR-020). Puts one changed
+/// entry per affected key into `draft`; keys `id` no longer holds are skipped,
+/// so re-running is a no-op (idempotent, ADR-009). Publishing only `id`'s own
+/// monotonic current state, this never conflicts with another member. Returns
+/// the transaction-object references that the changes superseded (GC
+/// candidates, ADR-022).
 ///
-/// Every other hold of `id` in the leaf goes too. A merge can move a key of
-/// another lock group into the leaf, so a held key that `writes` names is
-/// published like a key of `intents`.
+/// `writes` covers every lock group of `id`, because a merge can move a key
+/// of another group into the leaf. A hold on a key that `id` did not write in
+/// the end, from an earlier commit pass, goes too: a membership writer leaves
+/// the membership lock only with all of its key locks (ADR-077).
 fn writeback_changes(
     id: &TxId,
-    intents: &[KeyIntent],
     writes: &BTreeMap<Vec<u8>, Desired>,
     draft: &mut StageDraft<'_>,
 ) -> Vec<TxId> {
-    let entries = draft.staged().entries();
     let mut superseded = Vec::new();
-    for intent in intents {
-        let Some(e) = entries.get(&intent.raw_key) else {
-            continue;
-        };
-        if !e.is_locked_by(id) {
-            continue;
-        }
-        let mut e = e.clone();
-        write_back_entry(id, intent.desired, &mut e, &mut superseded);
-        draft.put(intent.raw_key.clone(), e);
-    }
-    // An earlier commit pass can lock keys that the transaction did not write
-    // in the end. Their locks go too, because a membership writer leaves the
-    // membership lock only with all of its key locks (ADR-077).
-    for (key, entry) in entries {
-        if entry.is_locked_by(id) && !draft.drafts(key) {
+    for (key, entry) in draft.staged().entries() {
+        if entry.is_locked_by(id) {
             let mut entry = entry.clone();
             let desired = writes.get(key).copied().unwrap_or(Desired::Read);
             write_back_entry(id, desired, &mut entry, &mut superseded);
@@ -1749,6 +1729,18 @@ mod tests {
             key: logical_key(key),
             desired: Desired::Read,
         }
+    }
+
+    // The writes of one group, as `LockedTx::writes` builds them for its
+    // collection.
+    fn writes_of(intents: &[KeyIntent]) -> CollectionWrites {
+        Arc::new(
+            intents
+                .iter()
+                .filter(|intent| intent.desired != Desired::Read)
+                .map(|intent| (intent.raw_key.clone(), intent.desired))
+                .collect(),
+        )
     }
 
     fn put_intent(key: &[u8]) -> KeyIntent {
@@ -2981,8 +2973,8 @@ mod tests {
                 .write_back_routed(
                     &writer,
                     &group.path,
-                    Arc::new(group.intents),
-                    Arc::default(),
+                    Arc::new(group.intents.clone()),
+                    writes_of(&group.intents),
                 )
                 .await;
             assert!(hints.is_empty());
@@ -3081,7 +3073,12 @@ mod tests {
         let group = group_of(key, put_intent(key)).remove(&root_path()).unwrap();
         locker
             .keys()
-            .write_back_routed(&tx, &group.path, Arc::new(group.intents), Arc::default())
+            .write_back_routed(
+                &tx,
+                &group.path,
+                Arc::new(group.intents.clone()),
+                writes_of(&group.intents),
+            )
             .await;
 
         let entry = entry_of(&ctx, key).await.unwrap();
