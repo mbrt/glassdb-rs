@@ -10,6 +10,8 @@ asynchronous recovery/GC). Topology participation and settlement are refined by
 [ADR-050](050-separate-collection-record-and-tree-root.md) separates the
 collection record at `_i` from the data-tree root at `_r`; this ADR's lifecycle
 protocol otherwise remains unchanged.
+[ADR-118](118-body-loads-do-not-wait-for-a-pending-drop-intent.md) makes the
+loads of a transaction body not wait for a pending drop intent.
 
 Constituent decision of
 [ADR-031](031-dynamic-range-sharding.md). Depends

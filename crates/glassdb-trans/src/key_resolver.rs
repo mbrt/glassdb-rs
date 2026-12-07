@@ -12,6 +12,7 @@ use glassdb_data::{CollectionAddress, LogicalKey, TxId};
 use glassdb_storage::{LeafEntry, Requirement, RoutedLeaf, StorageError, TreeRouter};
 
 use crate::access::{LeafCoverage, ScanAccess, ScanEvidence, ScanMutation, ScanRange};
+use crate::collection_coordination::PendingHolders;
 use crate::error::{TransError, trans_to_storage};
 use crate::key_state_resolver::ObservationUse;
 use crate::key_state_resolver::{KeyStateResolver, WriterResolution};
@@ -74,9 +75,11 @@ impl KeyResolver {
         }
     }
 
-    /// Resolves one bounded, forward page and its membership dependencies.
-    /// `cap` is an optional inclusive validation frontier that prevents a
-    /// limited-page recheck from reading beyond the range already protected.
+    /// Resolves one bounded, forward page of a transaction body and its
+    /// membership dependencies. `cap` is an optional inclusive validation
+    /// frontier that prevents a limited-page recheck from reading beyond the
+    /// range already protected. The scan does not wait for a pending drop
+    /// (ADR-118).
     pub(crate) async fn scan_keys(
         &self,
         collection: &CollectionAddress,
@@ -95,6 +98,7 @@ impl KeyResolver {
             overlay,
             own_lock_holder,
             cap,
+            PendingHolders::Skip,
             Requirement::ANY,
         )
         .await
@@ -112,7 +116,9 @@ impl KeyResolver {
     }
 
     /// Resolves a page and all dependent transaction states against one shared
-    /// freshness requirement.
+    /// freshness requirement. `pending` tells what to do with a pending drop
+    /// intent, as in [`KeyStateResolver::ensure_collection_live`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn scan_keys_at(
         &self,
         collection: &CollectionAddress,
@@ -120,6 +126,7 @@ impl KeyResolver {
         overlay: &[ScanMutation],
         own_lock_holder: Option<&TxId>,
         cap: Option<&[u8]>,
+        pending: PendingHolders,
         requirement: Requirement,
     ) -> Result<ScanResult, StorageError> {
         let mut requirement = requirement;
@@ -157,7 +164,7 @@ impl KeyResolver {
 
                 loop {
                     let coverage = self
-                        .leaf_coverage(&loc, own_lock_holder, requirement)
+                        .leaf_coverage(&loc, own_lock_holder, pending, requirement)
                         .await?;
                     let node = loc
                         .node()
@@ -304,7 +311,7 @@ impl KeyResolver {
         let mut covered = Vec::new();
         loop {
             covered.push(
-                self.leaf_coverage(&leaf, own_lock_holder, requirement)
+                self.leaf_coverage(&leaf, own_lock_holder, PendingHolders::Wait, requirement)
                     .await?,
             );
             if frontier.is_some_and(|end| leaf.node().is_some_and(|node| node.covers(end))) {
@@ -326,11 +333,14 @@ impl KeyResolver {
         &self,
         loc: &RoutedLeaf,
         own_lock_holder: Option<&TxId>,
+        pending: PendingHolders,
         requirement: Requirement,
     ) -> Result<LeafCoverage, TransError> {
         let node = loc.node();
         if let Some(node) = node {
-            self.state.ensure_collection_live(node, requirement).await?;
+            self.state
+                .ensure_collection_live(node, pending, requirement)
+                .await?;
         }
         let pending_membership = match node {
             Some(node) => {
@@ -382,7 +392,11 @@ impl KeyResolver {
                             Err(TransError::other("routed leaf has no decoded node")),
                         )];
                     };
-                    if let Err(error) = self.state.ensure_collection_live(node, requirement).await {
+                    if let Err(error) = self
+                        .state
+                        .ensure_collection_live(node, PendingHolders::Wait, requirement)
+                        .await
+                    {
                         return vec![(first_ordinal, Err(error))];
                     }
                     let membership_generation = node.membership_generation();
@@ -512,8 +526,11 @@ impl KeyResolver {
             .route_key_checking_leaf(key.collection(), key.key(), requirement)
             .await
             .map_err(|error| error.classify_collection_absence(key.collection()))?;
+        // A body read does not wait for a pending drop (ADR-118).
         if let Some(node) = loc.node() {
-            self.state.ensure_collection_live(node, requirement).await?;
+            self.state
+                .ensure_collection_live(node, PendingHolders::Skip, requirement)
+                .await?;
         }
         Ok(loc)
     }

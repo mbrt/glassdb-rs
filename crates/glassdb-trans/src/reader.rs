@@ -15,6 +15,7 @@ use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{Requirement, StorageError, Timeline};
 
 use crate::access::{ReadEvidence, ScanMutation, ScanRange};
+use crate::collection_coordination::PendingHolders;
 use crate::error::trans_to_storage;
 use crate::key_resolver::{KeyResolver, ScanResult};
 use crate::key_state_resolver::ResolvedValue;
@@ -61,7 +62,15 @@ impl BodyReader {
                 let fresh = Requirement::after(self.reader.timeline.currentness_barrier());
                 self.reader
                     .resolver
-                    .scan_keys_at(collection, range, overlay, None, None, fresh)
+                    .scan_keys_at(
+                        collection,
+                        range,
+                        overlay,
+                        None,
+                        None,
+                        PendingHolders::Skip,
+                        fresh,
+                    )
                     .await
             }
             result => result,
