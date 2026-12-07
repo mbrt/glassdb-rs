@@ -738,8 +738,11 @@ collection was dropped, except after an in-doubt CAS on it, which stays in
 doubt.
 
 A create prepares an unreachable record and root at a fresh ID, then publishes
-`name → ID` through the locked commit. Open, create, drop, and child listing all
-use the transaction machinery, and `Transaction` overlays their changes for
+`name → ID` through the locked commit. An abort and GC reclaim the prepared
+objects. An in-doubt create of one of them that lands after GC checked the
+aborted record leaves an orphan. Nothing reads it, and nothing deletes it: a
+sweep for unbound collections would list every node of the database. Open,
+create, drop, and child listing all use the transaction machinery, and `Transaction` overlays their changes for
 read-your-writes. `Algo` runs collection and key locking around the same
 validation barrier and the same commit point.
 

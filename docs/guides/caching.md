@@ -233,6 +233,10 @@ reserved nodes as unreachable. A late create can then leave an orphan, which
 ADR-043 permits. That exception does not justify skipping a check for a live
 reference, or for completion of participant departure.
 
+An in-doubt create of a prepared tree root or collection record can land after
+its owner cached the absence. So GC reads these objects under its barrier. A
+create that lands after that read leaves an orphan.
+
 Index-node routing from cache uses right links to correct a stale split route,
 and low keys to detect a stale copy of a merge target. The terminal leaf must
 meet the caller's requirement. If a tree root or child is absent, there is no
