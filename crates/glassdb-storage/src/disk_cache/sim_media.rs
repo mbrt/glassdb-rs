@@ -54,10 +54,31 @@ struct State {
     generation: u64,
     next_handle: u64,
     locked_by: Option<u64>,
-    working: Option<Vec<u8>>,
-    durable: Vec<u8>,
+    working: Option<Image>,
+    durable: Image,
     durable_exists: bool,
     out_of_bounds_accesses: u64,
+}
+
+/// Bytes in one page of an [`Image`].
+const PAGE_BYTES: usize = 4096;
+
+type Page = [u8; PAGE_BYTES];
+
+/// The bytes of one simulated file, in pages that copies share until one of
+/// them writes. A missing page holds zeros.
+///
+/// A sweep opens, syncs, and crashes a container of megabytes in each run. A
+/// flat buffer would copy the whole container on each sync and compare each of
+/// its bytes on each crash. With shared pages, a sync copies one pointer for
+/// each page, and a crash compares the bytes only of the pages that changed.
+///
+/// Each byte at or after `len` is zero, also in the last page. So a page holds
+/// the same bytes as the file, also past its end.
+#[derive(Clone, Default)]
+struct Image {
+    len: usize,
+    pages: Vec<Option<Arc<Page>>>,
 }
 
 /// Control for one explicitly paused simulated media operation.
@@ -104,7 +125,7 @@ impl SimMedia {
                     next_handle: 1,
                     locked_by: None,
                     working: None,
-                    durable: Vec::new(),
+                    durable: Image::default(),
                     durable_exists: false,
                     out_of_bounds_accesses: 0,
                 }),
@@ -167,14 +188,14 @@ impl SimMedia {
             return false;
         };
         let mut state = self.shared.state.lock().unwrap();
-        if !state.durable_exists || offset >= state.durable.len() {
+        if !state.durable_exists || offset >= state.durable.len {
             return false;
         }
-        state.durable[offset] ^= mask;
+        state.durable.flip(offset, mask);
         if let Some(working) = state.working.as_mut()
-            && offset < working.len()
+            && offset < working.len
         {
-            working[offset] ^= mask;
+            working.flip(offset, mask);
         }
         true
     }
@@ -187,7 +208,7 @@ impl SimMedia {
     /// Returns a snapshot of bytes at the last completed durability boundary.
     pub fn durable_bytes(&self) -> Option<Vec<u8>> {
         let state = self.shared.state.lock().unwrap();
-        state.durable_exists.then(|| state.durable.clone())
+        state.durable_exists.then(|| state.durable.to_vec())
     }
 
     /// Pauses the next operation until the returned control is resumed or dropped.
@@ -322,39 +343,60 @@ impl Shared {
     }
 
     fn resolve_crash(&self, state: &mut State) {
-        let Some(working) = state.working.as_ref() else {
-            state.durable.clear();
+        let Some(working) = state.working.take() else {
+            state.durable = Image::default();
             state.durable_exists = false;
             return;
         };
         let creation_survives = state.durable_exists || self.choose();
         if !creation_survives {
-            state.working = None;
-            state.durable.clear();
+            state.durable = Image::default();
             state.durable_exists = false;
             return;
         }
 
-        let old_len = state.durable.len();
-        let new_len = working.len();
-        let resolved_len = if old_len == new_len || self.choose() {
-            new_len
+        let durable = &state.durable;
+        let resolved_len = if durable.len == working.len || self.choose() {
+            working.len
         } else {
-            old_len
+            durable.len
         };
-        let mut resolved = vec![0; resolved_len];
-        for (offset, byte) in resolved.iter_mut().enumerate() {
-            let old = state.durable.get(offset).copied().unwrap_or(0);
-            let new = working.get(offset).copied().unwrap_or(0);
-            *byte = if old == new || self.choose() {
-                new
-            } else {
-                old
+        let mut resolved = Image {
+            len: resolved_len,
+            pages: Vec::with_capacity(resolved_len.div_ceil(PAGE_BYTES)),
+        };
+        for index in 0..resolved_len.div_ceil(PAGE_BYTES) {
+            let old = durable.page(index);
+            let new = working.page(index);
+            let same = match (old, new) {
+                (None, None) => true,
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                _ => false,
             };
+            if same {
+                resolved.pages.push(new.cloned());
+                continue;
+            }
+            // Each byte that differs takes one decision, in offset order, so
+            // each seed resolves a crash in the same way as a byte-by-byte
+            // comparison of the whole file.
+            let zeros = [0; PAGE_BYTES];
+            let old = old.map_or(&zeros, |page| &**page);
+            let new = new.map_or(&zeros, |page| &**page);
+            let end = (resolved_len - index * PAGE_BYTES).min(PAGE_BYTES);
+            let mut page = [0; PAGE_BYTES];
+            for (byte, (&old, &new)) in page[..end].iter_mut().zip(old.iter().zip(new)) {
+                *byte = if old == new || self.choose() {
+                    new
+                } else {
+                    old
+                };
+            }
+            resolved.pages.push(Some(Arc::new(page)));
         }
+        resolved.zero_after_len();
         state.durable = resolved;
         state.durable_exists = true;
-        state.working = None;
     }
 
     fn choose(&self) -> bool {
@@ -386,7 +428,7 @@ impl CacheMedia for SimMedia {
             state.working = if state.durable_exists {
                 Some(state.durable.clone())
             } else {
-                Some(Vec::new())
+                Some(Image::default())
             };
         }
         let handle = state.next_handle;
@@ -409,7 +451,7 @@ impl SimFile {
 
     fn with_working<T>(
         &self,
-        operation: impl FnOnce(&mut State, &mut Vec<u8>) -> io::Result<T>,
+        operation: impl FnOnce(&mut State, &mut Image) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut state = self.shared.state.lock().unwrap();
         if self.generation != state.generation || state.locked_by != Some(self.handle) {
@@ -428,6 +470,20 @@ impl SimFile {
         state.working = Some(working);
         result
     }
+
+    /// Returns the start of the range of `len` bytes at `offset`, or an
+    /// out-of-bounds error if the range is not in `working`.
+    fn checked_start(
+        state: &mut State,
+        working: &Image,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<usize> {
+        usize::try_from(offset)
+            .ok()
+            .filter(|start| start.checked_add(len).is_some_and(|end| end <= working.len))
+            .ok_or_else(|| Shared::record_out_of_bounds(state))
+    }
 }
 
 impl Drop for SimFile {
@@ -444,8 +500,7 @@ impl CacheFile for SimFile {
     async fn len(&self) -> io::Result<u64> {
         self.effect(false).await?;
         self.with_working(|_, working| {
-            u64::try_from(working.len())
-                .map_err(|_| io::Error::other("simulated file is too large"))
+            u64::try_from(working.len).map_err(|_| io::Error::other("simulated file is too large"))
         })
     }
 
@@ -454,7 +509,7 @@ impl CacheFile for SimFile {
         let len = usize::try_from(len)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file length is too large"))?;
         self.with_working(|_, working| {
-            working.resize(len, 0);
+            working.set_len(len);
             Ok(())
         })
     }
@@ -462,7 +517,7 @@ impl CacheFile for SimFile {
     async fn allocate(&self, len: u64) -> io::Result<()> {
         self.effect(false).await?;
         self.with_working(|state, working| {
-            if len > working.len() as u64 {
+            if len > working.len as u64 {
                 return Err(Shared::record_out_of_bounds(state));
             }
             Ok(())
@@ -472,14 +527,8 @@ impl CacheFile for SimFile {
     async fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
         self.effect(false).await?;
         self.with_working(|state, working| {
-            let start = usize::try_from(offset).map_err(|_| Shared::record_out_of_bounds(state))?;
-            let end = start
-                .checked_add(bytes.len())
-                .ok_or_else(|| Shared::record_out_of_bounds(state))?;
-            let source = working
-                .get(start..end)
-                .ok_or_else(|| Shared::record_out_of_bounds(state))?;
-            bytes.copy_from_slice(source);
+            let start = Self::checked_start(state, working, offset, bytes.len())?;
+            working.read(start, bytes);
             Ok(())
         })
     }
@@ -487,13 +536,7 @@ impl CacheFile for SimFile {
     async fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
         let effect = self.effect(true).await?;
         self.with_working(|state, working| {
-            let start = usize::try_from(offset).map_err(|_| Shared::record_out_of_bounds(state))?;
-            let end = start
-                .checked_add(bytes.len())
-                .ok_or_else(|| Shared::record_out_of_bounds(state))?;
-            let destination = working
-                .get_mut(start..end)
-                .ok_or_else(|| Shared::record_out_of_bounds(state))?;
+            let start = Self::checked_start(state, working, offset, bytes.len())?;
             if matches!(effect, OperationEffect::PartialWrite) {
                 let written = if bytes.len() <= 1 {
                     bytes.len()
@@ -501,12 +544,12 @@ impl CacheFile for SimFile {
                     let mut tape = self.shared.tape.lock().unwrap();
                     1 + tape.below((bytes.len() - 1) as u64) as usize
                 };
-                destination[..written].copy_from_slice(&bytes[..written]);
+                working.write(start, &bytes[..written]);
                 return Err(io::Error::other(
                     "simulated partial cache-media write failure",
                 ));
             }
-            destination.copy_from_slice(bytes);
+            working.write(start, bytes);
             Ok(())
         })
     }
@@ -526,6 +569,79 @@ impl CacheFile for SimFile {
             state.durable_exists = true;
             Ok(())
         })
+    }
+}
+
+impl Image {
+    fn page(&self, index: usize) -> Option<&Arc<Page>> {
+        self.pages.get(index).and_then(Option::as_ref)
+    }
+
+    /// Returns the page that holds `offset`, and adds it if it is missing.
+    /// Only this image sees the changes to the page.
+    fn page_mut(&mut self, offset: usize) -> &mut Page {
+        let page = self.pages[offset / PAGE_BYTES].get_or_insert_with(|| Arc::new([0; PAGE_BYTES]));
+        Arc::make_mut(page)
+    }
+
+    /// Truncates or extends the image with zeros, like `Vec::resize`.
+    fn set_len(&mut self, len: usize) {
+        self.len = len;
+        self.pages.resize(len.div_ceil(PAGE_BYTES), None);
+        self.zero_after_len();
+    }
+
+    /// Zeros the bytes of the last page at and after `len`.
+    fn zero_after_len(&mut self) {
+        let tail = self.len % PAGE_BYTES;
+        if tail != 0
+            && let Some(Some(page)) = self.pages.last()
+            && page[tail..].iter().any(|&byte| byte != 0)
+        {
+            let len = self.len;
+            self.page_mut(len - 1)[tail..].fill(0);
+        }
+    }
+
+    /// Copies the bytes at `start` into `bytes`. The range must be in the image.
+    fn read(&self, start: usize, bytes: &mut [u8]) {
+        let mut offset = start;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let within = offset % PAGE_BYTES;
+            let n = (PAGE_BYTES - within).min(rest.len());
+            let (chunk, tail) = rest.split_at_mut(n);
+            match self.page(offset / PAGE_BYTES) {
+                Some(page) => chunk.copy_from_slice(&page[within..within + n]),
+                None => chunk.fill(0),
+            }
+            rest = tail;
+            offset += n;
+        }
+    }
+
+    /// Copies `bytes` into the image at `start`. The range must be in the
+    /// image.
+    fn write(&mut self, start: usize, bytes: &[u8]) {
+        let mut offset = start;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let within = offset % PAGE_BYTES;
+            let n = (PAGE_BYTES - within).min(rest.len());
+            self.page_mut(offset)[within..within + n].copy_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            offset += n;
+        }
+    }
+
+    fn flip(&mut self, offset: usize, mask: u8) {
+        self.page_mut(offset)[offset % PAGE_BYTES] ^= mask;
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.len];
+        self.read(0, &mut bytes);
+        bytes
     }
 }
 
@@ -682,5 +798,70 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    #[tokio::test]
+    async fn bytes_across_a_page_boundary_survive_a_crash() {
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let file = open(&media).await;
+        let start = PAGE_BYTES as u64 - 3;
+        file.set_len(3 * PAGE_BYTES as u64).await.unwrap();
+        file.write_all_at(b"boundary", start).await.unwrap();
+        file.sync_all().await.unwrap();
+        drop(file);
+
+        media.crash();
+        let reopened = open(&media).await;
+        let mut body = [0; 10];
+        reopened.read_exact_at(&mut body, start - 1).await.unwrap();
+
+        assert_eq!(&body, b"\0boundary\0");
+        assert_eq!(media.durable_bytes().unwrap().len(), 3 * PAGE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_crash_takes_one_decision_for_each_byte_that_differs() {
+        // Decisions in order: the length, then the bytes that differ in
+        // offset order. The shared page and the equal bytes take none.
+        let tape = vec![0, 0, 255, 0, 255, 0];
+        let media = SimMedia::new(MediaFaultProfile::Healthy, tape, 1);
+        let file = open(&media).await;
+        let page = PAGE_BYTES as u64;
+        file.set_len(2 * page).await.unwrap();
+        file.write_all_at(b"aaaa", 0).await.unwrap();
+        file.write_all_at(b"old", page).await.unwrap();
+        file.sync_all().await.unwrap();
+        file.write_all_at(b"new", page).await.unwrap();
+        file.set_len(3 * page).await.unwrap();
+        file.write_all_at(b"xy", 2 * page).await.unwrap();
+        drop(file);
+
+        media.crash();
+        let durable = media.durable_bytes().unwrap();
+
+        assert_eq!(durable.len(), 3 * PAGE_BYTES);
+        assert_eq!(&durable[..4], b"aaaa");
+        assert_eq!(&durable[PAGE_BYTES..PAGE_BYTES + 3], b"nlw");
+        assert_eq!(&durable[2 * PAGE_BYTES..2 * PAGE_BYTES + 2], b"\0y");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_tail_reads_as_zeros_after_growth() {
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let file = open(&media).await;
+        let len = PAGE_BYTES as u64 + 16;
+        file.set_len(len).await.unwrap();
+        file.write_all_at(&[0xff; 16], PAGE_BYTES as u64)
+            .await
+            .unwrap();
+        file.set_len(PAGE_BYTES as u64 + 4).await.unwrap();
+        file.set_len(len).await.unwrap();
+        let mut tail = [1; 16];
+        file.read_exact_at(&mut tail, PAGE_BYTES as u64)
+            .await
+            .unwrap();
+
+        assert_eq!(tail[..4], [0xff; 4]);
+        assert_eq!(tail[4..], [0; 12]);
     }
 }

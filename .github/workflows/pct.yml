@@ -38,7 +38,7 @@ jobs:
     - name: Deep PCT seed sweep
       timeout-minutes: 120
       env:
-        GLASSDB_PCT_SEEDS: 24576
+        GLASSDB_PCT_SEEDS: 32768
       run: |
         echo "Sweeping commit $(git rev-parse HEAD)"
         make test-sim
