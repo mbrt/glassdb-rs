@@ -42,7 +42,7 @@ opt-level = 3
 # it while retaining the test profile's assertions and overflow checks.
 [profile.sim-test]
 inherits = "test"
-opt-level = 1
+opt-level = 3
 
 # Release-grade code with debug symbols retained, for readable profiler stacks
 # (see hack/perf). Kept separate from `[profile.release]` so the benchmark/metric
