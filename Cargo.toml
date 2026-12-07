@@ -43,6 +43,13 @@ opt-level = 3
 [profile.sim-test]
 inherits = "test"
 opt-level = 3
+incremental = false
+
+# Full debug info makes each test binary about 3 times larger. Line tables keep
+# file and line numbers in backtraces. For a debugger session, set
+# `CARGO_PROFILE_DEV_DEBUG=true`.
+[profile.dev]
+debug = "line-tables-only"
 
 # Release-grade code with debug symbols retained, for readable profiler stacks
 # (see hack/perf). Kept separate from `[profile.release]` so the benchmark/metric
