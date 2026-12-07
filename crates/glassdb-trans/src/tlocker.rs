@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use glassdb_concurr::{join_all_bounded, map_all_bounded, probe, rt};
-use glassdb_data::{LeafRef, LogicalKey, ObjectPath, TxId};
+use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock};
 use glassdb_storage::{
     CurrentState, CurrentnessBarrier, KeyLockState, LeafEntry, LeafObservation, LockType,
@@ -86,6 +86,10 @@ impl Sub for LockerStats {
         }
     }
 }
+
+/// The writes of a committed transaction in one collection, by raw key: each
+/// [`Desired::Put`] and [`Desired::Delete`] of all its lock groups.
+type CollectionWrites = Arc<BTreeMap<Vec<u8>, Desired>>;
 
 /// The lock a transaction wants on a key's leaf entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,6 +154,25 @@ pub(crate) struct LockedTx {
 }
 
 impl LockedTx {
+    /// Returns the writes of all groups, by collection.
+    fn writes(&self) -> BTreeMap<CollectionAddress, CollectionWrites> {
+        let mut writes: BTreeMap<CollectionAddress, BTreeMap<Vec<u8>, Desired>> = BTreeMap::new();
+        for group in self.groups.values() {
+            for intent in &group.intents {
+                if intent.desired != Desired::Read {
+                    writes
+                        .entry(group.leaf.collection().clone())
+                        .or_default()
+                        .insert(intent.raw_key.clone(), intent.desired);
+                }
+            }
+        }
+        writes
+            .into_iter()
+            .map(|(collection, writes)| (collection, Arc::new(writes)))
+            .collect()
+    }
+
     /// Pairs every routed group with its hold proof for that path.
     fn from_proofs(
         groups: BTreeMap<ObjectPath, RoutedLockGroup>,
@@ -550,6 +573,10 @@ struct WriteBackOperation {
     id: TxId,
     path: ObjectPath,
     intents: Arc<Vec<KeyIntent>>,
+    /// The writes of every lock group of the transaction in the collection of
+    /// the leaf, including the writes of `intents`. A merge can move the keys
+    /// of another group into this leaf.
+    writes: CollectionWrites,
 }
 
 #[async_trait]
@@ -577,7 +604,7 @@ impl MemberPolicy for WriteBackOperation {
                 outcome: MemberOutcome::Wait(holder),
             });
         }
-        let superseded = writeback_changes(&self.id, &self.intents, &mut draft);
+        let superseded = writeback_changes(&self.id, &self.writes, &mut draft);
         let outcome = MemberOutcome::Released { superseded };
         let locks_changed = draft.locks_mut().release_membership(&self.id);
         if !draft.changes_entries() && !locks_changed {
@@ -610,11 +637,8 @@ impl MemberPolicy for WriteBackOperation {
     }
 
     fn publication_keys(&self) -> Vec<&[u8]> {
-        self.intents
-            .iter()
-            .filter(|intent| matches!(intent.desired, Desired::Put | Desired::Delete))
-            .map(|intent| intent.raw_key.as_slice())
-            .collect()
+        // The write-back can publish a write of another group in this leaf.
+        self.writes.keys().map(Vec::as_slice).collect()
     }
 }
 
@@ -917,58 +941,67 @@ fn sweep_aborted_holders(tmon: &Monitor, removed: &BTreeSet<TxId>, draft: &mut S
     }
 }
 
-/// Drafts `id`'s write-back on its `intents`: publish the committed current
-/// state (`current_writer` / tombstone) for each key it still holds and remove
-/// its hold (ADR-020). Puts one changed entry per affected key into `draft`;
-/// keys `id` no longer holds are skipped, so re-running is a no-op
-/// (idempotent, ADR-009). Publishing only `id`'s own monotonic current state,
-/// this never conflicts with another member. Returns the transaction-object
-/// references that the changes superseded (GC candidates, ADR-022).
-fn writeback_changes(id: &TxId, intents: &[KeyIntent], draft: &mut StageDraft<'_>) -> Vec<TxId> {
-    let entries = draft.staged().entries();
+/// Drafts `id`'s write-back on one leaf: for each key that it still holds,
+/// publish the committed current state (`current_writer` / tombstone) if
+/// `writes` names the key, and remove its hold (ADR-020). Puts one changed
+/// entry per affected key into `draft`; keys `id` no longer holds are skipped,
+/// so re-running is a no-op (idempotent, ADR-009). Publishing only `id`'s own
+/// monotonic current state, this never conflicts with another member. Returns
+/// the transaction-object references that the changes superseded (GC
+/// candidates, ADR-022).
+///
+/// `writes` covers every lock group of `id`, because a merge can move a key
+/// of another group into the leaf. A hold on a key that `id` did not write in
+/// the end, from an earlier commit pass, goes too: a membership writer leaves
+/// the membership lock only with all of its key locks (ADR-077).
+fn writeback_changes(
+    id: &TxId,
+    writes: &BTreeMap<Vec<u8>, Desired>,
+    draft: &mut StageDraft<'_>,
+) -> Vec<TxId> {
     let mut superseded = Vec::new();
-    for intent in intents {
-        let Some(e) = entries.get(&intent.raw_key) else {
-            continue;
-        };
-        if !e.is_locked_by(id) {
-            continue;
-        }
-        let mut e = e.clone();
-        match intent.desired {
-            Desired::Put | Desired::Delete => {
-                if let CurrentState::External { writer: prev } = &e.current
-                    && prev != id
-                {
-                    superseded.push(*prev);
-                }
-                // Replaying a write-back must not demote an authoritative
-                // direct-commit value. A value newly published in the
-                // transaction record becomes an external value instead (ADR-054).
-                if e.current.writer() != Some(id) {
-                    e.current = if matches!(intent.desired, Desired::Delete) {
-                        CurrentState::Tombstone { writer: *id }
-                    } else {
-                        CurrentState::External { writer: *id }
-                    };
-                }
-            }
-            Desired::Read => {}
-        }
-        e.release_lock(id);
-        draft.put(intent.raw_key.clone(), e);
-    }
-    // An earlier commit pass can lock keys that the transaction did not write
-    // in the end. Their locks go too, because a membership writer leaves the
-    // membership lock only with all of its key locks (ADR-077).
-    for (key, entry) in entries {
-        if entry.is_locked_by(id) && !draft.drafts(key) {
+    for (key, entry) in draft.staged().entries() {
+        if entry.is_locked_by(id) {
             let mut entry = entry.clone();
-            entry.release_lock(id);
+            let desired = writes.get(key).copied().unwrap_or(Desired::Read);
+            write_back_entry(id, desired, &mut entry, &mut superseded);
             draft.put(key.clone(), entry);
         }
     }
     superseded
+}
+
+/// Removes the hold of `id` on `entry`. For a [`Desired::Put`] or a
+/// [`Desired::Delete`], it first publishes the committed current state of
+/// `id`, and adds the transaction-object reference that the write superseded
+/// to `superseded`. A [`Desired::Read`] only releases the hold.
+fn write_back_entry(
+    id: &TxId,
+    desired: Desired,
+    entry: &mut LeafEntry,
+    superseded: &mut Vec<TxId>,
+) {
+    match desired {
+        Desired::Put | Desired::Delete => {
+            if let CurrentState::External { writer: prev } = &entry.current
+                && prev != id
+            {
+                superseded.push(*prev);
+            }
+            // Replaying a write-back must not demote an authoritative
+            // direct-commit value. A value newly published in the
+            // transaction record becomes an external value instead (ADR-054).
+            if entry.current.writer() != Some(id) {
+                entry.current = if matches!(desired, Desired::Delete) {
+                    CurrentState::Tombstone { writer: *id }
+                } else {
+                    CurrentState::External { writer: *id }
+                };
+            }
+        }
+        Desired::Read => {}
+    }
+    entry.release_lock(id);
 }
 
 /// Drafts `id`'s release: remove its hold from **every** entry in the leaf,
@@ -1159,10 +1192,15 @@ impl KeyLocker {
     pub(crate) async fn write_back(&self, id: &TxId, locked: &LockedTx) -> Vec<TxId> {
         // A cancelled partial pass may lose these hints; GC's paged scan is
         // complete without them.
+        let writes = locked.writes();
         let mut operations = Vec::with_capacity(locked.groups.len());
         for group in locked.groups.values() {
+            let writes = writes
+                .get(group.leaf.collection())
+                .cloned()
+                .unwrap_or_default();
             operations.push(async move {
-                self.write_back_routed(id, &group.path, Arc::new(group.intents.clone()))
+                self.write_back_routed(id, &group.path, Arc::new(group.intents.clone()), writes)
                     .await
             });
         }
@@ -1376,11 +1414,15 @@ impl KeyLocker {
         id: &TxId,
         path: &ObjectPath,
         intents: Arc<Vec<KeyIntent>>,
+        writes: CollectionWrites,
     ) -> Vec<TxId> {
         let mut pending = VecDeque::from([(path.clone(), intents)]);
         let mut superseded = Vec::new();
         while let Some((path, intents)) = pending.pop_front() {
-            let outcome = match self.write_back_leaf(id, &path, intents.clone()).await {
+            let outcome = match self
+                .write_back_leaf(id, &path, intents.clone(), writes.clone())
+                .await
+            {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(
@@ -1449,11 +1491,13 @@ impl KeyLocker {
         id: &TxId,
         path: &ObjectPath,
         intents: Arc<Vec<KeyIntent>>,
+        writes: CollectionWrites,
     ) -> Result<WriteBackOutcome, TransError> {
         let operation = WriteBackOperation {
             id: *id,
             path: path.clone(),
             intents,
+            writes,
         };
         self.coord.coordinate(operation).await
     }
@@ -1687,6 +1731,18 @@ mod tests {
         }
     }
 
+    // The writes of one group, as `LockedTx::writes` builds them for its
+    // collection.
+    fn writes_of(intents: &[KeyIntent]) -> CollectionWrites {
+        Arc::new(
+            intents
+                .iter()
+                .filter(|intent| intent.desired != Desired::Read)
+                .map(|intent| (intent.raw_key.clone(), intent.desired))
+                .collect(),
+        )
+    }
+
     fn put_intent(key: &[u8]) -> KeyIntent {
         KeyIntent {
             raw_key: key.to_vec(),
@@ -1701,6 +1757,7 @@ mod tests {
             id: mk_tid(1, "writer"),
             path: root_path(),
             intents: Arc::new(vec![put_intent(b"key")]),
+            writes: Arc::default(),
         };
 
         assert!(matches!(
@@ -2913,7 +2970,12 @@ mod tests {
             let group = group_of(key, put_intent(key)).remove(&root_path()).unwrap();
             let hints = locker
                 .keys()
-                .write_back_routed(&writer, &group.path, Arc::new(group.intents))
+                .write_back_routed(
+                    &writer,
+                    &group.path,
+                    Arc::new(group.intents.clone()),
+                    writes_of(&group.intents),
+                )
                 .await;
             assert!(hints.is_empty());
             assert_eq!(
@@ -2921,6 +2983,76 @@ mod tests {
                 CurrentState::External { writer }
             );
         }
+    }
+
+    // The write-back of each group must know the writes of every group in its
+    // collection, and only those.
+    #[tokio::test]
+    async fn locked_writes_collect_the_writes_of_every_group_by_collection() {
+        let (locker, ctx) = init_tl_test().await;
+        let tx = mk_tid(1, "writer");
+        ctx.monitor.begin_tx(&tx);
+        let mut groups = groups_on_distinct_leaves(&ctx, 2).await;
+        let mut collections = Vec::new();
+        for (index, group) in groups.values_mut().enumerate() {
+            let collection = group.leaf.collection().clone();
+            let intent = |raw: &[u8], desired| KeyIntent {
+                raw_key: raw.to_vec(),
+                key: LogicalKey::new(collection.clone(), raw),
+                desired,
+            };
+            group.intents = if index == 0 {
+                vec![intent(b"key", Desired::Put), intent(b"read", Desired::Read)]
+            } else {
+                vec![intent(b"key", Desired::Delete)]
+            };
+            collections.push(collection);
+        }
+        let proofs = lock_ok(&locker, &tx, &groups).await;
+        let locked = LockedTx::from_proofs(groups, proofs).unwrap();
+
+        let writes = locked.writes();
+        assert_eq!(writes.len(), 2);
+        let first: Vec<_> = writes[&collections[0]].iter().collect();
+        assert!(matches!(first.as_slice(), [(key, Desired::Put)] if key.as_slice() == b"key"));
+        let second: Vec<_> = writes[&collections[1]].iter().collect();
+        assert!(matches!(second.as_slice(), [(key, Desired::Delete)] if key.as_slice() == b"key"));
+    }
+
+    // A merge can move a key of one lock group into the leaf of another group
+    // of the same transaction. If the write-back of the group that wrote the
+    // key failed, the write-back of the other group finds the hold. It must
+    // publish the write, not only release the hold: otherwise the leaf loses
+    // the committed write. A deep PCT sweep of
+    // `pct_seed_breadth_holds_exact_history_of_increments_while_leaves_merge`
+    // found it.
+    #[tokio::test]
+    async fn write_back_publishes_a_write_of_another_group_in_its_leaf() {
+        let (locker, ctx) = init_tl_test().await;
+        let tx = mk_tid(1, "writer");
+        let old = mk_tid(2, "old");
+        let mut read = LeafEntry::new(b"read");
+        read.acquire_read_lock(tx);
+        let mut written =
+            LeafEntry::new(b"written").with_current(CurrentState::External { writer: old });
+        written.replace_write_lock(tx);
+        replace_root(&ctx, &Node::leaf(LeafBody::from_entries([read, written]))).await;
+
+        let group = group_of(b"read", read_intent(b"read"))
+            .remove(&root_path())
+            .unwrap();
+        let writes = Arc::new(BTreeMap::from([(b"written".to_vec(), Desired::Put)]));
+        let superseded = locker
+            .keys()
+            .write_back_routed(&tx, &group.path, Arc::new(group.intents), writes)
+            .await;
+
+        let entry = entry_of(&ctx, b"written").await.unwrap();
+        assert_eq!(entry.current, CurrentState::External { writer: tx });
+        assert!(entry.lock_holders().is_empty());
+        assert_eq!(superseded, vec![old]);
+        // The read hold goes too, and the entry without a value goes with it.
+        assert!(entry_of(&ctx, b"read").await.is_none());
     }
 
     // A replayed write-back for the same writer must likewise preserve an inline
@@ -2941,7 +3073,12 @@ mod tests {
         let group = group_of(key, put_intent(key)).remove(&root_path()).unwrap();
         locker
             .keys()
-            .write_back_routed(&tx, &group.path, Arc::new(group.intents))
+            .write_back_routed(
+                &tx,
+                &group.path,
+                Arc::new(group.intents.clone()),
+                writes_of(&group.intents),
+            )
             .await;
 
         let entry = entry_of(&ctx, key).await.unwrap();

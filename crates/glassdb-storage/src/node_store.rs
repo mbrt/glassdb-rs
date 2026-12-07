@@ -522,10 +522,12 @@ impl NodeStore {
 
     /// Reads one page of standalone nodes, including unreachable structural nodes.
     ///
-    /// Listing names does not validate their bodies. Each body read, including
-    /// an absent result omitted from the page, uses `requirement`. With `ANY`,
-    /// cached absence can therefore omit a listed node. Callers must justify
-    /// that omission from publication and lifecycle rules. Pages are not a snapshot.
+    /// Listing names does not validate their bodies. A present body can come
+    /// from the cache. A listed node that the cache shows as absent is read
+    /// again under `requirement`, and the page omits it only if that read
+    /// finds it absent too. With `ANY`, a cached absence can therefore omit a
+    /// listed node. Callers must justify that omission from publication and
+    /// lifecycle rules. Pages are not a snapshot.
     pub async fn scan_nodes(
         &self,
         collection: &CollectionAddress,
@@ -550,7 +552,11 @@ impl NodeStore {
                 ));
             }
             let id = *id;
-            let observed = self.nodes.read(path, requirement).await?;
+            // A listing gives candidates, not absence.
+            let mut observed = self.nodes.read(path.clone(), Requirement::ANY).await?;
+            if !observed.exists() {
+                observed = self.nodes.read(path, requirement).await?;
+            }
             if observed.exists() {
                 nodes.push((id, observed));
             }

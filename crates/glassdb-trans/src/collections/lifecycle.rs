@@ -156,14 +156,15 @@ impl CollectionLifecycle {
     ) -> Result<bool, TransError> {
         let mut changed = false;
         for collection in collections {
-            // Proof for the enumeration: publication and lifecycle (created
-            // before seen, nodes outlive links), as in fencing. The no-change
-            // result of each present body must meet `requirement` below.
+            // A structural change names its new nodes before it creates them,
+            // so this instance can have cached the absence of a fenced node
+            // before its create landed. A listed absence, and the no-change
+            // result of each present body below, must meet `requirement`.
             let mut cursor = None;
             loop {
                 let page = self
                     .nodes
-                    .scan_nodes(collection, cursor.as_ref(), Requirement::ANY)
+                    .scan_nodes(collection, cursor.as_ref(), requirement)
                     .await?;
                 for (node_id, _) in page.nodes {
                     changed |= self
@@ -183,7 +184,8 @@ impl CollectionLifecycle {
     /// Reclaims physical objects for collections no longer discoverable, and
     /// returns how many objects it deleted.
     ///
-    /// An absent tree root or collection record must satisfy `requirement`.
+    /// An absent node, tree root, or collection record must satisfy
+    /// `requirement`.
     pub(crate) async fn reclaim(
         &self,
         collections: &[CollectionAddress],
@@ -195,17 +197,18 @@ impl CollectionLifecycle {
         // therefore retries on the current state of its object until the
         // object is gone (Cleaners only).
         //
-        // An in-doubt create of a prepared root or record can land after the
-        // owner cached its absence. So an absence must meet `requirement`, and
-        // GC passes its barrier to find a create that landed before it. A
-        // create that lands later leaves an orphan that nothing reads.
+        // An in-doubt create of a prepared root or record, or of a node of a
+        // structural change, can land after an instance cached its absence. So
+        // an absence must meet `requirement`, and GC passes its barrier to find
+        // a create that landed before it. A create that lands later leaves an
+        // orphan that nothing reads.
         let mut deleted = 0;
         for collection in collections {
             let mut cursor = None;
             loop {
                 let page = self
                     .nodes
-                    .scan_nodes(collection, cursor.as_ref(), Requirement::ANY)
+                    .scan_nodes(collection, cursor.as_ref(), requirement)
                     .await?;
                 for (_, observed) in page.nodes {
                     deleted += u64::from(self.delete_current_node(observed).await?);
