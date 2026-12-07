@@ -324,7 +324,9 @@ impl CollectionCommit {
             .difference(&active_prepared)
             .cloned()
             .collect::<Vec<_>>();
-        if let Err(error) = self.lifecycle.reclaim(&unused).await {
+        // A stale absence of a prepared object only delays work: an in-doubt
+        // create can land after this, and GC reads again at its barrier.
+        if let Err(error) = self.lifecycle.reclaim(&unused, Requirement::ANY).await {
             tracing::debug!(%error, "prepared-collection cleanup deferred");
         }
         let dropped = handle
@@ -332,7 +334,9 @@ impl CollectionCommit {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
-        if let Err(error) = self.lifecycle.reclaim(&dropped).await {
+        // Proof for an absent object: publication and lifecycle (created
+        // before seen, nodes outlive links). The drop fenced these objects.
+        if let Err(error) = self.lifecycle.reclaim(&dropped, Requirement::ANY).await {
             tracing::debug!(%error, "dropped-collection cleanup deferred");
         }
     }
@@ -356,7 +360,12 @@ impl CollectionCommit {
             .clear_aborted_drops(id, &drops, Requirement::ANY)
             .await?;
         let prepared = resources.prepared.iter().cloned().collect::<Vec<_>>();
-        self.lifecycle.reclaim(&prepared).await.map(|_| ())
+        // A stale absence of a prepared object only delays work, as after a
+        // commit.
+        self.lifecycle
+            .reclaim(&prepared, Requirement::ANY)
+            .await
+            .map(|_| ())
     }
 }
 

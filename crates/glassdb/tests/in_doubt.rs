@@ -69,6 +69,8 @@ type Competitor = Box<dyn FnOnce() -> BoxFuture<()> + Send + Sync>;
 /// The path, value, and expected revision of a conditional write that a test
 /// delivers later.
 type HeldWrite = (String, Vec<u8>, glassdb::backend::Revision);
+/// The path and value of a create that a test delivers later.
+type HeldCreate = (String, Vec<u8>);
 /// The task of a transaction that joins a round from a hook.
 type Joiner = tokio::task::JoinHandle<Result<(), Error>>;
 
@@ -917,6 +919,92 @@ async fn a_pending_create_in_doubt_replays_under_a_new_identity() {
         [TxCommitStatus::Aborted, TxCommitStatus::Committed],
         "the old identity aborted, and a renewed identity committed"
     );
+}
+
+/// Regression: the create of the tree root (`_r`) or the collection record
+/// (`_i`) of a prepared collection reports `Unavailable` without applying, so
+/// the owner caches the object as absent when its abort reclaims the
+/// collection. The create then lands before GC deletes the aborted record. GC
+/// in the same instance must delete the object, and must not trust the cached
+/// absence. GC retention follows the system clock, so this test runs in real
+/// time with a short pending timeout.
+#[tokio::test]
+async fn gc_deletes_a_prepared_object_whose_create_lands_after_the_abort() {
+    for object in ["/_r", "/_i"] {
+        gc_deletes_a_late_prepared_create(object).await;
+    }
+}
+
+async fn gc_deletes_a_late_prepared_create(object: &'static str) {
+    let memory = Arc::new(MemoryBackend::new());
+    let backend = HookBackend::new(memory.clone());
+    let db = Database::builder("late", backend.clone())
+        .protocol_timing(ProtocolTiming::new(
+            Duration::from_millis(100),
+            Duration::ZERO,
+        ))
+        .open()
+        .await
+        .unwrap();
+    let held: Arc<Mutex<Option<HeldCreate>>> = Arc::new(Mutex::new(None));
+    backend.set_before({
+        let held = held.clone();
+        move |op| {
+            let fail = match op {
+                BackendOp::WriteIfNotExists { path, value }
+                    // The objects of the root collection exist already.
+                    if path.ends_with(object) =>
+                {
+                    held.lock()
+                        .unwrap()
+                        .get_or_insert_with(|| (path.to_string(), value.to_vec()));
+                    true
+                }
+                _ => false,
+            };
+            Box::pin(async move {
+                if fail {
+                    Err(not_applied("prepared create"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    });
+    let result = db
+        .root_collection()
+        .create_collection_if_absent(b"c")
+        .await
+        .map(|_| ());
+    assert!(matches!(result, Err(Error::InDoubt(_))), "{result:?}");
+    backend.clear_before();
+    assert_eq!(
+        record_statuses(&memory, "late").await,
+        [TxCommitStatus::Aborted]
+    );
+
+    let (path, value) = held.lock().unwrap().take().unwrap();
+    memory.write_if_not_exists(&path, value).await.unwrap();
+    loop {
+        let report = db
+            .collect_garbage(std::num::NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        if report.deferred == 0 && report.reclaimed_effects == 0 && report.deleted == 0 {
+            break;
+        }
+        tokio::time::sleep(report.retry_after.unwrap_or_default()).await;
+    }
+
+    assert!(record_statuses(&memory, "late").await.is_empty());
+    let prefix = path.trim_end_matches(&object[1..]);
+    let objects = memory
+        .list(prefix, None, glassdb::backend::ListLimit::new(10).unwrap())
+        .await
+        .unwrap()
+        .objects;
+    assert!(objects.is_empty(), "{object}: {objects:?}");
+    db.shutdown().await;
 }
 
 /// Regression (direct commit double-apply): a CAS that comes back in doubt

@@ -669,8 +669,12 @@ impl Gc {
     async fn reclaim_collections(
         &self,
         collections: &[CollectionAddress],
+        requirement: Requirement,
     ) -> Result<bool, TransError> {
-        let deleted = self.collection_lifecycle.reclaim(collections).await?;
+        let deleted = self
+            .collection_lifecycle
+            .reclaim(collections, requirement)
+            .await?;
         self.count_writes(deleted);
         Ok(deleted > 0)
     }
@@ -746,8 +750,15 @@ impl Gc {
             .filter(|collection| !active_created.contains(*collection))
             .cloned()
             .collect::<Vec<_>>();
-        changed |= self.reclaim_collections(&dropped).await?;
-        changed |= self.reclaim_collections(&unused_prepared).await?;
+        // Proof for an absent object of a dropped collection: publication and
+        // lifecycle (created before seen, nodes outlive links). The drop
+        // fenced these objects.
+        changed |= self.reclaim_collections(&dropped, Requirement::ANY).await?;
+        // An in-doubt create of a prepared object can land after this
+        // instance cached its absence.
+        changed |= self
+            .reclaim_collections(&unused_prepared, Requirement::after(barrier))
+            .await?;
         if self.entries_referenced(tid, record, barrier).await? {
             return Ok(GcOutcome::from_progress(changed));
         }
@@ -836,7 +847,8 @@ impl Gc {
             .clear_aborted_drops(tid, &drops, Requirement::after(barrier))
             .await?;
         reclaimed.changed |= self
-            .reclaim_collections(&record.prepared_collections)
+            // As for the unused prepared collections of a committed record.
+            .reclaim_collections(&record.prepared_collections, Requirement::after(barrier))
             .await?;
         Ok(reclaimed)
     }

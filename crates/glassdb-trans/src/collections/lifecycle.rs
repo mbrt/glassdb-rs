@@ -182,18 +182,23 @@ impl CollectionLifecycle {
 
     /// Reclaims physical objects for collections no longer discoverable, and
     /// returns how many objects it deleted.
+    ///
+    /// An absent tree root or collection record must satisfy `requirement`.
     pub(crate) async fn reclaim(
         &self,
         collections: &[CollectionAddress],
+        requirement: Requirement,
     ) -> Result<u64, TransError> {
         // Proof: conditional mutation for each delete of a present body.
-        // Publication and lifecycle (created before seen, no reuse) for an
-        // absent object: a cached absence cannot hide a later live object.
         // GC starts after a commit or an acknowledged abort, so the owner and
         // GC can reclaim the same collection at the same time. Each delete
         // therefore retries on the current state of its object until the
-        // object is gone (Cleaners only). An abandoned late create can leave
-        // an orphan.
+        // object is gone (Cleaners only).
+        //
+        // An in-doubt create of a prepared root or record can land after the
+        // owner cached its absence. So an absence must meet `requirement`, and
+        // GC passes its barrier to find a create that landed before it. A
+        // create that lands later leaves an orphan that nothing reads.
         let mut deleted = 0;
         for collection in collections {
             let mut cursor = None;
@@ -214,10 +219,10 @@ impl CollectionLifecycle {
             let root = self
                 .nodes
                 .reads()
-                .load_root_state(collection, Requirement::ANY)
+                .load_root_state(collection, requirement)
                 .await?;
             deleted += u64::from(self.delete_current_node(root).await?);
-            deleted += u64::from(self.delete_current_record(collection).await?);
+            deleted += u64::from(self.delete_current_record(collection, requirement).await?);
         }
         Ok(deleted)
     }
@@ -244,15 +249,16 @@ impl CollectionLifecycle {
     }
 
     /// Deletes the current record of `collection`, and returns whether it
-    /// existed.
+    /// existed. An absent record must satisfy `requirement`.
     async fn delete_current_record(
         &self,
         collection: &CollectionAddress,
+        requirement: Requirement,
     ) -> Result<bool, TransError> {
         loop {
             let observed = self
                 .records
-                .load_record_state(collection, Requirement::ANY)
+                .load_record_state(collection, requirement)
                 .await?;
             if !observed.exists() {
                 return Ok(false);
@@ -1356,7 +1362,7 @@ mod tests {
         });
         assert!(
             lifecycle
-                .reclaim(std::slice::from_ref(&collection))
+                .reclaim(std::slice::from_ref(&collection), Requirement::ANY)
                 .await
                 .unwrap()
                 > 0
@@ -1449,7 +1455,7 @@ mod tests {
 
         assert_eq!(
             lifecycle
-                .reclaim(std::slice::from_ref(&collection))
+                .reclaim(std::slice::from_ref(&collection), Requirement::ANY)
                 .await
                 .unwrap(),
             3
