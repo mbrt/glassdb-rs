@@ -253,7 +253,12 @@ impl PctRun {
                 });
             }));
         });
-        PCT_RUN.set(Some(format!("PCT run failed at seed {seed} {context}")));
+        // The thread name is the test name, so it tells which test of a
+        // parallel run the seed belongs to.
+        let test = glassdb_concurr::rt::thread_name().unwrap_or_else(|| "<unnamed>".to_owned());
+        PCT_RUN.set(Some(format!(
+            "PCT run failed at seed {seed} in {test} {context}"
+        )));
         PctRun(())
     }
 }
