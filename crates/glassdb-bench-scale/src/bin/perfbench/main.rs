@@ -207,6 +207,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         parallel::run_all(&resolved, &chains, jobs, cli.runs, &mut experiments)
     } else {
         cli.time.install(&cli.backend)?;
+        // The timestamps of the log use model time, so the log starts after
+        // the install of the time mode.
+        glassdb_concurr::log::init();
         let runtime = cli.time.runtime()?;
         cli.time.watch(&runtime, |message| {
             progress::finish();
@@ -278,6 +281,7 @@ fn chain_cells(
     execution: Execution,
 ) -> Result<Vec<runner::result::CellResult>, Box<dyn Error>> {
     cli.time.install(&cli.backend)?;
+    glassdb_concurr::log::init();
     let runtime = cli.time.runtime()?;
     cli.time.watch(&runtime, |message| {
         let _ = parallel::emit(&parallel::Event::Error { message });

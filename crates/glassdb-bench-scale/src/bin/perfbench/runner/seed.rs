@@ -4,11 +4,12 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use glassdb::{Collection, CollectionPath, Database, Error as GError, GcStats, TopologyStats};
 use glassdb_backend::Backend;
+use glassdb_backend::middleware::BackendLogger;
 use glassdb_bench_scale::backend_breakdown::{BackendBreakdownHandle, wrap};
 use glassdb_bench_scale::run::shutdown_databases_until;
 use glassdb_concurr::rt;
@@ -107,9 +108,20 @@ impl Storage {
 
     /// Opens one database instance with `options`.
     pub(crate) async fn open(&self, options: &DatabaseOptions) -> Result<Database, Box<dyn Error>> {
-        let builder = Database::builder(&self.database, self.backend.clone());
+        let builder = Database::builder(&self.database, instance_backend(&self.backend));
         Ok(options.apply(builder)?.open().await?)
     }
+}
+
+/// Returns the backend of a new database instance: `backend`, with a log of
+/// its operations when the `glassdb::backend` target is enabled.
+fn instance_backend(backend: &Arc<dyn Backend>) -> Arc<dyn Backend> {
+    static INSTANCES: AtomicUsize = AtomicUsize::new(0);
+    if !tracing::enabled!(target: "glassdb::backend", tracing::Level::DEBUG) {
+        return backend.clone();
+    }
+    let instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
+    Arc::new(BackendLogger::new(backend.clone(), format!("i{instance}")))
 }
 
 impl<'a> Seeds<'a> {

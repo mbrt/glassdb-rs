@@ -1,4 +1,8 @@
-//! Concurrency utilities: background task management, mergeable work
+//! The runtime seam and concurrency utilities. [`rt`] gives tasks and model
+//! time, which the deterministic executor drives in a simulation build. The
+//! runtime diagnostics measure with that time: [`probe`] counts events and
+//! phases, and `log` (with the `log` feature) installs a `tracing`
+//! subscriber. The utilities are background task management, mergeable work
 //! deduplication, and retry-with-backoff. Cancellation throughout is by
 //! future-drop (`tokio::time::timeout`, `select!`, `JoinHandle::abort`);
 //! [`tokio_util::sync::CancellationToken`] is the small wakeup primitive used
@@ -10,6 +14,9 @@ pub mod entropy;
 #[cfg(sim)]
 pub mod exec;
 mod join;
+#[cfg(feature = "log")]
+pub mod log;
+pub mod probe;
 mod retry;
 mod rng;
 pub mod rt;

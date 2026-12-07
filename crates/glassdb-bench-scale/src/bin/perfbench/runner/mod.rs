@@ -24,7 +24,7 @@ use glassdb::{Collection, Database, Stats};
 use glassdb_bench_scale::backend_breakdown::{BackendBreakdown, BackendBreakdownHandle};
 use glassdb_bench_scale::bench::Bench;
 use glassdb_bench_scale::run::{join_tasks_until, shutdown_databases_until};
-use glassdb_concurr::rt;
+use glassdb_concurr::{probe, rt};
 use indexmap::IndexMap;
 use serde_json::{Map, Value as Json};
 
@@ -36,8 +36,8 @@ use config::{CellPoint, Resolved, Start};
 use model::CellSpec;
 use progress::Stage;
 use result::{
-    CellResult, GroupResult, InstanceResult, MeasureResult, OpsPerTx, ProtocolPerTx, RunResult,
-    ShapeResult, THROUGHPUT_WINDOWS, TimelineEntry, WarmupResult,
+    CellResult, GroupResult, InstanceResult, MeasureResult, OpsPerTx, Probes, ProtocolPerTx,
+    RunResult, ShapeResult, THROUGHPUT_WINDOWS, TimelineEntry, WarmupResult,
 };
 use seed::{Seeds, Storage, gc_stats, millis, structural_changes, topology_stats};
 use sources::Family;
@@ -508,6 +508,7 @@ async fn run_cell(
     let baselines: Vec<Stats> = databases.iter().map(Database::stats).collect();
     let breakdown_start = storage.breakdown.snapshot();
     let attempts_start = storage.attempts.as_ref().map(AttemptCounter::snapshot);
+    probe::reset();
     let measure_start = Instant::now();
     let measure_model_start = rt::Instant::now();
     measure_stage.started = measure_model_start;
@@ -553,6 +554,7 @@ async fn run_cell(
             "  note: the measurement reached its maximum duration before its end condition"
         );
     }
+    let probes = Probes::now();
     let mut measured: Vec<Stats> = databases.iter().map(Database::stats).collect();
     let mut breakdown_measured = storage.breakdown.snapshot();
     // The attempts of the measurement and of the drain of its transactions.
@@ -727,6 +729,7 @@ async fn run_cell(
         timeline: timeline.entries,
         costs,
         s3_attempts,
+        probes,
     };
     Ok((
         cell,

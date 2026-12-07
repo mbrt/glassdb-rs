@@ -462,6 +462,8 @@ impl<W: SimWorkload> RunPlan<W> {
             fault_tape,
             cached,
         } = self;
+        glassdb_concurr::log::init();
+        tracing::info!(target: "glassdb::sim", seed, "run started");
 
         // The fault tape guides each instance's transport latency and failures,
         // crash timing, outage windows, and the independent one-shot slow

@@ -5,6 +5,7 @@
 //! It decides whether the reads hold, from leaf states, collection records,
 //! and transaction statuses.
 
+use glassdb_concurr::probe;
 use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
@@ -182,6 +183,7 @@ impl ReadValidator {
             records,
         }) = CutStates::collect(accesses, catalog)?
         else {
+            probe::count!("cut.no_states");
             return fresh();
         };
         let mut search = self.nodes.cut_search();
@@ -203,22 +205,29 @@ impl ReadValidator {
         }
         self.records.add_records_to_cut(&mut search, &records)?;
         let Some(target) = search.plan(cutoff, floor) else {
+            probe::count!("cut.no_target");
             return fresh();
         };
         // A cached leaf state already shows that a part changed after its
         // interval, so no check can make the part reach the target. A replay
         // reads the cached states with no check.
         if nodes.cached_changed(&target) {
+            probe::count!("cut.cached_changed");
             return Err(TransError::Retry);
         }
-        let (leaves_reach, records_reach) = futures::future::join(
-            nodes.refresh(&target),
-            self.records.refresh_records_for_cut(&records, &target),
-        )
-        .await;
+        let (leaves_reach, records_reach) = {
+            let _phase = probe::time!("cut.refresh");
+            futures::future::join(
+                nodes.refresh(&target),
+                self.records.refresh_records_for_cut(&records, &target),
+            )
+            .await
+        };
         if !(leaves_reach? && records_reach?) {
+            probe::count!("cut.not_reached");
             return Ok(ReadCertification::ValidateAt(target.barrier()));
         }
+        probe::count!("cut.reached");
         nodes.raise_floor(&target);
         Ok(ReadCertification::AtCutPoint)
     }

@@ -1,9 +1,12 @@
 //! The result of a cell, in the fields that the comparison and plot tools
 //! read.
 
+use std::collections::BTreeMap;
+
 use glassdb::{GcStats, Stats};
 use glassdb_bench_scale::backend_breakdown::BackendBreakdown;
 use glassdb_bench_scale::bench::Results;
+use glassdb_concurr::probe;
 use serde::Serialize;
 
 use super::Window;
@@ -74,6 +77,49 @@ pub(crate) struct CellResult {
     /// the storage is S3.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) s3_attempts: Option<AttemptCounts>,
+    /// The probes of the measurement and of the drain of its transactions,
+    /// by name, in a build with the `probe` feature.
+    #[serde(skip_serializing_if = "Probes::is_empty")]
+    pub(crate) probes: Probes,
+}
+
+/// The values of the probes (see `glassdb::probe`).
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct Probes(BTreeMap<&'static str, ProbeResult>);
+
+impl Probes {
+    /// Returns the values since the last `probe::reset`, without the probes
+    /// that counted nothing.
+    pub(crate) fn now() -> Self {
+        Self(
+            probe::snapshot()
+                .into_iter()
+                .filter(|(_, value)| value.count > 0)
+                .map(|(name, value)| {
+                    let result = ProbeResult {
+                        count: value.count,
+                        total_ms: value.total.as_secs_f64() * 1000.0,
+                    };
+                    (name, result)
+                })
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The value of one probe name.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProbeResult {
+    /// The events, or the phases that ended.
+    count: u64,
+    /// The model time of the phases that ended. Zero for a counter.
+    total_ms: f64,
 }
 
 /// The structural changes and wall time of a cell's warm-up.

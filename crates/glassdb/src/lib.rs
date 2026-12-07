@@ -80,6 +80,11 @@ pub use glassdb_concurr::RetrySchedule;
 // depending on the backend crate directly.
 pub use glassdb_backend::{self as backend, Backend, BackendStats, memory, middleware};
 
+/// Counters and phase timers for performance investigations, with the
+/// `probe` feature. The probe names are not a stable interface.
+#[cfg(feature = "probe")]
+pub use glassdb_concurr::probe;
+
 // Cloud backends, gated behind features so the heavy SDK dependencies are only
 // pulled in when requested.
 #[cfg(feature = "gcs")]

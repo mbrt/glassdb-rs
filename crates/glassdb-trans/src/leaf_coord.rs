@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use glassdb_concurr::{
-    Backoff, BatchHandle, Dedup, DedupError, DedupKeySnapshot, MergeRequest, Worker, rt,
+    Backoff, BatchHandle, Dedup, DedupError, DedupKeySnapshot, MergeRequest, Worker, probe, rt,
 };
 use glassdb_data::{ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
@@ -626,6 +626,18 @@ enum PersistResult {
     InDoubt(BTreeSet<TxId>),
 }
 
+impl PersistResult {
+    fn label(&self) -> &'static str {
+        match self {
+            PersistResult::Applied(_) => "applied",
+            PersistResult::Unchanged(_) => "unchanged",
+            PersistResult::Rejected => "rejected",
+            PersistResult::PreconditionMiss => "precondition_miss",
+            PersistResult::InDoubt(_) => "in_doubt",
+        }
+    }
+}
+
 /// What a peer changed in a leaf to make a round's CAS fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LostCasCause {
@@ -1016,15 +1028,20 @@ impl CasWorker {
         submitted: &CasReq,
         batch: &BatchHandle<CasReq, TransError>,
     ) -> Result<(), TransError> {
+        let _round = probe::time!("coord.round");
         let before = self.core.yielding.before_round(&submitted.path);
         // While this instance yields the collection, the round waits for the
         // gap after the last round of the leaf (ADR-110). The gap comes
         // before the batching window, so that the submissions that arrive
         // during the gap join the round.
         if let Some(gap) = before.wait {
+            let _phase = probe::time!("coord.yield_gap");
             rt::sleep(gap).await;
         }
-        self.wait_for_batching_window().await;
+        {
+            let _phase = probe::time!("coord.batching_window");
+            self.wait_for_batching_window().await;
+        }
         let result = match before.poll {
             // The poll decides only the later rounds, so it runs at the same
             // time as this one.
@@ -1048,6 +1065,7 @@ impl CasWorker {
         let mut round = RoundState::new(submitted.requirement, &self.core.config.retry);
         for attempt in 0..CAS_RETRIES {
             if attempt > 0 {
+                let _phase = probe::time!("coord.backoff");
                 // The yield request goes out during the backoff, so that it
                 // does not delay a CAS of the round (ADR-110).
                 match round.request_due.take() {
@@ -1076,6 +1094,12 @@ impl CasWorker {
         // policy's exhaustion outcome. Acquirers conflict and release/re-lock;
         // write-backs re-descend and releases re-submit, because exhaustion does
         // not prove convergence.
+        probe::count!("coord.exhausted");
+        tracing::debug!(
+            target: "glassdb::coord",
+            path = %submitted.path,
+            "round used all of its CAS attempts"
+        );
         deliver_policy_outcomes(batch, &round.in_doubt, |policy, in_doubt| {
             policy.exhausted_outcome(in_doubt)
         });
@@ -1107,7 +1131,11 @@ impl CasWorker {
         round: &mut RoundState,
     ) -> Result<AttemptEnd, TransError> {
         let started = rt::Instant::now();
-        let edit = match self.load_round_leaf(path, round).await {
+        let loaded = {
+            let _phase = probe::time!("coord.load");
+            self.load_round_leaf(path, round).await
+        };
+        let edit = match loaded {
             Ok(edit) => edit,
             // A root split can turn the routed root leaf into an index
             // between grouping and this load. Deliver each policy's
@@ -1159,8 +1187,9 @@ impl CasWorker {
         {
             return self.fence(edit, round).await;
         }
-        let mut plan = match self
-            .plan_mutation(
+        let planned = {
+            let _phase = probe::time!("coord.plan");
+            self.plan_mutation(
                 path,
                 &edit,
                 &members,
@@ -1169,7 +1198,8 @@ impl CasWorker {
                 &mut round.in_doubt,
             )
             .await
-        {
+        };
+        let mut plan = match planned {
             Ok(plan) => plan,
             Err(TransError::ValidateRetry(fresh)) => {
                 round.requirement = round.requirement.stricter(fresh);
@@ -1179,9 +1209,19 @@ impl CasWorker {
         };
 
         let loaded_observation = edit.observation().clone();
-        let persist_result = self
-            .persist(path, edit, &mut plan, round.requirement)
-            .await?;
+        let persist_result = {
+            let _phase = probe::time!("coord.persist");
+            self.persist(path, edit, &mut plan, round.requirement)
+                .await?
+        };
+        tracing::debug!(
+            target: "glassdb::coord",
+            path = %path,
+            members = members.len(),
+            reloaded = round.reloaded,
+            result = persist_result.label(),
+            "round CAS"
+        );
         let (observed, applied) = match persist_result {
             PersistResult::Applied(receipt) => {
                 self.core.yielding.cas_ended(path, true);
@@ -1194,6 +1234,7 @@ impl CasWorker {
             // (ADR-085). A rejected CAS already cost a backend
             // operation, so recording it costs little.
             PersistResult::Rejected => {
+                probe::count!("coord.rejected");
                 // The next load shows the cause of this rejection, after the
                 // backoff that writes the request. So the rejections before
                 // it decide (ADR-110).
@@ -1207,10 +1248,14 @@ impl CasWorker {
                     .map(|expected| LostCas::new(expected.clone(), &members));
                 return Ok(round.reload_and_retry());
             }
-            PersistResult::PreconditionMiss => return Ok(round.reload_and_retry()),
+            PersistResult::PreconditionMiss => {
+                probe::count!("coord.precondition_miss");
+                return Ok(round.reload_and_retry());
+            }
             // Rebuilding the plan from a reloaded leaf is idempotent. Only the
             // members this in-doubt CAS actually carried inherit its doubt.
             PersistResult::InDoubt(staged_ids) => {
+                probe::count!("coord.in_doubt");
                 for id in staged_ids {
                     round.ever_in_doubt.insert(id);
                     round.in_doubt.insert(id, loaded_observation.clone());
@@ -1236,7 +1281,9 @@ impl CasWorker {
         current: &Node,
         round: &mut RoundState,
     ) {
-        match lost.cause(current) {
+        let cause = lost.cause(current);
+        tracing::debug!(target: "glassdb::coord", path = %path, ?cause, "lost CAS");
+        match cause {
             LostCasCause::NodeChange => {
                 round.rejected_by_writers = 0;
                 return;
@@ -1596,6 +1643,8 @@ impl LeafCoordinator {
             requirement,
         };
         let key = path.to_string();
+        // The submission waits for its round, and for the rounds before it.
+        let _phase = probe::time!("coord.submission");
         match self.inner.dedup.run(&key, req).await {
             // The worker deposits an outcome for every member before it returns
             // `Ok` (the CAS-landed and exhaustion paths both fill every slot), so

@@ -28,7 +28,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use glassdb_concurr::{Background, Backoff, RetrySchedule, rt};
+use glassdb_concurr::{Background, Backoff, RetrySchedule, probe, rt};
 use glassdb_data::TxId;
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
 use glassdb_storage::{
@@ -328,6 +328,7 @@ pub enum BodyDecision {
 }
 
 /// The non-error end of one commit pass.
+#[derive(Debug)]
 enum PassOutcome {
     Complete,
     /// The identity ends, and the transaction continues under a renewed
@@ -340,6 +341,19 @@ enum PassOutcome {
         /// pins that identity as `Wounded`.
         pending_writes: bool,
     },
+}
+
+/// Reports the end of a `pass` of `tx` on the `glassdb::tx` target.
+fn trace_pass(pass: &'static str, tx: &Handle, result: &Result<PassOutcome, TransError>) {
+    tracing::debug!(
+        target: "glassdb::tx",
+        tx = %tx.id,
+        pass,
+        renewals = tx.renewals(),
+        serial = tx.should_acquire_serially(),
+        outcome = ?result,
+        "pass ended"
+    );
 }
 
 /// Reports whether a write of the identity of a pass can still land after the
@@ -585,10 +599,12 @@ impl Algo {
 
     /// Runs one commit pass as one owner operation of the current identity.
     async fn commit_pass(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+        let _pass = probe::time!("tx.commit_pass");
         let owner_operation = self.mon.begin_owner_operation(&tx.id)?;
         let result = self.commit_inner(tx).await;
         self.observe_pass(tx, &result);
         let result = self.resolve_reclaimed_resources(tx, result).await;
+        trace_pass("commit", tx, &result);
         // Completing the guard proves that no old-identity write can land
         // after retirement. Leaving it unresolved records the opposite fact.
         owner_operation.settle(pass_has_pending_writes(&result));
@@ -598,10 +614,12 @@ impl Algo {
     /// Runs one read-only commit pass as one owner operation of the current
     /// identity.
     async fn validation_pass(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+        let _pass = probe::time!("tx.validation_pass");
         let owner_operation = self.mon.begin_owner_operation(&tx.id)?;
         let result = self.validate_handle_reads(tx).await;
         self.observe_pass(tx, &result);
         let result = self.resolve_reclaimed_resources(tx, result).await;
+        trace_pass("validation", tx, &result);
         // Completing the guard proves that no old-identity write can land
         // after retirement. Leaving it unresolved records the opposite fact.
         owner_operation.settle(pass_has_pending_writes(&result));
@@ -732,16 +750,18 @@ impl Algo {
                 }
                 return outcome;
             }
-            return match self
-                .validator
-                .certify_at_cut(
-                    &tx.accesses,
-                    tx.collections.accesses(),
-                    tx.staleness_cutoff,
-                    tx.floor.as_ref(),
-                )
-                .await?
-            {
+            let certification = {
+                let _phase = probe::time!("tx.certify_at_cut");
+                self.validator
+                    .certify_at_cut(
+                        &tx.accesses,
+                        tx.collections.accesses(),
+                        tx.staleness_cutoff,
+                        tx.floor.as_ref(),
+                    )
+                    .await?
+            };
+            return match certification {
                 ReadCertification::AtCutPoint => {
                     tx.commit();
                     Ok(PassOutcome::Complete)
@@ -768,11 +788,13 @@ impl Algo {
                 .reads
                 .is_empty()
         {
-            match self
-                .direct_commit
-                .try_commit(&tx.id, &tx.accesses, &mut tx.state)
-                .await?
-            {
+            let direct = {
+                let _phase = probe::time!("tx.direct_commit");
+                self.direct_commit
+                    .try_commit(&tx.id, &tx.accesses, &mut tx.state)
+                    .await?
+            };
+            match direct {
                 DirectOutcome::Committed => return Ok(PassOutcome::Complete),
                 // A certified direct-commit loss reevaluates the body rather than
                 // publishing a holder that would make every subsequent direct
@@ -870,6 +892,7 @@ impl Algo {
         tx: &mut Handle,
         barrier: CurrentnessBarrier,
     ) -> Result<PassOutcome, TransError> {
+        let _phase = probe::time!("tx.optimistic_validation");
         if self
             .validator
             .validate(&tx.accesses, ValidationContext::Optimistic, barrier)
@@ -890,6 +913,7 @@ impl Algo {
     /// Locked commit for read-write transactions and read-only transactions that
     /// escalated to locked validation.
     async fn commit_locked(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+        let _phase = probe::time!("tx.commit_locked");
         let is_new = tx.engage();
         // The key locks of this pass protect its covered binding reads until
         // the commit point, so they need no directory lock (ADR-092).
@@ -1141,6 +1165,7 @@ impl Algo {
         tx: &mut Handle,
         requirement: Requirement,
     ) -> Result<Acquired, TransError> {
+        let _phase = probe::time!("tx.acquire_locks");
         let serial = tx.should_acquire_serially();
         let mut conflicts: usize = 0;
         let mut leaf_full_since: Option<rt::Instant> = None;

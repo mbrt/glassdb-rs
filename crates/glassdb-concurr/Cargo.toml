@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Concurrency utilities for GlassDB (internal crate)."
+description = "Runtime seam, runtime diagnostics, and concurrency utilities for GlassDB (internal crate)."
 
 [lints]
 workspace = true
@@ -17,5 +17,13 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time", "rt-multi-t
 tokio-util = "0.7.18"
 thiserror = "2.0.18"
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"], optional = true }
+
+[features]
+# Compiles the probe sites in (see `probe`). Without it, they cost nothing.
+probe = []
+# Provides `log::init`, a `tracing` subscriber for tests, simulation runs,
+# and benchmarks.
+log = ["dep:tracing-subscriber"]
 
 [dev-dependencies]
