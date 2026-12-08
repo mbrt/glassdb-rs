@@ -8,9 +8,17 @@ use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{CurrentState, LeafEntry, LockType, Node, Requirement, StorageError};
 
-use crate::collection_coordination::PendingHolders;
 use crate::error::{TransError, trans_to_storage};
 use crate::monitor::{CommittedValue, KeyCommitStatus, Monitor, TxFinalStatus};
+
+/// What a load does with a pending drop intent on a node.
+#[derive(Clone, Copy)]
+pub(crate) enum PendingHolders {
+    /// Waits for the final status.
+    Wait,
+    /// Returns the loaded node with the pending holder still in it.
+    Skip,
+}
 
 /// What is known about the effective writer's value alongside its identity.
 ///

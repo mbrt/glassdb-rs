@@ -1345,6 +1345,21 @@ impl Monitor {
             .status())
     }
 
+    /// Reports whether the transaction record of `tid` is stored as pending
+    /// in a state that satisfies `requirement`, or in the record that its
+    /// owner in this database instance knows before its commit write. Then
+    /// `tid` had not committed at `requirement`, because a record does not
+    /// come back to pending (ADR-111). A missing record shows no such thing:
+    /// GC can have reclaimed the record of a committed identity (ADR-104).
+    pub(crate) async fn is_pending_at(
+        &self,
+        tid: &TxId,
+        requirement: Requirement,
+    ) -> Result<bool, TransError> {
+        let evidence = self.resolve_tx_status_at(tid, requirement).await?;
+        Ok(evidence.stored == Some(TxCommitStatus::Pending))
+    }
+
     /// Returns the commit status using a caller-provided observation bound.
     pub(crate) async fn tx_status_at(
         &self,

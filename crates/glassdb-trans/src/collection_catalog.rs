@@ -8,7 +8,7 @@ use glassdb_storage::{
     Timeline,
 };
 
-use crate::collection_coordination::{CollectionStateResolver, PendingHolders};
+use crate::collection_coordination::{CollectionStateResolver, RecordHolders};
 use crate::collections::{
     CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
     DirectorySnapshot,
@@ -48,7 +48,7 @@ impl CollectionCatalog {
         // its outcome, so this snapshot can use cached contents.
         let load = |requirement| {
             self.state
-                .load_resolved(parent, Some(own), requirement, PendingHolders::Skip)
+                .load_resolved(parent, Some(own), requirement, RecordHolders::Skip)
         };
         let (record, observed) = match load(Requirement::ANY).await {
             // Barrier: fresh state (a missing record can be a cached absence,
@@ -84,6 +84,14 @@ impl CollectionCatalog {
         barrier: CurrentnessBarrier,
         node_size_policy: &NodeSizePolicy,
     ) -> Result<bool, TransError> {
+        // Without locks, the reads can serialize before a pending writer or a
+        // pending drop of the directory (ADR-120). Under locks, the foreign
+        // holders that validation can find have a final status (ADR-090).
+        let requirement = Requirement::after(barrier);
+        let pending = match id {
+            None => RecordHolders::SkipIfPendingAt(requirement),
+            Some(_) => RecordHolders::Wait,
+        };
         let mut records = BTreeMap::<CollectionAddress, CollectionRecord>::new();
         let mut dropped = BTreeSet::new();
         for parent in reads
@@ -94,12 +102,7 @@ impl CollectionCatalog {
             if !records.contains_key(parent) && !dropped.contains(parent) {
                 let record = match self
                     .state
-                    .load_resolved(
-                        parent,
-                        id,
-                        Requirement::after(barrier),
-                        PendingHolders::Wait,
-                    )
+                    .load_resolved(parent, id, requirement, pending)
                     .await
                 {
                     Ok((record, _)) => record,
@@ -414,5 +417,145 @@ mod tests {
         .await;
 
         assert!(!valid);
+    }
+
+    /// Stores a parent that binds one child and has `writer` as its directory
+    /// writer, and returns the generation of its directory.
+    async fn parent_with_writer(
+        records: &CollectionStore,
+        parent: &CollectionAddress,
+        writer: &TxId,
+    ) -> u64 {
+        let mut record = CollectionRecord::new();
+        let child = CollectionId::from_bytes([1; 16]);
+        assert!(
+            record
+                .add_child(CollectionName::new("child").unwrap(), child)
+                .unwrap()
+        );
+        record.set_directory_writer(*writer);
+        assert!(records.create_record(parent, &record).await.unwrap());
+        record.directory_generation()
+    }
+
+    async fn validate_listing(
+        catalog: &CollectionCatalog,
+        timeline: &Timeline,
+        parent: &CollectionAddress,
+        generation: u64,
+    ) -> Result<bool, TransError> {
+        let read = DirectoryRead {
+            parent: parent.clone(),
+            kind: DirectoryReadKind::Listing { generation },
+            evidence: DirectoryEvidence::default(),
+        };
+        catalog
+            .validate(
+                None,
+                &[read],
+                &[],
+                timeline.currentness_barrier(),
+                &NodeSizePolicy::default(),
+            )
+            .await
+    }
+
+    // ADR-120: the writer had not committed at the barrier, so the reads
+    // serialize before it. A drop holds this lock while it fences every node
+    // of its collection.
+    #[tokio::test]
+    async fn read_only_validation_does_not_wait_for_a_pending_writer() {
+        let (catalog, records, monitor, timeline, _background) = new_catalog();
+        let parent = CollectionAddress::root("db");
+        let writer = TxId::with_priority(0, &[1]);
+        let generation = parent_with_writer(&records, &parent, &writer).await;
+        monitor
+            .begin_persisted_tx(&writer, Default::default())
+            .await
+            .unwrap();
+
+        let valid = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            validate_listing(&catalog, &timeline, &parent, generation),
+        )
+        .await
+        .expect("the validation waited for the pending writer")
+        .unwrap();
+
+        assert!(valid);
+    }
+
+    #[tokio::test]
+    async fn read_only_validation_sees_a_committed_writer() {
+        let (catalog, records, monitor, timeline, _background) = new_catalog();
+        let parent = CollectionAddress::root("db");
+        let writer = TxId::with_priority(0, &[1]);
+        let generation = parent_with_writer(&records, &parent, &writer).await;
+        monitor.begin_tx(&writer);
+        let mut tx_record = TxRecord::new(writer, TxCommitStatus::Committed);
+        tx_record.locks.push(TxLock::Directory {
+            collection: parent.clone(),
+            typ: LockType::Write,
+        });
+        tx_record.collection_changes.push(TxCollectionChange {
+            parent: parent.clone(),
+            name: CollectionName::new("child").unwrap(),
+            collection: CollectionAddress::new("db", CollectionId::from_bytes([1; 16])),
+            op: TxCollectionOp::Drop,
+        });
+        monitor.commit_tx(tx_record).await.unwrap();
+
+        let valid = validate_listing(&catalog, &timeline, &parent, generation)
+            .await
+            .unwrap();
+
+        assert!(!valid);
+    }
+
+    // A drop also installs its freeze in the record of the dropped collection,
+    // so a read of its children sees the drop as a pending freeze.
+    #[tokio::test]
+    async fn read_only_validation_does_not_wait_for_a_pending_topology_freeze() {
+        let (catalog, records, monitor, timeline, _background) = new_catalog();
+        let parent = CollectionAddress::new("db", CollectionId::from_bytes([3; 16]));
+        let dropper = TxId::with_priority(0, &[1]);
+        let mut record = CollectionRecord::new();
+        assert!(record.set_topology_freeze(dropper));
+        assert!(records.create_record(&parent, &record).await.unwrap());
+        monitor
+            .begin_persisted_tx(&dropper, Default::default())
+            .await
+            .unwrap();
+
+        let valid = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            validate_listing(&catalog, &timeline, &parent, record.directory_generation()),
+        )
+        .await
+        .expect("the validation waited for the pending drop")
+        .unwrap();
+
+        assert!(valid);
+    }
+
+    // GC can reclaim the transaction record of a committed writer after its
+    // write-back (ADR-104). So a writer without a record can have committed
+    // before the barrier, and the validation waits for its final status. The
+    // paused clock advances past the timeout, but not past the grace for a
+    // missing record, which uses the system clock.
+    #[tokio::test(start_paused = true)]
+    async fn read_only_validation_waits_for_a_writer_without_a_record() {
+        let (catalog, records, _monitor, timeline, _background) = new_catalog();
+        let parent = CollectionAddress::root("db");
+        let writer = TxId::with_priority(0, &[1]);
+        let generation = parent_with_writer(&records, &parent, &writer).await;
+
+        let validation = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            validate_listing(&catalog, &timeline, &parent, generation),
+        )
+        .await;
+
+        assert!(validation.is_err(), "the validation did not wait");
     }
 }

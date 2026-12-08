@@ -15,9 +15,9 @@ use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{Requirement, StorageError, Timeline};
 
 use crate::access::{ReadEvidence, ScanMutation, ScanRange};
-use crate::collection_coordination::PendingHolders;
 use crate::error::trans_to_storage;
 use crate::key_resolver::{KeyResolver, ScanResult};
+use crate::key_state_resolver::PendingHolders;
 use crate::key_state_resolver::ResolvedValue;
 
 const READ_UNAVAILABLE_RETRIES: usize = 5;

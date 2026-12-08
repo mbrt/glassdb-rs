@@ -7,6 +7,10 @@ Accepted.
 Refines [ADR-047](047-transactional-collection-management.md) and
 [ADR-090](090-directory-holds-last-for-the-identity.md).
 
+[ADR-120](120-read-only-validation-does-not-wait-for-a-pending-directory-holder.md)
+makes validation without locks not wait for a directory holder that is pending
+at the barrier.
+
 ## Context
 
 A drop installs its identity as a drop intent on each node of the collection

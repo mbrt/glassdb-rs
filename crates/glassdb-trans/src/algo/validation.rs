@@ -15,10 +15,10 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, LeafCoverage, ReadAccess};
-use crate::collection_coordination::PendingHolders;
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::key_resolver::KeyResolver;
+use crate::key_state_resolver::PendingHolders;
 use crate::monitor::Monitor;
 use crate::tlocker::LockedTx;
 

@@ -12,9 +12,9 @@ use glassdb_data::{CollectionAddress, LogicalKey, TxId};
 use glassdb_storage::{LeafEntry, Requirement, RoutedLeaf, StorageError, TreeRouter};
 
 use crate::access::{LeafCoverage, ScanAccess, ScanEvidence, ScanMutation, ScanRange};
-use crate::collection_coordination::PendingHolders;
 use crate::error::{TransError, trans_to_storage};
 use crate::key_state_resolver::ObservationUse;
+use crate::key_state_resolver::PendingHolders;
 use crate::key_state_resolver::{KeyStateResolver, WriterResolution};
 use crate::monitor::KeyCommitStatus;
 
