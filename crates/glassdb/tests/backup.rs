@@ -196,3 +196,130 @@ fn backup_future_is_send(db: &Database, dest: Arc<dyn Backend>) {
     fn assert_send<T: Send>(_: T) {}
     assert_send(db.backup(dest, "b"));
 }
+
+/// A backend that parks one leaf freeze of a backup forever.
+struct ParkedFreeze {
+    backend: Arc<dyn Backend>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    parked: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl ParkedFreeze {
+    /// Once armed, parks the second CAS on a tree node, so that one leaf is
+    /// frozen and the freeze identity is pending. `parked` fires then.
+    fn new() -> Self {
+        use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let backend = HookBackend::new(Arc::new(MemoryBackend::new()));
+        let (arrived, parked) = tokio::sync::oneshot::channel();
+        let arrived = Mutex::new(Some(arrived));
+        let armed = Arc::new(AtomicBool::new(false));
+        let tree_writes = AtomicUsize::new(0);
+        backend.set_before({
+            let armed = armed.clone();
+            move |op| {
+                // During a backup, a leaf freeze is the only CAS on a tree node.
+                let tree_cas = matches!(op, BackendOp::WriteIf { path, .. }
+                    if path.ends_with("/_r") || path.contains("/_n/"));
+                let park = armed.load(Ordering::SeqCst)
+                    && tree_cas
+                    && tree_writes.fetch_add(1, Ordering::SeqCst) == 1;
+                let arrived = park.then(|| arrived.lock().unwrap().take()).flatten();
+                let future: HookFuture = Box::pin(async move {
+                    if let Some(arrived) = arrived {
+                        let _ = arrived.send(());
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        Self {
+            backend: Arc::new(backend),
+            armed,
+            parked,
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Writes keys that fill several leaves.
+async fn fill(db: &Database) {
+    let root = db.root_collection();
+    for i in 0..20u32 {
+        root.write(format!("k{i:02}").as_bytes(), b"v")
+            .await
+            .unwrap();
+    }
+    // Let the background splits make several leaves.
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+}
+
+/// Writes all the keys of `fill` again in one transaction.
+async fn rewrite_all(db: &Database) -> Result<(), Error> {
+    let root = &db.root_collection();
+    db.tx(|tx| async move {
+        for i in 0..20u32 {
+            tx.write(root, format!("k{i:02}").as_bytes(), b"w")?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+// The writes must not wait for the lease of the freeze identity to expire.
+const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_backup_releases_its_freeze() {
+    let park = ParkedFreeze::new();
+    let db = open(park.backend.clone()).await;
+    fill(&db).await;
+    park.arm();
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    tokio::select! {
+        result = db.backup(dest.clone(), "b1") => panic!("the parked backup returned {result:?}"),
+        _ = park.parked => {}
+    }
+
+    tokio::time::timeout(SOON, rewrite_all(&db))
+        .await
+        .expect("a write waits for a dropped backup")
+        .unwrap();
+    tokio::time::timeout(SOON, db.backup(dest, "b2"))
+        .await
+        .expect("a backup waits for a dropped backup")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_stops_a_running_backup() {
+    let park = ParkedFreeze::new();
+    let db = open(park.backend.clone()).await;
+    fill(&db).await;
+    park.arm();
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (result, ()) = tokio::time::timeout(SOON, async {
+        tokio::join!(db.backup(dest, "b1"), async {
+            park.parked.await.unwrap();
+            db.shutdown().await;
+        })
+    })
+    .await
+    .expect("shutdown waits for a running backup");
+    assert!(matches!(result, Err(Error::ShuttingDown)), "{result:?}");
+
+    let db = open(park.backend.clone()).await;
+    tokio::time::timeout(SOON, rewrite_all(&db))
+        .await
+        .expect("a write waits for a stopped backup")
+        .unwrap();
+}

@@ -1105,7 +1105,9 @@ the frozen leaves list has a final status. The commit of the freeze identity
 releases every freeze: an operation that finds a freeze of a final holder
 removes it in its own CAS. After the commit, the backup reads the values,
 checks that the copy identity is still pending, writes its manifest last, and
-aborts the copy identity.
+aborts the copy identity. If the caller drops the backup, or the database shuts
+down, a background task gives both identities a final status and removes the
+copy identity from the registry. Shutdown waits for that task.
 
 A backup freeze is not the topology freeze of a drop. It changes no binding,
 so directory reads and their validation ignore it. A restore writes the backup

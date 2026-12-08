@@ -15,6 +15,7 @@ use glassdb_trans::{
     GcLimits, GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::collection::{Collection, CollectionPath};
 use crate::diagnostics::Diagnostics;
@@ -484,32 +485,36 @@ impl Database {
     ///
     /// [`Error::InvalidInput`] if `name` is not a valid name, or if `name`
     /// has objects in `dest`. [`Error::Unavailable`] if the backup lost its
-    /// lease, or if `dest` stays unavailable, for example in an outage. A
-    /// failed backup can leave objects under
-    /// `name` without the manifest. A restore rejects such a backup, and a new
-    /// backup needs another name.
+    /// lease, or if `dest` stays unavailable, for example in an outage.
+    /// [`Error::ShuttingDown`] if [`Database::shutdown`] started. A failed
+    /// backup can leave objects under `name` without the manifest. A restore
+    /// rejects such a backup, and a new backup needs another name.
     ///
     /// # Cancellation
     ///
-    /// Dropping the future does not stop the backup. It runs to its end in
-    /// the background, so that writes do not wait for a backup that nobody
-    /// completes, and [`Database::shutdown`] waits for it.
+    /// Dropping the future stops the backup. Its identities then get a final
+    /// status in the background, so writes do not wait for it, and
+    /// [`Database::shutdown`] waits only for that cleanup. A stopped backup
+    /// leaves objects under `name` without the manifest.
+    ///
+    /// [`Database::shutdown`] stops a running backup in the same way, and the
+    /// backup returns [`Error::ShuttingDown`].
     pub async fn backup(&self, dest: Arc<dyn Backend>, name: &str) -> Result<BackupStats, Error> {
         let _guard = self.inner.admit_operation()?;
-        self.inner
-            .engine
-            .backup(dest, name)
-            .await
-            .map_err(|error| match error {
-                // The lease of the backup expired, usually in an outage.
-                TransError::Wounded => Error::Unavailable(
-                    "the backup lost its lease; take it again with a new name".to_string(),
-                ),
-                TransError::Retry | TransError::ValidateRetry(_) | TransError::LockTimeout => {
-                    Error::internal(format!("the backup was interrupted: {error}"))
-                }
-                error => error.into(),
-            })
+        let result = tokio::select! {
+            result = self.inner.engine.backup(dest, name) => result,
+            () = self.inner.operations.stopping.cancelled() => return Err(Error::ShuttingDown),
+        };
+        result.map_err(|error| match error {
+            // The lease of the backup expired, usually in an outage.
+            TransError::Wounded => Error::Unavailable(
+                "the backup lost its lease; take it again with a new name".to_string(),
+            ),
+            TransError::Retry | TransError::ValidateRetry(_) | TransError::LockTimeout => {
+                Error::internal(format!("the backup was interrupted: {error}"))
+            }
+            error => error.into(),
+        })
     }
 
     /// Retrieves cumulative foreground and background performance stats.
@@ -710,6 +715,8 @@ async fn create_path_in_transaction(
 struct OperationLifecycle {
     state: Mutex<OperationState>,
     drained: Notify,
+    // Cancelled when shutdown starts, so that long operations stop early.
+    stopping: CancellationToken,
 }
 
 struct OperationState {
@@ -725,6 +732,7 @@ impl OperationLifecycle {
                 active: 0,
             }),
             drained: Notify::new(),
+            stopping: CancellationToken::new(),
         }
     }
 
@@ -738,6 +746,7 @@ impl OperationLifecycle {
     }
 
     async fn shutdown(&self) {
+        self.stopping.cancel();
         loop {
             let notified = self.drained.notified();
             {

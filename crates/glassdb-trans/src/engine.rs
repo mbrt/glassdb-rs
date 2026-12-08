@@ -386,26 +386,15 @@ impl Engine {
     }
 
     /// Writes the backup `name` of the database to `dest`, where `name` must
-    /// have no object (ADR-120).
+    /// have no object (ADR-120). Dropping the future stops the backup, and
+    /// a waited background task gives its identities a final status.
     pub async fn backup(
         &self,
         dest: Arc<dyn Backend>,
         name: &str,
     ) -> Result<BackupStats, TransError> {
         let dest = BackupObjects::new(dest, backup_name(name)?, self.retry_wait);
-        let backups = self.backups.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        // The backup runs to its end as clean-shutdown work. If the caller
-        // drops this future, the freeze identity still gets its final status,
-        // so writers do not wait for it until its lease expires.
-        self.background
-            .spawn_waited(async move {
-                let _ = sender.send(backups.backup(dest).await);
-            })
-            .ok_or_else(|| TransError::other("the database is shutting down"))?;
-        receiver
-            .await
-            .map_err(|_| TransError::other("the backup task stopped before its end"))?
+        self.backups.backup(dest).await
     }
 
     /// Gracefully drains background work and closes engine storage.
@@ -716,6 +705,7 @@ impl DormantEngine {
             timeline.clone(),
             retry.contention,
             backup_parallelism,
+            background_weak.clone(),
         );
         let gc = Gc::new(
             tx_records.clone(),

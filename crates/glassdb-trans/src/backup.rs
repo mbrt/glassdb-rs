@@ -8,11 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
 use glassdb_backend::Backend;
-use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
+use glassdb_concurr::{Background, RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecordStore};
 use glassdb_storage::{
@@ -90,6 +90,8 @@ pub(crate) struct Backups {
     timeline: Timeline,
     retry: RetrySchedule,
     parallelism: NonZeroUsize,
+    // Runs the cleanup of a cancelled backup.
+    background: Weak<Background>,
 }
 
 impl Backups {
@@ -106,6 +108,7 @@ impl Backups {
         timeline: Timeline,
         retry: RetrySchedule,
         parallelism: NonZeroUsize,
+        background: Weak<Background>,
     ) -> Self {
         Self {
             db_prefix,
@@ -119,6 +122,7 @@ impl Backups {
             timeline,
             retry,
             parallelism,
+            background,
         }
     }
 
@@ -192,6 +196,10 @@ impl Backups {
     }
 
     /// Writes a backup of the database to `dest`, which must be empty.
+    ///
+    /// Cancellation stops the backup. Its identities then get a final status
+    /// in waited background work, as a transaction retirement does, so writers
+    /// do not wait for a lease to expire.
     pub(crate) async fn backup(&self, dest: BackupObjects) -> Result<BackupStats, TransError> {
         let started = rt::Instant::now();
         if !dest.is_empty().await? {
@@ -200,6 +208,12 @@ impl Backups {
             ));
         }
         let copy = TxId::new_at(rt::system_now());
+        let mut retirement = Retirement {
+            backups: self.clone(),
+            copy,
+            freeze: Arc::default(),
+            armed: true,
+        };
         self.monitor
             .begin_persisted_tx(&copy, TxRecoveryManifest::default())
             .await?;
@@ -209,28 +223,42 @@ impl Backups {
             .change(&self.db_prefix, |registry| Some(registry.with(copy)))
             .await;
         let result = match registered {
-            Ok(()) => self.copy(&copy, &dest).await,
+            Ok(()) => self.copy(&copy, &dest, &retirement.freeze).await,
             Err(error) => Err(error.into()),
         };
+        // The guard stays armed until `retire` returns, because a drop can stop
+        // it. A second run of `retire` is idempotent.
+        let freeze = *retirement.freeze.lock().unwrap();
+        self.retire(&copy, freeze).await;
+        retirement.armed = false;
+        let mut stats = result?;
+        stats.duration = started.elapsed();
+        Ok(stats)
+    }
+
+    /// Gives the identities of a backup a final status: the freeze identity
+    /// `freeze` that has none yet, and the copy identity `copy`. It also
+    /// removes `copy` from the registry.
+    async fn retire(&self, copy: &TxId, freeze: Option<TxId>) {
+        if let Some(freeze) = freeze {
+            self.abort(&freeze).await;
+        }
         let unregistered = self
             .registry
             .change(&self.db_prefix, |registry| {
-                let listed = registry.copy_identities().any(|id| *id == copy);
-                listed.then(|| registry.without(|id| *id == copy))
+                let listed = registry.copy_identities().any(|id| id == copy);
+                listed.then(|| registry.without(|id| id == copy))
             })
             .await;
-        // An abort ends the pin of GC. The registry entry of an identity
-        // with a final status does not pin GC, so a failed removal above
-        // leaves only a stale entry.
-        if let Err(error) = self.monitor.abort_owned_tx(&copy).await {
-            tracing::debug!(target: "glassdb::backup", %error, "abort of a copy identity failed");
-        }
-        let mut stats = result?;
         if let Err(error) = unregistered {
             tracing::debug!(target: "glassdb::backup", %error, "unregistering a copy identity failed");
         }
-        stats.duration = started.elapsed();
-        Ok(stats)
+        // An abort ends the pin of GC. The registry entry of an identity
+        // with a final status does not pin GC, so a failed removal above
+        // leaves only a stale entry.
+        if let Err(error) = self.monitor.abort_owned_tx(copy).await {
+            tracing::debug!(target: "glassdb::backup", %error, "abort of a copy identity failed");
+        }
     }
 
     fn fresh(&self) -> Requirement {
@@ -290,11 +318,16 @@ impl Backups {
 
     /// Freezes the database, then writes its state at the backup instant.
     /// The registry must list `copy`.
-    async fn copy(&self, copy: &TxId, dest: &BackupObjects) -> Result<BackupStats, TransError> {
+    async fn copy(
+        &self,
+        copy: &TxId,
+        dest: &BackupObjects,
+        freeze: &Mutex<Option<TxId>>,
+    ) -> Result<BackupStats, TransError> {
         let mut attempts = 0;
         let (collections, freeze) = loop {
             attempts += 1;
-            match self.freeze().await {
+            match self.freeze(freeze).await {
                 // A lease that expired in an outage lets writers wound the
                 // freeze identity. As a transaction does, the freeze starts
                 // again with a new identity.
@@ -330,11 +363,25 @@ impl Backups {
 
     /// Freezes every leaf and commits the freeze identity at the backup
     /// instant. Returns the frozen collections, parents first, and the time
-    /// from the first leaf freeze to the backup instant.
-    async fn freeze(&self) -> Result<(Vec<FrozenCollection>, Duration), TransError> {
+    /// from the first leaf freeze to the backup instant. `slot` holds the
+    /// freeze identity while it has no final status.
+    async fn freeze(
+        &self,
+        slot: &Mutex<Option<TxId>>,
+    ) -> Result<(Vec<FrozenCollection>, Duration), TransError> {
         // The oldest priority: the freeze identity wounds each writer, and
         // two backups wait for each other.
         let id = TxId::new_at(UNIX_EPOCH);
+        *slot.lock().unwrap() = Some(id);
+        let result = self.freeze_as(&id).await;
+        // `freeze_as` commits or aborts `id` before it returns, after its
+        // record exists.
+        *slot.lock().unwrap() = None;
+        result
+    }
+
+    async fn freeze_as(&self, id: &TxId) -> Result<(Vec<FrozenCollection>, Duration), TransError> {
+        let id = *id;
         let manifest = TxRecoveryManifest::default();
         self.monitor.begin_persisted_tx(&id, manifest).await?;
         let owner = match self.monitor.begin_owner_operation(&id) {
@@ -915,6 +962,31 @@ impl Backups {
                 }
             }
         }
+    }
+}
+
+/// Hands the identities of a cancelled backup to waited background work.
+struct Retirement {
+    backups: Backups,
+    copy: TxId,
+    /// The freeze identity that has no final status yet.
+    freeze: Arc<Mutex<Option<TxId>>>,
+    armed: bool,
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // After shutdown, the leases of the identities expire instead.
+        let Some(background) = self.backups.background.upgrade() else {
+            return;
+        };
+        let backups = self.backups.clone();
+        let copy = self.copy;
+        let freeze = self.freeze.lock().unwrap().take();
+        background.spawn_waited(async move { backups.retire(&copy, freeze).await });
     }
 }
 

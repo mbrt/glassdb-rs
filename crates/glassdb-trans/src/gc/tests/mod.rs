@@ -369,6 +369,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             timeline.clone(),
             RetrySchedule::default(),
             std::num::NonZeroUsize::MIN,
+            std::sync::Weak::new(),
         ),
     );
     Ctx {

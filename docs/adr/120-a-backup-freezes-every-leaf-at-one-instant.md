@@ -172,8 +172,9 @@ and restores again.
   wounded, and replays.
 - A backup that stops before the commit of its freeze identity stops the
   writes until its lease expires. Then writers wound it and continue. A
-  caller that drops the backup does not stop it: the backup runs to its end
-  in the background.
+  caller that drops the backup, or a shutdown, stops it sooner: both of its
+  identities get a final status in the background, as at the end of a
+  backup, and the writes continue.
 - Splits wait while the topology is frozen, so a writer that needs room in a
   full leaf waits for the backup.
 - GC keeps committed records with writes for as long as a copy runs, so the
