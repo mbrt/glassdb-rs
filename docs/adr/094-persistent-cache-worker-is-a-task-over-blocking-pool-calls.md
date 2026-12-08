@@ -7,6 +7,9 @@ Proposed.
 Refines [ADR-048](048-simulation-aware-disk-cache-media.md). It replaces the
 dedicated worker thread and the `rt::spawn_dedicated` primitive of that ADR.
 
+Amended by [ADR-123](123-a-persistent-cache-sync-does-not-block-lookups.md),
+which runs one sync next to the current file call.
+
 ## Context
 
 [ADR-048](048-simulation-aware-disk-cache-media.md) runs the persistent cache

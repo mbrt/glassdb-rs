@@ -464,6 +464,11 @@ async fn run_worker(
         } else {
             tokio::select! {
                 biased;
+                // First, so that each pass polls the sync and starts it.
+                result = writer.finish_sync(), if writer.is_syncing() => {
+                    report_sync(&shared, &mut last_sync, result);
+                    continue;
+                }
                 work = receiver.recv() => {
                     let Some(work) = work else {
                         break;
@@ -471,8 +476,7 @@ async fn run_worker(
                     work
                 }
                 _ = rt::sleep(SYNC_INTERVAL) => {
-                    sync_writer_if_needed(&shared, &mut writer, &mut last_sync, true).await;
-                    shared.stalled.store(false, Ordering::Release);
+                    writer.start_sync(true);
                     continue;
                 }
             }
@@ -481,7 +485,7 @@ async fn run_worker(
         if handle_work(&shared, &mut writer, work).await.is_break() {
             break;
         }
-        sync_writer_if_needed(&shared, &mut writer, &mut last_sync, false).await;
+        writer.start_sync(last_sync.elapsed() >= SYNC_INTERVAL);
         shared.stalled.store(false, Ordering::Release);
     }
 }
@@ -648,24 +652,12 @@ async fn handle_shutdown(shared: &Shared, writer: &mut WriterState) -> ControlFl
     ControlFlow::Break(())
 }
 
-async fn sync_writer_if_needed(
-    shared: &Shared,
-    writer: &mut WriterState,
-    last_sync: &mut rt::Instant,
-    force: bool,
-) {
-    let force = force || last_sync.elapsed() >= SYNC_INTERVAL;
-    let result = if force {
-        writer.sync().await
-    } else {
-        writer.sync_if_needed().await
-    };
+fn report_sync(shared: &Shared, last_sync: &mut rt::Instant, result: io::Result<()>) {
     match result {
-        Ok(true) => {
+        Ok(()) => {
             *last_sync = rt::Instant::now();
             shared.report_synced();
         }
-        Ok(false) => {}
         Err(error) => {
             // Any write since the last sync can read back as its old bytes,
             // in any bucket, so the whole index is untrusted.
