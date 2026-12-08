@@ -108,13 +108,13 @@ impl PersistentBridge {
     ) -> Option<PresentSeed> {
         let cache = self.cache.as_ref()?;
         let owner = PathOwner::shared(state);
-        if owner.path_changes().is_pending() || !cache.is_enabled() {
+        if owner.path_changes().is_pending() {
             return None;
         }
         let encoded = match rt::timeout(LOOKUP_TIMEOUT, cache.lookup(key.encoded().clone())).await {
             Ok(encoded) => encoded?,
             Err(_) => {
-                cache.disable_slow_lookup();
+                cache.note_slow_lookup();
                 return None;
             }
         };
@@ -122,10 +122,10 @@ impl PersistentBridge {
     }
 
     /// Starts a path-changing L2 transition before its corresponding L1 change.
-    pub(super) fn begin_change(&self, state: &Arc<PathState>) -> PersistentChange {
+    pub(super) fn begin_change(&self, path: &str, state: &Arc<PathState>) -> PersistentChange {
         let active = self.cache.as_ref().and_then(|cache| {
             cache
-                .begin_change(PathOwner::shared(state))
+                .begin_change(path, PathOwner::shared(state))
                 .map(|change| ActiveChange {
                     cache: cache.clone(),
                     change,

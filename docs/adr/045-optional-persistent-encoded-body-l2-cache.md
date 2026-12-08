@@ -13,6 +13,9 @@ assigned to the same database identity.
 [ADR-116](116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)
 lets a capacity eviction of L1 admit a state that reads used and that L2 has no
 copy of.
+[ADR-121](121-the-persistent-cache-skips-dirty-index-buckets-instead-of-turning-off.md)
+supersedes the disable after failed required work: L2 skips dirty index
+buckets instead.
 
 ## Context
 
@@ -328,10 +331,11 @@ crash can also lose unsynced records, and resuming from an older clean marker
 may later overwrite records appended after that marker. These are cache losses,
 not database losses.
 
-During normal operation, sync dirty cache writes after either 64 MiB or five
-seconds, whichever occurs first. These syncs do not update the clean marker and
-foreground database operations do not wait for them. Generation increments are
-checked; exhaustion discards or disables the cache rather than wrapping.
+During normal operation, sync the cache writes since the last sync after either
+64 MiB of them or five seconds, whichever occurs first. These syncs do not
+update the clean marker and foreground database operations do not wait for
+them. Generation increments are checked; exhaustion discards or disables the
+cache rather than wrapping.
 
 Better crash-tail recovery is future work, justified only if restart-heavy
 benchmarks show material loss. A later format can add metadata checkpoints and

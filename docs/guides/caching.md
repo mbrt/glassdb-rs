@@ -454,7 +454,9 @@ cache hit as current.
 L2 stores exact encoded bodies of present objects, their revisions, and their
 existing currentness points. It is best-effort. An L2 that is unavailable,
 corrupt, or overloaded makes GlassDB slower, but it does not cause a new
-database failure. L1 still owns decoded values and the live shared evidence.
+database failure. An error loses only the entries that it can affect: reads
+skip each index bucket that can hold a superseded pointer, until a write clears
+it. L1 still owns decoded values and the live shared evidence.
 L2 adds no coordination and no freshness guarantee of its own.
 
 ## Limits of the guarantee
