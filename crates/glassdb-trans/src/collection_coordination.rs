@@ -66,14 +66,28 @@ impl DirectoryLocks {
     }
 }
 
-/// What a load does with a foreign holder that has no final status yet: a
-/// holder of a collection record, a topology freeze, or a drop intent.
+/// What a load of a collection record does with a foreign directory holder or
+/// topology freeze that has no final status yet.
 #[derive(Clone, Copy)]
-pub(crate) enum PendingHolders {
+pub(crate) enum RecordHolders {
     /// Waits for the final status.
     Wait,
-    /// Returns the loaded object with the pending holder still in it.
+    /// Returns the loaded record with the pending holder still in it.
     Skip,
+    /// Returns the loaded record with a holder whose transaction record is
+    /// pending at the requirement, and waits for the final status of any
+    /// other holder. Such a holder had not committed at the requirement
+    /// (ADR-120).
+    SkipIfPendingAt(Requirement),
+}
+
+/// What a resolution found for one foreign holder of a collection record.
+enum HolderState {
+    Final(TxFinalStatus),
+    /// The load keeps the holder in the record.
+    Kept,
+    /// The holder had no final status after one step of the wait.
+    Waited,
 }
 
 /// What the help with the write-back of a committed directory holder found.
@@ -211,7 +225,7 @@ impl CollectionLocker {
         let decide = |record: CollectionRecord, _| async move {
             let mut record = match self
                 .state
-                .resolve_record(parent, record, Some(id), PendingHolders::Wait, wait)
+                .resolve_record(parent, record, Some(id), RecordHolders::Wait, wait)
                 .await?
             {
                 Ok(record) => record,
@@ -372,7 +386,7 @@ impl CollectionStateResolver {
         parent: &CollectionAddress,
         own: Option<&TxId>,
         requirement: Requirement,
-        pending: PendingHolders,
+        pending: RecordHolders,
     ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
         let wait = self.monitor.holder_wait();
         let wait = &wait;
@@ -424,22 +438,23 @@ impl CollectionStateResolver {
         parent: &CollectionAddress,
         mut record: CollectionRecord,
         own: Option<&TxId>,
-        pending: PendingHolders,
+        pending: RecordHolders,
         wait: &HolderWait<'_>,
     ) -> Result<Result<CollectionRecord, Decision<CollectionRecord, T>>, TransError> {
         if let Some(holder) = record.topology_freeze().cloned()
             && Some(&holder) != own
         {
-            let Some(status) = self.holder_status(&holder, pending, wait).await? else {
-                return Ok(self.unresolved(record, pending));
-            };
-            return match status {
-                TxFinalStatus::Committed => Err(TransError::StaleCollection),
-                TxFinalStatus::Aborted => {
-                    record.remove_topology_freeze(&holder);
-                    Ok(Err(Decision::Advance(record)))
+            match self.holder_status(&holder, pending, wait).await? {
+                HolderState::Final(TxFinalStatus::Committed) => {
+                    return Err(TransError::StaleCollection);
                 }
-            };
+                HolderState::Final(TxFinalStatus::Aborted) => {
+                    record.remove_topology_freeze(&holder);
+                    return Ok(Err(Decision::Advance(record)));
+                }
+                HolderState::Kept => {}
+                HolderState::Waited => return Ok(Err(self.reload_after_wait())),
+            }
         }
         if record.directory_lock().lock_type() == LockType::Read {
             return Ok(Ok(record));
@@ -453,11 +468,8 @@ impl CollectionStateResolver {
         let Some(holder) = holder else {
             return Ok(Ok(record));
         };
-        let Some(status) = self.holder_status(&holder, pending, wait).await? else {
-            return Ok(self.unresolved(record, pending));
-        };
-        match status {
-            TxFinalStatus::Committed => {
+        match self.holder_status(&holder, pending, wait).await? {
+            HolderState::Final(TxFinalStatus::Committed) => {
                 match self.help_committed_write_back(parent, &holder).await? {
                     HelpedWriteBack::Applied => Ok(Err(Decision::Reload(Requirement::ANY))),
                     // Barrier: fresh state (GC can reclaim a log after another
@@ -467,50 +479,50 @@ impl CollectionStateResolver {
                     )))),
                 }
             }
-            TxFinalStatus::Aborted => {
+            HolderState::Final(TxFinalStatus::Aborted) => {
                 record.remove_directory_holder(&holder);
                 Ok(Err(Decision::Advance(record)))
             }
+            HolderState::Kept => Ok(Ok(record)),
+            HolderState::Waited => Ok(Err(self.reload_after_wait())),
         }
     }
 
-    /// Returns what a resolution does with a holder that has no final status
-    /// yet. A skip keeps the record. A wait reads the record again at a fresh
-    /// barrier, because the holder can have left it already (ADR-024).
-    fn unresolved<T>(
-        &self,
-        record: CollectionRecord,
-        pending: PendingHolders,
-    ) -> Result<CollectionRecord, Decision<CollectionRecord, T>> {
-        match pending {
-            PendingHolders::Skip => Ok(record),
-            // Barrier: fresh state (the pending holder can have left the
-            // record during the wait, ADR-024).
-            PendingHolders::Wait => Err(Decision::Reload(Requirement::after(
-                self.timeline.currentness_barrier(),
-            ))),
-        }
+    /// Returns the decision after a wait that found no final status: the
+    /// holder can have left the record during the wait (ADR-024).
+    fn reload_after_wait<T>(&self) -> Decision<CollectionRecord, T> {
+        // Barrier: fresh state (the pending holder can have left the record
+        // during the wait).
+        Decision::Reload(Requirement::after(self.timeline.currentness_barrier()))
     }
 
-    /// Returns the final status of `holder`, or `None` if it has none yet. A
-    /// wait waits for at most one step of `wait`.
+    /// Resolves the status of `holder` as `pending` tells. A wait waits for at
+    /// most one step of `wait`.
     async fn holder_status(
         &self,
         holder: &TxId,
-        pending: PendingHolders,
+        pending: RecordHolders,
         wait: &HolderWait<'_>,
-    ) -> Result<Option<TxFinalStatus>, TransError> {
+    ) -> Result<HolderState, TransError> {
+        let waited =
+            |status: Option<TxFinalStatus>| status.map_or(HolderState::Waited, HolderState::Final);
         match pending {
-            PendingHolders::Wait => wait.final_status(holder).await,
-            PendingHolders::Skip => Ok(match self.monitor.tx_status(holder).await? {
-                TxCommitStatus::Committed => Some(TxFinalStatus::Committed),
+            RecordHolders::Wait => Ok(waited(wait.final_status(holder).await?)),
+            RecordHolders::Skip => Ok(match self.monitor.tx_status(holder).await? {
+                TxCommitStatus::Committed => HolderState::Final(TxFinalStatus::Committed),
                 // The CAS on the collection record checks that the lock is
                 // current, so a blind wound holds no committed effect here.
                 TxCommitStatus::Aborted
                 | TxCommitStatus::Wounded
-                | TxCommitStatus::BlindWounded => Some(TxFinalStatus::Aborted),
-                TxCommitStatus::Pending | TxCommitStatus::Unknown => None,
+                | TxCommitStatus::BlindWounded => HolderState::Final(TxFinalStatus::Aborted),
+                TxCommitStatus::Pending | TxCommitStatus::Unknown => HolderState::Kept,
             }),
+            RecordHolders::SkipIfPendingAt(requirement) => {
+                if self.monitor.is_pending_at(holder, requirement).await? {
+                    return Ok(HolderState::Kept);
+                }
+                Ok(waited(wait.final_status(holder).await?))
+            }
         }
     }
 
@@ -839,7 +851,7 @@ mod tests {
             RetrySchedule::default(),
         );
         let resolved = resolver
-            .load_resolved(&parent, None, Requirement::ANY, PendingHolders::Wait)
+            .load_resolved(&parent, None, Requirement::ANY, RecordHolders::Wait)
             .await
             .unwrap()
             .0;
@@ -890,7 +902,7 @@ mod tests {
             Duration::from_secs(5),
             locker
                 .state
-                .load_resolved(&parent, None, Requirement::ANY, PendingHolders::Wait),
+                .load_resolved(&parent, None, Requirement::ANY, RecordHolders::Wait),
         )
         .await
         .expect("the load waited for the pending reader")

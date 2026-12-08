@@ -13,6 +13,10 @@ Refines [ADR-024](024-hold-and-wait-conflict-resolution.md),
 wait of a body read for a pending drop intent, which the no-cycle argument
 missed.
 
+[ADR-120](120-read-only-validation-does-not-wait-for-a-pending-directory-holder.md)
+makes validation without locks not wait for a directory holder that is pending
+at the barrier.
+
 ## Context
 
 A locked commit pass takes the directory locks of the transaction, then its key

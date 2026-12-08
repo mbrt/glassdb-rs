@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use glassdb::backend::memory::MemoryBackend;
-use glassdb::backend::middleware::RecordingBackend;
+use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture, RecordingBackend};
 use glassdb::backend::{Backend, ListLimit};
 use glassdb::{
     Collection, CollectionPath, Database, Error, KeyScan, MAX_COLLECTION_NAME_BYTES, NodeSizePolicy,
@@ -219,6 +220,71 @@ async fn child_listing_replays_after_the_directory_changes() {
 
     assert_eq!(names, vec![b"appeared".to_vec()]);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+// ADR-120: a drop holds the write lock on the directory of the parent while
+// it fences every node of its collection. A listing of the parent on another
+// database instance serializes before the pending drop and does not wait.
+#[tokio::test]
+async fn child_listing_does_not_wait_for_a_pending_drop() {
+    let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let dropper_backend = HookBackend::new(inner.clone());
+    let dropper = Database::open("example", dropper_backend.clone())
+        .await
+        .unwrap();
+    let lister = Database::open("example", inner).await.unwrap();
+    let parent = dropper.create_collection("parent").await.unwrap();
+    let child = parent.create_collection(b"child").await.unwrap();
+    child.write(b"k", b"v").await.unwrap();
+    parent.create_collection(b"sibling").await.unwrap();
+
+    // Stop each backend operation of the dropper after it fenced the tree
+    // root, the only node of the child. The drop then holds its directory
+    // lock, and stays pending.
+    let dropping = Arc::new(AtomicBool::new(false));
+    let fenced = Arc::new(AtomicBool::new(false));
+    dropper_backend.set_before({
+        let fenced = fenced.clone();
+        move |_| {
+            let hold = fenced.load(Ordering::SeqCst);
+            let future: HookFuture = Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            });
+            future
+        }
+    });
+    dropper_backend.set_after({
+        let (dropping, fenced) = (dropping.clone(), fenced.clone());
+        move |op, outcome| {
+            if dropping.load(Ordering::SeqCst)
+                && outcome.is_success()
+                && matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_r"))
+            {
+                fenced.store(true, Ordering::SeqCst);
+            }
+            let future: HookFuture = Box::pin(async { Ok(()) });
+            future
+        }
+    });
+    dropping.store(true, Ordering::SeqCst);
+    let drop_task = tokio::spawn(async move { child.drop_collection().await });
+    while !fenced.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+
+    let parent = lister.open_collection("parent").await.unwrap();
+    let names = tokio::time::timeout(Duration::from_secs(5), parent.iter_collections())
+        .await
+        .expect("the listing waited for the pending drop")
+        .unwrap()
+        .map(|entry| entry.name)
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, vec![b"child".to_vec(), b"sibling".to_vec()]);
+    drop_task.abort();
 }
 
 #[tokio::test]

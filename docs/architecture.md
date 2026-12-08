@@ -726,9 +726,15 @@ a reserved ID outside the generated range.
 
 A load of a collection record does not wait for pending readers. A write lock
 request resolves them with wound-wait
-([ADR-089](adr/089-directory-loads-do-not-wait-for-readers.md)). Validation
-waits for a pending writer and a pending topology freeze, but a body load does
-not ([ADR-090](adr/090-directory-holds-last-for-the-identity.md)).
+([ADR-089](adr/089-directory-loads-do-not-wait-for-readers.md)). A body load
+does not wait for a pending writer or a pending topology freeze
+([ADR-090](adr/090-directory-holds-last-for-the-identity.md)). Validation without
+locks, as in a read-only transaction, does not wait for a holder whose
+transaction record is pending at the barrier: that holder had not committed at
+the barrier, so the transaction serializes before it. A missing transaction
+record does not show this, because GC can reclaim the record of a committed
+holder
+([ADR-120](adr/120-read-only-validation-does-not-wait-for-a-pending-directory-holder.md)).
 
 A binding of a collection can change only through a drop, and a drop cannot
 commit while a transaction holds a lock on a leaf of the collection, or before
