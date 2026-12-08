@@ -13,6 +13,7 @@ mod tree;
 /// Length of the unpadded base64 path component of an ID.
 const ID_ENCODED_LEN: usize = (ID_BYTES * 8).div_ceil(6);
 const DATABASE_METADATA_OBJECT: &str = "glassdb";
+const BACKUP_REGISTRY_OBJECT: &str = "_b";
 
 /// A database's top-level physical object-path component.
 ///
@@ -96,6 +97,18 @@ fn validate_db_prefix(value: &str) -> Result<(), PathError> {
         });
     }
     Ok(())
+}
+
+/// Parses an object at the top of a database: `<db>/glassdb` or `<db>/_b`.
+/// Returns `None` for a path of another family.
+fn parse_db_object(path: &str) -> Option<Result<ObjectPath, PathError>> {
+    let (db_prefix, object) = path.rsplit_once('/')?;
+    let make: fn(DbPrefix) -> ObjectPath = match object {
+        DATABASE_METADATA_OBJECT => |db_prefix| ObjectPath::DatabaseMetadata { db_prefix },
+        BACKUP_REGISTRY_OBJECT => |db_prefix| ObjectPath::BackupRegistry { db_prefix },
+        _ => return None,
+    };
+    Some(DbPrefix::try_from(db_prefix).map(make))
 }
 
 /// Parses the path component of a fixed-width ID, such as a node ID.
@@ -255,6 +268,8 @@ impl LeafRef {
 pub enum ObjectPath {
     /// The database format and stable-identity record.
     DatabaseMetadata { db_prefix: DbPrefix },
+    /// The copy identities of the backups of the database (ADR-120).
+    BackupRegistry { db_prefix: DbPrefix },
     /// A collection's lifecycle and directory record.
     CollectionRecord { collection: CollectionAddress },
     /// A transaction record, prefix-partitioned by its encoded ID.
@@ -336,6 +351,9 @@ impl std::fmt::Display for ObjectPath {
             ObjectPath::DatabaseMetadata { db_prefix } => {
                 write!(f, "{db_prefix}/{DATABASE_METADATA_OBJECT}")
             }
+            ObjectPath::BackupRegistry { db_prefix } => {
+                write!(f, "{db_prefix}/{BACKUP_REGISTRY_OBJECT}")
+            }
             ObjectPath::CollectionRecord { collection } => {
                 tree::write_collection_record(f, collection)
             }
@@ -358,10 +376,8 @@ impl TryFrom<&str> for ObjectPath {
     type Error = PathError;
 
     fn try_from(path: &str) -> Result<Self, Self::Error> {
-        if let Some(db_prefix) = path.strip_suffix("/glassdb") {
-            return Ok(ObjectPath::DatabaseMetadata {
-                db_prefix: DbPrefix::try_from(db_prefix)?,
-            });
+        if let Some(result) = parse_db_object(path) {
+            return result;
         }
         if let Some(result) = transaction::parse_object(path) {
             return result;
@@ -617,6 +633,9 @@ mod tests {
             ObjectPath::DatabaseMetadata {
                 db_prefix: db_prefix.clone(),
             },
+            ObjectPath::BackupRegistry {
+                db_prefix: db_prefix.clone(),
+            },
             ObjectPath::CollectionRecord {
                 collection: collection.clone(),
             },
@@ -673,6 +692,9 @@ mod tests {
             ("db/_s/!/intent", ErrorKind::InvalidComponent),
             ("db/_s/!!!!!!!!!!!!!!!!!!!!!!/intent", ErrorKind::Decode),
             ("db/_s/participant/intent/extra", ErrorKind::Parse),
+            ("db-x/glassdb", ErrorKind::InvalidComponent),
+            ("db-x/_b", ErrorKind::InvalidComponent),
+            ("/_b", ErrorKind::InvalidComponent),
         ];
 
         for (path, expected) in cases {

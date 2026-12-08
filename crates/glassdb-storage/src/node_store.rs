@@ -520,6 +520,42 @@ impl NodeStore {
         }
     }
 
+    /// Lists the identities of the standalone nodes under one collection,
+    /// including unreachable structural nodes. It reads no node body. The
+    /// listing is not a snapshot, and a listed node can be gone.
+    pub async fn list_node_ids(
+        &self,
+        collection: &CollectionAddress,
+    ) -> Result<Vec<NodeId>, StorageError> {
+        let list_prefix = ObjectPath::nodes_prefix(collection);
+        let limit = backend::ListLimit::new(NODE_LIST_PAGE_SIZE).unwrap();
+        let mut cursor = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = self
+                .nodes
+                .list(&list_prefix, cursor.as_ref(), limit)
+                .await?;
+            for path in page.objects {
+                match path.object_path() {
+                    ObjectPath::Node {
+                        collection: listed,
+                        id,
+                    } if listed == collection => ids.push(*id),
+                    _ => {
+                        return Err(StorageError::other(
+                            "node listing returned a path of another object",
+                        ));
+                    }
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(ids),
+            }
+        }
+    }
+
     /// Reads one page of standalone nodes, including unreachable structural nodes.
     ///
     /// Listing names does not validate their bodies. A present body can come

@@ -3,6 +3,7 @@
 
 mod access;
 mod algo;
+mod backup;
 mod collection_catalog;
 mod collection_commit;
 mod collection_coordination;
@@ -25,6 +26,7 @@ pub use access::{
     AccessSet, ReadAccess, ReadEvidence, ScanAccess, ScanMutation, ScanRange, WriteAccess,
 };
 pub use algo::{BodyDecision, DirectCommitStats, LOCKED_READS_AFTER};
+pub use backup::{BackupSource, BackupStats};
 pub use collection_commit::{CollectionReservationLimitExceeded, CollectionReservations};
 pub use collections::{
     CatalogAccesses, CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead,
@@ -35,6 +37,7 @@ pub use engine::{
 };
 pub use error::TransError;
 pub use gc::{GcDiagnostics, GcLimits, GcReport, GcStats};
+pub use glassdb_storage::{BackupCollection, BackupEntry, BackupManifest};
 pub use key_resolver::ScanResult;
 pub use leaf_coord::CoordinatorStats;
 pub use monitor::{MonitorStats, ProtocolTiming};

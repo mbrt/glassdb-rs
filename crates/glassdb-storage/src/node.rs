@@ -432,6 +432,7 @@ pub struct NodeLocks {
     membership_generation: u64,
     drop_intent: Option<TxId>,
     merge_reservation: Option<StructuralIntentId>,
+    leaf_freeze: Option<TxId>,
 }
 
 impl NodeLocks {
@@ -474,6 +475,34 @@ impl NodeLocks {
             return false;
         }
         self.drop_intent = None;
+        true
+    }
+
+    /// Returns the freeze identity of a backup that holds this leaf (ADR-120).
+    pub fn leaf_freeze(&self) -> Option<&TxId> {
+        self.leaf_freeze.as_ref()
+    }
+
+    /// Installs the leaf freeze of the freeze identity `id` if no other
+    /// backup holds one.
+    pub fn set_leaf_freeze(&mut self, id: TxId) -> bool {
+        if self
+            .leaf_freeze
+            .as_ref()
+            .is_some_and(|holder| *holder != id)
+        {
+            return false;
+        }
+        self.leaf_freeze = Some(id);
+        true
+    }
+
+    /// Removes the leaf freeze when it is held by `id`.
+    pub fn remove_leaf_freeze(&mut self, id: &TxId) -> bool {
+        if self.leaf_freeze.as_ref() != Some(id) {
+            return false;
+        }
+        self.leaf_freeze = None;
         true
     }
 
@@ -563,6 +592,10 @@ impl NodeLocks {
     }
 
     /// Clears transient holders while preserving the membership generation.
+    ///
+    /// The leaf freeze stays, so a split copies it to the new right sibling.
+    /// That is intended: a split cannot start on a leaf whose freeze holder is
+    /// pending, and the gate removes a freeze whose holder is final.
     fn clear_holders(&mut self) {
         self.structure.clear();
         self.membership.clear();
@@ -1060,6 +1093,12 @@ impl Node {
                 .unwrap_or_default(),
             low_key: self.low_key.clone(),
             node_sequence: self.node_sequence,
+            leaf_freeze: self
+                .locks
+                .leaf_freeze
+                .as_ref()
+                .map(|id| id.as_bytes().to_vec())
+                .unwrap_or_default(),
         }
     }
 
@@ -1074,6 +1113,7 @@ impl Node {
         let membership = GroupLock::from_pb(raw.membership_lock)
             .map_err(|_| StorageError::other("node has invalid membership lock"))?;
         let drop_intent = decode_optional_id(&raw.drop_intent, "node has an invalid drop intent")?;
+        let leaf_freeze = decode_optional_id(&raw.leaf_freeze, "node has an invalid leaf freeze")?;
         let right_sibling =
             decode_optional_id(&raw.right_sibling, "node has an invalid right-sibling ID")?;
         let merge_reservation = decode_optional_id(
@@ -1100,6 +1140,7 @@ impl Node {
                 membership_generation: raw.membership_generation,
                 drop_intent,
                 merge_reservation,
+                leaf_freeze,
             },
             drained: raw.drained,
             node_sequence: raw.node_sequence,
@@ -1367,6 +1408,10 @@ mod tests {
                 drop_intent: bad.clone(),
                 ..pb::Node::default()
             };
+            let freeze = pb::Node {
+                leaf_freeze: bad.clone(),
+                ..pb::Node::default()
+            };
             let index = pb::Node {
                 body: Some(pb::node::Body::Index(pb::IndexNode {
                     entries: vec![pb::IndexEntry {
@@ -1391,6 +1436,7 @@ mod tests {
                 (gate, "node has an invalid structural gate"),
                 (membership, "node has invalid membership lock"),
                 (drop, "node has an invalid drop intent"),
+                (freeze, "node has an invalid leaf freeze"),
             ] {
                 let error = Node::decode(&raw.encode_to_vec()).unwrap_err();
                 assert_eq!(error.to_string(), want);

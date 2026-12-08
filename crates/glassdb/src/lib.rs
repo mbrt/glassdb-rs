@@ -21,6 +21,7 @@
 //! stale snapshots. The unwind path uses the same managed retirement as
 //! cancellation, so framework-owned transaction resources remain recoverable.
 
+mod backup;
 mod collection;
 mod db;
 pub mod diagnostics;
@@ -34,6 +35,7 @@ mod stats;
 mod tx;
 mod version;
 
+pub use backup::{RestoreStats, restore};
 pub use collection::{Collection, CollectionPath, StaleCollectionView};
 pub use db::{Database, DatabaseBuilder, StaleDatabaseView};
 pub use diagnostics::Diagnostics;
@@ -68,9 +70,9 @@ pub use glassdb_storage::{
     PersistentCacheConfig,
 };
 pub use glassdb_trans::{
-    CoordinatorStats, DirectCommitStats, GcLimits, GcReport, GcStats, LockerStats, MergeStats,
-    MonitorStats, ProtocolTiming, RetryTiming, SplitCauseStats, SplitStats, TopologyPolicy,
-    TopologyStats,
+    BackupStats, CoordinatorStats, DirectCommitStats, GcLimits, GcReport, GcStats, LockerStats,
+    MergeStats, MonitorStats, ProtocolTiming, RetryTiming, SplitCauseStats, SplitStats,
+    TopologyPolicy, TopologyStats,
 };
 // Re-export the schedule type so callers can build a `RetryTiming` without
 // depending on the concurrency crate directly.

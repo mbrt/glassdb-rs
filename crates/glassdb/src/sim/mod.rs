@@ -20,6 +20,8 @@
 //!   [`MergingMembershipWorkload`] runs it with merges of leaves too.
 //! - [`ApiWorkload`] checks transaction-local key operations, collection
 //!   lifecycle, nested paths, and aborts.
+//! - [`BankWorkload`] runs backups among transfers and checks that each
+//!   restored backup keeps the total balance (ADR-120).
 //! - [`HistoryWorkload`] checks complete point/group-read, write, and
 //!   membership-scan and shared collection histories against an
 //!   implementation-independent sequential specification. Programs with no
@@ -31,6 +33,7 @@
 //! PCT sweep requires them only in a share of its runs.
 
 mod api;
+mod bank;
 mod coverage;
 mod cycle;
 mod harness;
@@ -40,6 +43,7 @@ mod rmw;
 mod slow_backend;
 
 pub use api::{ApiAcct, ApiAction, ApiTransaction, ApiWorkload};
+pub use bank::{BANK_ACCOUNTS, BankOp, BankState, BankWorkload};
 pub use coverage::{Covered, CoveredState, StructuralCoverage};
 pub use cycle::CycleWorkload;
 pub use glassdb_storage::sim::{MediaFaultProfile, MediaPause, SimMedia};

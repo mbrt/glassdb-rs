@@ -8,8 +8,9 @@
 //!
 //! A lock holder whose identity never wrote a record is not a stray holder. Its
 //! owner crashed before the record, and a later writer wounds it (ADR-024). A
-//! structural gate and a drop intent always have a record first, because their
-//! holder writes its record before the CAS that adds them (ADR-117).
+//! structural gate, a drop intent, a leaf freeze, and a backup freeze always
+//! have a record first, because their holder writes its record before the CAS
+//! that adds them (ADR-117, ADR-120).
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -116,10 +117,10 @@ async fn collect_all_garbage(db: &Database) {
 struct StoredHolders {
     /// The entry locks and the membership lock of each leaf.
     leaves: Vec<(ObjectPath, &'static str, TxId)>,
-    /// The structural gate and the drop intent of each node.
+    /// The structural gate, the drop intent, and the leaf freeze of each node.
     structural: Vec<(ObjectPath, &'static str, TxId)>,
-    /// The directory lock, the topology freeze, and the topology participants
-    /// of each collection record.
+    /// The directory lock, the topology freeze, the backup freeze, and the
+    /// topology participants of each collection record.
     records: Vec<(ObjectPath, &'static str, TxId)>,
 }
 
@@ -162,6 +163,7 @@ async fn stored_holders(backend: &dyn Backend, db_name: &str) -> StoredHolders {
                     .iter()
                     .map(|id| ("directory_lock", *id))
                     .chain(record.topology_freeze().map(|id| ("topology_freeze", *id)))
+                    .chain(record.backup_freeze().map(|id| ("backup_freeze", *id)))
                     .chain(
                         record
                             .topology_participants()
@@ -178,7 +180,8 @@ async fn stored_holders(backend: &dyn Backend, db_name: &str) -> StoredHolders {
                 .holders()
                 .iter()
                 .map(|id| ("structural_gate", *id))
-                .chain(node.drop_intent().map(|id| ("drop_intent", *id)));
+                .chain(node.drop_intent().map(|id| ("drop_intent", *id)))
+                .chain(node.locks().leaf_freeze().map(|id| ("leaf_freeze", *id)));
             stored
                 .structural
                 .extend(structural.map(|(field, id)| (path.clone(), field, id)));

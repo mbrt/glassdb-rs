@@ -11,8 +11,8 @@ use glassdb_concurr::rt;
 use glassdb_data::{DatabaseId, DbPrefix};
 use glassdb_storage::{InlinePolicy, NodeSizePolicy, PersistentCacheConfig, PersistentCacheMedia};
 use glassdb_trans::{
-    AccessSet, BodyDecision, CatalogAccesses, Engine, EngineConfig, EngineTransaction, GcLimits,
-    GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
+    AccessSet, BackupStats, BodyDecision, CatalogAccesses, Engine, EngineConfig, EngineTransaction,
+    GcLimits, GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
 };
 use tokio::sync::Notify;
 
@@ -63,6 +63,16 @@ impl DatabaseBuilder {
     /// multiple backend operations.
     pub fn gc_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
         self.engine_config.set_gc_parallelism(parallelism);
+        self
+    }
+
+    /// Limits the concurrent requests of each step of [`Database::backup`].
+    /// Defaults to 256. The writes of a backup pause for about the leaf count
+    /// divided by this limit, times one backend round trip. After the pause,
+    /// the backup reads the values with the same limit, while transactions
+    /// run again and share the backend with it.
+    pub fn backup_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
+        self.engine_config.set_backup_parallelism(parallelism);
         self
     }
 
@@ -443,6 +453,63 @@ impl Database {
             .collect_garbage(parallelism)
             .await
             .map_err(Error::from_read_trans)
+    }
+
+    /// Addresses the backup `name` at `source` for [`crate::restore`], with
+    /// the retry timing of this database.
+    pub(crate) fn backup_source(
+        &self,
+        source: Arc<dyn Backend>,
+        name: &str,
+    ) -> Result<glassdb_trans::BackupSource, Error> {
+        Ok(self.inner.engine.backup_source(source, name)?)
+    }
+
+    /// Writes a backup of the database at one instant to the objects under
+    /// `name/` in `dest` (ADR-120). `name` must have no object in `dest`.
+    /// Restore the backup with [`crate::restore`].
+    ///
+    /// The backup contains every key and child collection that committed
+    /// before its instant, and nothing that committed after it. Reads do not
+    /// wait. Writes wait from the moment the backup freezes their leaf until
+    /// the backup instant: about the leaf count divided by
+    /// [`DatabaseBuilder::backup_parallelism`], times one backend round trip.
+    /// After the instant, the backup reads the values and writes them to
+    /// `dest`, and writes continue.
+    ///
+    /// The backup keeps all of its leaves in memory, so it suits databases of
+    /// up to a few gigabytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] if `name` is not a valid name, or if `name`
+    /// has objects in `dest`. [`Error::Unavailable`] if the backup lost its
+    /// lease, or if `dest` stays unavailable, for example in an outage. A
+    /// failed backup can leave objects under
+    /// `name` without the manifest. A restore rejects such a backup, and a new
+    /// backup needs another name.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future does not stop the backup. It runs to its end in
+    /// the background, so that writes do not wait for a backup that nobody
+    /// completes, and [`Database::shutdown`] waits for it.
+    pub async fn backup(&self, dest: Arc<dyn Backend>, name: &str) -> Result<BackupStats, Error> {
+        let _guard = self.inner.admit_operation()?;
+        self.inner
+            .engine
+            .backup(dest, name)
+            .await
+            .map_err(|error| match error {
+                // The lease of the backup expired, usually in an outage.
+                TransError::Wounded => Error::Unavailable(
+                    "the backup lost its lease; take it again with a new name".to_string(),
+                ),
+                TransError::Retry | TransError::ValidateRetry(_) | TransError::LockTimeout => {
+                    Error::internal(format!("the backup was interrupted: {error}"))
+                }
+                error => error.into(),
+            })
     }
 
     /// Retrieves cumulative foreground and background performance stats.

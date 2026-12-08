@@ -96,6 +96,13 @@ pub struct CollectionLocks {
     pub topology_participant: bool,
     #[prost(message, repeated, tag = "5")]
     pub structural_gates: ::prost::alloc::vec::Vec<StructuralGateLock>,
+    /// The backup freeze of the collection record (ADR-120).
+    #[prost(bool, tag = "6")]
+    pub backup_freeze: bool,
+    /// The leaf freezes on every leaf of the collection, held by the freeze
+    /// identity of a backup (ADR-120). One claim covers every leaf.
+    #[prost(bool, tag = "7")]
+    pub leaf_freezes: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CollectionChange {
@@ -331,6 +338,10 @@ pub struct Node {
     /// state of the node never repeats (ADR-105, ADR-109).
     #[prost(uint32, tag = "12")]
     pub node_sequence: u32,
+    /// The freeze identity of a backup that stops changes to the keys of this
+    /// leaf until it is final (ADR-120). Empty means none.
+    #[prost(bytes = "vec", tag = "13")]
+    pub leaf_freeze: ::prost::alloc::vec::Vec<u8>,
     #[prost(oneof = "node::Body", tags = "3, 4")]
     pub body: ::core::option::Option<node::Body>,
 }
@@ -483,6 +494,10 @@ pub struct CollectionRecord {
     /// state of the record never repeats (ADR-106, ADR-109).
     #[prost(uint32, tag = "6")]
     pub record_sequence: u32,
+    /// The freeze identity of a backup that allows no new topology
+    /// participant until it is final (ADR-120). Empty means none.
+    #[prost(bytes = "vec", tag = "7")]
+    pub backup_freeze: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CollectionDirectoryEntry {
@@ -512,4 +527,55 @@ pub struct YieldRequest {
     /// asks for, in microseconds.
     #[prost(uint64, tag = "3")]
     pub gap_micros: u64,
+}
+/// The copy identities of the backups of one database, at `{db}/_b`
+/// (ADR-120), sorted so the encoding is canonical. While a listed identity is
+/// pending, GC keeps the committed records that hold writes.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BackupRegistry {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub copy_identities: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+}
+/// The manifest of a backup, written after every other object of the backup
+/// (ADR-120). A backup without a manifest is not valid.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BackupManifest {
+    /// Format version of the backup.
+    #[prost(string, tag = "1")]
+    pub version: ::prost::alloc::string::String,
+    /// The collections of the backup, parents before their children. The
+    /// root collection is first and has no name.
+    #[prost(message, repeated, tag = "2")]
+    pub collections: ::prost::alloc::vec::Vec<BackupCollection>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BackupCollection {
+    /// An ID of the collection inside this backup only. The root collection
+    /// has 0.
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    /// The ID of the parent collection. The root collection has no parent and
+    /// repeats its own ID.
+    #[prost(uint64, tag = "2")]
+    pub parent: u64,
+    /// Raw name in the parent. Empty for the root collection.
+    #[prost(bytes = "vec", tag = "3")]
+    pub name: ::prost::alloc::vec::Vec<u8>,
+    /// The number of chunk objects of the collection.
+    #[prost(uint64, tag = "4")]
+    pub chunks: u64,
+}
+/// One chunk of the keys of one collection, in key order. Chunk `n + 1` of a
+/// collection starts after the last key of chunk `n`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BackupChunk {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<BackupEntry>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BackupEntry {
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: ::prost::alloc::vec::Vec<u8>,
 }

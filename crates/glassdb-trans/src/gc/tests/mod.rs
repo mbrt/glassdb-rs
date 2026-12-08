@@ -20,8 +20,8 @@ use glassdb_storage::transaction::{
     TxCollectionChange, TxCollectionOp, TxCommitStatus, TxLock, TxRecord, TxRecordStore, TxWrite,
 };
 use glassdb_storage::{
-    CollectionRecord, CollectionStore, CurrentState, IndexNode, LeafBody, LeafEntry, LockType,
-    Node, Requirement, Timeline, TreeRouter,
+    BackupRegistryStore, CollectionRecord, CollectionStore, CurrentState, IndexNode, LeafBody,
+    LeafEntry, LockType, Node, Requirement, Timeline, TreeRouter,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -111,6 +111,7 @@ struct Ctx {
     coord: LeafCoordinator,
     locker: Locker,
     mon: Monitor,
+    registry: BackupRegistryStore,
 }
 
 #[tokio::test]
@@ -329,6 +330,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
     );
     // The monitor reports wounds to the same hints that this GC drains.
     let hints = foundation.gc_hints.clone();
+    let registry = BackupRegistryStore::new(foundation.objects.clone());
     let gc = Gc::new(
         tx_records.clone(),
         nodes.clone(),
@@ -355,6 +357,19 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         DEFAULT_GC_PARALLELISM,
         None,
         RetrySchedule::default(),
+        Backups::new(
+            DbPrefix::try_from("db").unwrap(),
+            records.clone(),
+            nodes.clone(),
+            tx_records.clone(),
+            registry.clone(),
+            locker.collections().clone(),
+            Arc::new(UnexpectedTopologySettler),
+            mon.clone(),
+            timeline.clone(),
+            RetrySchedule::default(),
+            std::num::NonZeroUsize::MIN,
+        ),
     );
     Ctx {
         gc,
@@ -366,6 +381,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         coord,
         locker,
         mon,
+        registry,
     }
 }
 
@@ -4628,4 +4644,102 @@ async fn gc_releases_the_listed_locks_of_an_expired_wound() {
         ctx.mon.pinned_locks(&expired).is_none(),
         "a complete release drops the set, so GC does not release it again"
     );
+}
+
+fn registry_path() -> String {
+    ObjectPath::BackupRegistry {
+        db_prefix: DbPrefix::try_from("db").unwrap(),
+    }
+    .to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
+    let ctx = new_ctx().await;
+    let (old, new, copy) = (tx(1), tx(2), tx(9));
+    ctx.tx_records
+        .set(&committed(old, PAST_HORIZON, &[b"k"], &[b"k"]))
+        .await
+        .unwrap();
+    store_entry(&ctx, b"k", writer_entry(b"k", &new)).await;
+    let mut pending = TxRecord::new(copy, TxCommitStatus::Pending);
+    pending.timestamp = Some(base());
+    ctx.tx_records.set(&pending).await.unwrap();
+    let db = DbPrefix::try_from("db").unwrap();
+    ctx.registry
+        .change(&db, |registry| Some(registry.with(copy)))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        check_candidate(&ctx.gc, &old).await,
+        Ok(GcOutcome::Deferred(_))
+    ));
+    assert!(!is_gone(&ctx.tx_records, &old).await);
+
+    // The backup ends: it aborts its copy identity.
+    let observed = ctx
+        .tx_records
+        .get_at(&copy, Requirement::ANY)
+        .await
+        .unwrap();
+    let mut aborted = TxRecord::new(copy, TxCommitStatus::Aborted);
+    aborted.timestamp = Some(base());
+    ctx.tx_records.set_if(&aborted, &observed).await.unwrap();
+    check_candidate(&ctx.gc, &old).await.unwrap();
+    assert!(
+        is_gone(&ctx.tx_records, &old).await,
+        "a final copy identity no longer keeps the record"
+    );
+    let registry = ctx
+        .registry
+        .read(&db, Requirement::after(ctx.timeline.currentness_barrier()))
+        .await
+        .unwrap();
+    assert!(registry.is_empty(), "GC removes final copy identities");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_of_committed_records_shares_its_registry_reads() {
+    // Backend latency lets the reads of the batch overlap, as they do on an
+    // object store.
+    let hooks = HookBackend::new(Arc::new(MemoryBackend::new()));
+    hooks.set_before(|_| {
+        let future: HookFuture = Box::pin(async {
+            rt::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        });
+        future
+    });
+    let backend = RecordingBackend::new(hooks);
+    let operations = backend.log();
+    let ctx = new_ctx_with(Arc::new(backend)).await;
+    let ids: Vec<_> = (1..=32).map(tx).collect();
+    for id in &ids {
+        ctx.tx_records
+            .set(&committed(*id, PAST_HORIZON, &[b"k"], &[]))
+            .await
+            .unwrap();
+    }
+    store_entry(&ctx, b"k", writer_entry(b"k", &tx(100))).await;
+    operations.lock().unwrap().clear();
+
+    let outcomes = ctx
+        .gc
+        .clone()
+        .check_through_pipeline(ids.clone(), NonZeroUsize::new(64).unwrap())
+        .await;
+
+    assert!(outcomes.iter().all(|(_, outcome)| outcome.is_ok()));
+    for id in &ids {
+        assert!(is_gone(&ctx.tx_records, id).await);
+    }
+    let path = registry_path();
+    let reads = operations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|op| op.path == path)
+        .count();
+    assert!(reads <= 2, "a batch shares its registry reads, got {reads}");
 }

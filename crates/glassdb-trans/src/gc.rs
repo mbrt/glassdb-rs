@@ -43,6 +43,7 @@ use glassdb_storage::{
 };
 use tokio::sync::Notify;
 
+use crate::backup::Backups;
 use crate::collections::CollectionLifecycle;
 use crate::error::TransError;
 use crate::monitor::{Monitor, ProtocolTiming};
@@ -55,6 +56,11 @@ use scan::{GcScan, PAGE_SIZE};
 // The scan capacity when the budget is small. A scan needs room for two pages,
 // so that a LIST can always start.
 const MIN_SCAN_CAPACITY: usize = 2 * PAGE_SIZE;
+// The delay before GC checks again a record that a backup can still read.
+// Each check repeats the reference check, so a short delay repeats work
+// during a long copy. A long delay keeps the records for longer after the
+// copy ends. 2 s is short compared to the retention period.
+const BACKUP_PIN_DELAY: Duration = Duration::from_secs(2);
 /// The in-place retries of one LIST of a full GC.
 const LIST_UNAVAILABLE_RETRIES: usize = 5;
 // About 10 MB of candidates of each kind (ADR-078).
@@ -393,6 +399,8 @@ pub(crate) struct Gc {
     writes: Option<WriteMeter>,
     // Paces the in-place retries of a LIST of a full GC.
     retry: RetrySchedule,
+    // Reads the backup registry and releases backup claims (ADR-120).
+    backups: Backups,
     // Where this clone counts its estimated writes. Background GC spends
     // them from its budget; full GCs count them only so that GC earns no
     // budget from them.
@@ -417,8 +425,10 @@ impl Gc {
         max_checks: NonZeroUsize,
         writes: Option<WriteMeter>,
         retry: RetrySchedule,
+        backups: Backups,
     ) -> Self {
         Self {
+            backups,
             tx_records,
             structural_intents,
             collection_lifecycle,
@@ -657,11 +667,17 @@ impl Gc {
     }
 
     /// Adds an estimate of the lock releases of a check: one write for each
-    /// recorded lock, when the check changed anything. Collection deletes are
-    /// counted where they happen.
+    /// recorded lock, when the check changed anything. Collection deletes and
+    /// backup releases are counted where they happen.
     fn count_lock_writes(&self, record: &TxRecord, changed: bool) {
         if changed {
-            self.count_writes(record.locks.len() as u64);
+            let locks = record.locks.iter().filter(|lock| {
+                !matches!(
+                    lock,
+                    TxLock::BackupFreeze { .. } | TxLock::LeafFreezes { .. }
+                )
+            });
+            self.count_writes(locks.count() as u64);
         }
     }
 
@@ -808,6 +824,13 @@ impl Gc {
         if !released.complete {
             return Ok(GcOutcome::from_progress(changed));
         }
+        // A backup can still read the values of this record from a leaf that
+        // it froze before the reference check above. The reference checks of
+        // an epoch run together, so the cached store shares one fresh registry
+        // read among them.
+        if !record.writes.is_empty() && self.backups.copy_in_progress().await? {
+            return Ok(GcOutcome::Deferred(BACKUP_PIN_DELAY));
+        }
         self.tx_records.delete(observation).await?;
         self.count_writes(1);
         Ok(GcOutcome::Reclaimed)
@@ -952,6 +975,14 @@ impl Gc {
             .locker
             .release(tid, locks, Requirement::after(barrier))
             .await?;
+        // A leaf freeze claim names every leaf of a collection, so the
+        // backup releases count their own writes.
+        let backup_writes = self
+            .backups
+            .release(tid, locks, Requirement::after(barrier))
+            .await?;
+        self.count_writes(backup_writes);
+        changed |= backup_writes > 0;
         let topology: BTreeSet<_> = locks
             .iter()
             .filter_map(|lock| match lock {

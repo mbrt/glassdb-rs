@@ -195,6 +195,15 @@ pub enum TxLock {
         collection: CollectionAddress,
         node: Option<NodeId>,
     },
+    /// The backup freeze of the record of `collection` (ADR-120).
+    BackupFreeze {
+        collection: CollectionAddress,
+    },
+    /// The leaf freezes on every leaf of `collection`, held by the freeze
+    /// identity of a backup. One entry covers every leaf (ADR-120).
+    LeafFreezes {
+        collection: CollectionAddress,
+    },
 }
 
 impl TxLock {
@@ -204,7 +213,10 @@ impl TxLock {
             TxLock::Key { typ, .. }
             | TxLock::Membership { typ, .. }
             | TxLock::Directory { typ, .. } => *typ,
-            TxLock::TopologyParticipant { .. } | TxLock::StructuralGate { .. } => LockType::Write,
+            TxLock::TopologyParticipant { .. }
+            | TxLock::StructuralGate { .. }
+            | TxLock::BackupFreeze { .. }
+            | TxLock::LeafFreezes { .. } => LockType::Write,
         }
     }
 }

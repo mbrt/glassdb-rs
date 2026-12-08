@@ -417,6 +417,15 @@ impl MemberPolicy for AcquireOperation {
                 outcome: MemberOutcome::Wait(holder),
             });
         }
+        // Read locks change no key, so a leaf freeze lets them land
+        // (ADR-120).
+        let changes_keys = !self.reorderable() || self.membership == LockType::Write;
+        if changes_keys && let Some(holder) = reconciler.admit_key_change(draft.locks_mut()).await?
+        {
+            return Ok(Step::Skip {
+                outcome: MemberOutcome::Wait(holder),
+            });
+        }
         let mut membership = self.membership;
         let mut admission = StageAdmission::ExistingKeys;
         // The holders that this stage removed from its own entries.
@@ -1290,7 +1299,9 @@ impl KeyLocker {
                 }
                 TxLock::Directory { .. }
                 | TxLock::TopologyParticipant { .. }
-                | TxLock::StructuralGate { .. } => {}
+                | TxLock::StructuralGate { .. }
+                | TxLock::BackupFreeze { .. }
+                | TxLock::LeafFreezes { .. } => {}
             }
         }
         for items in by_collection.into_values() {

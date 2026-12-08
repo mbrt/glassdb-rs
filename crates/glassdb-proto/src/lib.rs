@@ -46,6 +46,8 @@ mod tests {
                     structural_gates: vec![StructuralGateLock {
                         target: Some(structural_gate_lock::Target::Node(vec![2; 16])),
                     }],
+                    backup_freeze: true,
+                    leaf_freezes: true,
                 }),
             }],
             collection_changes: vec![],

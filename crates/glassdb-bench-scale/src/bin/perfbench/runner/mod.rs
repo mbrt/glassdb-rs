@@ -36,8 +36,8 @@ use config::{CellPoint, Resolved, Start};
 use model::CellSpec;
 use progress::Stage;
 use result::{
-    CellResult, GroupResult, InstanceResult, MeasureResult, OpsPerTx, Probes, ProtocolPerTx,
-    RunResult, ShapeResult, THROUGHPUT_WINDOWS, TimelineEntry, WarmupResult,
+    BackupResult, CellResult, GroupResult, InstanceResult, MeasureResult, OpsPerTx, Probes,
+    ProtocolPerTx, RunResult, ShapeResult, THROUGHPUT_WINDOWS, TimelineEntry, WarmupResult,
 };
 use seed::{Seeds, Storage, gc_stats, millis, structural_changes, topology_stats};
 use sources::Family;
@@ -517,6 +517,21 @@ async fn run_cell(
     }
     shared.recording.store(true, Ordering::Relaxed);
     shared.pause.open();
+    let backup = spec.params.backup.as_ref().map(|params| {
+        let database = databases[0].clone();
+        let after = params.after;
+        tokio::spawn(async move {
+            rt::sleep(after).await;
+            let start = measure_model_start.elapsed();
+            // The destination does not change the backup instant, so it has
+            // no delays.
+            let dest: Arc<dyn glassdb::Backend> = Arc::new(glassdb::memory::MemoryBackend::new());
+            database
+                .backup(dest, "backup")
+                .await
+                .map(|stats| (start, stats))
+        })
+    });
     let target = match until {
         until::Until::Converged => spec.params.measure.window_commits * THROUGHPUT_WINDOWS as u64,
         _ => 0,
@@ -537,6 +552,26 @@ async fn run_cell(
         bench.end();
     }
     let mut measure_wall = measure_start.elapsed();
+    let backup = match backup {
+        Some(task) => {
+            let (start, stats) = task.await??;
+            crate::progress::debug!(
+                "  backup froze {} leaves for {}ms",
+                stats.leaves,
+                stats.freeze.as_millis()
+            );
+            Some(BackupResult {
+                start_ms: start.as_secs_f64() * 1000.0,
+                freeze_ms: stats.freeze.as_secs_f64() * 1000.0,
+                duration_ms: stats.duration.as_secs_f64() * 1000.0,
+                leaves: stats.leaves,
+                collections: stats.collections,
+                keys: stats.keys,
+                bytes: stats.bytes,
+            })
+        }
+        None => None,
+    };
     shared.stop.store(true, Ordering::Relaxed);
     let deadline = rt::Instant::now() + execution.drain_timeout;
     let joined = join_tasks_until(handles, deadline).await;
@@ -721,6 +756,7 @@ async fn run_cell(
             merge_completed: total.topology.merges.completed,
             worker_drain_ms: drain.as_secs_f64() * 1000.0,
         },
+        backup,
         shapes: shape_results,
         groups,
         aggregate_ops: OpsPerTx::of(&total, logical, breakdown),

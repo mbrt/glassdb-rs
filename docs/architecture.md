@@ -572,8 +572,8 @@ with no lock, transaction record, or write-back
 inline value and every delete a tombstone. All values must fit the inline
 limits and the result must fit the leaf. Range scans, collection changes,
 directory reads that are not covered binding reads, cross-leaf access,
-structural gates, drop intents, and live or unknown holders use the locked
-commit. A direct commit never waits for or wounds a holder. A
+structural gates, drop intents, leaf freezes, and live or unknown holders use
+the locked commit. A direct commit never waits for or wounds a holder. A
 failed multi-key direct commit does not request a split, because a split can
 make the transaction ineligible. A failed single-key direct commit still reports
 inline pressure.
@@ -1086,6 +1086,31 @@ coordinator drops the holder at once, because its CAS fails on a stale leaf
 ([ADR-104](adr/104-a-blind-wound-does-not-prove-that-the-identity-never-committed.md)).
 A missing historical body never becomes a missing key or a missing collection.
 
+## Backups
+
+A backup copies the whole database at one instant, the backup instant
+([ADR-120](adr/120-a-backup-freezes-every-leaf-at-one-instant.md)). It uses two
+identities:
+
+- The freeze identity has the oldest priority. It takes a directory read lock
+  and a backup freeze on each collection record, parents first, so splits,
+  merges, creates, and drops wait. Then it installs a leaf freeze on every
+  leaf, in parallel. Writes on a frozen leaf wait. Reads do not wait.
+- The copy identity stays pending while the backup reads the values. The
+  backup registry `mydb/_b` lists it, so GC keeps the committed records that
+  the frozen leaves name.
+
+The backup instant is when the last leaf freeze lands and every writer that
+the frozen leaves list has a final status. The commit of the freeze identity
+releases every freeze: an operation that finds a freeze of a final holder
+removes it in its own CAS. After the commit, the backup reads the values,
+checks that the copy identity is still pending, writes its manifest last, and
+aborts the copy identity.
+
+A backup freeze is not the topology freeze of a drop. It changes no binding,
+so directory reads and their validation ignore it. A restore writes the backup
+into a new, empty database through ordinary transactions.
+
 ## Object layout
 
 | Marker | Object | Path |
@@ -1097,6 +1122,7 @@ A missing historical body never becomes a missing key or a missing collection.
 | `_y` | yield requests | `mydb/_c/<collection-id>/_y` |
 | `_t` | transaction record | `mydb/_t/<a>/<b>/<transaction-identity>` |
 | `_s` | structural intent | `mydb/_s/<participant-id>/<intent-id>` |
+| `_b` | backup registry | `mydb/_b` |
 
 Collection IDs, node IDs, transaction identities, and structural intent IDs have
 16 bytes. Paths encode them with an order-preserving base64 alphabet, so paths
@@ -1155,7 +1181,12 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   that adds a holder cannot land after GC deleted the record of its identity,
   on a leaf or on a collection record, so no stray holder exists
   ([ADR-105](adr/105-a-node-state-never-repeats.md),
-  [ADR-106](adr/106-a-collection-record-state-never-repeats.md)).
+  [ADR-106](adr/106-a-collection-record-state-never-repeats.md)). After the
+  reference checks, GC reads the backup registry fresh. While it lists a
+  pending copy identity, GC defers the delete of a committed record with
+  writes. The release of the leaf freezes of a backup lists every node of
+  each collection, because the record lists them by collection
+  ([ADR-120](adr/120-a-backup-freezes-every-leaf-at-one-instant.md)).
 - **Retention period.** GC still waits the pending timeout plus the allowed
   clock skew, from the last update of the record, before it checks a final
   record ([ADR-079](adr/079-gc-safety-does-not-depend-on-time.md)). The wait

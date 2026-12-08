@@ -376,6 +376,7 @@ impl Merger {
             .iter()
             .chain(node.membership_lock().holders())
             .chain(node.drop_intent())
+            .chain(node.locks().leaf_freeze())
             .chain(entry_holders);
         for holder in holders {
             if !self.mon.tx_status(holder).await?.is_final() {
@@ -420,6 +421,12 @@ impl Merger {
                         || right.membership_generation() != merge.generation
                         || right.drop_intent().is_some()
                         || right.locks().merge_reservation().is_some()
+                    {
+                        return Ok(Decision::Stop(None));
+                    }
+                    // An absorb changes the keys of the target (ADR-120).
+                    if let Some(holder) = right.locks().leaf_freeze()
+                        && !self.mon.tx_status(holder).await?.is_final()
                     {
                         return Ok(Decision::Stop(None));
                     }
