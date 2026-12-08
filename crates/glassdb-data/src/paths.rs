@@ -268,7 +268,7 @@ impl LeafRef {
 pub enum ObjectPath {
     /// The database format and stable-identity record.
     DatabaseMetadata { db_prefix: DbPrefix },
-    /// The copy identities of the backups of the database (ADR-120).
+    /// The copy identities of the backups of the database (ADR-122).
     BackupRegistry { db_prefix: DbPrefix },
     /// A collection's lifecycle and directory record.
     CollectionRecord { collection: CollectionAddress },

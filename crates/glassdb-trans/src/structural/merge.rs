@@ -425,7 +425,7 @@ impl Merger {
                     {
                         return Ok(Decision::Stop(None));
                     }
-                    // An absorb changes the keys of the target (ADR-120).
+                    // An absorb changes the keys of the target (ADR-122).
                     if let Some(holder) = right.locks().leaf_freeze()
                         && !self.mon.tx_status(holder).await?.is_final()
                     {

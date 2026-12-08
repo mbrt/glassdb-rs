@@ -21,7 +21,7 @@
 //! - [`ApiWorkload`] checks transaction-local key operations, collection
 //!   lifecycle, nested paths, and aborts.
 //! - [`BankWorkload`] runs backups among transfers and checks that each
-//!   restored backup keeps the total balance (ADR-120).
+//!   restored backup keeps the total balance (ADR-122).
 //! - [`HistoryWorkload`] checks complete point/group-read, write, and
 //!   membership-scan and shared collection histories against an
 //!   implementation-independent sequential specification. Programs with no

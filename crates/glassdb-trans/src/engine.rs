@@ -41,7 +41,7 @@ const DEFAULT_CACHE_SIZE: usize = 512 * 1024 * 1024;
 const DEFAULT_TRANSACTION_LEAF_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const DEFAULT_COLLECTION_RESERVATION_LIMIT: usize = 1024;
 /// Leaf freezes of one backup in flight at a time. The pause of writes
-/// scales with the leaf count divided by this limit (ADR-120). At 256, the
+/// scales with the leaf count divided by this limit (ADR-122). At 256, the
 /// `backup` experiment pauses writes for about 2 s. The cost to the
 /// foreground is up to 256 more backend requests in flight while the backup
 /// freezes, and then while it reads the values, when writes run again.
@@ -386,7 +386,7 @@ impl Engine {
     }
 
     /// Writes the backup `name` of the database to `dest`, where `name` must
-    /// have no object (ADR-120). Dropping the future stops the backup, and
+    /// have no object (ADR-122). Dropping the future stops the backup, and
     /// a waited background task gives its identities a final status.
     pub async fn backup(
         &self,

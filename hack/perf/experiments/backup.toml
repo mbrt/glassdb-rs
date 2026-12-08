@@ -1,4 +1,4 @@
-# A backup during the load of the worker grid (ADR-120). The backup starts in
+# A backup during the load of the worker grid (ADR-122). The backup starts in
 # the measurement, and the cell reports how long its writes paused. Compare
 # with the same cell without `cell.backup` for the cost of the backup.
 tags = ["extra", "area/backup"]

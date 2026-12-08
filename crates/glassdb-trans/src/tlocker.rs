@@ -420,7 +420,7 @@ impl MemberPolicy for AcquireOperation {
             });
         }
         // Read locks change no key, so a leaf freeze lets them land
-        // (ADR-120).
+        // (ADR-122).
         let changes_keys = !self.reorderable() || self.membership == LockType::Write;
         if changes_keys && let Some(holder) = reconciler.admit_key_change(draft.locks_mut()).await?
         {

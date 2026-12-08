@@ -1089,7 +1089,7 @@ A missing historical body never becomes a missing key or a missing collection.
 ## Backups
 
 A backup copies the whole database at one instant, the backup instant
-([ADR-120](adr/120-a-backup-freezes-every-leaf-at-one-instant.md)). It uses two
+([ADR-122](adr/122-a-backup-freezes-every-leaf-at-one-instant.md)). It uses two
 identities:
 
 - The freeze identity has the oldest priority. It takes a directory read lock
@@ -1188,7 +1188,7 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   pending copy identity, GC defers the delete of a committed record with
   writes. The release of the leaf freezes of a backup lists every node of
   each collection, because the record lists them by collection
-  ([ADR-120](adr/120-a-backup-freezes-every-leaf-at-one-instant.md)).
+  ([ADR-122](adr/122-a-backup-freezes-every-leaf-at-one-instant.md)).
 - **Retention period.** GC still waits the pending timeout plus the allowed
   clock skew, from the last update of the record, before it checks a final
   record ([ADR-079](adr/079-gc-safety-does-not-depend-on-time.md)). The wait

@@ -513,7 +513,7 @@ impl NodeLocks {
         self.drop_intent.release(id)
     }
 
-    /// Returns the freeze identity of a backup that holds this leaf (ADR-120).
+    /// Returns the freeze identity of a backup that holds this leaf (ADR-122).
     pub fn leaf_freeze(&self) -> Option<&TxId> {
         self.leaf_freeze.holder()
     }

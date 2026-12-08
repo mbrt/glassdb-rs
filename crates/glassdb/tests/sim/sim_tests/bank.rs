@@ -1,5 +1,5 @@
 //! Deterministic-simulation checks of backups among bank transfers
-//! (ADR-120). Each restored backup must keep the total balance and hold a
+//! (ADR-122). Each restored backup must keep the total balance and hold a
 //! strict cut of the transfers.
 use crate::sim_support::{fault_tape, tape};
 

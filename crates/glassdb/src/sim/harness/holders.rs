@@ -10,7 +10,7 @@
 //! owner crashed before the record, and a later writer wounds it (ADR-024). A
 //! structural gate, a drop intent, a leaf freeze, and a backup freeze always
 //! have a record first, because their holder writes its record before the CAS
-//! that adds them (ADR-117, ADR-120).
+//! that adds them (ADR-117, ADR-122).
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;

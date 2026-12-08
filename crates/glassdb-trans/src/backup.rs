@@ -1,4 +1,4 @@
-//! Backups of a database at one instant (ADR-120).
+//! Backups of a database at one instant (ADR-122).
 //!
 //! A backup has two identities. The freeze identity is the oldest priority.
 //! It holds the backup freezes, the directory read locks, and the leaf

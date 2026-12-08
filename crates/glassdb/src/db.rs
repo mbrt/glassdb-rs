@@ -467,7 +467,7 @@ impl Database {
     }
 
     /// Writes a backup of the database at one instant to the objects under
-    /// `name/` in `dest` (ADR-120). `name` must have no object in `dest`.
+    /// `name/` in `dest` (ADR-122). `name` must have no object in `dest`.
     /// Restore the backup with [`crate::restore`].
     ///
     /// The backup contains every key and child collection that committed

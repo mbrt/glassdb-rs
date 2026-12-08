@@ -399,7 +399,7 @@ pub(crate) struct Gc {
     writes: Option<WriteMeter>,
     // Paces the in-place retries of a LIST of a full GC.
     retry: RetrySchedule,
-    // Reads the backup registry and releases backup claims (ADR-120).
+    // Reads the backup registry and releases backup claims (ADR-122).
     backups: Backups,
     // Where this clone counts its estimated writes. Background GC spends
     // them from its budget; full GCs count them only so that GC earns no

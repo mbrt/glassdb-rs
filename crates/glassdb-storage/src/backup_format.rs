@@ -1,5 +1,5 @@
 //! The logical format of a backup and its objects at the destination
-//! (ADR-120).
+//! (ADR-122).
 //!
 //! A backup named `name` has these objects:
 //!

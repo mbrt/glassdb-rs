@@ -121,7 +121,7 @@ impl TopologyMembership {
             }
             if let Some(holder) = record.backup_freeze().copied() {
                 // A backup freeze changes no binding, so any final status
-                // releases it (ADR-120).
+                // releases it (ADR-122).
                 if !self.mon.tx_status(&holder).await?.is_final() {
                     return Err(TransError::Retry);
                 }

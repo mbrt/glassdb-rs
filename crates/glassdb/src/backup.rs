@@ -1,4 +1,4 @@
-//! Restore of a backup from [`Database::backup`] (ADR-120).
+//! Restore of a backup from [`Database::backup`] (ADR-122).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;

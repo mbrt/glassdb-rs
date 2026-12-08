@@ -1,4 +1,4 @@
-//! Backups and restores (ADR-120).
+//! Backups and restores (ADR-122).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;

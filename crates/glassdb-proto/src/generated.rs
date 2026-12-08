@@ -96,11 +96,11 @@ pub struct CollectionLocks {
     pub topology_participant: bool,
     #[prost(message, repeated, tag = "5")]
     pub structural_gates: ::prost::alloc::vec::Vec<StructuralGateLock>,
-    /// The backup freeze of the collection record (ADR-120).
+    /// The backup freeze of the collection record (ADR-122).
     #[prost(bool, tag = "6")]
     pub backup_freeze: bool,
     /// The leaf freezes on every leaf of the collection, held by the freeze
-    /// identity of a backup (ADR-120). One claim covers every leaf.
+    /// identity of a backup (ADR-122). One claim covers every leaf.
     #[prost(bool, tag = "7")]
     pub leaf_freezes: bool,
 }
@@ -339,7 +339,7 @@ pub struct Node {
     #[prost(uint32, tag = "12")]
     pub node_sequence: u32,
     /// The freeze identity of a backup that stops changes to the keys of this
-    /// leaf until it is final (ADR-120). Empty means none.
+    /// leaf until it is final (ADR-122). Empty means none.
     #[prost(bytes = "vec", tag = "13")]
     pub leaf_freeze: ::prost::alloc::vec::Vec<u8>,
     #[prost(oneof = "node::Body", tags = "3, 4")]
@@ -495,7 +495,7 @@ pub struct CollectionRecord {
     #[prost(uint32, tag = "6")]
     pub record_sequence: u32,
     /// The freeze identity of a backup that allows no new topology
-    /// participant until it is final (ADR-120). Empty means none.
+    /// participant until it is final (ADR-122). Empty means none.
     #[prost(bytes = "vec", tag = "7")]
     pub backup_freeze: ::prost::alloc::vec::Vec<u8>,
 }
@@ -529,7 +529,7 @@ pub struct YieldRequest {
     pub gap_micros: u64,
 }
 /// The copy identities of the backups of one database, at `{db}/_b`
-/// (ADR-120), sorted so the encoding is canonical. While a listed identity is
+/// (ADR-122), sorted so the encoding is canonical. While a listed identity is
 /// pending, GC keeps the committed records that hold writes.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BackupRegistry {
@@ -537,7 +537,7 @@ pub struct BackupRegistry {
     pub copy_identities: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 /// The manifest of a backup, written after every other object of the backup
-/// (ADR-120). A backup without a manifest is not valid.
+/// (ADR-122). A backup without a manifest is not valid.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BackupManifest {
     /// Format version of the backup.

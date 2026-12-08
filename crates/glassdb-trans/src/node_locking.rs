@@ -192,7 +192,7 @@ impl<'a> NodeLockReconciler<'a> {
     }
 
     /// Admits a change of the keys of a leaf by proving that no backup still
-    /// freezes it (ADR-120). Returns the freeze identity to wait for. A leaf
+    /// freezes it (ADR-122). Returns the freeze identity to wait for. A leaf
     /// freeze whose holder has a final status is removed by the same CAS: the
     /// backup either reached its backup instant or can no longer reach it.
     pub(crate) async fn admit_key_change(
@@ -409,7 +409,7 @@ impl<'a> NodeLockReconciler<'a> {
         if let Some(holder) = self.admit_non_structural(draft.locks_mut()).await? {
             return Ok(Some(holder));
         }
-        // A publication writes keys (ADR-120).
+        // A publication writes keys (ADR-122).
         if let Some(holder) = self.admit_key_change(draft.locks_mut()).await? {
             return Ok(Some(holder));
         }

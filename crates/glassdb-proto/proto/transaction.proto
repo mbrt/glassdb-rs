@@ -47,10 +47,10 @@ message CollectionLocks {
     Lock.LockType directory_lock = 3;
     bool topology_participant = 4;
     repeated StructuralGateLock structural_gates = 5;
-    // The backup freeze of the collection record (ADR-120).
+    // The backup freeze of the collection record (ADR-122).
     bool backup_freeze = 6;
     // The leaf freezes on every leaf of the collection, held by the freeze
-    // identity of a backup (ADR-120). One claim covers every leaf.
+    // identity of a backup (ADR-122). One claim covers every leaf.
     bool leaf_freezes = 7;
 }
 
@@ -187,7 +187,7 @@ message Node {
     // state of the node never repeats (ADR-105, ADR-109).
     uint32 node_sequence = 12;
     // The freeze identity of a backup that stops changes to the keys of this
-    // leaf until it is final (ADR-120). Empty means none.
+    // leaf until it is final (ADR-122). Empty means none.
     bytes leaf_freeze = 13;
 }
 
@@ -277,7 +277,7 @@ message CollectionRecord {
     // state of the record never repeats (ADR-106, ADR-109).
     uint32 record_sequence = 6;
     // The freeze identity of a backup that allows no new topology
-    // participant until it is final (ADR-120). Empty means none.
+    // participant until it is final (ADR-122). Empty means none.
     bytes backup_freeze = 7;
 }
 
@@ -305,14 +305,14 @@ message YieldRequest {
 }
 
 // The copy identities of the backups of one database, at `{db}/_b`
-// (ADR-120), sorted so the encoding is canonical. While a listed identity is
+// (ADR-122), sorted so the encoding is canonical. While a listed identity is
 // pending, GC keeps the committed records that hold writes.
 message BackupRegistry {
     repeated bytes copy_identities = 1;
 }
 
 // The manifest of a backup, written after every other object of the backup
-// (ADR-120). A backup without a manifest is not valid.
+// (ADR-122). A backup without a manifest is not valid.
 message BackupManifest {
     // Format version of the backup.
     string version = 1;

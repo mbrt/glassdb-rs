@@ -1,4 +1,4 @@
-//! Bank transfers with backups (ADR-120).
+//! Bank transfers with backups (ADR-122).
 //!
 //! The accounts start with the same balance, and each transfer moves money
 //! between two accounts, so the total does not change. A backup is a client

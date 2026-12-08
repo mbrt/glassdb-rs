@@ -1,4 +1,4 @@
-# ADR-120: A backup freezes every leaf at one instant
+# ADR-122: A backup freezes every leaf at one instant
 
 ## Status
 

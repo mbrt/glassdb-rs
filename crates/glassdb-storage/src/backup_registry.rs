@@ -1,4 +1,4 @@
-//! Typed persistence for the backup registry of a database (ADR-120).
+//! Typed persistence for the backup registry of a database (ADR-122).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

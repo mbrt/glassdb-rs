@@ -329,7 +329,7 @@ All other parameters, with their scope and the built-in default:
 | `cell.workers` | cell | 8 | Workers of a shape whose value is `"cell"`. |
 | `cell.affinity` | cell | 100 | Percent of transactions on the home collection. The others select a collection at random. |
 | `cell.gc` | cell | `true` | Pause the workers after the warm-up, and run full GCs until the GC backlog is gone. Without it, the measurement follows the warm-up with no pause. |
-| `cell.backup.after` | cell | none | The model time from the start of the measurement to the start of one backup of the first instance (ADR-120). The result then has `backup`, with `freezeMs`: the time from the first leaf freeze to the backup instant. The pause of a write shows as its latency in `maxMs`. Without it, the cell takes no backup. |
+| `cell.backup.after` | cell | none | The model time from the start of the measurement to the start of one backup of the first instance (ADR-122). The result then has `backup`, with `freezeMs`: the time from the first leaf freeze to the backup instant. The pause of a write shows as its latency in `maxMs`. Without it, the cell takes no backup. |
 
 The scope of a parameter is what it changes, not its path:
 

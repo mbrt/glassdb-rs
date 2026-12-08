@@ -195,12 +195,12 @@ pub enum TxLock {
         collection: CollectionAddress,
         node: Option<NodeId>,
     },
-    /// The backup freeze of the record of `collection` (ADR-120).
+    /// The backup freeze of the record of `collection` (ADR-122).
     BackupFreeze {
         collection: CollectionAddress,
     },
     /// The leaf freezes on every leaf of `collection`, held by the freeze
-    /// identity of a backup. One entry covers every leaf (ADR-120).
+    /// identity of a backup. One entry covers every leaf (ADR-122).
     LeafFreezes {
         collection: CollectionAddress,
     },

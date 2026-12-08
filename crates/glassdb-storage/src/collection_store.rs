@@ -165,7 +165,7 @@ impl CollectionRecord {
     }
 
     /// Returns the freeze identity of a backup that allows no new topology
-    /// participant (ADR-120).
+    /// participant (ADR-122).
     pub fn backup_freeze(&self) -> Option<&TxId> {
         self.backup_freeze.as_ref()
     }
