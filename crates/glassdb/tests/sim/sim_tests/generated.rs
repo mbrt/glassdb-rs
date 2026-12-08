@@ -7,7 +7,7 @@
 use arbitrary::Arbitrary;
 use glassdb::sim::{
     ApiWorkload, CycleWorkload, FaultConfig, HistoryWorkload, MembershipWorkload, RmwWorkload,
-    SimWorkload, pct_generated_record, pct_generated_sweep,
+    SimWorkload, pct_generated_assert, pct_generated_record, pct_generated_sweep,
 };
 
 use crate::sim_support::assert_no_divergence;
@@ -37,6 +37,19 @@ fn pct_generated_cycle_workloads_hold() {
 #[test]
 fn pct_generated_history_workloads_hold() {
     sweep::<HistoryWorkload>();
+}
+
+// A regression schedule. The retirement abort of a dropped transaction fails
+// before the transaction wrote a record, and no other transaction waits for
+// it. Its lock must not stay in the leaf without a record. The schedule needs
+// two faults of the monitor at once; the deterministic test of this case is
+// `a_dropped_identity_gets_a_final_record_when_its_abort_keeps_failing`.
+#[test]
+fn a_failed_retirement_of_an_unrecorded_holder_leaves_a_record() {
+    pct_generated_assert::<HistoryWorkload>(
+        FaultConfig::failures(super::FAULT_INTENSITY),
+        864_539_561_565_763_596,
+    );
 }
 
 #[test]

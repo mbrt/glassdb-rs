@@ -711,6 +711,13 @@ The `Monitor` handles a crash or a dropped transaction future:
    the retirement guard armed, and the handoff gives the identity to waited
    recovery before control leaves the owner. A failed retirement is only a
    diagnostic. Wounds, leases, help-forward, and GC still recover the state.
+   After a failed owner abort, the `Monitor` retries the abort until it
+   succeeds or the lease of the identity expires. A success wakes the local
+   waiters at once. At lease expiry, the `Monitor` turns the identity into a
+   foreign one, so the waiters in the same database instance use the same
+   recovery as peers. It also recovers the identity as a peer until its
+   record has a final status, so a lock of the identity never stays without
+   a record.
 
 ## Collections
 

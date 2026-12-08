@@ -169,6 +169,72 @@ async fn a_worker_that_keeps_its_gate_lists_it_in_its_final_record() {
     }));
 }
 
+// A worker whose gate CAS can still land is abandoned as pinned. If that
+// abort fails, a younger worker of the same database instance must still get
+// the gate, through the lease of the abandoned worker.
+#[tokio::test]
+async fn a_younger_worker_gets_the_gate_after_an_abandoned_worker_abort_fails() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    s.create_root(COLL, &leaf_node(&[b"a"], None, None))
+        .await
+        .unwrap();
+    let bg = Arc::new(Background::new());
+    // The lease expires on the wall clock, so the test runs in real time
+    // with a short lease.
+    let mon = s.foundation.monitor_for(
+        &bg,
+        RetrySchedule::default(),
+        crate::monitor::ProtocolTiming::simulation(),
+    );
+    let sp = restructurer_with_monitor(&s, &bg, mon, TestTopology::writers(tiny()));
+    let nodes = &sp.changes.structural_nodes;
+    let worker = tx_id(b"worker");
+    let owner = nodes
+        .begin_owned_worker(&worker, &collection(), None)
+        .await
+        .unwrap();
+    assert!(
+        nodes
+            .gates()
+            .acquire_gate(&collection(), None, &worker, GateAcquisition::WoundWait)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // The abort and its retries fail until the monitor drops the local
+    // owner state at lease expiry.
+    let failed = crate::monitor::testing::fail_record_writes_while_owned(&hook, &sp.mon, worker);
+    nodes
+        .end_worker(
+            owner,
+            &Err::<(), _>(TransError::MutationInDoubt("injected".into())),
+        )
+        .await;
+    assert!(
+        failed.load(std::sync::atomic::Ordering::SeqCst),
+        "no write failed while the abort ran"
+    );
+
+    let younger = TxId::new_at(rt::system_now());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let acquired = nodes
+                .gates()
+                .acquire_gate(&collection(), None, &younger, GateAcquisition::WoundWait)
+                .await
+                .unwrap();
+            if acquired.is_some() {
+                return;
+            }
+            rt::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the younger worker still waits for the abandoned worker");
+}
+
 #[tokio::test]
 async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
     let recorder = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));

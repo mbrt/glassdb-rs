@@ -134,6 +134,51 @@ async fn finalize_acknowledges_a_wound_of_the_participant() {
     }));
 }
 
+// A participant whose join can still land is abandoned as pinned. If that
+// abort fails, a waiter of the same database instance must still see a final
+// status, through the lease of the participant.
+#[tokio::test]
+async fn a_local_waiter_sees_a_final_status_after_an_abandoned_participant_abort_fails() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let bg = Arc::new(Background::new());
+    // The lease expires on the wall clock, so the test runs in real time
+    // with a short lease.
+    let mon = s.foundation.monitor_for(
+        &bg,
+        RetrySchedule::default(),
+        crate::monitor::ProtocolTiming::simulation(),
+    );
+    let topology = TopologyMembership::new(
+        s.records.clone(),
+        mon.clone(),
+        s.timeline.clone(),
+        RetryTiming::default().contention,
+    );
+    let participant = tx_id(b"participant");
+    let attempt = topology.begin_attempt(&participant).unwrap();
+    topology
+        .begin(&collection(), None, &participant)
+        .await
+        .unwrap();
+    attempt.settle(true);
+
+    // The abort and its retries fail until the monitor drops the local
+    // owner state at lease expiry.
+    let failed = crate::monitor::testing::fail_record_writes_while_owned(&hook, &mon, participant);
+    topology.abandon_in_doubt(&participant).await;
+    assert!(
+        failed.load(Ordering::SeqCst),
+        "no write failed while the abort ran"
+    );
+
+    let status = tokio::time::timeout(Duration::from_secs(5), mon.await_tx_final(&participant))
+        .await
+        .expect("the waiter still waits for the abandoned participant")
+        .unwrap();
+    assert_eq!(status, TxFinalStatus::Aborted);
+}
+
 // Instance `b` caches the absence of a record, and instance `a` then creates
 // it. The admission reads past the cached absence, so it does not report a
 // dropped collection.
