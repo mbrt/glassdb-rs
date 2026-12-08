@@ -1174,22 +1174,23 @@ impl Monitor {
     }
 
     /// Commits the transaction `tid` from [`Self::begin_persisted_tx`] with no
-    /// writes, like [`Self::finish_persisted_tx`]. If `tid` cannot commit,
-    /// this returns [`TransError::AlreadyFinalized`] and does not abort it.
-    pub(crate) async fn commit_persisted_tx(&self, tid: &TxId) -> Result<(), TransError> {
+    /// writes, and returns its final status. Its record keeps the registered
+    /// recovery manifest, so that GC releases each claim before it deletes the
+    /// record. If `tid` cannot commit, this aborts it and returns `Aborted`,
+    /// and the abort acknowledges a wound (ADR-059).
+    pub(crate) async fn finish_persisted_tx(
+        &self,
+        tid: &TxId,
+    ) -> Result<TxFinalStatus, TransError> {
         let mut record = TxRecord::new(*tid, TxCommitStatus::Committed);
         self.apply_recovery(tid, &mut record);
-        self.commit_tx(record).await
-    }
-
-    /// Commits the transaction `tid` from [`Self::begin_persisted_tx`] with no
-    /// writes. Its record keeps the registered recovery manifest, so that GC
-    /// releases each claim before it deletes the record. If `tid` cannot
-    /// commit, this aborts it, and the abort acknowledges a wound (ADR-059).
-    pub(crate) async fn finish_persisted_tx(&self, tid: &TxId) -> Result<(), TransError> {
-        match self.commit_persisted_tx(tid).await {
-            Err(TransError::AlreadyFinalized) => self.abort_owned_tx(tid).await.map(|_| ()),
-            result => result,
+        match self.commit_tx(record).await {
+            Ok(()) => Ok(TxFinalStatus::Committed),
+            Err(TransError::AlreadyFinalized) => {
+                self.abort_owned_tx(tid).await?;
+                Ok(TxFinalStatus::Aborted)
+            }
+            Err(error) => Err(error),
         }
     }
 

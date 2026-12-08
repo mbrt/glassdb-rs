@@ -25,7 +25,7 @@ use crate::collection_coordination::{CollectionLocker, DirectoryLocks};
 use crate::collections::TopologySettler;
 use crate::error::TransError;
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
-use crate::monitor::{CommittedValue, Monitor, TxRecoveryManifest};
+use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest};
 use crate::wound_wait::{Reclaim, resolve_tx_conflict, try_reclaim};
 
 /// The freezes that a backup tries before it fails when writers wound its
@@ -358,11 +358,13 @@ impl Backups {
         // The backup instant. Each writer that waits for a leaf freeze
         // continues after this commit.
         let _commit = probe::time!("backup.commit");
-        match self.monitor.commit_persisted_tx(&id).await {
-            Ok(()) => Ok((collections, first_freeze.elapsed())),
+        match self.monitor.finish_persisted_tx(&id).await {
+            Ok(TxFinalStatus::Committed) => Ok((collections, first_freeze.elapsed())),
+            // A writer wounded the freeze identity.
+            Ok(TxFinalStatus::Aborted) => Err(TransError::Wounded),
             Err(error) => {
                 self.abort(&id).await;
-                Err(wound(error))
+                Err(error)
             }
         }
     }
