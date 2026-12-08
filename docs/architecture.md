@@ -960,6 +960,12 @@ file call that already runs keeps the file lock until it returns. Open therefore
 retries the lock until the open deadline, so a reopen of the same directory
 survives a slow shutdown.
 
+After the open, an L2 error does not turn L2 off. A failed write marks the
+index bucket of its path dirty, and a failed sync marks every bucket dirty.
+Reads skip a dirty bucket, so a pointer that a failed change left cannot return
+a superseded state. The next write into the bucket clears it
+([ADR-121](adr/121-the-persistent-cache-skips-dirty-index-buckets-instead-of-turning-off.md)).
+
 ### Evidence rules
 
 A cache entry is always usable knowledge: a decoded value with its revision and

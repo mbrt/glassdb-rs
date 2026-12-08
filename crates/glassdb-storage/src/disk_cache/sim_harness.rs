@@ -97,6 +97,11 @@ struct HarnessState {
     /// newer than the recovered point, or the reopened timeline could repeat
     /// its point.
     opened_at: Option<(u64, Option<u64>)>,
+    /// The newest change of each path in the current open: the revision of a
+    /// replace, or `None` for an invalidation. A lookup after the change
+    /// returns that revision or nothing, even after a media failure
+    /// (ADR-121).
+    changed_in_open: HashMap<u8, Option<Vec<u8>>>,
     events: Vec<DiskCacheEvent>,
 }
 
@@ -110,6 +115,7 @@ impl HarnessState {
             known_records: HashMap::new(),
             corrupted: false,
             opened_at: None,
+            changed_in_open: HashMap::new(),
             events: Vec::with_capacity(event_capacity),
         }
     }
@@ -158,6 +164,7 @@ impl HarnessState {
             );
         }
         self.opened_at = Some((self.next_sequence_point, recovered));
+        self.changed_in_open.clear();
         self.events.push(DiskCacheEvent::Opened {
             identity: self.identity,
             enabled: opened.cache.is_enabled(),
@@ -167,8 +174,9 @@ impl HarnessState {
     }
 
     fn handle_replace(&mut self, command: Command) {
+        let path = path(command.path);
         if let Some(current) = self.cache.as_ref()
-            && let Some(change) = current.begin_change(Arc::new(PathChanges::default()))
+            && let Some(change) = current.begin_change(&path, Arc::new(PathChanges::default()))
         {
             let sequence_point = self.next_sequence_point;
             // An odd pattern models a state observed once: its start comes
@@ -181,8 +189,9 @@ impl HarnessState {
             let parts = PartStarts::from_fn(usize::from((command.pattern >> 1) & 3), |slot| {
                 (slot % 2 == 0).then(|| SequencePoint::from_raw(sequence_point))
             });
-            let path = path(command.path);
             let revision = revision(sequence_point, command.pattern);
+            self.changed_in_open
+                .insert(command.path, Some(revision.clone()));
             let body = body(command.argument, command.pattern);
             self.known_records
                 .entry((self.identity, command.path))
@@ -216,7 +225,7 @@ impl HarnessState {
             match rt::timeout(Duration::from_secs(6), current.lookup(path(command.path))).await {
                 Ok(record) => record,
                 Err(_) => {
-                    current.disable_slow_lookup();
+                    current.note_slow_lookup();
                     None
                 }
             }
@@ -237,6 +246,12 @@ impl HarnessState {
                     })
                 });
             assert!(valid, "cache returned a fabricated or mixed record");
+            if let Some(newest) = self.changed_in_open.get(&command.path) {
+                assert!(
+                    newest.as_ref() == Some(&record.revision),
+                    "cache returned a record that a change in this open superseded"
+                );
+            }
             if let Some((first_after_open, recovered)) = self.opened_at
                 && record.evidence.current_after.raw() < first_after_open
             {
@@ -268,10 +283,12 @@ impl HarnessState {
     }
 
     fn handle_invalidate(&mut self, command: Command) {
+        let path = path(command.path);
         if let Some(current) = self.cache.as_ref()
-            && let Some(change) = current.begin_change(Arc::new(PathChanges::default()))
+            && let Some(change) = current.begin_change(&path, Arc::new(PathChanges::default()))
         {
-            current.invalidate(path(command.path), change);
+            self.changed_in_open.insert(command.path, None);
+            current.invalidate(path, change);
         }
         self.push_state(command.kind);
     }
@@ -351,8 +368,9 @@ const MEDIA_DELAY: u8 = 230;
 
 /// Returns a media tape of [`MEDIA_DECISIONS`] bytes in a mode that `rng`
 /// selects. A zero byte completes the operation, and keeps the new byte in a
-/// crash. Uniform random bytes fail or stall one operation in sixteen, so the
-/// cache fails open after a few operations and seldom reaches recovery. The other modes
+/// crash. Uniform random bytes fail or stall one operation in sixteen, so
+/// failed writes make index buckets dirty after a few operations and few programs
+/// reach recovery. The other modes
 /// let a program write, crash, and read records back: delays suspend a write,
 /// so that a crash can land in the middle of it.
 fn generate_media_tape(rng: &mut Rng) -> Vec<u8> {

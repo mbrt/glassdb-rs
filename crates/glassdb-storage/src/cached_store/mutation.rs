@@ -114,7 +114,10 @@ impl MutationRound {
             .permit
             .as_ref()
             .expect("an active mutation retains its path permit");
-        self.persistent_change = Some(self.persistent.begin_change(permit.state()));
+        self.persistent_change = Some(
+            self.persistent
+                .begin_change(self.key.encoded(), permit.state()),
+        );
     }
 
     fn invalidate_l2(&mut self) {

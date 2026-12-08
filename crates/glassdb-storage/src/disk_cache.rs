@@ -14,6 +14,7 @@ use crate::timeline::{PartStarts, SequencePoint};
 
 mod admission;
 mod change;
+mod dirty;
 mod disk;
 mod file_media;
 mod format;
@@ -174,10 +175,12 @@ impl PersistentCache {
         .await
     }
 
+    /// Reports whether the cache opened and did not start its shutdown.
+    #[cfg(any(test, all(feature = "sim", sim)))]
     pub(crate) fn is_enabled(&self) -> bool {
         self.inner
             .as_ref()
-            .is_some_and(|inner| inner.shared.enabled.load(Ordering::Acquire))
+            .is_some_and(|inner| inner.shared.is_open())
     }
 
     pub(crate) fn metrics(&self) -> Arc<CacheMetrics> {
@@ -186,7 +189,7 @@ impl PersistentCache {
 
     pub(crate) async fn lookup(&self, path: Arc<str>) -> Option<EncodedBody> {
         let inner = self.inner.as_ref()?;
-        if u32::try_from(path.len()).is_err() {
+        if u32::try_from(path.len()).is_err() || inner.shared.stalled.load(Ordering::Acquire) {
             self.metrics.l2_miss();
             return None;
         }
@@ -198,36 +201,59 @@ impl PersistentCache {
                 optional,
             })
             .then_some(())?;
-        match result.await {
-            Ok(encoded) => encoded,
-            Err(_) => {
-                inner.disable_message("persistent-cache worker stopped during lookup");
+        result.await.unwrap_or_else(|_| {
+            inner
+                .shared
+                .report_error("persistent-cache worker stopped during lookup");
+            None
+        })
+    }
+
+    /// Starts a change of `path`, before its L1 change becomes visible. When
+    /// too many changes are pending, it marks the bucket of the path dirty
+    /// and returns `None`.
+    pub(crate) fn begin_change(
+        &self,
+        path: &str,
+        owner: Arc<dyn PathChangeOwner>,
+    ) -> Option<PendingChange> {
+        let inner = self.inner.as_ref()?;
+        if !inner.shared.is_open() {
+            return None;
+        }
+        match inner.shared.change_limit.begin(owner.clone()) {
+            Some(change) => Some(change),
+            None => {
+                // Queued work of the path must not write into the bucket after
+                // the mark. The supersede comes first: work that checks the
+                // path before it also started before the mark, so its write
+                // does not mark the bucket clean.
+                owner.path_changes().supersede();
+                if u32::try_from(path.len()).is_ok() {
+                    inner.shared.disk.mark_path_dirty(path);
+                }
+                inner
+                    .shared
+                    .report_error("persistent-cache pending-change capacity exhausted");
                 None
             }
         }
     }
 
-    pub(crate) fn begin_change(&self, owner: Arc<dyn PathChangeOwner>) -> Option<PendingChange> {
-        let inner = self.inner.as_ref()?;
-        if !inner.shared.enabled.load(Ordering::Acquire) {
-            return None;
-        }
-        let Some(change) = inner.shared.change_limit.begin(owner) else {
-            inner.disable_message("persistent-cache pending-change capacity exhausted");
-            return None;
-        };
-        Some(change)
-    }
-
-    pub(crate) fn disable_slow_lookup(&self) {
+    /// Reports a lookup that timed out. Lookups miss at once until the worker
+    /// finishes its current media call.
+    pub(crate) fn note_slow_lookup(&self) {
         if let Some(inner) = &self.inner {
-            inner.disable_message("persistent-cache lookup timed out");
+            inner.shared.stalled.store(true, Ordering::Release);
+            inner
+                .shared
+                .report_error("persistent-cache lookup timed out");
         }
     }
 
     pub(crate) fn reject_corrupt_candidate(&self, path: Arc<str>, owner: Arc<dyn PathChangeOwner>) {
         self.metrics.l2_error();
-        if let Some(change) = self.begin_change(owner) {
+        if let Some(change) = self.begin_change(&path, owner) {
             self.invalidate(path, change);
         }
     }
@@ -279,10 +305,7 @@ impl PersistentCache {
             return;
         };
         let path_changes = owner.path_changes();
-        if !inner.shared.enabled.load(Ordering::Acquire)
-            || path_changes.is_pending()
-            || u32::try_from(path.len()).is_err()
-        {
+        if path_changes.is_pending() || u32::try_from(path.len()).is_err() {
             return;
         }
         let fingerprint = inner.shared.disk.path_fingerprint(path);
@@ -319,7 +342,7 @@ impl PersistentCache {
         let Some(inner) = &self.inner else {
             return false;
         };
-        if !inner.shared.enabled.load(Ordering::Acquire) || u32::try_from(path.len()).is_err() {
+        if u32::try_from(path.len()).is_err() {
             return false;
         }
         // A change that is pending now either has its work ahead of this one,
@@ -342,8 +365,7 @@ impl PersistentCache {
         let Some(inner) = &self.inner else {
             return false;
         };
-        inner.shared.enabled.load(Ordering::Acquire)
-            && u32::try_from(path.len()).is_ok()
+        u32::try_from(path.len()).is_ok()
             && inner
                 .shared
                 .admission
@@ -428,7 +450,7 @@ impl PersistentCache {
             .await
             .is_err()
         {
-            inner.shared.disable();
+            self.metrics.l2_error();
             inner.abort_worker();
             tracing::warn!("persistent cache shutdown timed out; aborting its worker");
         }
@@ -636,7 +658,7 @@ mod tests {
         start: Option<SequencePoint>,
     ) {
         let path_changes = Arc::new(PathChanges::default());
-        let change = cache.begin_change(path_changes).unwrap();
+        let change = cache.begin_change(path, path_changes).unwrap();
         cache.replace(
             Arc::from(path),
             EncodedBody {
@@ -939,11 +961,11 @@ mod tests {
         let changed = Arc::new(PathChanges::default());
         hit("db/changed", &changed);
         assert!(store("db/changed", &changed));
-        drop(cache.begin_change(changed.clone()).unwrap());
+        drop(cache.begin_change("db/changed", changed.clone()).unwrap());
         // So can a change that is pending at the call.
         let pending = Arc::new(PathChanges::default());
         hit("db/pending", &pending);
-        let change = cache.begin_change(pending.clone()).unwrap();
+        let change = cache.begin_change("db/pending", pending.clone()).unwrap();
         assert!(!store("db/pending", &pending));
         drop(change);
 
@@ -1015,7 +1037,7 @@ mod tests {
         // A change starts after the advance is queued.
         let owner = Arc::new(PathChanges::default());
         assert!(cache.advance_watermark(path.clone(), owner.clone(), b"r1".to_vec(), point(30)));
-        let later = cache.begin_change(owner.clone()).unwrap();
+        let later = cache.begin_change(&path, owner.clone()).unwrap();
         assert_eq!(
             cache
                 .lookup(path.clone())
@@ -1029,7 +1051,7 @@ mod tests {
 
         // A change is still pending when the worker takes the advance.
         let owner = Arc::new(PathChanges::default());
-        let pending = cache.begin_change(owner.clone()).unwrap();
+        let pending = cache.begin_change(&path, owner.clone()).unwrap();
         assert!(cache.advance_watermark(path.clone(), owner.clone(), b"r1".to_vec(), point(40)));
         assert_eq!(
             cache
@@ -1050,7 +1072,7 @@ mod tests {
         let cache = open(&dir, id(1)).await;
         let path = Arc::<str>::from("db/object");
         let owner = Arc::new(PathChanges::default());
-        let change = cache.begin_change(owner.clone()).unwrap();
+        let change = cache.begin_change(&path, owner.clone()).unwrap();
         cache.replace(
             path.clone(),
             EncodedBody {
@@ -1535,7 +1557,7 @@ mod tests {
             path_changes: PathChanges::default(),
             dropped: dropped.clone(),
         });
-        let change = cache.begin_change(owner.clone()).unwrap();
+        let change = cache.begin_change("db/object", owner.clone()).unwrap();
 
         drop(owner);
         assert!(!dropped.load(Ordering::SeqCst));
@@ -1550,8 +1572,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let cache = open(&dir, id(1)).await;
         let path_changes = Arc::new(PathChanges::default());
-        let older = cache.begin_change(path_changes.clone()).unwrap();
-        let newer = cache.begin_change(path_changes.clone()).unwrap();
+        let older = cache
+            .begin_change("db/object", path_changes.clone())
+            .unwrap();
+        let newer = cache
+            .begin_change("db/object", path_changes.clone())
+            .unwrap();
 
         cache.replace(
             Arc::from("db/object"),
@@ -1584,6 +1610,295 @@ mod tests {
         assert_eq!(record.revision, b"r2");
         assert_eq!(record.body, b"new");
         assert!(!path_changes.is_pending());
+        cache.shutdown().await;
+    }
+
+    /// Media that fails the next write or the next sync on request.
+    #[derive(Clone)]
+    struct FailingMedia {
+        inner: SimMedia,
+        fail_write: Arc<AtomicBool>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    struct FailingFile {
+        inner: Arc<dyn CacheFile>,
+        media: FailingMedia,
+    }
+
+    impl FailingMedia {
+        fn new() -> Self {
+            Self {
+                inner: SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1),
+                fail_write: Arc::default(),
+                fail_sync: Arc::default(),
+            }
+        }
+    }
+
+    fn injected() -> io::Error {
+        io::Error::other("injected cache-media failure")
+    }
+
+    #[async_trait::async_trait]
+    impl CacheMedia for FailingMedia {
+        async fn open_exclusive(&self, directory: &Path) -> io::Result<Arc<dyn CacheFile>> {
+            Ok(Arc::new(FailingFile {
+                inner: self.inner.open_exclusive(directory).await?,
+                media: self.clone(),
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CacheFile for FailingFile {
+        async fn len(&self) -> io::Result<u64> {
+            self.inner.len().await
+        }
+
+        async fn set_len(&self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len).await
+        }
+
+        async fn allocate(&self, len: u64) -> io::Result<()> {
+            self.inner.allocate(len).await
+        }
+
+        async fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+            self.inner.read_exact_at(bytes, offset).await
+        }
+
+        async fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+            if self.media.fail_write.swap(false, Ordering::SeqCst) {
+                return Err(injected());
+            }
+            self.inner.write_all_at(bytes, offset).await
+        }
+
+        async fn sync_data(&self) -> io::Result<()> {
+            if self.media.fail_sync.swap(false, Ordering::SeqCst) {
+                return Err(injected());
+            }
+            self.inner.sync_data().await
+        }
+
+        async fn sync_all(&self) -> io::Result<()> {
+            self.inner.sync_all().await
+        }
+    }
+
+    async fn open_failing(dir: &TempDir, media: &FailingMedia) -> PersistentCache {
+        PersistentCache::open_with_geometry(
+            config(dir),
+            "db",
+            id(1),
+            COMPACT_GEOMETRY,
+            Arc::new(CacheMetrics::new()),
+            Arc::new(media.clone()),
+        )
+        .await
+        .cache
+    }
+
+    /// Returns `count` paths, each in a different index bucket.
+    fn paths_in_different_buckets(cache: &PersistentCache, count: usize) -> Vec<Arc<str>> {
+        let format = &cache.inner.as_ref().unwrap().shared.disk.format;
+        let mut buckets = Vec::new();
+        let mut paths = Vec::new();
+        for candidate in 0.. {
+            let path = format!("db/object-{candidate}");
+            let bucket = format.path_fingerprint(&path) % format.bucket_count();
+            if !buckets.contains(&bucket) {
+                buckets.push(bucket);
+                paths.push(Arc::from(path));
+            }
+            if paths.len() == count {
+                break;
+            }
+        }
+        paths
+    }
+
+    async fn revision_of(cache: &PersistentCache, path: &Arc<str>) -> Option<Vec<u8>> {
+        cache
+            .lookup(path.clone())
+            .await
+            .map(|record| record.revision)
+    }
+
+    #[tokio::test]
+    async fn failed_replace_makes_only_its_bucket_dirty_until_a_write_clears_it() {
+        let dir = TempDir::new().unwrap();
+        let media = FailingMedia::new();
+        let cache = open_failing(&dir, &media).await;
+        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        publish(&cache, &changed, b"r1", b"old");
+        publish(&cache, &other, b"r1", b"other");
+        assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");
+
+        // The record write of the replace fails, so the index keeps the
+        // pointer to the superseded record.
+        media.fail_write.store(true, Ordering::SeqCst);
+        publish(&cache, &changed, b"r2", b"new");
+        assert_eq!(revision_of(&cache, &changed).await, None);
+        assert_eq!(revision_of(&cache, &other).await.unwrap(), b"r1");
+        assert!(cache.is_enabled());
+        let stats = cache.metrics.snapshot_and_reset();
+        assert_eq!(stats.l2_errors, 1, "cache stats: {stats:?}");
+
+        publish(&cache, &changed, b"r3", b"newer");
+        assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r3");
+        cache.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_sync_makes_every_bucket_dirty_until_writes_clear_them() {
+        let dir = TempDir::new().unwrap();
+        let media = FailingMedia::new();
+        let cache = open_failing(&dir, &media).await;
+        let [first, second] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        publish(&cache, &first, b"r1", b"first");
+        publish(&cache, &second, b"r1", b"second");
+        assert_eq!(revision_of(&cache, &first).await.unwrap(), b"r1");
+
+        // The worker syncs the unsynced writes after its idle interval.
+        media.fail_sync.store(true, Ordering::SeqCst);
+        rt::sleep(Duration::from_secs(6)).await;
+        assert!(
+            !media.fail_sync.load(Ordering::SeqCst),
+            "no sync in 6 s: the worker sync interval is longer"
+        );
+        assert_eq!(revision_of(&cache, &first).await, None);
+        assert_eq!(revision_of(&cache, &second).await, None);
+
+        publish(&cache, &second, b"r2", b"second");
+        assert_eq!(revision_of(&cache, &second).await.unwrap(), b"r2");
+        assert_eq!(revision_of(&cache, &first).await, None);
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_lookup_makes_lookups_miss_until_the_media_call_returns() {
+        let dir = TempDir::new().unwrap();
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let cache = open_sim_result(&dir, id(1), media.clone()).await.cache;
+        publish(&cache, "db/object", b"r1", b"body");
+        let path = Arc::<str>::from("db/object");
+        assert_eq!(revision_of(&cache, &path).await.unwrap(), b"r1");
+
+        let mut pause = media.pause_next_operation();
+        let slow = tokio::spawn({
+            let cache = cache.clone();
+            let path = path.clone();
+            async move { cache.lookup(path).await }
+        });
+        pause.wait_until_entered().await;
+        cache.note_slow_lookup();
+        assert_eq!(revision_of(&cache, &path).await, None);
+
+        pause.resume();
+        assert!(slow.await.unwrap().is_some());
+        assert_eq!(revision_of(&cache, &path).await.unwrap(), b"r1");
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_change_limit_makes_the_bucket_of_the_path_dirty() {
+        let dir = TempDir::new().unwrap();
+        let cache = open(&dir, id(1)).await;
+        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        publish(&cache, &changed, b"r1", b"old");
+        publish(&cache, &other, b"r1", b"other");
+        assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");
+
+        let held =
+            std::iter::from_fn(|| cache.begin_change("db/held", Arc::new(PathChanges::default())))
+                .collect::<Vec<_>>();
+        let owner = Arc::new(PathChanges::default());
+        assert!(cache.begin_change(&changed, owner.clone()).is_none());
+        assert!(!owner.is_pending());
+        drop(held);
+
+        assert_eq!(revision_of(&cache, &changed).await, None);
+        assert_eq!(revision_of(&cache, &other).await.unwrap(), b"r1");
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_required_queue_makes_the_bucket_of_the_path_dirty() {
+        let dir = TempDir::new().unwrap();
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let cache = open_sim_result(&dir, id(1), media.clone()).await.cache;
+        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        publish(&cache, &changed, b"r1", b"old");
+        publish(&cache, &other, b"r1", b"other");
+        assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");
+
+        // Hold the worker in one media call and fill its queue.
+        let inner = cache.inner.as_ref().unwrap();
+        let mut pause = media.pause_next_operation();
+        let held = tokio::spawn({
+            let cache = cache.clone();
+            let path = other.clone();
+            async move { cache.lookup(path).await }
+        });
+        pause.wait_until_entered().await;
+        while inner.enqueue_unreserved(Work::AdvanceBatch(Vec::new())) {}
+        let change = cache
+            .begin_change(&changed, Arc::new(PathChanges::default()))
+            .unwrap();
+        cache.invalidate(changed.clone(), change);
+
+        pause.resume();
+        held.await.unwrap();
+        assert_eq!(revision_of(&cache, &changed).await, None);
+        assert_eq!(revision_of(&cache, &other).await.unwrap(), b"r1");
+        cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_sequence_point_reinitializes_the_cache() {
+        let dir = TempDir::new().unwrap();
+        let database_id = id(1);
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let (_, mut writer, _) = open_disk(
+            config(&dir),
+            "db",
+            database_id,
+            COMPACT_GEOMETRY,
+            Arc::new(CacheMetrics::new()),
+            Arc::new(media.clone()),
+        )
+        .await
+        .unwrap();
+        writer
+            .append(
+                "db/object",
+                &EncodedBody {
+                    revision: b"r1".to_vec(),
+                    body: b"body".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: point(u64::MAX),
+                        start: None,
+                        parts: PartStarts::default(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        writer.sync().await.unwrap();
+        drop(writer);
+
+        let opened = open_sim_result(&dir, database_id, media).await;
+        assert_eq!(opened.last_sequence_point, None);
+        let cache = opened.cache;
+        assert!(cache.is_enabled());
+        assert!(cache.lookup(Arc::from("db/object")).await.is_none());
+        publish(&cache, "db/other", b"r1", b"other");
+        assert_eq!(
+            cache.lookup(Arc::from("db/other")).await.unwrap().body,
+            b"other"
+        );
         cache.shutdown().await;
     }
 

@@ -669,7 +669,7 @@ impl CachedStore {
         let decoded = match C::decode(key.object_path(), &bytes) {
             Ok(decoded) => decoded,
             Err(error) => {
-                let change = self.inner.persistent.begin_change(state);
+                let change = self.inner.persistent.begin_change(key.encoded(), state);
                 self.inner.latest.invalidate(key);
                 change.invalidate(key.encoded().clone());
                 return Err(error);
@@ -678,7 +678,7 @@ impl CachedStore {
         let size = C::size(&decoded);
         let value = Arc::new(decoded);
         let revision = Revision::from_backend(revision);
-        let change = self.inner.persistent.begin_change(state);
+        let change = self.inner.persistent.begin_change(key.encoded(), state);
         let fetched =
             self.inner
                 .latest
@@ -714,7 +714,7 @@ impl CachedStore {
         invoked: SequencePoint,
         state: &Arc<PathState>,
     ) -> FetchResult {
-        let change = self.inner.persistent.begin_change(state);
+        let change = self.inner.persistent.begin_change(path.encoded(), state);
         let fetched = self.inner.latest.install_absent_result(path, invoked);
         change.invalidate(path.encoded().clone());
         fetched
@@ -1391,7 +1391,7 @@ mod tests {
                 .await;
                 let persistent = opened.cache;
                 let change = persistent
-                    .begin_change(Arc::new(PathChanges::default()))
+                    .begin_change("p", Arc::new(PathChanges::default()))
                     .unwrap();
                 persistent.replace(
                     Arc::from("p"),
@@ -1468,7 +1468,8 @@ mod tests {
         assert_eq!(loaded.value().unwrap().as_slice(), b"one");
         assert_eq!(count(&log, "read"), 1);
         assert_eq!(count(&log, "read_if_modified"), 0);
-        assert!(!reopened.inner.persistent.is_enabled());
+        // A slow lookup does not turn the persistent cache off.
+        assert!(reopened.inner.persistent.is_enabled());
         let stats = reopened.cache_stats_and_reset();
         assert_eq!(stats.l2_errors, 1, "cache stats: {stats:?}");
 

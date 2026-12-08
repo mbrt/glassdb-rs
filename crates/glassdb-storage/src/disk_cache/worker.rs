@@ -142,22 +142,26 @@ impl CacheInner {
         self.join_worker().await;
     }
 
+    /// Queues the required work of a path change. When the queue is full,
+    /// marks the bucket of the path dirty before the change ends.
     pub(super) fn enqueue_required(&self, work: Work) {
         let _gate = self.enqueue_gate.lock().unwrap();
-        if self.shared.shutdown_requested.load(Ordering::Acquire)
-            || !self.shared.enabled.load(Ordering::Acquire)
-        {
+        if self.shared.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
         match self.sender.try_send(work) {
             Ok(()) => {}
             Err(TrySendError::Full(work)) => {
-                self.disable_message("persistent-cache required-work queue is full");
+                if let Some(path) = work.changed_path() {
+                    self.shared.disk.mark_path_dirty(path);
+                }
+                self.shared
+                    .report_error("persistent-cache required-work queue is full");
                 drop(work);
             }
-            Err(TrySendError::Closed(work)) => {
-                self.disable_message("persistent-cache worker stopped");
-                drop(work);
+            // No worker reads the file again, so the work has no effect.
+            Err(TrySendError::Closed(_)) => {
+                self.shared.report_error("persistent-cache worker stopped");
             }
         }
     }
@@ -166,9 +170,7 @@ impl CacheInner {
     /// a full queue drops it.
     pub(super) fn enqueue_unreserved(&self, work: Work) -> bool {
         let _gate = self.enqueue_gate.lock().unwrap();
-        if self.shared.shutdown_requested.load(Ordering::Acquire)
-            || !self.shared.enabled.load(Ordering::Acquire)
-        {
+        if self.shared.shutdown_requested.load(Ordering::Acquire) {
             return false;
         }
         self.sender.try_send(work).is_ok()
@@ -179,9 +181,7 @@ impl CacheInner {
         build_work: impl FnOnce(OptionalReservation) -> Work,
     ) -> bool {
         let _gate = self.enqueue_gate.lock().unwrap();
-        if self.shared.shutdown_requested.load(Ordering::Acquire)
-            || !self.shared.enabled.load(Ordering::Acquire)
-        {
+        if self.shared.shutdown_requested.load(Ordering::Acquire) {
             return false;
         }
         let Some(optional) = self.shared.admission.reserve_optional() else {
@@ -190,12 +190,6 @@ impl CacheInner {
         match self.sender.try_send(build_work(optional)) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false,
-        }
-    }
-
-    pub(super) fn disable_message(&self, message: &'static str) {
-        if self.shared.disable() {
-            tracing::warn!("{message}");
         }
     }
 
@@ -209,7 +203,8 @@ impl CacheInner {
         let completion = Arc::new(Completion::new());
         let shared = Arc::new(Shared {
             disk,
-            enabled: AtomicBool::new(true),
+            stalled: AtomicBool::new(false),
+            failing: AtomicBool::new(false),
             metrics,
             admission: Arc::new(Admission::new(writer.filter.clone())),
             change_limit: PendingChangeLimit::new(),
@@ -279,7 +274,13 @@ impl CacheWorker {
 
 pub(super) struct Shared {
     pub(super) disk: Arc<Disk>,
-    pub(super) enabled: AtomicBool,
+    /// Whether a lookup timed out while the worker runs one media call. New
+    /// lookups then miss at once, instead of each waiting for the timeout.
+    pub(super) stalled: AtomicBool,
+    /// Whether an error came after the last successful sync. Only the first
+    /// error of a series is a warning, so a failing disk does not flood the
+    /// log.
+    failing: AtomicBool,
     metrics: Arc<CacheMetrics>,
     pub(super) admission: Arc<Admission>,
     pub(super) change_limit: PendingChangeLimit,
@@ -287,12 +288,43 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn disable(&self) -> bool {
-        if self.enabled.swap(false, Ordering::AcqRel) {
-            self.metrics.l2_error();
-            true
+    pub(super) fn is_open(&self) -> bool {
+        !self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    pub(super) fn report_error(&self, message: &'static str) {
+        self.metrics.l2_error();
+        if !self.failing.swap(true, Ordering::AcqRel) {
+            tracing::warn!("{message}");
         } else {
-            false
+            tracing::debug!("{message}");
+        }
+    }
+
+    fn report_io_error(&self, message: &'static str, error: &io::Error) {
+        self.metrics.l2_error();
+        if !self.failing.swap(true, Ordering::AcqRel) {
+            tracing::warn!(%error, "{message}");
+        } else {
+            tracing::debug!(%error, "{message}");
+        }
+    }
+
+    fn report_synced(&self) {
+        if self.failing.swap(false, Ordering::AcqRel) {
+            tracing::info!("persistent cache synced again after errors");
+        }
+    }
+
+    /// Marks the bucket of `path` dirty after a failed write: the bucket
+    /// can hold a pointer that the write had to replace or clear.
+    fn mark_dirty_after_write_error(&self, path: &str, result: io::Result<()>) {
+        if let Err(error) = result {
+            self.disk.mark_path_dirty(path);
+            self.report_io_error(
+                "persistent-cache write failed; its index bucket is dirty",
+                &error,
+            );
         }
     }
 }
@@ -381,6 +413,16 @@ pub(super) enum Work {
     Shutdown,
 }
 
+impl Work {
+    /// The path of the required work of a path change.
+    fn changed_path(&self) -> Option<&str> {
+        match self {
+            Self::Replace { path, .. } | Self::Invalidate { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// One newer watermark for the persistent copy of one state.
 pub(crate) struct WatermarkAdvance {
     pub(crate) path: Arc<str>,
@@ -391,9 +433,6 @@ pub(crate) struct WatermarkAdvance {
 }
 
 async fn lookup(shared: &Shared, path: &str) -> Option<EncodedBody> {
-    if !shared.enabled.load(Ordering::Acquire) {
-        return None;
-    }
     match shared.disk.lookup(path).await {
         Ok(Some(record)) => {
             shared.metrics.l2_hit();
@@ -404,9 +443,7 @@ async fn lookup(shared: &Shared, path: &str) -> Option<EncodedBody> {
             None
         }
         Err(error) => {
-            if shared.disable() {
-                tracing::warn!(%error, "persistent-cache lookup failed");
-            }
+            shared.report_io_error("persistent-cache lookup failed", &error);
             None
         }
     }
@@ -435,14 +472,17 @@ async fn run_worker(
                 }
                 _ = rt::sleep(SYNC_INTERVAL) => {
                     sync_writer_if_needed(&shared, &mut writer, &mut last_sync, true).await;
+                    shared.stalled.store(false, Ordering::Release);
                     continue;
                 }
             }
         };
+        writer.begin_work();
         if handle_work(&shared, &mut writer, work).await.is_break() {
             break;
         }
         sync_writer_if_needed(&shared, &mut writer, &mut last_sync, false).await;
+        shared.stalled.store(false, Ordering::Release);
     }
 }
 
@@ -476,21 +516,17 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
         } => {
             // Queue pressure excludes work once its handler starts running.
             drop(optional);
-            let result = if shared.enabled.load(Ordering::Acquire) {
-                advance(
-                    shared,
-                    writer,
-                    &path,
-                    owner.path_changes(),
-                    latest,
-                    &revision,
-                    current_after,
-                )
-                .await
-            } else {
-                Ok(())
-            };
-            disable_after_work_error(shared, &result);
+            let result = advance(
+                shared,
+                writer,
+                &path,
+                owner.path_changes(),
+                latest,
+                &revision,
+                current_after,
+            )
+            .await;
+            shared.mark_dirty_after_write_error(&path, result);
             ControlFlow::Continue(())
         }
         Work::Store {
@@ -504,19 +540,13 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
             // Queue pressure excludes work once its handler starts running.
             drop(optional);
             drop(payload);
-            let result = if shared.enabled.load(Ordering::Acquire) {
-                store_if_unchanged(writer, &path, owner.path_changes(), latest, &encoded).await
-            } else {
-                Ok(())
-            };
-            disable_after_work_error(shared, &result);
+            let result =
+                store_if_unchanged(writer, &path, owner.path_changes(), latest, &encoded).await;
+            shared.mark_dirty_after_write_error(&path, result);
             ControlFlow::Continue(())
         }
         Work::AdvanceBatch(advances) => {
             for item in advances {
-                if !shared.enabled.load(Ordering::Acquire) {
-                    break;
-                }
                 let result = advance(
                     shared,
                     writer,
@@ -527,7 +557,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
                     item.current_after,
                 )
                 .await;
-                disable_after_work_error(shared, &result);
+                shared.mark_dirty_after_write_error(&item.path, result);
             }
             ControlFlow::Continue(())
         }
@@ -543,7 +573,10 @@ async fn handle_lookup(
 ) -> ControlFlow<()> {
     // Queue pressure excludes work once its handler starts running.
     drop(optional);
-    let _ = completion.send(lookup(shared, &path).await);
+    let result = lookup(shared, &path).await;
+    // The caller can look up again as soon as it has the result.
+    shared.stalled.store(false, Ordering::Release);
+    let _ = completion.send(result);
     ControlFlow::Continue(())
 }
 
@@ -557,7 +590,7 @@ async fn handle_replace(
 ) -> ControlFlow<()> {
     // Payload pressure bounds queued bytes, not the worker's active append.
     drop(payload);
-    let result = if shared.enabled.load(Ordering::Acquire) && change.is_latest() {
+    let result = if change.is_latest() {
         let result = writer.append(&path, &encoded).await;
         if let Ok(slot) = result {
             let earned = slot.record_bytes / PROMOTION_EARN_DIVISOR;
@@ -568,7 +601,8 @@ async fn handle_replace(
     } else {
         Ok(())
     };
-    disable_after_work_error(shared, &result);
+    // The mark must come before the change ends.
+    shared.mark_dirty_after_write_error(&path, result);
     drop(change);
     ControlFlow::Continue(())
 }
@@ -579,12 +613,9 @@ async fn handle_invalidate(
     path: Arc<str>,
     change: PendingChange,
 ) -> ControlFlow<()> {
-    let result = if shared.enabled.load(Ordering::Acquire) {
-        writer.invalidate(&path).await
-    } else {
-        Ok(())
-    };
-    disable_after_work_error(shared, &result);
+    let result = writer.invalidate(&path).await;
+    // The mark must come before the change ends.
+    shared.mark_dirty_after_write_error(&path, result);
     drop(change);
     ControlFlow::Continue(())
 }
@@ -599,19 +630,15 @@ async fn handle_promote(
 ) -> ControlFlow<()> {
     // Queue pressure excludes work once its handler starts running.
     drop(optional);
-    let result = if shared.enabled.load(Ordering::Acquire) {
-        promote(
-            shared,
-            writer,
-            promotion.path(),
-            owner.path_changes(),
-            latest,
-        )
-        .await
-    } else {
-        Ok(())
-    };
-    disable_after_work_error(shared, &result);
+    let result = promote(
+        shared,
+        writer,
+        promotion.path(),
+        owner.path_changes(),
+        latest,
+    )
+    .await;
+    shared.mark_dirty_after_write_error(promotion.path(), result);
     drop(promotion);
     ControlFlow::Continue(())
 }
@@ -627,9 +654,6 @@ async fn sync_writer_if_needed(
     last_sync: &mut rt::Instant,
     force: bool,
 ) {
-    if !shared.enabled.load(Ordering::Acquire) {
-        return;
-    }
     let force = force || last_sync.elapsed() >= SYNC_INTERVAL;
     let result = if force {
         writer.sync().await
@@ -637,29 +661,26 @@ async fn sync_writer_if_needed(
         writer.sync_if_needed().await
     };
     match result {
-        Ok(true) => *last_sync = rt::Instant::now(),
-        Ok(false) => {}
-        Err(error) if shared.disable() => {
-            tracing::warn!(%error, "persistent cache disabled after sync failure");
+        Ok(true) => {
+            *last_sync = rt::Instant::now();
+            shared.report_synced();
         }
-        Err(_) => {}
+        Ok(false) => {}
+        Err(error) => {
+            // Any write since the last sync can read back as its old bytes,
+            // in any bucket, so the whole index is untrusted.
+            shared.disk.dirty_buckets.mark_all_dirty();
+            shared.report_io_error(
+                "persistent-cache sync failed; every index bucket is dirty",
+                &error,
+            );
+        }
     }
 }
 
 async fn clean_shutdown(shared: &Shared, writer: &mut WriterState) {
-    if shared.enabled.load(Ordering::Acquire)
-        && let Err(error) = writer.clean_shutdown().await
-        && shared.disable()
-    {
-        tracing::warn!(%error, "persistent cache clean shutdown failed");
-    }
-}
-
-fn disable_after_work_error(shared: &Shared, result: &io::Result<()>) {
-    if let Err(error) = result
-        && shared.disable()
-    {
-        tracing::warn!(%error, "persistent cache worker disabled after I/O failure");
+    if let Err(error) = writer.clean_shutdown().await {
+        shared.report_io_error("persistent cache clean shutdown failed", &error);
     }
 }
 

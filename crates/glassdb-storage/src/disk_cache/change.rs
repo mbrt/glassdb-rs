@@ -56,6 +56,13 @@ impl PathChanges {
         (state.latest, state.pending)
     }
 
+    /// Starts and ends a change at once. Queued work of the path that
+    /// predates the call then does nothing.
+    pub(super) fn supersede(&self) {
+        let change = self.begin();
+        self.finish(change);
+    }
+
     fn begin(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.latest = state.latest.wrapping_add(1);

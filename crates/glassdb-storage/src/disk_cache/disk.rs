@@ -13,6 +13,7 @@ use crate::cache_stats::CacheMetrics;
 use crate::timeline::SequencePoint;
 
 use super::admission::HitFilter;
+use super::dirty::DirtyBuckets;
 use super::format::{CacheFormat, CacheGeometry};
 use super::media::{CacheFile, CacheMedia};
 use super::{CACHE_FILE, EncodedBody, PersistentCacheConfig};
@@ -25,6 +26,7 @@ pub(super) struct Disk {
     pub(super) file: Arc<dyn CacheFile>,
     pub(super) format: CacheFormat,
     pub(super) segment_generations: Box<[AtomicU64]>,
+    pub(super) dirty_buckets: DirtyBuckets,
     metrics: Arc<CacheMetrics>,
 }
 
@@ -86,6 +88,21 @@ impl Disk {
 
     pub(super) fn path_fingerprint(&self, path: &str) -> u64 {
         self.format.path_fingerprint(path)
+    }
+
+    /// Marks the index bucket of `path` dirty, so that no read follows a
+    /// pointer of the path until a write clears the bucket.
+    pub(super) fn mark_path_dirty(&self, path: &str) {
+        self.dirty_buckets
+            .mark_dirty(self.bucket_of(self.path_fingerprint(path)));
+    }
+
+    fn bucket_of(&self, fingerprint: u64) -> u64 {
+        fingerprint % self.format.bucket_count()
+    }
+
+    fn bucket_offset(&self, bucket: u64) -> u64 {
+        self.format.metadata_bytes() + bucket * self.format.block_bytes()
     }
 
     pub(super) async fn current_slot(&self, path: &str) -> io::Result<Option<Slot>> {
@@ -186,8 +203,11 @@ impl Disk {
 
     /// Returns the usable slots with `fingerprint` and their file offsets.
     async fn matching_slots_at(&self, fingerprint: u64) -> io::Result<Vec<(u64, Slot)>> {
-        let bucket = fingerprint % self.format.bucket_count();
-        let offset = self.format.metadata_bytes() + bucket * self.format.block_bytes();
+        let bucket = self.bucket_of(fingerprint);
+        if self.dirty_buckets.is_dirty(bucket) {
+            return Ok(Vec::new());
+        }
+        let offset = self.bucket_offset(bucket);
         let mut bytes = vec![0; self.format.block_bytes() as usize];
         self.read_exact_at(&mut bytes, offset).await?;
         let mut slots = Vec::new();
@@ -244,12 +264,6 @@ impl Disk {
             }
             offset += read_bytes as u64;
         }
-        if maximum.is_some_and(|point| point.raw() == u64::MAX) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "persistent-cache sequence point exhausted",
-            ));
-        }
         Ok(maximum)
     }
 
@@ -302,11 +316,20 @@ pub(super) struct WriterState {
     pub(super) active_segment: Option<usize>,
     append_offset: u64,
     next_generation: u64,
-    dirty_bytes: u64,
+    unsynced_bytes: u64,
     pub(super) promotion_tokens: u64,
+    /// The dirty-bucket epoch at the start of the current work.
+    dirty_seen: u64,
 }
 
 impl WriterState {
+    /// Starts one work item. A clear of a dirty bucket in it marks the bucket
+    /// clean only when no mark came after this call: such a mark can cover a
+    /// pointer that the work writes after a check that predates the mark.
+    pub(super) fn begin_work(&mut self) {
+        self.dirty_seen = self.disk.dirty_buckets.epoch();
+    }
+
     pub(super) async fn append(&mut self, path: &str, encoded: &EncodedBody) -> io::Result<Slot> {
         let record_bytes = encoded
             .record_bytes(&self.disk.format)
@@ -331,8 +354,8 @@ impl WriterState {
         self.disk.write_all_at(&record, self.append_offset).await?;
         self.publish(slot).await?;
         self.append_offset += record_bytes;
-        self.dirty_bytes = self
-            .dirty_bytes
+        self.unsynced_bytes = self
+            .unsynced_bytes
             .saturating_add(record_bytes + CacheFormat::SLOT_BYTES);
         Ok(slot)
     }
@@ -359,17 +382,19 @@ impl WriterState {
         self.disk
             .write_all_at(&self.disk.format.encode_slot(slot), location.offset)
             .await?;
-        self.dirty_bytes = self.dirty_bytes.saturating_add(CacheFormat::SLOT_BYTES);
+        self.unsynced_bytes = self.unsynced_bytes.saturating_add(CacheFormat::SLOT_BYTES);
         Ok(())
     }
 
     pub(super) async fn invalidate(&mut self, path: &str) -> io::Result<()> {
         let fingerprint = self.disk.path_fingerprint(path);
-        let bucket = fingerprint % self.disk.format.bucket_count();
-        let bucket_offset =
-            self.disk.format.metadata_bytes() + bucket * self.disk.format.block_bytes();
-        let mut bytes = vec![0; self.disk.format.block_bytes() as usize];
-        self.disk.read_exact_at(&mut bytes, bucket_offset).await?;
+        let bucket = self.disk.bucket_of(fingerprint);
+        let Some(bytes) = self.read_bucket(bucket).await? else {
+            // Clearing the bucket also clears every pointer of the path.
+            self.disk.dirty_buckets.mark_clean(bucket, self.dirty_seen);
+            return Ok(());
+        };
+        let bucket_offset = self.disk.bucket_offset(bucket);
         let zero = [0u8; CacheFormat::SLOT_BYTES as usize];
         for (index, raw) in bytes
             .as_chunks::<{ CacheFormat::SLOT_BYTES as usize }>()
@@ -385,25 +410,25 @@ impl WriterState {
                         bucket_offset + index as u64 * CacheFormat::SLOT_BYTES,
                     )
                     .await?;
-                self.dirty_bytes = self.dirty_bytes.saturating_add(CacheFormat::SLOT_BYTES);
+                self.unsynced_bytes = self.unsynced_bytes.saturating_add(CacheFormat::SLOT_BYTES);
             }
         }
         Ok(())
     }
 
     pub(super) async fn sync_if_needed(&mut self) -> io::Result<bool> {
-        if self.dirty_bytes < SYNC_BYTES {
+        if self.unsynced_bytes < SYNC_BYTES {
             return Ok(false);
         }
         self.sync().await
     }
 
     pub(super) async fn sync(&mut self) -> io::Result<bool> {
-        if self.dirty_bytes == 0 {
+        if self.unsynced_bytes == 0 {
             return Ok(false);
         }
         self.disk.file.sync_data().await?;
-        self.dirty_bytes = 0;
+        self.unsynced_bytes = 0;
         Ok(true)
     }
 
@@ -418,7 +443,7 @@ impl WriterState {
             .write_all_at(&marker, self.disk.format.block_bytes())
             .await?;
         self.disk.file.sync_data().await?;
-        self.dirty_bytes = 0;
+        self.unsynced_bytes = 0;
         Ok(())
     }
 
@@ -457,20 +482,37 @@ impl WriterState {
         self.disk.segment_generations[segment].store(generation, Ordering::Release);
         self.active_segment = Some(segment);
         self.append_offset = start + self.disk.format.block_bytes();
-        self.dirty_bytes = self
-            .dirty_bytes
+        self.unsynced_bytes = self
+            .unsynced_bytes
             .saturating_add(self.disk.format.block_bytes());
         self.filter
             .note_segment_reinitialized(self.disk.format.segment_count());
         Ok(())
     }
 
-    async fn publish(&mut self, slot: Slot) -> io::Result<()> {
-        let bucket = slot.fingerprint % self.disk.format.bucket_count();
-        let bucket_offset =
-            self.disk.format.metadata_bytes() + bucket * self.disk.format.block_bytes();
+    /// Reads the slots of `bucket`. A dirty bucket is cleared instead, and
+    /// the result is `None`.
+    async fn read_bucket(&mut self, bucket: u64) -> io::Result<Option<Vec<u8>>> {
+        let offset = self.disk.bucket_offset(bucket);
         let mut bytes = vec![0; self.disk.format.block_bytes() as usize];
-        self.disk.read_exact_at(&mut bytes, bucket_offset).await?;
+        if self.disk.dirty_buckets.is_dirty(bucket) {
+            self.disk.write_all_at(&bytes, offset).await?;
+            self.unsynced_bytes = self
+                .unsynced_bytes
+                .saturating_add(self.disk.format.block_bytes());
+            return Ok(None);
+        }
+        self.disk.read_exact_at(&mut bytes, offset).await?;
+        Ok(Some(bytes))
+    }
+
+    async fn publish(&mut self, slot: Slot) -> io::Result<()> {
+        let bucket = self.disk.bucket_of(slot.fingerprint);
+        let bucket_offset = self.disk.bucket_offset(bucket);
+        let (mut bytes, cleared) = match self.read_bucket(bucket).await? {
+            Some(bytes) => (bytes, false),
+            None => (vec![0; self.disk.format.block_bytes() as usize], true),
+        };
         let zero = [0u8; CacheFormat::SLOT_BYTES as usize];
         for (index, raw) in bytes
             .as_chunks_mut::<{ CacheFormat::SLOT_BYTES as usize }>()
@@ -487,7 +529,7 @@ impl WriterState {
                     )
                     .await?;
                 raw.fill(0);
-                self.dirty_bytes = self.dirty_bytes.saturating_add(CacheFormat::SLOT_BYTES);
+                self.unsynced_bytes = self.unsynced_bytes.saturating_add(CacheFormat::SLOT_BYTES);
             }
         }
         let mut empty = None;
@@ -523,6 +565,9 @@ impl WriterState {
                 bucket_offset + index as u64 * CacheFormat::SLOT_BYTES,
             )
             .await?;
+        if cleared {
+            self.disk.dirty_buckets.mark_clean(bucket, self.dirty_seen);
+        }
         Ok(())
     }
 }
@@ -599,20 +644,34 @@ pub(super) async fn open_disk(
         };
         generations.push(AtomicU64::new(generation));
     }
-    let next_generation = maximum
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("persistent-cache segment generation exhausted"))?;
-    let disk = Arc::new(Disk {
+    let dirty_buckets = DirtyBuckets::new(format.bucket_count());
+    let mut disk = Disk {
         file,
         format,
         segment_generations: generations.into_boxed_slice(),
+        dirty_buckets,
         metrics,
-    });
-    let last_sequence_point = if valid {
+    };
+    let mut last_sequence_point = if valid {
         disk.last_sequence_point().await?
     } else {
         None
     };
+    // An exhausted point is corrupt or unusable: the next open would have no
+    // point after it. The cache is disposable, so start it again.
+    if last_sequence_point.is_some_and(|point| point.raw() == u64::MAX) {
+        tracing::warn!("reinitializing persistent cache with an exhausted sequence point");
+        initialize_file(disk.file.as_ref(), &disk.format, &disk.metrics).await?;
+        for generation in &mut disk.segment_generations {
+            *generation.get_mut() = 0;
+        }
+        maximum = 0;
+        last_sequence_point = None;
+    }
+    let next_generation = maximum
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("persistent-cache segment generation exhausted"))?;
+    let disk = Arc::new(disk);
     let clean_tail = read_clean_tail(&disk, maximum).await?;
     let (active_segment, append_offset) = clean_tail.unwrap_or((None, 0));
     let writer = WriterState {
@@ -621,8 +680,9 @@ pub(super) async fn open_disk(
         active_segment,
         append_offset,
         next_generation,
-        dirty_bytes: 0,
+        unsynced_bytes: 0,
         promotion_tokens: 0,
+        dirty_seen: 0,
     };
     Ok((disk, writer, last_sequence_point))
 }
