@@ -954,8 +954,10 @@ evicts when reads used it and L2 has no copy of it
 ([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
 One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB
-skips L2 instead of queuing blocking tasks without limit. Open and shutdown have
-deadlines and fail open. A shutdown that times out aborts the worker task, but a
+skips L2 instead of queuing blocking tasks without limit. A periodic sync is
+the exception: it runs next to the other calls, so lookups do not wait for it
+([ADR-123](adr/123-a-persistent-cache-sync-does-not-block-lookups.md)). Open
+and shutdown have deadlines and fail open. A shutdown that times out aborts the worker task, but a
 file call that already runs keeps the file lock until it returns. Open therefore
 retries the lock until the open deadline, so a reopen of the same directory
 survives a slow shutdown.

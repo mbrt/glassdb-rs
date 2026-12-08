@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use glassdb_concurr::rt;
 use glassdb_data::DatabaseId;
 
@@ -317,9 +318,16 @@ pub(super) struct WriterState {
     append_offset: u64,
     next_generation: u64,
     unsynced_bytes: u64,
+    sync: Option<PendingSync>,
     pub(super) promotion_tokens: u64,
     /// The dirty-bucket epoch at the start of the current work.
     dirty_seen: u64,
+}
+
+/// A sync that runs, with the unsynced bytes that it covers.
+struct PendingSync {
+    covered_bytes: u64,
+    sync: BoxFuture<'static, io::Result<()>>,
 }
 
 impl WriterState {
@@ -416,23 +424,43 @@ impl WriterState {
         Ok(())
     }
 
-    pub(super) async fn sync_if_needed(&mut self) -> io::Result<bool> {
-        if self.unsynced_bytes < SYNC_BYTES {
-            return Ok(false);
+    /// Starts a sync of the writes so far, if no sync runs, and if `due` or
+    /// the unsynced writes reach their limit.
+    ///
+    /// The sync runs while the worker does other work, so lookups do not wait
+    /// for it (ADR-123).
+    pub(super) fn start_sync(&mut self, due: bool) {
+        let needed = self.unsynced_bytes >= SYNC_BYTES || (due && self.unsynced_bytes > 0);
+        if self.sync.is_some() || !needed {
+            return;
         }
-        self.sync().await
+        let file = self.disk.file.clone();
+        self.sync = Some(PendingSync {
+            covered_bytes: self.unsynced_bytes,
+            sync: Box::pin(async move { file.sync_data().await }),
+        });
     }
 
-    pub(super) async fn sync(&mut self) -> io::Result<bool> {
-        if self.unsynced_bytes == 0 {
-            return Ok(false);
-        }
-        self.disk.file.sync_data().await?;
-        self.unsynced_bytes = 0;
-        Ok(true)
+    pub(super) fn is_syncing(&self) -> bool {
+        self.sync.is_some()
+    }
+
+    /// Waits for the running sync, if any. Writes that came after its start
+    /// stay unsynced. The future is cancel safe.
+    pub(super) async fn finish_sync(&mut self) -> io::Result<()> {
+        let Some(pending) = self.sync.as_mut() else {
+            return Ok(());
+        };
+        let result = pending.sync.as_mut().await;
+        let covered_bytes = pending.covered_bytes;
+        self.sync = None;
+        result?;
+        self.unsynced_bytes -= covered_bytes;
+        Ok(())
     }
 
     pub(super) async fn clean_shutdown(&mut self) -> io::Result<()> {
+        self.finish_sync().await?;
         self.disk.file.sync_data().await?;
         let tail = self.active_segment.map(|segment| {
             let generation = self.disk.segment_generations[segment].load(Ordering::Acquire);
@@ -681,6 +709,7 @@ pub(super) async fn open_disk(
         append_offset,
         next_generation,
         unsynced_bytes: 0,
+        sync: None,
         promotion_tokens: 0,
         dirty_seen: 0,
     };

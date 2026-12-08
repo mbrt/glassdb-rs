@@ -1323,6 +1323,44 @@ mod tests {
         opened.cache.shutdown().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn lookups_and_writes_do_not_wait_for_a_stalled_sync() {
+        let dir = TempDir::new().unwrap();
+        let (gate, open) = tokio::sync::watch::channel(true);
+        let media = Arc::new(StallableMedia {
+            inner: SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1),
+            open,
+            blocked: Arc::new(tokio::sync::Notify::new()),
+        });
+        let cache = PersistentCache::open_with_geometry(
+            config(&dir),
+            "db",
+            id(1),
+            COMPACT_GEOMETRY,
+            Arc::new(CacheMetrics::new()),
+            media,
+        )
+        .await
+        .cache;
+        publish(&cache, "db/first", b"r1", b"first");
+
+        // The worker starts the sync of the first write after its idle
+        // interval, and the sync stalls.
+        gate.send(false).unwrap();
+        rt::sleep(Duration::from_secs(6)).await;
+        publish(&cache, "db/second", b"r1", b"second");
+        for path in ["db/first", "db/second"] {
+            let found = rt::timeout(Duration::from_secs(1), cache.lookup(Arc::from(path)))
+                .await
+                .expect("the lookup waited for the stalled sync");
+            assert_eq!(found.unwrap().revision, b"r1");
+        }
+
+        gate.send(true).unwrap();
+        cache.shutdown().await;
+        assert_eq!(cache.metrics.snapshot_and_reset().l2_errors, 0);
+    }
+
     #[tokio::test]
     async fn damaged_record_is_a_miss() {
         let dir = TempDir::new().unwrap();
@@ -1886,7 +1924,9 @@ mod tests {
             )
             .await
             .unwrap();
-        writer.sync().await.unwrap();
+        writer.start_sync(true);
+        assert!(writer.is_syncing());
+        writer.finish_sync().await.unwrap();
         drop(writer);
 
         let opened = open_sim_result(&dir, database_id, media).await;
@@ -1900,6 +1940,46 @@ mod tests {
             b"other"
         );
         cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_write_during_a_sync_stays_for_the_next_sync() {
+        let dir = TempDir::new().unwrap();
+        let (_disk, mut writer, _) = open_disk(
+            config(&dir),
+            "db",
+            id(1),
+            COMPACT_GEOMETRY,
+            Arc::new(CacheMetrics::new()),
+            Arc::new(SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1)),
+        )
+        .await
+        .unwrap();
+        let encoded = |body: &[u8]| EncodedBody {
+            revision: b"r1".to_vec(),
+            body: body.to_vec(),
+            evidence: PersistedEvidence {
+                current_after: point(1),
+                start: None,
+                parts: PartStarts::default(),
+            },
+        };
+        writer.append("db/first", &encoded(b"first")).await.unwrap();
+        writer.start_sync(true);
+        writer
+            .append("db/second", &encoded(b"second"))
+            .await
+            .unwrap();
+        writer.finish_sync().await.unwrap();
+
+        writer.start_sync(true);
+        assert!(
+            writer.is_syncing(),
+            "the first sync counted a write that came after its start"
+        );
+        writer.finish_sync().await.unwrap();
+        writer.start_sync(true);
+        assert!(!writer.is_syncing());
     }
 
     #[tokio::test]
@@ -1933,7 +2013,9 @@ mod tests {
             )
             .await
             .unwrap();
-        writer.sync().await.unwrap();
+        writer.start_sync(true);
+        assert!(writer.is_syncing());
+        writer.finish_sync().await.unwrap();
         let old_segment = writer.active_segment.unwrap();
         drop(writer);
         drop(disk);
