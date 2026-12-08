@@ -12,7 +12,7 @@ use glassdb::Collection;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::model::{Batch, Click, ClickId, epoch_name};
+use crate::model::{Batch, Click, ClickId, Marks, epoch_name, producer_name};
 use crate::{BoxError, Pipeline, epochs, producers, progress};
 
 /// A directory of Parquet files. It stands in for a bucket of object storage.
@@ -141,14 +141,20 @@ fn unique_file_name() -> String {
 /// file.
 #[derive(Clone)]
 pub struct Plan {
+    producer: u32,
     dir: Collection,
     epoch: u64,
     collection: Collection,
+    /// The micro-batches of the epoch, without the copies of micro-batches that
+    /// the archive has already.
     batches: Vec<Batch>,
+    /// The marks of the archiver before and after this step.
+    seen: Marks,
+    marks: Marks,
 }
 
 impl Plan {
-    /// Returns the number of micro-batches of the epoch.
+    /// Returns the number of micro-batches that the step archives.
     pub fn len(&self) -> usize {
         self.batches.len()
     }
@@ -167,11 +173,17 @@ impl Plan {
 /// 1. [`plan`](Self::plan): read-only transactions pick an epoch whose
 ///    segments are all consumed, and read its micro-batches.
 /// 2. [`upload`](Self::upload): writes them to a new file.
-/// 3. [`commit`](Self::commit): one transaction adds the file to the manifest
-///    and drops the collection of the epoch.
+/// 3. [`commit`](Self::commit): one transaction adds the file to the manifest,
+///    moves the marks of the archiver, and drops the collection of the epoch.
+///
+/// The archiver keeps its own [`Marks`], and skips the copies of the
+/// micro-batches that it archived. It archives the epochs of a producer oldest
+/// first, so the archive holds the first copy of each micro-batch.
 ///
 /// The archiver never deletes single keys of a producer. It drops a whole
-/// epoch, after the producer stopped writing it.
+/// epoch, after the consumers took all its segments. A late copy that comes
+/// after the drop is not archived. The archive gets the micro-batch from the
+/// copy that the source sends again, under the same ID.
 ///
 /// When the archiver stops before the commit, or the commit finds that the
 /// epoch is gone, the file is an orphan. Queries do not see it.
@@ -202,19 +214,23 @@ impl Archiver {
         let found = p
             .read(|tx| async move {
                 for (producer, dir) in producers(&tx, &p.log).await? {
-                    let progress = progress(&tx, &p.progress, producer).await?.unwrap_or(0);
+                    let next = progress(&tx, &p.progress, producer)
+                        .await?
+                        .map_or(0, |progress| progress.next);
                     if let Some((epoch, collection)) = epochs(&tx, &dir)
                         .await?
                         .into_iter()
-                        .find(|(e, _)| p.timing.epoch_end(*e) <= progress)
+                        .find(|(e, _)| p.timing.epoch_end(*e) <= next)
                     {
-                        return Ok(Some((dir, epoch, collection)));
+                        let seen = tx.read(&p.archived, &producer_name(producer)).await?;
+                        let seen = Marks::decode_value(seen.as_deref())?;
+                        return Ok(Some((producer, dir, epoch, collection, seen)));
                     }
                 }
                 Ok(None)
             })
             .await?;
-        let Some((dir, epoch, collection)) = found else {
+        let Some((producer, dir, epoch, collection, seen)) = found else {
             return Ok(None);
         };
         let batches = p
@@ -223,11 +239,16 @@ impl Archiver {
                 p.timing.epoch_start(epoch)..p.timing.epoch_end(epoch),
             )
             .await?;
+        let mut marks = seen.clone();
+        let batches = batches.into_iter().filter(|b| marks.take(b)).collect();
         Ok(Some(Plan {
+            producer,
             dir,
             epoch,
             collection,
             batches,
+            seen,
+            marks,
         }))
     }
 
@@ -240,9 +261,10 @@ impl Archiver {
         Ok(Some(self.lake.write(&plan.batches)?))
     }
 
-    /// Adds `file` to the manifest and drops the collection of the epoch, in
-    /// one transaction. Returns `false` when the epoch is gone already. Then
-    /// nothing changes, and `file` is an orphan.
+    /// Adds `file` to the manifest, moves the marks of the archiver, and drops
+    /// the collection of the epoch, in one transaction. Returns `false` when
+    /// the epoch is gone already, or another step moved the marks. Then nothing
+    /// changes, and `file` is an orphan.
     pub async fn commit(&self, plan: &Plan, file: Option<&str>) -> Result<bool, glassdb::Error> {
         let p = &self.pipeline;
         let rows = plan
@@ -250,6 +272,8 @@ impl Archiver {
             .iter()
             .map(|b| b.clicks.len() as u64)
             .sum::<u64>();
+        let key = producer_name(plan.producer);
+        let key = &key;
         p.db.tx(|tx| async move {
             if !tx
                 .collection_exists(&plan.dir, epoch_name(plan.epoch))
@@ -257,6 +281,11 @@ impl Archiver {
             {
                 return Ok(false);
             }
+            let current = tx.read(&p.archived, key).await?;
+            if Marks::decode_value(current.as_deref())? != plan.seen {
+                return Ok(false);
+            }
+            tx.write(&p.archived, key, &plan.marks.encode())?;
             if let Some(file) = file {
                 tx.write(&p.manifest, file.as_bytes(), &rows.to_be_bytes())?;
             }

@@ -17,8 +17,8 @@
 //!   that sort by segment. No other instance writes these collections, so the
 //!   leaves of a producer have one writer.
 //! - When every micro-batch of a segment is acknowledged, the producer closes
-//!   the segment: it moves the `closed` key of `log/<p>` past it. A closed
-//!   segment never changes again.
+//!   the segment: it moves the `closed` key of `log/<p>` past it. Then the
+//!   consumers can take the segment.
 //! - A [`Consumer`] reads closed segments in read-only transactions, so it
 //!   never writes the collections of a producer. Then one transaction adds the
 //!   clicks to the consumer's own rollup keys and moves the `progress` key of
@@ -28,15 +28,23 @@
 //!   transaction adds the file to the `manifest` and drops the epoch
 //!   collection.
 //!
-//! A click is in a segment that is not consumed yet, in a consumed segment, or
-//! in a file of the manifest. The rollups count exactly the clicks of the
-//! consumed segments and of the files. A [`Snapshot`] reads all of them at one
-//! point in time.
+//! Each click counts once because of its ID, not because of the segments. A
+//! micro-batch has the ID of its stream and its sequence number, and a stream
+//! sends its micro-batches in order. When a producer instance stops, its source
+//! sends the unacknowledged micro-batch again, with the same ID, through a new
+//! instance ([`Stream::resume`]). A write of the old instance can still land
+//! later, in a segment that the consumers took already. So the consumers and
+//! the archiver both keep the highest sequence number that they took for each
+//! stream ([`Marks`]), and skip a micro-batch at or below it. Then the rollups
+//! and the archive each hold every ID once. A [`Snapshot`] reads all of them
+//! at one point in time.
 
 mod archive;
 mod consumer;
 mod model;
 mod producer;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -46,11 +54,11 @@ use glassdb::{Collection, Database, Error, KeyScan, ReadTransaction, StaleDataba
 
 pub use archive::{Archiver, Lake, Plan};
 pub use consumer::{CONSUMER_SEGMENTS, Consumer, STEAL_AFTER};
-pub use model::{Batch, Click, ClickId, Timing, minute};
-pub use producer::{Producer, Stream};
+pub use model::{Batch, Click, ClickId, Marks, Timing, minute};
+pub use producer::{Producer, Stream, Unsent};
 
 use consumer::{decode_rollup, rollup_key, rollup_minute};
-use model::{decode_producer_name, decode_u64, producer_name, segment_key};
+use model::{Progress, decode_producer_name, decode_u64, producer_name, segment_key};
 
 /// An error of the lake or of GlassDB.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -74,6 +82,7 @@ pub struct Pipeline {
     progress: Collection,
     rollups: Collection,
     manifest: Collection,
+    archived: Collection,
 }
 
 impl Pipeline {
@@ -94,6 +103,7 @@ impl Pipeline {
             progress: db.create_collection_if_absent("progress").await?,
             rollups: db.create_collection_if_absent("rollups").await?,
             manifest: db.create_collection_if_absent("manifest").await?,
+            archived: db.create_collection_if_absent("archived").await?,
             timing,
             db,
         })
@@ -148,12 +158,16 @@ impl Pipeline {
                 .map(|f| String::from_utf8(f).map_err(|_| Error::internal("bad file name")))
                 .collect::<Result<_, _>>()?;
             let (mut consumed, mut pending) = (Vec::new(), Vec::new());
+            let mut counted = Marks::default();
             for (producer, dir) in producers(&tx, &self.log).await? {
-                let progress = progress(&tx, &self.progress, producer).await?.unwrap_or(0);
+                let progress = progress(&tx, &self.progress, producer)
+                    .await?
+                    .unwrap_or_default();
+                counted.extend(progress.marks);
                 for (_, epoch) in epochs(&tx, &dir).await? {
                     for (key, value) in read_values(&tx, &epoch, KeyScan::all()).await? {
                         let batch = Batch::decode(&key, &value)?;
-                        if batch.segment < progress {
+                        if batch.segment < progress.next {
                             consumed.push(batch);
                         } else {
                             pending.push(batch);
@@ -165,6 +179,7 @@ impl Pipeline {
                 files,
                 consumed,
                 pending,
+                counted,
                 rollups: read_rollups(&tx, &self.rollups, KeyScan::all()).await?,
             })
         })
@@ -187,8 +202,10 @@ impl Pipeline {
     /// Reads the micro-batches of `segments` from the collection of one
     /// epoch, in read-only transactions of at most `PAGE` keys each.
     ///
-    /// The segments must be closed. A closed segment never changes, so the
-    /// micro-batches need not be read in one transaction.
+    /// The segments must be closed. Then only a late copy of a micro-batch can
+    /// still land in them, and the source sends that micro-batch again. So the
+    /// micro-batches need not be read in one transaction: a copy that a page
+    /// misses comes later, under the same ID.
     async fn read_segments(
         &self,
         epoch: &Collection,
@@ -235,17 +252,21 @@ impl Pipeline {
 pub struct Snapshot {
     /// The archived files, from the manifest.
     pub files: Vec<String>,
-    /// Micro-batches of consumed segments that wait for the archiver.
+    /// Micro-batches of consumed segments that wait for the archiver. A copy
+    /// of a micro-batch can be here and in `pending` or in a file too.
     pub consumed: Vec<Batch>,
     /// Micro-batches that wait for a consumer.
     pub pending: Vec<Batch>,
+    /// The highest sequence number of each stream that the consumers took. The
+    /// rollups count exactly the micro-batches at or below these marks.
+    pub counted: Marks,
     /// The rollups of the consumed clicks.
     pub rollups: Rollups,
 }
 
 impl Snapshot {
     /// Returns every click of the pipeline: the archive and the micro-batches
-    /// in GlassDB.
+    /// in GlassDB. A click that was sent twice can appear twice.
     pub fn clicks(&self, lake: &Lake) -> Result<Vec<(ClickId, Click)>, BoxError> {
         let mut clicks = Vec::new();
         for file in &self.files {
@@ -288,15 +309,15 @@ async fn closed(tx: &ReadTransaction, dir: &Collection) -> Result<u64, Error> {
         .map(|c| c.unwrap_or(0))
 }
 
-/// Returns the first segment of a producer that no consumer has taken.
+/// Returns the progress of the consumers on a producer.
 async fn progress(
     tx: &ReadTransaction,
     progress: &Collection,
     producer: u32,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<Progress>, Error> {
     tx.read(progress, &producer_name(producer))
         .await?
-        .map(|v| decode_u64(&v))
+        .map(|v| Progress::decode(&v))
         .transpose()
 }
 

@@ -38,6 +38,9 @@ struct State {
     open: BTreeMap<u64, usize>,
     /// No new micro-batch goes into a segment below this one.
     floor: u64,
+    /// The highest segment of a micro-batch so far. It can be ahead of the
+    /// clock, because a stream never goes back to a lower segment.
+    highest: u64,
     /// After [`Producer::finish`]: the segment after the last one.
     finished: Option<u64>,
 }
@@ -85,8 +88,10 @@ impl Producer {
     }
 
     /// Moves the `closed` key past every segment that has no micro-batch in
-    /// flight and is not the current one. From then on, the segments do not
-    /// change.
+    /// flight and is not the current one. Then the consumers can take those
+    /// segments. A write of an earlier instance of this producer can still land
+    /// in them later: it is a copy of a micro-batch that the source sends
+    /// again, and the consumers and the archiver skip it ([`crate::Marks`]).
     pub async fn close_segments(&self) -> Result<(), Error> {
         let mut written = self.inner.closed.lock().await;
         let target = {
@@ -117,7 +122,12 @@ impl Producer {
         {
             let mut state = self.inner.state.lock().unwrap();
             if state.finished.is_none() {
-                let last = self.inner.timing.segment_of(now_ms()).max(state.floor);
+                let last = self
+                    .inner
+                    .timing
+                    .segment_of(now_ms())
+                    .max(state.floor)
+                    .max(state.highest);
                 state.finished = Some(
                     self.inner
                         .timing
@@ -128,14 +138,20 @@ impl Producer {
         self.close_segments().await
     }
 
-    /// Picks the segment of a new micro-batch, and keeps it open until
-    /// [`end`](Self::end).
-    fn begin(&self) -> Result<u64, Error> {
+    /// Picks the segment of a new micro-batch, not below `min`, and keeps it
+    /// open until [`end`](Self::end).
+    fn begin(&self, min: u64) -> Result<u64, Error> {
         let mut state = self.inner.state.lock().unwrap();
         if state.finished.is_some() {
             return Err(Error::InvalidInput("the producer is finished".into()));
         }
-        let segment = self.inner.timing.segment_of(now_ms()).max(state.floor);
+        let segment = self
+            .inner
+            .timing
+            .segment_of(now_ms())
+            .max(state.floor)
+            .max(min);
+        state.highest = state.highest.max(segment);
         *state.open.entry(segment).or_default() += 1;
         Ok(segment)
     }
@@ -174,8 +190,11 @@ pub struct Stream {
     producer: Producer,
     id: u32,
     last_seq: u64,
+    last_segment: u64,
     buffer: Vec<Click>,
     pending: Option<Pending>,
+    /// A micro-batch of an earlier producer instance to send again.
+    resend: Option<(u64, Vec<Click>)>,
 }
 
 /// A micro-batch that was sent, but not acknowledged. Its segment stays open.
@@ -184,14 +203,52 @@ struct Pending {
     value: Vec<u8>,
 }
 
+/// The clicks of a stream that are not acknowledged yet.
+///
+/// The source of a stream keeps them. When a producer instance stops, the
+/// source sends them again through a new instance with [`Stream::resume`]. The
+/// micro-batch keeps its sequence number, and so the IDs of its clicks.
+#[derive(Debug, Clone, Default)]
+pub struct Unsent {
+    /// The micro-batch that was sent, but not acknowledged: its sequence
+    /// number and its clicks.
+    pub batch: Option<(u64, Vec<Click>)>,
+    /// The clicks that wait for the next micro-batch.
+    pub buffer: Vec<Click>,
+    /// The sequence number of the last micro-batch of the stream.
+    pub last_seq: u64,
+    /// The segment of the last micro-batch of the stream. A new micro-batch
+    /// never goes into a lower segment, also when the clock goes back or the
+    /// clock of the new instance is behind. So the segments of a stream grow
+    /// with its sequence numbers, as the marks need.
+    pub last_segment: u64,
+}
+
 impl Stream {
     pub fn new(producer: Producer, id: u32) -> Self {
+        Self::resume(producer, id, Unsent::default())
+    }
+
+    /// Continues the stream `id` of a producer instance that stopped. It sends
+    /// the micro-batch of `unsent` first, with its sequence number.
+    ///
+    /// `producer` must have the id of the instance that stopped. The marks
+    /// that skip copies are kept for each producer, so a copy in the
+    /// collection of another producer counts twice.
+    pub fn resume(producer: Producer, id: u32, unsent: Unsent) -> Self {
+        let last_seq = unsent
+            .batch
+            .as_ref()
+            .map_or(0, |(seq, _)| *seq)
+            .max(unsent.last_seq);
         Self {
             producer,
             id,
-            last_seq: 0,
-            buffer: Vec::new(),
+            last_seq,
+            last_segment: unsent.last_segment,
+            buffer: unsent.buffer,
             pending: None,
+            resend: unsent.batch,
         }
     }
 
@@ -206,7 +263,22 @@ impl Stream {
 
     /// Reports whether some clicks are not acknowledged yet.
     pub fn has_unsent(&self) -> bool {
-        self.pending.is_some() || !self.buffer.is_empty()
+        self.pending.is_some() || self.resend.is_some() || !self.buffer.is_empty()
+    }
+
+    /// Returns the clicks that are not acknowledged yet, for
+    /// [`resume`](Self::resume).
+    pub fn unsent(&self) -> Unsent {
+        let pending = self
+            .pending
+            .as_ref()
+            .map(|p| (p.batch.seq, p.batch.clicks.clone()));
+        Unsent {
+            batch: pending.or_else(|| self.resend.clone()),
+            buffer: self.buffer.clone(),
+            last_seq: self.last_seq,
+            last_segment: self.last_segment,
+        }
     }
 
     /// Sends one micro-batch and returns it when it is durable.
@@ -217,20 +289,26 @@ impl Stream {
     /// Call it again after an error: the segment of the micro-batch stays open
     /// until the micro-batch is acknowledged.
     ///
-    /// A second write of the same key and value changes nothing, so a send
-    /// that lands twice is harmless. No consumer reads the segment before it
-    /// closes.
+    /// A micro-batch that lands twice keeps its ID. When both copies are in one
+    /// segment, the second write changes nothing. When a stream resumes on a
+    /// new producer instance, the copies are in two segments, and the consumers
+    /// and the archiver skip the second one.
     pub async fn flush(&mut self) -> Result<Option<Batch>, Error> {
         if self.pending.is_none() {
-            if self.buffer.is_empty() {
+            if self.resend.is_none() && self.buffer.is_empty() {
                 return Ok(None);
             }
-            let segment = self.producer.begin()?;
+            let segment = self.producer.begin(self.last_segment)?;
+            self.last_segment = segment;
+            let (seq, clicks) = match self.resend.take() {
+                Some(resend) => resend,
+                None => (self.next_seq(), std::mem::take(&mut self.buffer)),
+            };
             let batch = Batch {
                 segment,
                 stream: self.id,
-                seq: self.next_seq(),
-                clicks: std::mem::take(&mut self.buffer),
+                seq,
+                clicks,
             };
             let value = batch.encode_value();
             self.pending = Some(Pending { batch, value });

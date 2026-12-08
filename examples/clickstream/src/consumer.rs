@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use futures::future::try_join_all;
 use glassdb::{Collection, Error};
 
-use crate::model::{Batch, decode_u64, encode_u64, minute, producer_name};
+use crate::model::{Batch, Progress, decode_u64, encode_u64, minute, producer_name};
 use crate::{Pipeline, Rollup, closed, epochs, producers, progress};
 
 /// The number of segments that one poll consumes at most. A poll that
@@ -101,7 +101,8 @@ impl Consumer {
         // Segments of an epoch without a collection have no micro-batch: the
         // producer creates the collection before its first write, and the
         // archiver drops it only after the consumers took all of it.
-        let from = seen.unwrap_or(0);
+        let start = seen.clone().unwrap_or_default();
+        let from = start.next;
         if closed.saturating_sub(from) < backlog {
             return Ok(Take::Idle);
         }
@@ -122,6 +123,12 @@ impl Consumer {
             |b| (from..upto).contains(&b.segment) && t.epoch_of(b.segment) == t.epoch_of(from)
         ));
 
+        // The batches are in key order, so the copies of one micro-batch come
+        // after it. A copy of a micro-batch that an earlier take counted is at
+        // or below the mark of its stream.
+        let mut marks = start.marks;
+        let batches: Vec<Batch> = batches.into_iter().filter(|b| marks.take(b)).collect();
+        let progress = Progress { next: upto, marks };
         let mut deltas: BTreeMap<u64, Rollup> = BTreeMap::new();
         for batch in &batches {
             for click in &batch.clicks {
@@ -135,20 +142,20 @@ impl Consumer {
         let id = self.id;
         let committed =
             p.db.tx(|tx| {
-                let deltas = deltas.clone();
+                let (deltas, progress, seen) = (deltas.clone(), &progress, &seen);
                 async move {
                     let key = producer_name(producer);
                     let current = tx
                         .read(&p.progress, &key)
                         .await?
-                        .map(|v| decode_u64(&v))
+                        .map(|v| Progress::decode(&v))
                         .transpose()?;
-                    if current != seen {
+                    if current.as_ref() != seen.as_ref() {
                         // Another consumer took these segments, or an earlier
                         // attempt of this one whose result was in doubt.
                         return Ok(false);
                     }
-                    tx.write(&p.progress, &key, &encode_u64(upto))?;
+                    tx.write(&p.progress, &key, &progress.encode())?;
                     // Only this consumer writes its rollup keys, so the
                     // read-modify-write of a counter does not conflict with
                     // other consumers.

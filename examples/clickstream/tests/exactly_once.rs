@@ -1,6 +1,6 @@
 //! Checks that each click counts exactly once, while transport faults and
 //! cancellations interrupt producers, consumers, and the archiver at random
-//! points, and queries run at the same time.
+//! points, a producer instance crashes, and queries run at the same time.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,10 +11,13 @@ use glassdb::memory::MemoryBackend;
 use glassdb::middleware::{FaultBackend, FaultOptions};
 use glassdb::{Database, ProtocolTiming};
 use glassdb_example_clickstream::{
-    Archiver, Click, ClickId, Consumer, Lake, Pipeline, Producer, Snapshot, Stream, Timing, minute,
+    Archiver, Click, ClickId, Consumer, Lake, Pipeline, Producer, Snapshot, Stream, Timing, Unsent,
+    minute,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const STREAMS: u32 = 48;
@@ -22,6 +25,10 @@ const PRODUCERS: u32 = 2;
 const CONSUMERS: u32 = 3;
 const BATCHES_PER_STREAM: u32 = 12;
 const PAGES: [&str; 4] = ["/", "/cart", "/docs", "/pricing"];
+
+/// The producer instance that crashes, and when.
+const CRASHING_PRODUCER: u32 = 0;
+const CRASH_AFTER: Duration = Duration::from_millis(400);
 
 /// Short segments and epochs, so that a run of a few seconds crosses many
 /// epochs: producers move to new epoch collections, and the archiver drops
@@ -46,6 +53,9 @@ async fn pause() {
 }
 
 /// Opens one database instance with its own faulty transport to `memory`.
+///
+/// The transport can land a write late, after it reported a fault, also after
+/// the instance that sent it stopped.
 async fn open(memory: &Arc<MemoryBackend>, seed: u64) -> (Pipeline, Arc<FaultBackend>) {
     let opts = FaultOptions {
         max_delay: Duration::from_millis(20),
@@ -69,28 +79,104 @@ async fn open(memory: &Arc<MemoryBackend>, seed: u64) -> (Pipeline, Arc<FaultBac
     (pipeline, transport)
 }
 
+/// Opens the producer `id` on a new database instance.
+async fn open_producer(
+    memory: &Arc<MemoryBackend>,
+    id: u32,
+    seed: u64,
+) -> (Producer, Arc<FaultBackend>) {
+    let (pipeline, transport) = open(memory, seed).await;
+    loop {
+        if let Ok(producer) = Producer::open(pipeline.clone(), id).await {
+            return (producer, transport);
+        }
+        pause().await;
+    }
+}
+
 /// Every click whose micro-batch a producer saw acknowledged.
-type Ledger = HashMap<ClickId, Click>;
+type Ledger = Arc<Mutex<HashMap<ClickId, Click>>>;
+
+/// What a stream task returns when its producer instance crashes: the
+/// unacknowledged clicks, the next micro-batch to make, and its generator.
+type Crashed = Option<(Unsent, u32, StdRng)>;
+
+/// Sends the micro-batches of a stream from `next` on. A random deadline
+/// cancels some sends, and the stream sends again until every click is
+/// acknowledged. When `crash` turns true, it stops where it is, as a process
+/// that crashes would, and returns what its source must send again.
+async fn run_stream(
+    mut stream: Stream,
+    mut rng: StdRng,
+    mut next: u32,
+    ledger: Ledger,
+    mut crash: watch::Receiver<bool>,
+) -> Crashed {
+    loop {
+        while stream.has_unsent() {
+            let sent = tokio::select! {
+                biased;
+                _ = crash.wait_for(|c| *c) => None,
+                sent = timeout(deadline(&mut rng), stream.flush()) => Some(sent),
+            };
+            match sent {
+                None => return Some((stream.unsent(), next, rng)),
+                Some(Ok(Ok(Some(batch)))) => {
+                    ledger
+                        .lock()
+                        .unwrap()
+                        .extend(batch.ids().zip(batch.clicks.iter().cloned()));
+                }
+                Some(_) => pause().await,
+            }
+        }
+        if next == BATCHES_PER_STREAM {
+            return None;
+        }
+        for i in 0..rng.random_range(1..=4) {
+            stream.push(Click {
+                ts_ms: u64::from(next) * 30_000 + i,
+                page: PAGES[rng.random_range(0..PAGES.len())].to_owned(),
+            });
+        }
+        next += 1;
+    }
+}
+
+/// Closes the segments of a producer, and a random deadline cancels some
+/// closes. After the last stream, it closes the rest of the epoch.
+fn spawn_closer(producer: Producer, streams_done: Arc<AtomicBool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rng = StdRng::seed_from_u64(u64::from(producer.id()) + 400);
+        while !streams_done.load(Ordering::Relaxed) {
+            let _ = timeout(deadline(&mut rng), producer.close_segments()).await;
+            tokio::time::sleep(TIMING.segment / 10).await;
+        }
+        while !matches!(
+            timeout(Duration::from_secs(30), producer.finish()).await,
+            Ok(Ok(()))
+        ) {
+            pause().await;
+        }
+    })
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_click_counts_once_under_faults() {
     let memory = Arc::new(MemoryBackend::new());
     let lake_dir = tempfile::tempdir().unwrap();
     let lake = Lake::new(lake_dir.path()).unwrap();
-    let ledger = Arc::new(Mutex::new(Ledger::new()));
+    let ledger = Ledger::default();
     let stop = Arc::new(AtomicBool::new(false));
     let calm = Arc::new(AtomicBool::new(false));
+    let streams_done = Arc::new(AtomicBool::new(false));
+    let (crash, crash_rx) = watch::channel(false);
+    let (_never, never_rx) = watch::channel(false);
 
     let mut transports = Vec::new();
     let mut producers = Vec::new();
     for id in 0..PRODUCERS {
-        let (pipeline, transport) = open(&memory, 10 + u64::from(id)).await;
-        let producer = loop {
-            if let Ok(producer) = Producer::open(pipeline.clone(), id).await {
-                break producer;
-            }
-            pause().await;
-        };
+        let (producer, transport) = open_producer(&memory, id, 10 + u64::from(id)).await;
         producers.push(producer);
         transports.push(transport);
     }
@@ -99,58 +185,24 @@ async fn each_click_counts_once_under_faults() {
     let (queries, query_transport) = open(&memory, 4).await;
     transports.extend([consumer_transport, archiver_transport, query_transport]);
 
-    // Producers: each stream sends its micro-batches, and a random deadline
-    // cancels some sends. A stream retries until every click is acknowledged.
-    // Each producer instance owns a contiguous range of streams.
-    let mut producer_tasks = Vec::new();
+    // Producers: each producer instance owns a contiguous range of streams.
+    let producer_of = |stream: u32| stream / STREAMS.div_ceil(PRODUCERS);
+    let mut stream_tasks = Vec::new();
     for id in 0..STREAMS {
-        let producer = producers[(id / STREAMS.div_ceil(PRODUCERS)) as usize].clone();
-        let ledger = ledger.clone();
-        producer_tasks.push(tokio::spawn(async move {
-            let mut rng = StdRng::seed_from_u64(u64::from(id) + 100);
-            let mut stream = Stream::new(producer, id);
-            for b in 0..BATCHES_PER_STREAM {
-                for i in 0..rng.random_range(1..=4) {
-                    stream.push(Click {
-                        ts_ms: u64::from(b) * 30_000 + i,
-                        page: PAGES[rng.random_range(0..PAGES.len())].to_owned(),
-                    });
-                }
-                while stream.has_unsent() {
-                    match timeout(deadline(&mut rng), stream.flush()).await {
-                        Ok(Ok(Some(batch))) => {
-                            ledger
-                                .lock()
-                                .unwrap()
-                                .extend(batch.ids().zip(batch.clicks.iter().cloned()));
-                        }
-                        _ => pause().await,
-                    }
-                }
-            }
-        }));
+        let producer = producers[producer_of(id) as usize].clone();
+        let crash = if producer_of(id) == CRASHING_PRODUCER {
+            crash_rx.clone()
+        } else {
+            never_rx.clone()
+        };
+        let rng = StdRng::seed_from_u64(u64::from(id) + 100);
+        let task = run_stream(Stream::new(producer, id), rng, 0, ledger.clone(), crash);
+        stream_tasks.push((id, tokio::spawn(task)));
     }
-
-    // Closers: a random deadline cancels some closes. After the last stream,
-    // each producer closes the rest of its epoch.
-    let streams_done = Arc::new(AtomicBool::new(false));
-    let mut closer_tasks = Vec::new();
-    for producer in &producers {
-        let (producer, done) = (producer.clone(), streams_done.clone());
-        closer_tasks.push(tokio::spawn(async move {
-            let mut rng = StdRng::seed_from_u64(u64::from(producer.id()) + 400);
-            while !done.load(Ordering::Relaxed) {
-                let _ = timeout(deadline(&mut rng), producer.close_segments()).await;
-                tokio::time::sleep(TIMING.segment / 10).await;
-            }
-            while !matches!(
-                timeout(Duration::from_secs(30), producer.finish()).await,
-                Ok(Ok(()))
-            ) {
-                pause().await;
-            }
-        }));
-    }
+    let mut closers: Vec<_> = producers
+        .iter()
+        .map(|p| spawn_closer(p.clone(), streams_done.clone()))
+        .collect();
 
     // Consumers: there are fewer consumers than producers plus one, so some
     // consumers take the segments of a producer that is not theirs.
@@ -236,8 +288,30 @@ async fn each_click_counts_once_under_faults() {
         })
     };
 
-    for task in producer_tasks {
-        task.await.unwrap();
+    // The crash: the streams of one producer instance stop where they are,
+    // and so does its closer. A write in flight can still land later. A new
+    // instance with the same id takes over, and the sources of the streams
+    // send their unacknowledged clicks again through it.
+    tokio::time::sleep(CRASH_AFTER).await;
+    crash.send(true).unwrap();
+    closers[CRASHING_PRODUCER as usize].abort();
+    let (producer, transport) = open_producer(&memory, CRASHING_PRODUCER, 20).await;
+    transports.push(transport);
+    closers[CRASHING_PRODUCER as usize] = spawn_closer(producer.clone(), streams_done.clone());
+    let mut resent = 0;
+    let mut tasks = Vec::new();
+    for (id, task) in stream_tasks {
+        let Some((unsent, next, rng)) = task.await.unwrap() else {
+            tasks.push(None);
+            continue;
+        };
+        resent += usize::from(unsent.batch.is_some());
+        let stream = Stream::resume(producer.clone(), id, unsent);
+        let task = run_stream(stream, rng, next, ledger.clone(), never_rx.clone());
+        tasks.push(Some(tokio::spawn(task)));
+    }
+    for task in tasks.into_iter().flatten() {
+        assert!(task.await.unwrap().is_none());
     }
     // Some epochs without a micro-batch, so without a collection, that the
     // consumers must skip.
@@ -246,8 +320,8 @@ async fn each_click_counts_once_under_faults() {
     // Close the last epochs while the faults go on. Then the consumers take
     // the last segments, and the archiver archives epochs, under faults too.
     streams_done.store(true, Ordering::Relaxed);
-    for task in closer_tasks {
-        task.await.unwrap();
+    for closer in closers {
+        closer.await.unwrap();
     }
     let faulty_until = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < faulty_until {
@@ -277,7 +351,7 @@ async fn each_click_counts_once_under_faults() {
     }
     let checked = query_task.await.unwrap();
 
-    let ledger = ledger.lock().unwrap();
+    let ledger = ledger.lock().unwrap().clone();
     let all = check_snapshot(&final_snapshot, &lake, &ledger);
     assert_eq!(
         all.len(),
@@ -286,7 +360,8 @@ async fn each_click_counts_once_under_faults() {
     );
     let orphans = lake.files().unwrap().len() - final_snapshot.files.len();
     println!(
-        "clicks: {}, snapshots checked: {checked}, files: {}, orphans: {orphans}, interrupted commits: {}",
+        "clicks: {}, resent micro-batches: {resent}, snapshots checked: {checked}, files: {}, \
+         orphans: {orphans}, interrupted commits: {}",
         all.len(),
         final_snapshot.files.len(),
         interrupted_commits.load(Ordering::Relaxed),
@@ -294,34 +369,46 @@ async fn each_click_counts_once_under_faults() {
     assert!(checked > 0, "no query ran");
 }
 
-/// Checks one snapshot, and returns its clicks.
+/// Checks one snapshot, and returns the IDs of its clicks.
 ///
-/// - No click appears twice.
+/// - The archive holds each ID at most once.
+/// - Two copies of one ID have the same content.
 /// - Every click acknowledged before the snapshot is in it, with the same
 ///   content. A snapshot can also hold clicks whose ack is still on the way.
-/// - The rollups count exactly the consumed clicks: the files and the consumed
-///   segments.
-fn check_snapshot(snapshot: &Snapshot, lake: &Lake, acked_before: &Ledger) -> HashSet<ClickId> {
-    let clicks = snapshot.clicks(lake).unwrap();
-    let mut ids = HashSet::new();
-    for (id, _) in &clicks {
-        assert!(ids.insert(*id), "click {id:?} appears twice");
+/// - The rollups count each ID at or below the consumer marks once, and no
+///   other ID.
+fn check_snapshot(
+    snapshot: &Snapshot,
+    lake: &Lake,
+    acked_before: &HashMap<ClickId, Click>,
+) -> HashSet<ClickId> {
+    let mut archived = HashSet::new();
+    for file in &snapshot.files {
+        for (id, _) in lake.read(file).unwrap() {
+            assert!(archived.insert(id), "click {id:?} is archived twice");
+        }
     }
-    let by_id: HashMap<&ClickId, &Click> = clicks.iter().map(|(id, c)| (id, c)).collect();
+    let mut by_id: HashMap<ClickId, Click> = HashMap::new();
+    for (id, click) in snapshot.clicks(lake).unwrap() {
+        if let Some(other) = by_id.insert(id, click.clone()) {
+            assert_eq!(other, click, "two copies of click {id:?} differ");
+        }
+    }
     for (id, click) in acked_before {
         assert_eq!(
             by_id.get(id),
-            Some(&click),
+            Some(click),
             "acknowledged click {id:?} is missing or changed"
         );
     }
 
-    let pending: HashSet<ClickId> = snapshot.pending.iter().flat_map(|b| b.ids()).collect();
     let mut expected: HashMap<(u64, String), u64> = HashMap::new();
-    for (_, click) in clicks.iter().filter(|(id, _)| !pending.contains(id)) {
-        *expected
-            .entry((minute(click.ts_ms), click.page.clone()))
-            .or_default() += 1;
+    for (id, click) in &by_id {
+        if id.seq <= snapshot.counted.get(id.stream) {
+            *expected
+                .entry((minute(click.ts_ms), click.page.clone()))
+                .or_default() += 1;
+        }
     }
     let mut actual: HashMap<(u64, String), u64> = HashMap::new();
     for (minute, rollup) in &snapshot.rollups {
@@ -331,7 +418,7 @@ fn check_snapshot(snapshot: &Snapshot, lake: &Lake, acked_before: &Ledger) -> Ha
     }
     assert_eq!(
         actual, expected,
-        "the rollups must count exactly the consumed clicks"
+        "the rollups must count each consumed click once"
     );
-    ids
+    by_id.into_keys().collect()
 }

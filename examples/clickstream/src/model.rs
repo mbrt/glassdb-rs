@@ -1,5 +1,6 @@
 //! Clicks, micro-batches, segments, and their key encodings.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,97 @@ impl Batch {
             stream,
             seq,
             clicks,
+        })
+    }
+}
+
+/// The highest sequence number of each stream that a step took. A stream
+/// sends its micro-batches in order, and a micro-batch that is sent again
+/// keeps its sequence number. So a step skips a micro-batch at or below the
+/// mark of its stream: it is a copy of one that the step took.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Marks(BTreeMap<u32, u64>);
+
+impl Marks {
+    /// Returns `true`, and moves the mark of the stream, when the step has not
+    /// taken this micro-batch yet.
+    pub(crate) fn take(&mut self, batch: &Batch) -> bool {
+        let mark = self.0.entry(batch.stream).or_default();
+        if batch.seq <= *mark {
+            return false;
+        }
+        *mark = batch.seq;
+        true
+    }
+
+    /// Returns the mark of `stream`, or 0.
+    pub fn get(&self, stream: u32) -> u64 {
+        self.0.get(&stream).copied().unwrap_or(0)
+    }
+
+    /// Adds the marks of `other`. Each stream belongs to one producer, so the
+    /// marks of two producers have no stream in common.
+    pub(crate) fn extend(&mut self, other: Marks) {
+        self.0.extend(other.0);
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        for (stream, seq) in &self.0 {
+            out.extend_from_slice(&stream.to_be_bytes());
+            out.extend_from_slice(&seq.to_be_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, glassdb::Error> {
+        let (pairs, rest) = bytes.as_chunks::<12>();
+        if !rest.is_empty() {
+            return Err(glassdb::Error::internal("bad marks"));
+        }
+        Ok(Self(
+            pairs
+                .iter()
+                .map(|c| {
+                    let stream = u32::from_be_bytes(c[..4].try_into().unwrap());
+                    let seq = u64::from_be_bytes(c[4..].try_into().unwrap());
+                    (stream, seq)
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len() * 12);
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub(crate) fn decode_value(value: Option<&[u8]>) -> Result<Self, glassdb::Error> {
+        value.map_or(Ok(Self::default()), Self::decode)
+    }
+}
+
+/// The value of the `progress` key of a producer: the first segment that no
+/// consumer took, and the marks of the consumers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub(crate) next: u64,
+    pub(crate) marks: Marks,
+}
+
+impl Progress {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = self.next.to_be_bytes().to_vec();
+        self.marks.encode_into(&mut out);
+        out
+    }
+
+    pub(crate) fn decode(value: &[u8]) -> Result<Self, glassdb::Error> {
+        let next = value
+            .get(..8)
+            .ok_or_else(|| glassdb::Error::internal("bad progress"))?;
+        Ok(Self {
+            next: u64::from_be_bytes(next.try_into().unwrap()),
+            marks: Marks::decode(&value[8..])?,
         })
     }
 }
