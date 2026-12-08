@@ -434,6 +434,9 @@ impl OwnerLifecycle {
 struct OwnedTxRuntime {
     record: Option<TxStatusEntry>,
     lifecycle: OwnerLifecycle,
+    /// An owner abort failed, and the `Monitor` retries it in the background
+    /// (see [`Monitor::abort_owned_tx`]).
+    abort_retrying: bool,
 }
 
 impl OwnedTxRuntime {
@@ -441,6 +444,7 @@ impl OwnedTxRuntime {
         Self {
             record,
             lifecycle: OwnerLifecycle::default(),
+            abort_retrying: false,
         }
     }
 
@@ -595,10 +599,17 @@ impl State {
         }
     }
 
-    /// Keeps the lock set of the pinned identity `tid`, in a shard that keeps
-    /// at most `capacity` of them.
+    /// Adds `locks` to the pinned lock set of `tid`, in a shard that keeps at
+    /// most `capacity` sets. Two paths can pin the same wound, and one of them
+    /// can know fewer locks (ADR-095).
     fn note_pinned_locks(&mut self, tid: TxId, locks: Vec<TxLock>, capacity: usize) {
-        self.pinned_locks.insert(tid, locks);
+        let mut pinned = self.pinned_locks.remove(&tid).unwrap_or_default();
+        for lock in locks {
+            if !pinned.contains(&lock) {
+                pinned.push(lock);
+            }
+        }
+        self.pinned_locks.insert(tid, pinned);
         while self.pinned_locks.len() > capacity {
             self.pinned_locks.pop_front();
         }
@@ -1217,7 +1228,32 @@ impl Monitor {
     /// Quiescent work may acknowledge `Aborted`; a dropped operation remains
     /// pinned as `Wounded`. An unresolved commit write stays in doubt
     /// (ADR-057) instead of manufacturing an abort-side record.
+    ///
+    /// After an error, this `Monitor` retries the abort in the background
+    /// and returns the error. When no clean-shutdown work can start any
+    /// more, the call runs the retry itself, and returns only when the
+    /// record has a final status. A success wakes the local waiters at once. The
+    /// abort closed owner admission and stopped the lease refresh, so after
+    /// one pending timeout the lease of the identity has expired on the
+    /// owner's clock. Then the `Monitor` turns its local owner state into
+    /// foreign state, so that local waiters resolve the identity from its
+    /// transaction record, as peers do. It also resolves the identity as a
+    /// peer until the record has a final status, so that the locks of the
+    /// identity do not stay without a record when no transaction waits for
+    /// it. While the retry runs, a later call returns
+    /// [`OwnerAbortOutcome::AlreadyFinished`].
     pub(crate) async fn abort_owned_tx(&self, tid: &TxId) -> Result<OwnerAbortOutcome, TransError> {
+        if self.is_abort_retrying(tid) {
+            return Ok(OwnerAbortOutcome::AlreadyFinished);
+        }
+        let result = self.close_and_abort_owned_tx(tid).await;
+        if result.is_err() {
+            self.retry_abort(tid).await;
+        }
+        result
+    }
+
+    async fn close_and_abort_owned_tx(&self, tid: &TxId) -> Result<OwnerAbortOutcome, TransError> {
         let transition = match self.owner_close_plan(tid) {
             OwnerClosePlan::Transition(transition) => transition,
             OwnerClosePlan::PreserveCommit => {
@@ -2004,6 +2040,151 @@ impl Monitor {
             let capacity = (MAX_RETIRED_WITHOUT_RECORD / self.inner.shards.len()).max(1);
             st.note_retired_without_record(*tid, capacity);
         }
+    }
+
+    fn is_abort_retrying(&self, tid: &TxId) -> bool {
+        let st = self.shard_for(tid).lock().unwrap();
+        matches!(
+            st.transactions.get(tid),
+            Some(TxRuntimeEntry {
+                role: TxRuntimeRole::Owned(OwnedTxRuntime {
+                    abort_retrying: true,
+                    ..
+                }),
+                ..
+            })
+        )
+    }
+
+    /// Retries the failed owner abort of `tid` until the lease of `tid`
+    /// expires. Then gives `tid` to peer recovery, so that a final record
+    /// exists also when no other transaction waits for `tid`.
+    ///
+    /// The retry runs as clean-shutdown work, so that no lock of `tid` stays
+    /// without a record. When no such work can start any more, for example
+    /// while shutdown drains, the caller runs it.
+    async fn retry_abort(&self, tid: &TxId) {
+        {
+            let mut st = self.shard_for(tid).lock().unwrap();
+            let Some(TxRuntimeEntry {
+                role: TxRuntimeRole::Owned(owned),
+                ..
+            }) = st.transactions.get_mut(tid)
+            else {
+                return;
+            };
+            owned.abort_retrying = true;
+        }
+        let failed_at = rt::system_now();
+        let deadline = rt::Instant::now() + self.inner.timing.pending_timeout();
+        let retry = || {
+            let m = self.clone();
+            let tid = *tid;
+            async move { m.retry_then_recover(&tid, deadline, failed_at).await }
+        };
+        let spawned = self
+            .inner
+            .background
+            .upgrade()
+            .is_some_and(|bg| bg.spawn_waited(retry()).is_some());
+        if !spawned {
+            retry().await;
+        }
+    }
+
+    async fn retry_then_recover(&self, tid: &TxId, deadline: rt::Instant, failed_at: SystemTime) {
+        if self.retry_owner_abort(tid, deadline).await {
+            self.inner.gc_hints.schedule(*tid);
+            return;
+        }
+        tracing::debug!(
+            target: "glassdb::monitor",
+            tx = %tid,
+            "owner abort retry ended at lease expiry"
+        );
+        self.recover_as_peer(tid, failed_at).await;
+    }
+
+    /// Retries the owner abort of `tid` until `deadline`. Returns whether an
+    /// attempt succeeded.
+    async fn retry_owner_abort(&self, tid: &TxId, deadline: rt::Instant) -> bool {
+        let mut backoff = self.inner.retry.wait.backoff();
+        loop {
+            let remaining = deadline.saturating_duration_since(rt::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if let Ok(Ok(_)) = rt::timeout(remaining, self.close_and_abort_owned_tx(tid)).await {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(rt::Instant::now());
+            rt::sleep(backoff.next_delay().min(remaining)).await;
+        }
+    }
+
+    /// Turns the local owner state of `tid` into foreign state and resolves
+    /// `tid` as a peer does, until its record has a final status. A wound of
+    /// an expired lease or of a missing record gives it one. The wound is
+    /// durable, so this keeps the lock set of `tid` for GC.
+    ///
+    /// The owner saw the record state of `tid` last at `failed_at`, and its
+    /// refresh had stopped, so the liveness timers start there. A refresh or
+    /// a create that lands later changes the record, which starts them again.
+    async fn recover_as_peer(&self, tid: &TxId, failed_at: SystemTime) {
+        let locks = {
+            let mut st = self.shard_for(tid).lock().unwrap();
+            let Some(entry) = st.transactions.get_mut(tid) else {
+                return;
+            };
+            let TxRuntimeRole::Owned(owned) = &entry.role else {
+                return;
+            };
+            let locks = owned
+                .record
+                .as_ref()
+                .map(|record| record.recovery.locks.clone())
+                .unwrap_or_default();
+            let observed = owned
+                .record
+                .as_ref()
+                .and_then(|record| record.last_observation.clone())
+                .map(TxStatus::from_observation);
+            let liveness = match observed {
+                Some(status) if !status.observation.is_absent() => {
+                    RemoteLiveness::PendingUnchanged {
+                        last_refresh: status.last_update,
+                        since: failed_at,
+                    }
+                }
+                _ => RemoteLiveness::MissingSince { since: failed_at },
+            };
+            entry.role = TxRuntimeRole::Foreign(ForeignTxRuntime { liveness });
+            // Local waiters now resolve `tid` from its record.
+            notify_waiters(&mut entry.waiters);
+            locks
+        };
+        let mut backoff = self.inner.retry.holder_poll.backoff();
+        let status = loop {
+            if let Ok(evidence) = self.fetch_remote_tx_status(tid).await {
+                let status = evidence.status();
+                if status.is_final() {
+                    break status;
+                }
+            }
+            rt::sleep(backoff.next_delay()).await;
+        };
+        let mut st = self.shard_for(tid).lock().unwrap();
+        if status != TxCommitStatus::Committed && !locks.is_empty() {
+            st.note_pinned_locks(*tid, locks, self.pinned_lock_capacity());
+        }
+        if let Some(entry) = st.transactions.get(tid)
+            && matches!(entry.role, TxRuntimeRole::Foreign(_))
+            && let Some(mut entry) = st.transactions.remove(tid)
+        {
+            notify_waiters(&mut entry.waiters);
+        }
+        drop(st);
+        self.inner.gc_hints.schedule(*tid);
     }
 
     fn finish_local_tx(&self, tid: &TxId) {
@@ -2863,6 +3044,55 @@ fn notify_waiters(waiters: &mut Vec<oneshot::Sender<()>>) {
     }
 }
 
+/// Fault injection for tests of failed owner aborts.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use glassdb_backend::BackendError;
+    use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture};
+    use glassdb_data::{ObjectPath, TxId};
+
+    use super::Monitor;
+
+    /// Makes `backend` fail each conditional write of the transaction record
+    /// of `holder` while `mon` tracks `holder` as a local identity. So every
+    /// owner abort of `holder` fails, and the writes of other instances or
+    /// identities do not. Returns a flag that reports whether a write failed.
+    pub(crate) fn fail_record_writes_while_owned(
+        backend: &HookBackend,
+        mon: &Monitor,
+        holder: TxId,
+    ) -> Arc<AtomicBool> {
+        let failed = Arc::new(AtomicBool::new(false));
+        backend.set_before({
+            let failed = failed.clone();
+            let mon = mon.clone();
+            move |op| {
+                let fail = matches!(
+                    op,
+                    BackendOp::WriteIf { .. } | BackendOp::WriteIfNotExists { .. }
+                ) && matches!(
+                    ObjectPath::try_from(op.path()),
+                    Ok(ObjectPath::Transaction { id, .. }) if id == holder
+                ) && mon.is_tracked_local(&holder);
+                if fail {
+                    failed.store(true, Ordering::SeqCst);
+                }
+                let future: HookFuture = Box::pin(async move {
+                    if fail {
+                        return Err(BackendError::other("injected record write failure"));
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        failed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3156,6 +3386,95 @@ mod tests {
 
         tokio::time::advance(LOCAL_RETENTION).await;
         assert!(!mon.is_recent_local(&local));
+    }
+
+    // An owner abort fails while shutdown drains, so no clean-shutdown work
+    // can start any more. The caller runs the retry, and the identity still
+    // gets a final record. The lease expires on the wall clock, so the test
+    // runs in real time with a short lease.
+    #[tokio::test]
+    async fn an_abort_that_fails_during_shutdown_still_leaves_a_final_record() {
+        let hook = Arc::new(HookBackend::new(Arc::new(MemoryBackend::new())));
+        let (mon, ctx) = new_test_monitor_with_timing(hook.clone(), ProtocolTiming::simulation());
+        let tid = tx_id(b"owner");
+        mon.begin_persisted_tx(&tid, TxRecoveryManifest::default())
+            .await
+            .unwrap();
+        ctx._bg.shutdown().await;
+        let failed = testing::fail_record_writes_while_owned(&hook, &mon, tid);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), mon.abort_owned_tx(&tid))
+            .await
+            .expect("the abort did not end");
+        assert!(result.is_err());
+        assert!(failed.load(Ordering::SeqCst), "no abort write failed");
+        let status = ctx
+            .tx_records
+            .commit_status_at(&tid, Requirement::ANY)
+            .await
+            .unwrap();
+        assert!(status.status.is_final(), "status {:?}", status.status);
+    }
+
+    // Peer recovery after a failed owner abort starts its liveness timers at
+    // the failure, so the identity gets a final record about one lease after
+    // the failure, not two. The clock skew is larger than the lease, as in
+    // the default timing, so the absolute lease check cannot decide first.
+    // The lease expires on the wall clock, so the test runs in real time.
+    #[tokio::test]
+    async fn peer_recovery_after_a_failed_abort_waits_one_lease() {
+        let lease = Duration::from_secs(1);
+        let hook = Arc::new(HookBackend::new(Arc::new(MemoryBackend::new())));
+        let (mon, ctx) = new_test_monitor_with_timing(
+            hook.clone(),
+            ProtocolTiming::new(lease, Duration::from_secs(10)),
+        );
+        let tid = tx_id(b"owner");
+        mon.begin_persisted_tx(&tid, TxRecoveryManifest::default())
+            .await
+            .unwrap();
+        testing::fail_record_writes_while_owned(&hook, &mon, tid);
+
+        let started = rt::Instant::now();
+        assert!(mon.abort_owned_tx(&tid).await.is_err());
+        loop {
+            let status = ctx
+                .tx_records
+                .commit_status_at(&tid, Requirement::ANY)
+                .await
+                .unwrap();
+            if status.status.is_final() {
+                break;
+            }
+            assert!(
+                started.elapsed() < lease * 2,
+                "no final record after two leases"
+            );
+            rt::sleep(Duration::from_millis(10)).await;
+        }
+        // One lease, and the polls of the peer recovery after it.
+        assert!(
+            started.elapsed() < lease * 7 / 4,
+            "final record after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pins_of_one_wound_keep_every_lock() {
+        let tid = tx_id(b"pinned");
+        let lock = |node| TxLock::StructuralGate {
+            collection: CollectionAddress::root("test"),
+            node: Some(NodeId::from_bytes([node; 16])),
+        };
+        let mut st = State::default();
+        st.note_pinned_locks(tid, vec![lock(1), lock(2)], 8);
+        st.note_pinned_locks(tid, vec![lock(1)], 8);
+        st.note_pinned_locks(tid, vec![lock(3)], 8);
+        assert_eq!(
+            st.pinned_locks.get(&tid).unwrap(),
+            &vec![lock(1), lock(2), lock(3)]
+        );
     }
 
     fn new_test_monitor(b: Arc<dyn Backend>) -> (Monitor, TestCtx) {

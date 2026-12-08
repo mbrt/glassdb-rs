@@ -720,6 +720,7 @@ impl DormantEngine {
 pub(crate) struct EngineFixture {
     pub(crate) algo: Algo,
     pub(crate) locker: Locker,
+    pub(crate) gc: Gc,
     _engine: DormantEngine,
 }
 
@@ -740,6 +741,7 @@ pub(crate) fn engine_fixture(
     EngineFixture {
         algo: dormant.engine.algo.clone(),
         locker: dormant.engine.locker.clone(),
+        gc: dormant.engine.gc.clone(),
         _engine: dormant,
     }
 }
