@@ -208,7 +208,7 @@ impl<'a> NodeLockReconciler<'a> {
         // The CAS on the node checks that the freeze is current, and a final
         // status does not change.
         if self.monitor.tx_status(&holder).await?.is_final() {
-            locks.remove_leaf_freeze(&holder);
+            locks.release_leaf_freeze(&holder);
             return Ok(None);
         }
         Ok(Some(holder))
@@ -285,12 +285,12 @@ impl<'a> NodeLockReconciler<'a> {
             // nodes of a dropped collection before the record of the drop, so a
             // current node holds no committed drop of a blind-wounded holder.
             TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded => {
-                locks.remove_drop_intent(&holder);
+                locks.release_drop_intent(&holder);
                 Ok(None)
             }
             TxCommitStatus::Pending => match self.reclaim(&holder).await? {
                 Reclaim::Wounded => {
-                    locks.remove_drop_intent(&holder);
+                    locks.release_drop_intent(&holder);
                     Ok(None)
                 }
                 Reclaim::Wait => Ok(Some(holder)),
@@ -709,11 +709,13 @@ impl GateLocker {
                 proof,
                 CasRetries::Bounded(NODE_CAS_ATTEMPTS),
                 |mut node, _| {
-                    ready(Ok::<_, TransError>(if node.remove_structural_gate(id) {
-                        Decision::Write(node, ())
-                    } else {
-                        Decision::Done(())
-                    }))
+                    ready(Ok::<_, TransError>(
+                        if node.locks_mut().remove_structural_gate(id) {
+                            Decision::Write(node, ())
+                        } else {
+                            Decision::Done(())
+                        },
+                    ))
                 },
             )
             .await?
@@ -773,8 +775,8 @@ impl GateLocker {
             .ok_or(StorageError::NotFound)?
             .as_ref()
             .clone();
-        if node.structural_gate().lock_type() == LockType::Write
-            && node.structural_gate().contains(id)
+        if node.locks().structural_gate().lock_type() == LockType::Write
+            && node.locks().structural_gate().contains(id)
         {
             Ok(Some((node, observation)))
         } else {
@@ -803,7 +805,7 @@ impl GateLocker {
                 Requirement::ANY,
                 CasRetries::Bounded(NODE_CAS_ATTEMPTS),
                 move |mut node, observation| async move {
-                    let gate = node.structural_gate();
+                    let gate = node.locks().structural_gate();
                     if gate.lock_type() == LockType::Write && gate.contains(id) {
                         return Ok(Decision::Done(Some((node, observation))));
                     }

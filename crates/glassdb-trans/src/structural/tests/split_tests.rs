@@ -27,7 +27,7 @@ fn reclamation_removes_only_holder_free_tombstones() {
         leaf.lookup(b"locked").unwrap().current.writer(),
         Some(&retained_writer)
     );
-    assert_eq!(node.membership_generation(), 1);
+    assert_eq!(node.locks().membership_generation(), 1);
 }
 
 #[tokio::test]
@@ -65,7 +65,7 @@ async fn root_reclamation_can_avoid_an_actionable_split() {
     assert_eq!(leaf.len(), 1);
     assert!(leaf.lookup(b"a").unwrap().exists());
     // Compaction keeps the generation; only the gate installation advanced it.
-    assert_eq!(root.membership_generation(), 3);
+    assert_eq!(root.locks().membership_generation(), 3);
     assert!(
         s.list_nodes(COLL, Requirement::after(s.timeline.currentness_barrier()))
             .await
@@ -118,7 +118,7 @@ async fn a_wounded_worker_takes_no_structural_gate() {
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
         .await
         .unwrap();
-    assert!(!root.structural_gate().contains(&worker));
+    assert!(!root.locks().structural_gate().contains(&worker));
     retire_without_record(&mon, &worker).await;
 }
 
@@ -210,7 +210,7 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
         .unwrap()
         .expect("the root leaf can acquire its structural gate");
 
-    assert!(node.structural_gate().contains(&worker));
+    assert!(node.locks().structural_gate().contains(&worker));
     assert_eq!(observation.path(), &root_path());
     assert_eq!(
         coord.stats_and_reset(),
@@ -238,7 +238,7 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
         .await
         .unwrap();
-    assert!(root.structural_gate().holders().is_empty());
+    assert!(root.locks().structural_gate().holders().is_empty());
 }
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn failed_compaction_does_not_publish_reclamation_outcomes() {
                     if path.ends_with("/_r")
                         && Node::decode(value).is_ok_and(|node| {
                             node.as_leaf().is_some_and(|leaf| leaf.len() == 1)
-                                && node.structural_gate().holders().is_empty()
+                                && node.locks().structural_gate().holders().is_empty()
                         })
             ) && !failed.swap(true, std::sync::atomic::Ordering::SeqCst);
             let result = if reject {
@@ -350,7 +350,7 @@ async fn nonroot_split_partitions_the_compacted_leaf() {
     // The split keeps the generation; only the gate installation advanced it.
     assert!(leaves.iter().all(|leaf| {
         let node = leaf.node().unwrap();
-        node.membership_generation() == 3
+        node.locks().membership_generation() == 3
             && node
                 .as_leaf()
                 .unwrap()
@@ -1315,7 +1315,7 @@ async fn contended_candidate_is_requeued() {
     let mut node = Node::leaf(LeafBody::from_entries(
         [b"a".as_slice(), b"b", b"c", b"d"].iter().map(|k| live(k)),
     ));
-    node.add_membership_reader(holder);
+    node.locks_mut().add_membership_reader(holder);
     let root = node;
     s.create_root(COLL, &root).await.unwrap();
     let bg = Arc::new(Background::new());
@@ -1353,7 +1353,7 @@ async fn contended_candidate_is_requeued() {
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
         .await
         .unwrap();
-    root.remove_membership_holder(&holder);
+    root.locks_mut().remove_membership_holder(&holder);
     assert!(s.store_root(COLL, &root, &observation).await.unwrap());
 
     sp.run_once().await;
@@ -1417,7 +1417,7 @@ async fn split_wounds_a_younger_entry_holder_and_lands() {
     assert_eq!(leaves.len(), 2);
     for leaf in leaves {
         let node = leaf.node().unwrap();
-        assert!(node.structural_gate().holders().is_empty());
+        assert!(node.locks().structural_gate().holders().is_empty());
         assert!(
             node.as_leaf()
                 .unwrap()
@@ -1533,7 +1533,14 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
         )
         .await
         .unwrap();
-    assert!(leaf.node().unwrap().structural_gate().holders().is_empty());
+    assert!(
+        leaf.node()
+            .unwrap()
+            .locks()
+            .structural_gate()
+            .holders()
+            .is_empty()
+    );
     let entry = leaf
         .node()
         .unwrap()
@@ -1801,7 +1808,7 @@ async fn lost_parent_cas_is_reconciled_by_a_later_sweep() {
         "separator is not published while the parent CAS is blocked"
     );
     assert!(
-        blocked_root.structural_gate().holders().is_empty(),
+        blocked_root.locks().structural_gate().holders().is_empty(),
         "a reconciliation that gives up releases the parent gate"
     );
     let (blocked_coordination, _) = s

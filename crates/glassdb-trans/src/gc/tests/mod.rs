@@ -812,7 +812,7 @@ async fn committed_drop_is_recovered_while_the_record_stores_a_live_value() {
             .unwrap()
     );
     let mut child_node = Node::leaf(LeafBody::new());
-    child_node.set_drop_intent(id);
+    assert!(child_node.locks_mut().install_drop_intent(id));
     assert!(ctx.nodes.create_root(&child, &child_node).await.unwrap());
 
     let mut record = committed(id, PAST_HORIZON, &[b"k"], &[]);
@@ -880,7 +880,7 @@ async fn drop_gc_clears_a_node_whose_absence_it_cached() {
                 .unwrap()
         );
         let mut fenced = Node::leaf(LeafBody::new());
-        fenced.set_drop_intent(id);
+        assert!(fenced.locks_mut().install_drop_intent(id));
         assert!(ctx.nodes.create_root(&child, &fenced).await.unwrap());
         assert!(matches!(
             ctx.nodes.load_node(&child, &orphan, Requirement::ANY).await,
@@ -917,7 +917,7 @@ async fn drop_gc_clears_a_node_whose_absence_it_cached() {
             Err(StorageError::NotFound) => {}
             Ok((node, _)) => {
                 assert_eq!(status, TxCommitStatus::Aborted);
-                assert_eq!(node.drop_intent(), None);
+                assert_eq!(node.locks().drop_intent(), None);
             }
             Err(error) => panic!("{status:?}: {error}"),
         }
@@ -1305,7 +1305,7 @@ async fn committed_releases_a_listed_structural_gate() {
         .load_root(&collection(), Requirement::ANY)
         .await
         .unwrap();
-    root.set_structural_gate(id);
+    root.locks_mut().set_structural_gate(id);
     replace_root(&ctx.nodes, &root).await;
 
     check_hints_and_scan_page(&ctx).await;
@@ -1319,7 +1319,7 @@ async fn committed_releases_a_listed_structural_gate() {
         )
         .await
         .unwrap();
-    assert!(root.structural_gate().holders().is_empty());
+    assert!(root.locks().structural_gate().holders().is_empty());
 }
 
 #[tokio::test]
@@ -1538,7 +1538,7 @@ async fn aborted_entry_release_refreshes_leaves_without_refreshing_indexes() {
                 )
                 .await
                 .unwrap();
-            assert!(loaded.node().membership_lock().holders().is_empty());
+            assert!(loaded.node().locks().membership().holders().is_empty());
             for entry in loaded.entries().entries() {
                 assert!(entry.lock_holders().is_empty());
                 assert_eq!(entry.current, current);
@@ -1718,7 +1718,7 @@ async fn committed_membership_lock_is_released_before_deletion() {
         )
         .await
         .unwrap();
-    assert!(loaded.node().membership_lock().holders().is_empty());
+    assert!(loaded.node().locks().membership().holders().is_empty());
     assert_eq!(ctx.coord.stats_and_reset().submissions, 1);
 }
 
@@ -1866,7 +1866,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
         .await
         .unwrap();
     assert!(
-        !leaf.node().membership_lock().contains(&id),
+        !leaf.node().locks().membership().contains(&id),
         "GC deleted the transaction record while its membership reader remained"
     );
     let path = root_path().to_string();
@@ -3169,7 +3169,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
             .load_node_at_state(path, verification)
             .await
             .unwrap();
-        if node.value().unwrap().drop_intent() == Some(&id) {
+        if node.value().unwrap().locks().drop_intent() == Some(&id) {
             remaining.push(path.to_string());
         }
     }

@@ -86,12 +86,12 @@ pub(super) fn membership_state(node: &Node) -> Option<MembershipState> {
     if node.as_leaf().is_none() || node.is_drained() {
         return None;
     }
-    let lock = node.membership_lock();
+    let lock = node.locks().membership();
     if lock.lock_type() == LockType::Write && !lock.holders().is_empty() {
         return None;
     }
     Some((
-        node.membership_generation(),
+        node.locks().membership_generation(),
         node.low_key().to_vec(),
         node.high_key().map(<[u8]>::to_vec),
     ))
@@ -158,7 +158,7 @@ pub(super) fn key_state(node: &Node, key: &[u8]) -> Option<KeyState> {
 /// The state that every absent key of a leaf state shares: its membership
 /// generation, which changes with each create or delete in the leaf.
 fn absent_key_state(node: &Node) -> u64 {
-    node.membership_generation()
+    node.locks().membership_generation()
 }
 
 #[cfg(test)]
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(key_state(&node, b"a"), Some((Some(writer), None)));
         // An absent key has the generation of the leaf, which changes with
         // its key membership.
-        let generation = node.membership_generation();
+        let generation = node.locks().membership_generation();
         assert_eq!(key_state(&node, b"b"), Some((None, Some(generation))));
         let mut grown = node.clone();
         let mut locks = grown.locks().clone();
@@ -223,7 +223,7 @@ mod tests {
             Some(((Some(writer(1)), None), 0))
         );
         // An absent key uses the slot of the generation.
-        let generation = new.membership_generation();
+        let generation = new.locks().membership_generation();
         assert_eq!(
             LeafParts::key(&new, b"d"),
             Some(((None, Some(generation)), 3))
@@ -282,7 +282,7 @@ mod tests {
         // A membership writer can change the key membership at an unknown
         // point.
         let mut held = node.clone();
-        held.add_membership_writer(holder);
+        held.locks_mut().add_membership_writer(holder);
         assert_eq!(membership_state(&held), None);
 
         // A drain moves the keys of the range to the target of the merge.

@@ -191,7 +191,7 @@ impl Merger {
                 .high_key()
                 .expect("a merge source has a right sibling")
                 .to_vec(),
-            generation: target.node.membership_generation(),
+            generation: target.node.locks().membership_generation(),
         };
         Prepared::Ready {
             change: ReadyChange::Merge(merge.clone()),
@@ -371,11 +371,12 @@ impl Merger {
             .flat_map(LeafBody::entries)
             .flat_map(|entry| entry.lock_holders());
         let holders = node
+            .locks()
             .structural_gate()
             .holders()
             .iter()
-            .chain(node.membership_lock().holders())
-            .chain(node.drop_intent())
+            .chain(node.locks().membership().holders())
+            .chain(node.locks().drop_intent())
             .chain(node.locks().leaf_freeze())
             .chain(entry_holders);
         for holder in holders {
@@ -418,8 +419,8 @@ impl Merger {
                     // boundary already holds the range of `left` (ADR-107).
                     if right.is_drained()
                         || right.low_key() != merge.boundary.as_slice()
-                        || right.membership_generation() != merge.generation
-                        || right.drop_intent().is_some()
+                        || right.locks().membership_generation() != merge.generation
+                        || right.locks().drop_intent().is_some()
                         || right.locks().merge_reservation().is_some()
                     {
                         return Ok(Decision::Stop(None));
@@ -430,11 +431,12 @@ impl Merger {
                     {
                         return Ok(Decision::Stop(None));
                     }
-                    if let Some(holder) = right.structural_gate().holders().first().cloned() {
+                    if let Some(holder) = right.locks().structural_gate().holders().first().cloned()
+                    {
                         if !self.mon.tx_status(&holder).await?.is_final() {
                             return Ok(Decision::Stop(None));
                         }
-                        right.remove_structural_gate(&holder);
+                        right.locks_mut().remove_structural_gate(&holder);
                     }
                     // The CAS expects this exact state of R, so it removes only
                     // tombstones that have no holder when it lands. R's gate is not

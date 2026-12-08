@@ -425,7 +425,7 @@ fn check_gate_claims(
                 BackendOp::WriteIf { path, value, .. }
                 | BackendOp::WriteIfNotExists { path, value } => Node::decode(value)
                     .ok()
-                    .and_then(|node| node.structural_gate().holders().first().copied())
+                    .and_then(|node| node.locks().structural_gate().holders().first().copied())
                     .map(|holder| (path.to_string(), holder)),
                 _ => None,
             };

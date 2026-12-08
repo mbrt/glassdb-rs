@@ -224,7 +224,9 @@ impl LockedTx {
                     .evidence
                     .installed()
                     .and_then(|installed| installed.value())
-                    .is_some_and(|node| node.membership_generation() == membership_generation)
+                    .is_some_and(|node| {
+                        node.locks().membership_generation() == membership_generation
+                    })
         })
     }
 
@@ -621,7 +623,7 @@ impl MemberPolicy for WriteBackOperation {
         }
         let superseded = writeback_changes(&self.id, &self.writes, &mut draft);
         let outcome = MemberOutcome::Released { superseded };
-        let locks_changed = draft.locks_mut().release_membership(&self.id);
+        let locks_changed = draft.locks_mut().remove_membership_holder(&self.id);
         if !draft.changes_entries() && !locks_changed {
             Ok(Step::Skip { outcome })
         } else {
@@ -740,7 +742,7 @@ impl MemberPolicy for ReleaseOperation {
         let outcome = MemberOutcome::Released {
             superseded: Vec::new(),
         };
-        let locks_changed = draft.locks_mut().release_membership(&self.id);
+        let locks_changed = draft.locks_mut().remove_membership_holder(&self.id);
         if !draft.changes_entries() && !locks_changed {
             Ok(Step::Skip { outcome })
         } else {
@@ -1891,10 +1893,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(loaded.node().structural_gate().holders().is_empty());
-        assert_eq!(loaded.node().membership_lock().lock_type(), LockType::Write);
-        assert!(loaded.node().membership_lock().contains(&tx));
-        assert_eq!(loaded.node().membership_generation(), 1);
+        assert!(loaded.node().locks().structural_gate().holders().is_empty());
+        assert_eq!(
+            loaded.node().locks().membership().lock_type(),
+            LockType::Write
+        );
+        assert!(loaded.node().locks().membership().contains(&tx));
+        assert_eq!(loaded.node().locks().membership_generation(), 1);
     }
 
     #[tokio::test]
@@ -2094,8 +2099,8 @@ mod tests {
         assert_eq!(entry.current, current);
         assert_eq!(entry.lock_type(), LockType::Write);
         assert_eq!(entry.lock_holders(), std::slice::from_ref(&tx));
-        assert_eq!(node.membership_generation(), 1);
-        assert!(!node.membership_lock().contains(&tx));
+        assert_eq!(node.locks().membership_generation(), 1);
+        assert!(!node.locks().membership().contains(&tx));
     }
 
     #[tokio::test]
@@ -2137,7 +2142,7 @@ mod tests {
         ctx.monitor.begin_tx(&gate);
         ctx.monitor.begin_tx(&tx);
         let mut node = Node::leaf(LeafBody::new());
-        node.set_structural_gate(gate);
+        node.locks_mut().set_structural_gate(gate);
         replace_root(&ctx, &node).await;
 
         let waiting_locker = locker.clone();
@@ -2175,7 +2180,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(loaded.node().structural_gate().holders().is_empty());
+        assert!(loaded.node().locks().structural_gate().holders().is_empty());
         assert_eq!(
             loaded.entries().lookup(b"target").unwrap().lock_holders(),
             std::slice::from_ref(&tx)
@@ -2190,7 +2195,7 @@ mod tests {
         let mut created = LeafEntry::new(b"z");
         created.replace_create_lock(tx);
         let mut node = Node::leaf(LeafBody::from_entries([existing, created]));
-        node.add_membership_writer(tx);
+        node.locks_mut().add_membership_writer(tx);
         let content_limit = node.content_encoded_len() - 1;
         let node_max_bytes = node.encoded_len() + 64;
         let policy = NodeSizePolicy::builder()
@@ -2233,8 +2238,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(loaded.node().structural_gate().holders().is_empty());
-        assert!(!loaded.node().membership_lock().contains(&tx));
+        assert!(loaded.node().locks().structural_gate().holders().is_empty());
+        assert!(!loaded.node().locks().membership().contains(&tx));
     }
 
     #[tokio::test]
@@ -2254,9 +2259,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(loaded.node().structural_gate().holders().is_empty());
-        assert!(loaded.node().membership_lock().holders().is_empty());
-        assert_eq!(loaded.node().membership_generation(), 0);
+        assert!(loaded.node().locks().structural_gate().holders().is_empty());
+        assert!(loaded.node().locks().membership().holders().is_empty());
+        assert_eq!(loaded.node().locks().membership_generation(), 0);
     }
 
     #[tokio::test]
@@ -2280,9 +2285,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(loaded.node().membership_lock().lock_type(), LockType::Read);
-        assert!(loaded.node().membership_lock().contains(&tx));
-        assert_eq!(loaded.node().membership_generation(), 0);
+        assert_eq!(
+            loaded.node().locks().membership().lock_type(),
+            LockType::Read
+        );
+        assert!(loaded.node().locks().membership().contains(&tx));
+        assert_eq!(loaded.node().locks().membership_generation(), 0);
 
         locker
             .keys()
@@ -2297,8 +2305,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(loaded.node().membership_lock().holders().is_empty());
-        assert_eq!(loaded.node().membership_generation(), 0);
+        assert!(loaded.node().locks().membership().holders().is_empty());
+        assert_eq!(loaded.node().locks().membership_generation(), 0);
     }
 
     // A lock CAS that can still land when its round ends must reach the owner
@@ -2547,7 +2555,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let membership = root.node().membership_lock();
+        let membership = root.node().locks().membership();
         assert!(membership.contains(&older) && !membership.contains(&wounded));
     }
 
@@ -2767,9 +2775,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(loaded.node().structural_gate().holders().is_empty());
-        assert!(loaded.node().membership_lock().holders().is_empty());
-        assert_eq!(loaded.node().membership_generation(), 2);
+        assert!(loaded.node().locks().structural_gate().holders().is_empty());
+        assert!(loaded.node().locks().membership().holders().is_empty());
+        assert_eq!(loaded.node().locks().membership_generation(), 2);
     }
 
     #[tokio::test]
@@ -2836,7 +2844,7 @@ mod tests {
             .await
             .unwrap();
         let mut node = loaded.node().clone();
-        node.set_structural_gate(gate);
+        node.locks_mut().set_structural_gate(gate);
         replace_root(&ctx, &node).await;
 
         let superseded = tokio::time::timeout(
@@ -2855,7 +2863,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(loaded.node().structural_gate().holders(), &[gate]);
+        assert_eq!(loaded.node().locks().structural_gate().holders(), &[gate]);
         let entry = loaded.entries().lookup(key).unwrap();
         assert_eq!(entry.lock_holders(), std::slice::from_ref(&writer));
         assert_eq!(entry.current.writer(), Some(&mk_tid(0, "seed")));
@@ -3971,7 +3979,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            membership(loaded.node().membership_lock()),
+            membership(loaded.node().locks().membership()),
             (vec![old], true)
         );
 
@@ -4000,7 +4008,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            membership(loaded.node().membership_lock()),
+            membership(loaded.node().locks().membership()),
             (vec![young], false)
         );
     }
@@ -4027,7 +4035,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let membership = loaded.node().membership_lock();
+        let membership = loaded.node().locks().membership();
         assert_eq!(membership.lock_type(), LockType::Write);
         let mut expected = vec![old, young];
         expected.sort();
@@ -4598,7 +4606,7 @@ mod tests {
             .await
             .unwrap();
         let observed = loaded.observation().clone();
-        let observed_membership = loaded.node().membership_generation();
+        let observed_membership = loaded.node().locks().membership_generation();
         let barrier = ctx.timeline.currentness_barrier();
 
         // The gated leaf load keeps the round open, so the peer's create and
@@ -4748,7 +4756,7 @@ mod tests {
         );
         let mut root = Node::leaf(LeafBody::new());
         for holder in holders {
-            root.add_membership_reader(*holder);
+            root.locks_mut().add_membership_reader(*holder);
             peer.tx_records
                 .set(&TxRecord::new(*holder, status))
                 .await
@@ -4816,7 +4824,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(loaded.node().membership_lock().holders(), &[writer]);
+        assert_eq!(loaded.node().locks().membership().holders(), &[writer]);
     }
 
     // The holders of a membership read lock leave it only when a membership
@@ -4836,7 +4844,7 @@ mod tests {
         seed_membership_readers(&ctx, memory, &stale, TxCommitStatus::BlindWounded).await;
         let mut root = Node::leaf(LeafBody::new());
         for holder in &holders {
-            root.add_membership_reader(*holder);
+            root.locks_mut().add_membership_reader(*holder);
         }
         replace_root(&ctx, &root).await;
         for holder in &stale {
@@ -4861,7 +4869,7 @@ mod tests {
             .unwrap();
         let mut expected = vec![live, reader];
         expected.sort();
-        assert_eq!(loaded.node().membership_lock().holders(), expected);
+        assert_eq!(loaded.node().locks().membership().holders(), expected);
     }
 
     // While a membership writer must wait for an older reader, wounding a

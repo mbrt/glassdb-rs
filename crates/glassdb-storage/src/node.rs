@@ -430,9 +430,46 @@ pub struct NodeLocks {
     structure: ExclusiveGate,
     membership: GroupLock,
     membership_generation: u64,
-    drop_intent: Option<TxId>,
-    merge_reservation: Option<StructuralIntentId>,
-    leaf_freeze: Option<TxId>,
+    drop_intent: SoleHolder<TxId>,
+    merge_reservation: SoleHolder<StructuralIntentId>,
+    leaf_freeze: SoleHolder<TxId>,
+}
+
+/// A claim on a node that at most one holder has at a time. Another holder
+/// gets the claim only after an explicit release of the current one, which
+/// the caller does after it resolves that holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SoleHolder<T>(Option<T>);
+
+impl<T> Default for SoleHolder<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: PartialEq> SoleHolder<T> {
+    fn holder(&self) -> Option<&T> {
+        self.0.as_ref()
+    }
+
+    /// Gives the claim to `id` if no other holder has it. Returns whether
+    /// `id` holds the claim now.
+    fn install(&mut self, id: T) -> bool {
+        if self.0.as_ref().is_some_and(|holder| *holder != id) {
+            return false;
+        }
+        self.0 = Some(id);
+        true
+    }
+
+    /// Removes the claim if `id` holds it. Returns whether it did.
+    fn release(&mut self, id: &T) -> bool {
+        if self.0.as_ref() != Some(id) {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
 }
 
 impl NodeLocks {
@@ -461,49 +498,36 @@ impl NodeLocks {
 
     /// Returns the transaction preparing a drop of the containing collection.
     pub fn drop_intent(&self) -> Option<&TxId> {
-        self.drop_intent.as_ref()
+        self.drop_intent.holder()
     }
 
-    /// Installs the drop intent owned by `id`.
-    pub fn set_drop_intent(&mut self, id: TxId) {
-        self.drop_intent = Some(id);
+    /// Installs the drop intent of `id` if no other transaction holds one.
+    /// Returns whether `id` holds it now.
+    #[must_use]
+    pub fn install_drop_intent(&mut self, id: TxId) -> bool {
+        self.drop_intent.install(id)
     }
 
     /// Removes the drop intent when it is owned by `id`.
-    pub fn remove_drop_intent(&mut self, id: &TxId) -> bool {
-        if self.drop_intent.as_ref() != Some(id) {
-            return false;
-        }
-        self.drop_intent = None;
-        true
+    pub fn release_drop_intent(&mut self, id: &TxId) -> bool {
+        self.drop_intent.release(id)
     }
 
     /// Returns the freeze identity of a backup that holds this leaf (ADR-120).
     pub fn leaf_freeze(&self) -> Option<&TxId> {
-        self.leaf_freeze.as_ref()
+        self.leaf_freeze.holder()
     }
 
     /// Installs the leaf freeze of the freeze identity `id` if no other
-    /// backup holds one.
-    pub fn set_leaf_freeze(&mut self, id: TxId) -> bool {
-        if self
-            .leaf_freeze
-            .as_ref()
-            .is_some_and(|holder| *holder != id)
-        {
-            return false;
-        }
-        self.leaf_freeze = Some(id);
-        true
+    /// backup holds one. Returns whether `id` holds it now.
+    #[must_use]
+    pub fn install_leaf_freeze(&mut self, id: TxId) -> bool {
+        self.leaf_freeze.install(id)
     }
 
     /// Removes the leaf freeze when it is held by `id`.
-    pub fn remove_leaf_freeze(&mut self, id: &TxId) -> bool {
-        if self.leaf_freeze.as_ref() != Some(id) {
-            return false;
-        }
-        self.leaf_freeze = None;
-        true
+    pub fn release_leaf_freeze(&mut self, id: &TxId) -> bool {
+        self.leaf_freeze.release(id)
     }
 
     /// Closes the structural gate for one structural operation.
@@ -527,26 +551,27 @@ impl NodeLocks {
     /// Returns the structural intent of a merge into this node that can still
     /// land or be abandoned.
     pub fn merge_reservation(&self) -> Option<&StructuralIntentId> {
-        self.merge_reservation.as_ref()
+        self.merge_reservation.holder()
     }
 
-    /// Installs the merge reservation of `intent`.
-    pub fn set_merge_reservation(&mut self, intent: StructuralIntentId) {
-        if self.merge_reservation.as_ref() == Some(&intent) {
-            return;
+    /// Installs the merge reservation of `intent` if no other merge holds
+    /// one. Returns whether `intent` holds it now.
+    #[must_use]
+    pub fn install_merge_reservation(&mut self, intent: StructuralIntentId) -> bool {
+        if self.merge_reservation.holder() == Some(&intent) {
+            return true;
         }
-        self.merge_reservation = Some(intent);
+        if !self.merge_reservation.install(intent) {
+            return false;
+        }
         // Same increase as a structural gate installation.
         self.advance_membership_generation();
+        true
     }
 
     /// Removes the merge reservation when it names `intent`.
-    pub fn remove_merge_reservation(&mut self, intent: &StructuralIntentId) -> bool {
-        if self.merge_reservation.as_ref() != Some(intent) {
-            return false;
-        }
-        self.merge_reservation = None;
-        true
+    pub fn release_merge_reservation(&mut self, intent: &StructuralIntentId) -> bool {
+        self.merge_reservation.release(intent)
     }
 
     /// Installs a shared membership holder without recording write activity.
@@ -583,14 +608,6 @@ impl NodeLocks {
         removed
     }
 
-    /// Removes the transaction's membership lock.
-    ///
-    /// Structural gates have a separate lifecycle and cannot be released by
-    /// ordinary transaction cleanup.
-    pub fn release_membership(&mut self, id: &TxId) -> bool {
-        self.remove_membership_holder(id)
-    }
-
     /// Clears transient holders while preserving the membership generation.
     ///
     /// The leaf freeze stays, so a split copies it to the new right sibling.
@@ -599,7 +616,7 @@ impl NodeLocks {
     fn clear_holders(&mut self) {
         self.structure.clear();
         self.membership.clear();
-        self.merge_reservation = None;
+        self.merge_reservation = SoleHolder::default();
     }
 }
 
@@ -747,9 +764,19 @@ impl Node {
     }
 
     /// Adds the range and entries of `left`, the gated left sibling, to this
-    /// node and reserves this node for the merge of `intent` (ADR-073). Fails
-    /// if the two nodes are at different levels.
+    /// node and reserves this node for the merge of `intent` (ADR-073). Fails,
+    /// and changes nothing, if another merge holds the reservation. Fails if
+    /// the two nodes are at different levels.
     pub fn absorb(&mut self, left: &Node, intent: StructuralIntentId) -> Result<(), StorageError> {
+        if self
+            .locks
+            .merge_reservation()
+            .is_some_and(|reserved| *reserved != intent)
+        {
+            return Err(StorageError::other(
+                "the merge target is reserved by another merge",
+            ));
+        }
         self.body = match (&self.body, &left.body) {
             (NodeBody::Leaf(right), NodeBody::Leaf(left)) => NodeBody::Leaf(
                 LeafBody::from_entries(left.entries().chain(right.entries()).cloned()),
@@ -765,7 +792,7 @@ impl Node {
             _ => return Err(StorageError::other("merge nodes are at different levels")),
         };
         self.low_key = left.low_key.clone();
-        self.locks.set_merge_reservation(intent);
+        assert!(self.locks.install_merge_reservation(intent));
         // An absence read of the left range made while the left node was gated
         // recorded its generation, and stays valid because nothing changed.
         self.locks.membership_generation = self
@@ -780,7 +807,7 @@ impl Node {
     /// below it (ADR-073). Returns `false` and changes nothing if this node
     /// does not hold the merge reservation of `intent`.
     pub fn abandon_merge(&mut self, intent: &StructuralIntentId, boundary: &[u8]) -> bool {
-        if !self.locks.remove_merge_reservation(intent) {
+        if !self.locks.release_merge_reservation(intent) {
             return false;
         }
         match &mut self.body {
@@ -819,74 +846,19 @@ impl Node {
         }
     }
 
-    /// Returns the node's exclusive structural gate.
-    pub fn structural_gate(&self) -> &ExclusiveGate {
-        self.locks.structural_gate()
-    }
-
-    /// Returns the transaction preparing a drop of this node's collection.
-    pub fn drop_intent(&self) -> Option<&TxId> {
-        self.locks.drop_intent()
-    }
-
-    /// Installs a drop intent on this node.
-    pub fn set_drop_intent(&mut self, id: TxId) {
-        self.locks.set_drop_intent(id);
-    }
-
-    /// Clears a drop intent owned by `id`.
-    pub fn remove_drop_intent(&mut self, id: &TxId) -> bool {
-        self.locks.remove_drop_intent(id)
-    }
-
     /// Returns the complete node-level coordination state.
     pub fn locks(&self) -> &NodeLocks {
         &self.locks
     }
 
+    /// Returns the node-level coordination state to change it.
+    pub fn locks_mut(&mut self) -> &mut NodeLocks {
+        &mut self.locks
+    }
+
     /// Replaces the node-level coordination state.
     pub fn set_locks(&mut self, locks: NodeLocks) {
         self.locks = locks;
-    }
-
-    /// Closes the structural gate for one structural operation.
-    pub fn set_structural_gate(&mut self, id: TxId) {
-        self.locks.set_structural_gate(id);
-    }
-
-    /// Opens the structural gate when held by `id`.
-    pub fn remove_structural_gate(&mut self, id: &TxId) -> bool {
-        self.locks.remove_structural_gate(id)
-    }
-
-    /// Removes the merge reservation when it names `intent`.
-    pub fn remove_merge_reservation(&mut self, intent: &StructuralIntentId) -> bool {
-        self.locks.remove_merge_reservation(intent)
-    }
-
-    /// Returns the leaf membership lock.
-    pub fn membership_lock(&self) -> &GroupLock {
-        self.locks.membership()
-    }
-
-    /// Installs a membership-read holder without recording membership activity.
-    pub fn add_membership_reader(&mut self, id: TxId) {
-        self.locks.add_membership_reader(id);
-    }
-
-    /// Adds a membership writer and records the membership activity.
-    pub fn add_membership_writer(&mut self, id: TxId) {
-        self.locks.add_membership_writer(id);
-    }
-
-    /// Removes a membership-lock holder and records released write activity.
-    pub fn remove_membership_holder(&mut self, id: &TxId) -> bool {
-        self.locks.remove_membership_holder(id)
-    }
-
-    /// Returns the leaf membership generation.
-    pub fn membership_generation(&self) -> u64 {
-        self.locks.membership_generation()
     }
 
     /// Returns the node sequence. A state of the node never repeats while the
@@ -1081,22 +1053,20 @@ impl Node {
             membership_generation: self.locks.membership_generation,
             drop_intent: self
                 .locks
-                .drop_intent
-                .as_ref()
+                .drop_intent()
                 .map(|id| id.as_bytes().to_vec())
                 .unwrap_or_default(),
             drained: self.drained,
             merge_reservation: self
                 .locks
-                .merge_reservation
+                .merge_reservation()
                 .map(|intent| intent.as_bytes().to_vec())
                 .unwrap_or_default(),
             low_key: self.low_key.clone(),
             node_sequence: self.node_sequence,
             leaf_freeze: self
                 .locks
-                .leaf_freeze
-                .as_ref()
+                .leaf_freeze()
                 .map(|id| id.as_bytes().to_vec())
                 .unwrap_or_default(),
         }
@@ -1138,9 +1108,9 @@ impl Node {
                 structure,
                 membership,
                 membership_generation: raw.membership_generation,
-                drop_intent,
-                merge_reservation,
-                leaf_freeze,
+                drop_intent: SoleHolder(drop_intent),
+                merge_reservation: SoleHolder(merge_reservation),
+                leaf_freeze: SoleHolder(leaf_freeze),
             },
             drained: raw.drained,
             node_sequence: raw.node_sequence,
@@ -1254,13 +1224,13 @@ mod tests {
         let gate = tx_id(&[2]);
         let writer = tx_id(&[1]);
         let mut node = Node::leaf(LeafBody::new());
-        node.set_structural_gate(gate);
-        node.add_membership_writer(writer);
+        node.locks_mut().set_structural_gate(gate);
+        node.locks_mut().add_membership_writer(writer);
 
         let decoded = Node::decode(&node.encode()).unwrap();
-        assert_eq!(decoded.structural_gate().holders(), &[gate]);
-        assert_eq!(decoded.membership_lock().holders(), &[writer]);
-        assert_eq!(decoded.membership_generation(), 2);
+        assert_eq!(decoded.locks().structural_gate().holders(), &[gate]);
+        assert_eq!(decoded.locks().membership().holders(), &[writer]);
+        assert_eq!(decoded.locks().membership_generation(), 2);
     }
 
     #[test]
@@ -1268,7 +1238,7 @@ mod tests {
         let intent = intent_id(3);
         let mut target = Node::leaf(LeafBody::from_entries([entry(b"a", 1)]));
         let mut locks = target.locks().clone();
-        locks.set_merge_reservation(intent);
+        assert!(locks.install_merge_reservation(intent));
         target.set_locks(locks);
         let decoded = Node::decode(&target.encode()).unwrap();
         assert_eq!(decoded, target);
@@ -1288,16 +1258,16 @@ mod tests {
         let mut source = Node::leaf(LeafBody::from_entries([entry(b"a", 1)]))
             .with_high_key(Some(b"m".to_vec()))
             .with_right_sibling(Some(id("drained")));
-        source.set_structural_gate(gate);
-        let generation = source.membership_generation();
+        source.locks_mut().set_structural_gate(gate);
+        let generation = source.locks().membership_generation();
 
         source.drain(id("target"));
 
         assert!(source.as_leaf().is_some_and(LeafBody::is_empty));
         assert_eq!(source.high_key(), Some(b"m".as_slice()));
         assert_eq!(source.right_sibling(), Some(id("target")));
-        assert!(source.structural_gate().is_empty());
-        assert_eq!(source.membership_generation(), generation);
+        assert!(source.locks().structural_gate().is_empty());
+        assert_eq!(source.locks().membership_generation(), generation);
         assert!(!source.covers(b"a"));
         assert!(source.split(id("sibling")).is_none());
     }
@@ -1329,7 +1299,7 @@ mod tests {
         assert_eq!(right.high_key(), Some(b"t".as_slice()));
         assert_eq!(right.locks().merge_reservation(), Some(&intent));
         // max(g_L, g_R + 1): absence reads of the gated left range stay valid.
-        assert_eq!(right.membership_generation(), 5);
+        assert_eq!(right.locks().membership_generation(), 5);
 
         let other = intent_id(4);
         assert!(!right.clone().abandon_merge(&other, b"m"));
@@ -1337,7 +1307,21 @@ mod tests {
         assert_eq!(right.as_leaf(), original.as_leaf());
         assert_eq!(right.low_key(), b"m");
         assert_eq!(right.locks().merge_reservation(), None);
-        assert_eq!(right.membership_generation(), 5);
+        assert_eq!(right.locks().membership_generation(), 5);
+    }
+
+    #[test]
+    fn absorb_fails_on_a_target_reserved_by_another_merge() {
+        let left = Node::leaf(LeafBody::from_entries([entry(b"b", 1)]))
+            .with_low_key(b"a".to_vec())
+            .with_high_key(Some(b"m".to_vec()));
+        let mut right =
+            Node::leaf(LeafBody::from_entries([entry(b"n", 2)])).with_low_key(b"m".to_vec());
+        assert!(right.locks_mut().install_merge_reservation(intent_id(4)));
+        let reserved = right.clone();
+
+        assert!(right.absorb(&left, intent_id(3)).is_err());
+        assert_eq!(right, reserved, "a refused absorb changes nothing");
     }
 
     #[test]
@@ -1355,7 +1339,7 @@ mod tests {
             [(b"".as_slice(), id("A")), (b"m".as_slice(), id("B"))]
         );
         assert_eq!(right.as_index().unwrap().child_for(b"c"), Some(id("A")));
-        assert_eq!(right.membership_generation(), 1);
+        assert_eq!(right.locks().membership_generation(), 1);
 
         let error = Node::leaf(LeafBody::new())
             .absorb(&left, intent)
@@ -1462,13 +1446,18 @@ mod tests {
         locks.set_structural_gate(gate);
         locks.set_structural_gate(gate);
         assert_eq!(locks.membership_generation(), 1);
-        locks.set_merge_reservation(intent);
-        locks.set_merge_reservation(intent);
+        assert!(locks.install_merge_reservation(intent));
+        assert!(locks.install_merge_reservation(intent));
+        assert_eq!(locks.membership_generation(), 2);
+        assert!(
+            !locks.install_merge_reservation(intent_id(4)),
+            "another merge waits for the release"
+        );
         assert_eq!(locks.membership_generation(), 2);
 
         assert!(locks.remove_structural_gate(&gate));
-        assert!(locks.remove_merge_reservation(&intent));
-        assert!(!locks.remove_merge_reservation(&intent));
+        assert!(locks.release_merge_reservation(&intent));
+        assert!(!locks.release_merge_reservation(&intent));
         assert_eq!(locks.membership_generation(), 2);
     }
 
@@ -1529,26 +1518,26 @@ mod tests {
         let id = tx_id(&[1]);
         let mut node = Node::leaf(LeafBody::new());
 
-        node.add_membership_reader(id);
-        assert_eq!(node.membership_generation(), 0);
-        assert!(node.remove_membership_holder(&id));
-        assert_eq!(node.membership_generation(), 0);
+        node.locks_mut().add_membership_reader(id);
+        assert_eq!(node.locks().membership_generation(), 0);
+        assert!(node.locks_mut().remove_membership_holder(&id));
+        assert_eq!(node.locks().membership_generation(), 0);
 
-        node.add_membership_writer(id);
-        assert_eq!(node.membership_generation(), 1);
-        node.add_membership_writer(id);
-        assert_eq!(node.membership_generation(), 1);
-        assert!(node.remove_membership_holder(&id));
-        assert_eq!(node.membership_generation(), 2);
-        assert!(!node.remove_membership_holder(&id));
-        assert_eq!(node.membership_generation(), 2);
+        node.locks_mut().add_membership_writer(id);
+        assert_eq!(node.locks().membership_generation(), 1);
+        node.locks_mut().add_membership_writer(id);
+        assert_eq!(node.locks().membership_generation(), 1);
+        assert!(node.locks_mut().remove_membership_holder(&id));
+        assert_eq!(node.locks().membership_generation(), 2);
+        assert!(!node.locks_mut().remove_membership_holder(&id));
+        assert_eq!(node.locks().membership_generation(), 2);
 
         node.locks.advance_membership_generation();
-        assert_eq!(node.membership_generation(), 3);
+        assert_eq!(node.locks().membership_generation(), 3);
 
         node.locks.membership_generation = u64::MAX;
-        node.add_membership_writer(id);
-        assert_eq!(node.membership_generation(), 0);
+        node.locks_mut().add_membership_writer(id);
+        assert_eq!(node.locks().membership_generation(), 0);
     }
 
     #[test]
@@ -1692,8 +1681,8 @@ mod tests {
         src.set_locks(locks);
 
         let (right, _) = src.split(id("newRight")).expect("splittable");
-        assert_eq!(src.membership_generation(), 2);
-        assert_eq!(right.membership_generation(), 2);
+        assert_eq!(src.locks().membership_generation(), 2);
+        assert_eq!(right.locks().membership_generation(), 2);
     }
 
     #[test]
@@ -2046,14 +2035,14 @@ mod tests {
 
         let holder = tx_id(&[0x11]);
         let mut released_gate = never_locked.clone();
-        released_gate.set_structural_gate(holder);
-        assert!(released_gate.remove_structural_gate(&holder));
+        released_gate.locks_mut().set_structural_gate(holder);
+        assert!(released_gate.locks_mut().remove_structural_gate(&holder));
 
         let intent = intent_id(3);
         let mut released_reservation = never_locked.clone();
         let mut locks = released_reservation.locks().clone();
-        locks.set_merge_reservation(intent);
-        assert!(locks.remove_merge_reservation(&intent));
+        assert!(locks.install_merge_reservation(intent));
+        assert!(locks.release_merge_reservation(&intent));
         released_reservation.set_locks(locks);
 
         for released in [released_gate, released_reservation] {
@@ -2069,8 +2058,10 @@ mod tests {
     #[test]
     fn golden_node_locks_encoding() {
         let mut node = Node::leaf(LeafBody::from_entries([golden_entry()]));
-        node.set_structural_gate(TxId::from_bytes([0x11; 16]));
-        node.add_membership_writer(TxId::from_bytes([0x22; 16]));
+        node.locks_mut()
+            .set_structural_gate(TxId::from_bytes([0x11; 16]));
+        node.locks_mut()
+            .add_membership_writer(TxId::from_bytes([0x22; 16]));
 
         let got = node.encode();
         let want = [
@@ -2105,7 +2096,7 @@ mod tests {
 
         let mut reserved = Node::leaf(LeafBody::new());
         let mut locks = reserved.locks().clone();
-        locks.set_merge_reservation(StructuralIntentId::from_bytes([3; 16]));
+        assert!(locks.install_merge_reservation(StructuralIntentId::from_bytes([3; 16])));
         reserved.set_locks(locks);
         let got = reserved.encode();
         let want = [[0x1a, 0x00, 0x38, 0x01, 0x52, 0x10].as_slice(), &[3; 16]].concat();
@@ -2129,5 +2120,24 @@ mod tests {
         .concat();
         assert_eq!(node.encoded_len(), got.len());
         assert_eq!(got, want, "index node encoding drifted: {got:02x?}");
+    }
+
+    #[test]
+    fn a_sole_holder_claim_refuses_another_holder() {
+        let (first, second) = (tx_id(&[1]), tx_id(&[2]));
+        let mut locks = NodeLocks::default();
+        assert!(locks.install_drop_intent(first));
+        assert!(locks.install_drop_intent(first));
+        assert!(!locks.install_drop_intent(second));
+        assert!(!locks.release_drop_intent(&second));
+        assert!(locks.release_drop_intent(&first));
+        assert!(locks.install_drop_intent(second));
+        assert_eq!(locks.drop_intent(), Some(&second));
+
+        assert!(locks.install_leaf_freeze(first));
+        assert!(!locks.install_leaf_freeze(second));
+        assert!(locks.release_leaf_freeze(&first));
+        assert!(locks.install_leaf_freeze(second));
+        assert_eq!(locks.leaf_freeze(), Some(&second));
     }
 }

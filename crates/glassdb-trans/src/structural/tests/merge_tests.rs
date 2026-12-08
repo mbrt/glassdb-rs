@@ -75,7 +75,7 @@ async fn assert_no_intents(s: &TestStore) {
 async fn assert_not_merged(s: &TestStore, left: &[&[u8]], right: &[&[u8]]) {
     let left_node = current_node(s, "L0").await;
     assert!(!left_node.is_drained());
-    assert!(left_node.structural_gate().holders().is_empty());
+    assert!(left_node.locks().structural_gate().holders().is_empty());
     assert_eq!(keys(&left_node), left);
     let right_node = current_node(s, "L1").await;
     assert_eq!(right_node.low_key(), b"m");
@@ -631,7 +631,7 @@ async fn polite_gate_leaves_a_late_holder_pending() {
     );
     let left = current_node(&local, "L0").await;
     assert!(!left.is_drained());
-    assert!(left.structural_gate().holders().is_empty());
+    assert!(left.locks().structural_gate().holders().is_empty());
     assert!(
         left.as_leaf()
             .unwrap()
@@ -681,8 +681,8 @@ async fn a_merge_that_loses_its_drain_abandons_the_absorb() {
                             .unwrap();
                         match loss {
                             DrainLoss::GateRevoked => {
-                                let worker = left.structural_gate().holders()[0];
-                                assert!(left.remove_structural_gate(&worker));
+                                let worker = left.locks().structural_gate().holders()[0];
+                                assert!(left.locks_mut().remove_structural_gate(&worker));
                             }
                             DrainLoss::SourceChangedUnderGate => {
                                 let mut locks = left.locks().clone();
@@ -855,8 +855,8 @@ async fn a_stale_merge_worker_cannot_absorb_a_landed_merge_again() {
             )
             .await
             .unwrap();
-        let worker = left.structural_gate().holders()[0];
-        assert!(left.remove_structural_gate(&worker));
+        let worker = left.locks().structural_gate().holders()[0];
+        assert!(left.locks_mut().remove_structural_gate(&worker));
         assert!(
             peer.store_node(COLL, "L0", &left, Some(&observation))
                 .await
@@ -893,7 +893,7 @@ async fn seed_interrupted_merge(s: &TestStore, sp: &Restructurer, crash: MergeCr
     let fresh = || Requirement::after(s.timeline.currentness_barrier());
     let worker = TxId::with_priority(1, b"merge-worker");
     let (mut left, observed) = s.load_node(COLL, "L0", fresh()).await.unwrap();
-    left.set_structural_gate(worker);
+    left.locks_mut().set_structural_gate(worker);
     assert!(
         s.store_node(COLL, "L0", &left, Some(&observed))
             .await
@@ -901,7 +901,7 @@ async fn seed_interrupted_merge(s: &TestStore, sp: &Restructurer, crash: MergeCr
     );
     let (left, gated) = s.load_node(COLL, "L0", fresh()).await.unwrap();
     let (mut right, observed) = s.load_node(COLL, "L1", fresh()).await.unwrap();
-    let generation = right.membership_generation();
+    let generation = right.locks().membership_generation();
     let intent_id = test_intent_id("M");
     s.write_structural_intent(
         "M",
@@ -953,7 +953,7 @@ async fn seed_interrupted_merge(s: &TestStore, sp: &Restructurer, crash: MergeCr
     }
 
     let (mut right, observed) = s.load_node(COLL, "L1", fresh()).await.unwrap();
-    assert!(right.remove_merge_reservation(&intent_id));
+    assert!(right.locks_mut().release_merge_reservation(&intent_id));
     assert!(
         s.store_node(COLL, "L1", &right, Some(&observed))
             .await
@@ -981,7 +981,7 @@ async fn recovery_finishes_a_drained_merge_and_abandons_the_others() {
             MergeCrash::Ready | MergeCrash::Absorb => {
                 assert_not_merged(&s, &[b"a", b"b"], &[b"m", b"n"]).await;
                 assert!(
-                    current_node(&s, "L1").await.membership_generation() > generation,
+                    current_node(&s, "L1").await.locks().membership_generation() > generation,
                     "{crash:?}: an absorb that is still in flight must not land"
                 );
             }
@@ -1052,7 +1052,7 @@ async fn recovery_fences_a_late_absorb() {
     entered.notified().await;
 
     let left = current_node(&peer, "L0").await;
-    let worker = left.structural_gate().holders()[0];
+    let worker = left.locks().structural_gate().holders()[0];
     assert_eq!(
         recovering.mon.preempt_tx(&worker).await.unwrap(),
         TxFinalStatus::Aborted

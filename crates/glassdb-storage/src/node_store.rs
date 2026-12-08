@@ -714,11 +714,11 @@ fn no_key_lock_outlives_membership(expected: &LeafObservation, node: &Node) -> b
     let (Some(old), Some(leaf)) = (expected.value(), node.as_leaf()) else {
         return true;
     };
-    let before = old.membership_lock();
+    let before = old.locks().membership();
     if before.lock_type() != LockType::Write {
         return true;
     }
-    let after = node.membership_lock();
+    let after = node.locks().membership();
     let left: Vec<&TxId> = before
         .holders()
         .iter()
@@ -1298,7 +1298,7 @@ mod tests {
         assert_eq!(committed.locks(), &locks);
         assert_eq!(committed.node().high_key(), Some(b"m".as_slice()));
         assert_eq!(committed.node().right_sibling(), Some(node_id(9)));
-        assert_eq!(committed.node().membership_lock().holders(), &[holder]);
+        assert_eq!(committed.node().locks().membership().holders(), &[holder]);
     }
 
     #[tokio::test]
@@ -1410,7 +1410,7 @@ mod tests {
         let mut held = LeafEntry::new(b"deleted".to_vec());
         held.replace_write_lock(writer);
         let mut node = Node::leaf(LeafBody::from_entries([held.clone()]));
-        node.add_membership_writer(writer);
+        node.locks_mut().add_membership_writer(writer);
         assert!(
             store
                 .store_node(&collection(), &node_id(1), &node, None)
@@ -1473,8 +1473,8 @@ mod tests {
         let mut kept = LeafEntry::new(b"b".to_vec());
         kept.replace_write_lock(staying);
         let mut node = Node::leaf(LeafBody::from_entries([left.clone(), kept.clone()]));
-        node.add_membership_writer(leaving);
-        node.add_membership_writer(staying);
+        node.locks_mut().add_membership_writer(leaving);
+        node.locks_mut().add_membership_writer(staying);
         assert!(
             store
                 .store_node(&collection(), &node_id(1), &node, None)
@@ -1498,7 +1498,7 @@ mod tests {
             .load_leaf(&node_path(1), Requirement::ANY)
             .await
             .unwrap();
-        let membership = loaded.node().membership_lock();
+        let membership = loaded.node().locks().membership();
         assert_eq!(membership.lock_type(), LockType::Write);
         assert_eq!(membership.holders(), &[staying]);
     }
@@ -1515,11 +1515,13 @@ mod tests {
                 proof,
                 CasRetries::Bounded(8),
                 |mut node, _| {
-                    std::future::ready(Ok::<_, StorageError>(if node.remove_drop_intent(owner) {
-                        Decision::Write(node, ())
-                    } else {
-                        Decision::Done(())
-                    }))
+                    std::future::ready(Ok::<_, StorageError>(
+                        if node.locks_mut().release_drop_intent(owner) {
+                            Decision::Write(node, ())
+                        } else {
+                            Decision::Done(())
+                        },
+                    ))
                 },
             )
             .await
@@ -1534,7 +1536,7 @@ mod tests {
             .load_node(&collection(), &node_id(1), requirement)
             .await
             .unwrap();
-        node.drop_intent().copied()
+        node.locks().drop_intent().copied()
     }
 
     /// Two stores with their own caches over one backend, as two database
@@ -1555,7 +1557,7 @@ mod tests {
             .load_node(&collection(), &node_id(1), Requirement::ANY)
             .await
             .unwrap();
-        node.set_drop_intent(*owner);
+        assert!(node.locks_mut().install_drop_intent(*owner));
         assert!(
             peer.store_node(&collection(), &node_id(1), &node, Some(&observed))
                 .await
@@ -1592,10 +1594,10 @@ mod tests {
                 CasRetries::Bounded(8),
                 |mut node, _| {
                     std::future::ready(Ok::<_, StorageError>(
-                        if node.drop_intent() == Some(owner) {
+                        if node.locks().drop_intent() == Some(owner) {
                             Decision::Done(())
                         } else {
-                            node.set_drop_intent(*owner);
+                            assert!(node.locks_mut().install_drop_intent(*owner));
                             Decision::Write(node, ())
                         },
                     ))
@@ -1689,7 +1691,7 @@ mod tests {
                     proof,
                     CasRetries::Bounded(8),
                     |mut node, _| {
-                        node.set_drop_intent(owner);
+                        assert!(node.locks_mut().install_drop_intent(owner));
                         std::future::ready(Ok::<_, StorageError>(Decision::Write(node, ())))
                     },
                 )
@@ -1721,10 +1723,10 @@ mod tests {
                 CasRetries::Bounded(8),
                 |mut node, _| {
                     decisions += 1;
-                    let decision = if node.drop_intent().is_some() {
+                    let decision = if node.locks().drop_intent().is_some() {
                         Decision::Stop(())
                     } else {
-                        node.set_drop_intent(other);
+                        assert!(node.locks_mut().install_drop_intent(other));
                         Decision::Write(node, ())
                     };
                     std::future::ready(Ok::<_, StorageError>(decision))
@@ -1764,10 +1766,10 @@ mod tests {
                 Requirement::ANY,
                 CasRetries::Bounded(8),
                 |mut node, _| {
-                    seen.push(node.drop_intent().copied());
-                    let decision = match node.drop_intent() {
+                    seen.push(node.locks().drop_intent().copied());
+                    let decision = match node.locks().drop_intent() {
                         None => {
-                            node.set_drop_intent(first);
+                            assert!(node.locks_mut().install_drop_intent(first));
                             Decision::Advance(node)
                         }
                         Some(_) => Decision::Done(()),
@@ -1804,7 +1806,7 @@ mod tests {
                 Requirement::ANY,
                 CasRetries::Bounded(8),
                 |node, observed| {
-                    seen.push(node.drop_intent().copied());
+                    seen.push(node.locks().drop_intent().copied());
                     let decision = if observed.satisfies(fresh) {
                         Decision::Done(())
                     } else {
@@ -1882,7 +1884,7 @@ mod tests {
                 CasRetries::Bounded(1),
                 |mut node, _| {
                     decisions += 1;
-                    node.set_drop_intent(other);
+                    assert!(node.locks_mut().install_drop_intent(other));
                     std::future::ready(Ok::<_, StorageError>(Decision::<Node, ()>::Advance(node)))
                 },
             )

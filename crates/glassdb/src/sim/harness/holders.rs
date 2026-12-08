@@ -176,11 +176,12 @@ async fn stored_holders(backend: &dyn Backend, db_name: &str) -> StoredHolders {
             }
             let node = Node::decode(&reply.contents).expect("decoding a stored node");
             let structural = node
+                .locks()
                 .structural_gate()
                 .holders()
                 .iter()
                 .map(|id| ("structural_gate", *id))
-                .chain(node.drop_intent().map(|id| ("drop_intent", *id)))
+                .chain(node.locks().drop_intent().map(|id| ("drop_intent", *id)))
                 .chain(node.locks().leaf_freeze().map(|id| ("leaf_freeze", *id)));
             stored
                 .structural
@@ -191,7 +192,7 @@ async fn stored_holders(backend: &dyn Backend, db_name: &str) -> StoredHolders {
             let holders: BTreeSet<TxId> = leaf
                 .entries()
                 .flat_map(|entry| entry.lock_holders().iter().copied())
-                .chain(node.membership_lock().holders().iter().copied())
+                .chain(node.locks().membership().holders().iter().copied())
                 .collect();
             stored.leaves.extend(
                 holders

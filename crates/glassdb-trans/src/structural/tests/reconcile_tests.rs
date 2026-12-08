@@ -80,7 +80,7 @@ async fn seed_gated_root(s: &TestStore, sp: &Restructurer, children: &[(&[u8], &
     let mut root = seed_unpublished_leaf_chain(s, children).await;
     let holder = TxId::with_priority(1, b"live-reconciliation");
     sp.mon.begin_tx(&holder);
-    root.set_structural_gate(holder);
+    root.locks_mut().set_structural_gate(holder);
     let (_, observation) = s
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
         .await
@@ -453,7 +453,7 @@ async fn shutdown_waits_for_a_started_sweep_reconciliation() {
         seeded.as_index(),
         "the parent is reconciled"
     );
-    assert!(root.structural_gate().holders().is_empty());
+    assert!(root.locks().structural_gate().holders().is_empty());
 }
 
 // The gate CAS of a parent reconciliation on an index root stays in doubt,

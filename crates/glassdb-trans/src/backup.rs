@@ -276,9 +276,7 @@ impl Backups {
                 requirement,
                 CasRetries::Unbounded(self.retry),
                 |mut node, _| async move {
-                    let mut locks = node.locks().clone();
-                    Ok::<_, TransError>(if locks.remove_leaf_freeze(id) {
-                        node.set_locks(locks);
+                    Ok::<_, TransError>(if node.locks_mut().release_leaf_freeze(id) {
                         Decision::Write(node, true)
                     } else {
                         Decision::Done(false)
@@ -608,13 +606,12 @@ impl Backups {
                     {
                         return Ok(Decision::Done(Arc::new(node)));
                     }
-                    let mut locks = node.locks().clone();
-                    if let Some(holder) = locks.leaf_freeze().cloned() {
+                    if let Some(holder) = node.locks().leaf_freeze().cloned() {
                         if resolve_tx_conflict(wait, id, &holder).await?.is_none() {
                             // The holder can have left the node (ADR-024).
                             return Ok(Decision::Reload(self.fresh()));
                         }
-                        locks.remove_leaf_freeze(&holder);
+                        node.locks_mut().release_leaf_freeze(&holder);
                     }
                     // A gate holder can write the leaf after the freeze, so
                     // it is resolved first. A wound changes no leaf, so the
@@ -623,8 +620,7 @@ impl Backups {
                         // A holder can have left the leaf (ADR-024).
                         return Ok(Decision::Reload(self.fresh()));
                     }
-                    assert!(locks.set_leaf_freeze(*id));
-                    node.set_locks(locks);
+                    assert!(node.locks_mut().install_leaf_freeze(*id));
                     let written = Arc::new(node.clone());
                     Ok::<_, TransError>(Decision::Write(node, written))
                 },
@@ -665,9 +661,11 @@ impl Backups {
     ) -> Result<bool, TransError> {
         let mut holders = BTreeSet::new();
         match kind {
-            Holders::Gate => holders.extend(node.structural_gate().holders().iter().cloned()),
+            Holders::Gate => {
+                holders.extend(node.locks().structural_gate().holders().iter().cloned())
+            }
             Holders::Keys => {
-                let membership = node.membership_lock();
+                let membership = node.locks().membership();
                 if membership.lock_type() != LockType::Read {
                     holders.extend(membership.holders().iter().cloned());
                 }

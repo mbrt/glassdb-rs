@@ -832,7 +832,7 @@ mod tests {
             "metadata mutation must not advance the data-root revision"
         );
 
-        root.add_membership_reader(tx_id(&[1]));
+        root.locks_mut().add_membership_reader(tx_id(&[1]));
         assert!(
             nodes
                 .store_root(&collection, &root, &root_after_record_write)

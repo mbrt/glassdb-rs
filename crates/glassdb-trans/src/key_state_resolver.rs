@@ -212,7 +212,7 @@ impl KeyStateResolver {
         pending: PendingHolders,
         requirement: Requirement,
     ) -> Result<(), TransError> {
-        let Some(holder) = node.drop_intent() else {
+        let Some(holder) = node.locks().drop_intent() else {
             return Ok(());
         };
         let status = match pending {
@@ -253,11 +253,12 @@ impl KeyStateResolver {
         own_lock_holder: Option<&TxId>,
         requirement: Requirement,
     ) -> Result<Vec<TxId>, StorageError> {
-        if node.membership_lock().lock_type() != LockType::Write {
+        if node.locks().membership().lock_type() != LockType::Write {
             return Ok(Vec::new());
         }
         let holders: Vec<TxId> = node
-            .membership_lock()
+            .locks()
+            .membership()
             .holders()
             .iter()
             .filter(|holder| own_lock_holder != Some(*holder))
@@ -331,7 +332,7 @@ impl KeyStateResolver {
         own_lock_holder: Option<&TxId>,
         requirement: Requirement,
     ) -> Result<bool, TransError> {
-        let membership = node.membership_lock();
+        let membership = node.locks().membership();
         let holds_membership = membership.lock_type() == LockType::Write
             && entry
                 .lock_holders()
@@ -860,7 +861,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut node = Node::leaf(glassdb_storage::LeafBody::new());
-            node.set_drop_intent(dropper);
+            assert!(node.locks_mut().install_drop_intent(dropper));
             let (state, _background) = harness.resolver();
 
             let after = match state
@@ -882,7 +883,8 @@ mod tests {
                 .set(&TxRecord::new(committed, TxCommitStatus::Committed))
                 .await
                 .unwrap();
-            node.set_drop_intent(committed);
+            assert!(node.locks_mut().release_drop_intent(&dropper));
+            assert!(node.locks_mut().install_drop_intent(committed));
             assert!(matches!(
                 state.ensure_collection_live(&node, pending, after).await,
                 Err(TransError::StaleCollection)
