@@ -6,6 +6,10 @@
 //! instance. Each backup that completes must restore to a state with the same
 //! total. A backup that sees a transfer only in part breaks the total.
 //!
+//! A backup that loses its lease fails, and no run checks it. The lease can
+//! expire in a run without transport failures too, because the simulation
+//! latency can delay a lease refresh past the pending timeout.
+//!
 //! A shared clock numbers the start and the end of each transfer. Each
 //! transfer also writes its start into the mark of its client. A restored
 //! backup must hold each transfer that ended before the backup started or
@@ -13,7 +17,7 @@
 //! backup returned. So a backup that holds a transfer, but not a transfer that
 //! ended before it started, fails.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -61,12 +65,16 @@ pub enum BankOp {
 pub struct BankWorkload {
     /// The operations of each client.
     pub clients: Vec<Vec<BankOp>>,
+    /// The number of backups that the runs of this workload and its clones
+    /// restored and checked.
+    pub verified_backups: Arc<AtomicUsize>,
 }
 
 impl Default for BankWorkload {
     fn default() -> Self {
         Self {
             clients: vec![Vec::new(); CLIENT_COUNT],
+            verified_backups: Arc::default(),
         }
     }
 }
@@ -91,7 +99,10 @@ impl<'a> Arbitrary<'a> for BankWorkload {
             }
             clients.push(ops);
         }
-        Ok(Self { clients })
+        Ok(Self {
+            clients,
+            verified_backups: Arc::default(),
+        })
     }
 }
 
@@ -302,7 +313,13 @@ impl SimWorkload for BankWorkload {
             BankOp::Backup => {
                 let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
                 let start = state.tick();
-                db.backup(dest.clone(), BACKUP_NAME).await?;
+                match db.backup(dest.clone(), BACKUP_NAME).await {
+                    Ok(_) => {}
+                    // The backup lost its lease. A failed backup writes no
+                    // manifest, so there is nothing to restore.
+                    Err(Error::Unavailable(_)) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
                 let end = state.tick();
                 state
                     .backups
@@ -330,6 +347,7 @@ impl SimWorkload for BankWorkload {
             assert_total(&restored, &context).await;
             assert_cut(&restored, backup, &completed, &context).await;
             restored.shutdown().await;
+            self.verified_backups.fetch_add(1, Ordering::SeqCst);
         }
     }
 }

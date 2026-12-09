@@ -9,8 +9,8 @@ use glassdb_concurr::RetrySchedule;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, LeafBody,
-    LeafObservation, Node, NodeStore, Requirement, StorageError, Timeline, YieldRequestStore,
+    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, LeafBody, Node,
+    NodeStore, Requirement, StorageError, Timeline, YieldRequestStore,
 };
 
 use super::{CollectionChange, CollectionOp};
@@ -211,7 +211,7 @@ impl CollectionLifecycle {
                     .scan_nodes(collection, cursor.as_ref(), requirement)
                     .await?;
                 for (_, observed) in page.nodes {
-                    deleted += u64::from(self.delete_current_node(observed).await?);
+                    deleted += u64::from(self.nodes.delete_current_node(observed).await?);
                 }
                 match page.next {
                     Some(next) => cursor = Some(next),
@@ -224,31 +224,10 @@ impl CollectionLifecycle {
                 .reads()
                 .load_root_state(collection, requirement)
                 .await?;
-            deleted += u64::from(self.delete_current_node(root).await?);
+            deleted += u64::from(self.nodes.delete_current_node(root).await?);
             deleted += u64::from(self.delete_current_record(collection, requirement).await?);
         }
         Ok(deleted)
-    }
-
-    /// Deletes the node of `observed`, or its current state if another
-    /// cleaner changed it, and returns whether the node existed.
-    async fn delete_current_node(&self, mut observed: LeafObservation) -> Result<bool, TransError> {
-        while observed.exists() {
-            match self.nodes.delete_node(&observed).await {
-                Ok(()) => return Ok(true),
-                // Another cleaner changed the node after this instance cached
-                // it. The rejected delete removed the old state from the cache,
-                // so the load at `ANY` reads the current state.
-                Err(StorageError::Precondition) => {}
-                Err(error) => return Err(error.into()),
-            }
-            observed = self
-                .nodes
-                .reads()
-                .load_node_at_state(observed.path(), Requirement::ANY)
-                .await?;
-        }
-        Ok(false)
     }
 
     /// Deletes the current record of `collection`, and returns whether it

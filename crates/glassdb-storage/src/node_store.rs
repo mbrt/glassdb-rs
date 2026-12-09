@@ -497,6 +497,35 @@ impl NodeStore {
         Ok(())
     }
 
+    /// Deletes the node of `observed`, or its current state if another writer
+    /// changed it, and returns whether the node existed.
+    ///
+    /// The caller must prove two things: that no reader can reach the node,
+    /// so the current state is safe to delete, and that other writers change
+    /// it a bounded number of times, so the loop ends.
+    pub async fn delete_current_node(
+        &self,
+        mut observed: LeafObservation,
+    ) -> Result<bool, StorageError> {
+        while observed.exists() {
+            match self.delete_node(&observed).await {
+                Ok(()) => return Ok(true),
+                // Another writer changed the node after this instance cached
+                // it.
+                Err(StorageError::Precondition) => {}
+                Err(error) => return Err(error),
+            }
+            // Proof for a missing node: shared local knowledge (same cache).
+            // The rejected delete removed the old state from the cache, so an
+            // absence comes from a read or a delete after the rejection.
+            observed = self
+                .reads()
+                .load_node_at_state(observed.path(), Requirement::ANY)
+                .await?;
+        }
+        Ok(false)
+    }
+
     /// Lists observed standalone nodes under one collection-ID prefix
     /// prefix, including temporarily unreachable structural nodes.
     ///
