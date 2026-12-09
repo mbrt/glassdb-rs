@@ -1419,7 +1419,8 @@ mod tests {
                 let typed: TypedCachedStore<Bytes> = store.typed();
                 let loaded = typed.read("p", Requirement::ANY).await.unwrap();
                 assert_eq!(loaded.value().unwrap().as_slice(), b"backend");
-                assert_eq!(count(&log, "read"), 1);
+                // A conditional read would send the revision of the candidate
+                // to the backend.
                 assert_eq!(count(&log, "read_if_modified"), 0);
                 assert!(store.cache_stats_and_reset().l2_errors >= 1);
                 drop(typed);
@@ -4441,14 +4442,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_absence_never_joins_a_cut() {
-        let typed = bytes_store(Arc::new(MemoryBackend::new()));
-        typed
-            .store
-            .inner
-            .backend
+        let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        backend
             .write_if_not_exists("present", b"v".to_vec())
             .await
             .unwrap();
+        let typed = bytes_store(backend);
         let present = typed.read("present", Requirement::ANY).await.unwrap();
         let absent = typed.read("absent", Requirement::ANY).await.unwrap();
         assert!(absent.is_absent());

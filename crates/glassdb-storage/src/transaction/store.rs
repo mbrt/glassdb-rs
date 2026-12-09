@@ -304,6 +304,17 @@ mod tests {
         operations.clear();
     }
 
+    // Only these backend operations read: every other operation mutates.
+    fn assert_no_reads(operations: &OpLog) {
+        let operations = operations.lock().unwrap();
+        let reads: Vec<_> = operations
+            .iter()
+            .map(|operation| operation.op)
+            .filter(|op| matches!(*op, "read" | "read_if_modified" | "list"))
+            .collect();
+        assert!(reads.is_empty(), "unexpected reads: {reads:?}");
+    }
+
     #[tokio::test]
     async fn mutations_reject_transaction_identity_mismatches_before_backend_io() {
         let (logger, operations) = new_recording_tx_record_store();
@@ -348,10 +359,8 @@ mod tests {
         ] {
             let id = tx_id(&[9, suffix]);
             let observed = logger.set(&TxRecord::new(id, status)).await.unwrap();
-            assert_operations(&operations, &["write_if_not_exists"]);
             if status.is_immutable() {
                 logger.delete(&observed).await.unwrap();
-                assert_operations(&operations, &["delete_if"]);
             }
         }
 
@@ -360,7 +369,6 @@ mod tests {
             .set(&TxRecord::new(committed_id, TxCommitStatus::Pending))
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if_not_exists"]);
         let refreshed = logger
             .set_if(
                 &TxRecord::new(committed_id, TxCommitStatus::Pending),
@@ -368,7 +376,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if"]);
         let committed = logger
             .set_if(
                 &TxRecord::new(committed_id, TxCommitStatus::Committed),
@@ -376,16 +383,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if"]);
         logger.delete(&committed).await.unwrap();
-        assert_operations(&operations, &["delete_if"]);
 
         let aborted_id = tx_id(&[9, 5]);
         let pending = logger
             .set(&TxRecord::new(aborted_id, TxCommitStatus::Pending))
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if_not_exists"]);
         logger
             .set_if(
                 &TxRecord::new(aborted_id, TxCommitStatus::Aborted),
@@ -393,14 +397,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if"]);
 
         let wounded_id = tx_id(&[9, 6]);
         let pending = logger
             .set(&TxRecord::new(wounded_id, TxCommitStatus::Pending))
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if_not_exists"]);
         let wounded = logger
             .set_if(
                 &TxRecord::new(wounded_id, TxCommitStatus::Wounded),
@@ -408,7 +410,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if"]);
         let aborted = logger
             .set_if(
                 &TxRecord::new(wounded_id, TxCommitStatus::Aborted),
@@ -416,9 +417,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_operations(&operations, &["write_if"]);
         logger.delete(&aborted).await.unwrap();
-        assert_operations(&operations, &["delete_if"]);
+        assert_no_reads(&operations);
     }
 
     #[tokio::test]

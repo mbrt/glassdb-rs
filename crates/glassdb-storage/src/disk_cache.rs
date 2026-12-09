@@ -176,7 +176,7 @@ impl PersistentCache {
     }
 
     /// Reports whether the cache opened and did not start its shutdown.
-    #[cfg(any(test, all(feature = "sim", sim)))]
+    #[cfg(all(feature = "sim", sim))]
     pub(crate) fn is_enabled(&self) -> bool {
         self.inner
             .as_ref()
@@ -716,7 +716,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let first_id = id(1);
         let cache = open(&dir, first_id).await;
-        assert!(cache.is_enabled());
         publish_at(&cache, "db/object", b"r1", b"body", point(17));
         cache.shutdown().await;
         drop(cache);
@@ -724,7 +723,6 @@ mod tests {
         let opened = open_result(&dir, first_id).await;
         assert_eq!(opened.last_sequence_point, Some(point(17)));
         let reopened = opened.cache;
-        assert!(reopened.is_enabled());
         let got = reopened.lookup(Arc::from("db/object")).await.unwrap();
         assert_eq!(got.revision, b"r1");
         assert_eq!(got.body, b"body");
@@ -1334,7 +1332,11 @@ mod tests {
         // aborts the worker. The detached sync still holds the file and its lock.
         gate.send(false).unwrap();
         cache.shutdown().await;
-        assert!(!cache.is_enabled());
+        assert!(
+            cache
+                .begin_change("db/object", Arc::new(PathChanges::default()))
+                .is_none()
+        );
         drop(cache);
 
         // The detached sync returns only after an open found the lock held.
@@ -1344,7 +1346,12 @@ mod tests {
         };
         let (opened, ()) = tokio::join!(open_cache(config(&dir)), release);
 
-        assert!(opened.cache.is_enabled());
+        assert!(
+            opened
+                .cache
+                .begin_change("db/object", Arc::new(PathChanges::default()))
+                .is_some()
+        );
         opened.cache.shutdown().await;
     }
 
@@ -1777,9 +1784,11 @@ mod tests {
         .cache
     }
 
-    /// Returns `count` paths, each in a different index bucket.
-    fn paths_in_different_buckets(cache: &PersistentCache, count: usize) -> Vec<Arc<str>> {
-        let format = &cache.inner.as_ref().unwrap().shared.disk.format;
+    /// Returns `count` paths, each in a different index bucket of a cache that
+    /// the test helpers open: compact geometry, [`config`] capacity, database
+    /// `db` and [`id`]`(1)`.
+    fn paths_in_different_buckets(count: usize) -> Vec<Arc<str>> {
+        let format = CacheFormat::new(COMPACT_GEOMETRY, TEST_CAPACITY, "db", id(1)).unwrap();
         let mut buckets = Vec::new();
         let mut paths = Vec::new();
         for candidate in 0.. {
@@ -1808,7 +1817,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let media = FailingMedia::new();
         let cache = open_failing(&dir, &media).await;
-        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(2)).unwrap();
         publish(&cache, &changed, b"r1", b"old");
         publish(&cache, &other, b"r1", b"other");
         assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");
@@ -1832,7 +1841,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let media = FailingMedia::new();
         let cache = open_failing(&dir, &media).await;
-        let [first, second] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        let [first, second] = <[_; 2]>::try_from(paths_in_different_buckets(2)).unwrap();
         publish(&cache, &first, b"r1", b"first");
         publish(&cache, &second, b"r1", b"second");
         assert_eq!(revision_of(&cache, &first).await.unwrap(), b"r1");
@@ -1882,7 +1891,7 @@ mod tests {
     async fn exhausted_change_limit_makes_the_bucket_of_the_path_dirty() {
         let dir = TempDir::new().unwrap();
         let cache = open(&dir, id(1)).await;
-        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(2)).unwrap();
         publish(&cache, &changed, b"r1", b"old");
         publish(&cache, &other, b"r1", b"other");
         assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");
@@ -1905,7 +1914,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
         let cache = open_sim_result(&dir, id(1), media.clone()).await.cache;
-        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(&cache, 2)).unwrap();
+        let [changed, other] = <[_; 2]>::try_from(paths_in_different_buckets(2)).unwrap();
         publish(&cache, &changed, b"r1", b"old");
         publish(&cache, &other, b"r1", b"other");
         assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");

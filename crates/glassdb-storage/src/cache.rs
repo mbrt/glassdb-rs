@@ -857,11 +857,15 @@ mod tests {
         res
     }
 
+    // The shard count comes from the host parallelism, and no constructor sets
+    // it. The simulation has one shard, so the test cannot run there. A native
+    // host with one CPU also has one shard and skips the test.
+    #[cfg(not(sim))]
     #[test]
     fn sharded() {
         let n = shard::count();
         if n < 2 {
-            return; // sharded behavior requires parallelism >= 2
+            return;
         }
         // Per-shard budget of exactly 6 bytes.
         let c = Cache::new(6 * n);
