@@ -4126,8 +4126,10 @@ mod tests {
         let took = started.elapsed();
         coord.close().await;
 
-        // The jitter of the first delay of 200 ms is at most one half.
-        assert!(took >= Duration::from_millis(100), "{took:?}");
+        // The jitter lowers a delay by at most one half. The jitter factor is
+        // private to `glassdb_concurr`, so the half stays a literal.
+        let first_wait = CoordinatorConfig::default().retry.wait.initial_interval;
+        assert!(took >= first_wait / 2, "{took:?}");
     }
 
     // A member that never stages, but exposes whether the coordinator attributed

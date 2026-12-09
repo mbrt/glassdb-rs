@@ -265,7 +265,13 @@ async fn merge_compacts_the_cold_tombstones_of_its_target() {
             ..TopologyStats::default()
         }
     );
-    assert_eq!(gc_hints.pending(), deleted);
+    // The GC hint feed is the seam between restructuring and GC. Its queue
+    // order is not a contract.
+    let mut pending = gc_hints.pending();
+    pending.sort();
+    let mut expected = deleted.to_vec();
+    expected.sort();
+    assert_eq!(pending, expected);
 }
 
 // Without this veto, a merge could undo each capacity split when no soft limit

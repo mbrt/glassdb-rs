@@ -1427,6 +1427,9 @@ async fn direct_commit_replays_only_a_certified_superseded_read() {
             outcome: MemberOutcome::Moved
         }
     ));
+    // Only `structural` can give the sink a recording policy, and the
+    // restructurer that acts on a hint is dormant and private to the engine
+    // fixture. So the test reads the queued inline pressure candidates.
     assert_eq!(structural_hints.pending_inline_pressure(), 1);
     assert!(matches!(
         resolve_step(
@@ -1807,6 +1810,9 @@ async fn multi_key_aggregate_rejection_is_atomic_and_does_not_hint() {
             completed: 0,
         }
     );
+    // Only `structural` can give the sink a recording policy, and the
+    // restructurer that acts on a hint is dormant and private to the engine
+    // fixture. So the test reads the queued inline pressure candidates.
     assert_eq!(
         tm.direct_commit.structural_hints.pending_inline_pressure(),
         0
@@ -1875,6 +1881,9 @@ async fn cross_key_aggregate_rejection_does_not_hint() {
             outcome: MemberOutcome::Moved
         }
     ));
+    // Only `structural` can give the sink a recording policy, and the
+    // restructurer that acts on a hint is dormant and private to the engine
+    // fixture. So the test reads the queued inline pressure candidates.
     assert_eq!(
         tm.direct_commit.structural_hints.pending_inline_pressure(),
         0
@@ -2158,6 +2167,7 @@ async fn direct_publication_reports_external_predecessors_only() {
     assert!(matches!(external.current, CurrentState::External { .. }));
     let writer = *external.current.writer().unwrap();
     commit_writes(&tm, vec![wa(&key, b"inline")]).await;
+    // The GC hint feed is the seam between direct commit and GC.
     assert_eq!(tm.gc_hints.pending(), vec![writer]);
     commit_writes(&tm, vec![wa(&key, b"next")]).await;
     commit_writes(&tm, vec![wdel(&key)]).await;

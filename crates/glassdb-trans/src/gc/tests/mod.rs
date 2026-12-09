@@ -2418,26 +2418,31 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         change.expected = Some(child.id());
     }
     // GC retains this no-holder parent while the owner acquires its writer.
+    let manifest = TxRecoveryManifest {
+        locks: vec![TxLock::Directory {
+            collection: collection(),
+            typ: LockType::Write,
+        }],
+        collection_changes: vec![TxCollectionChange {
+            parent: collection(),
+            name: change.name.clone(),
+            collection: child.clone(),
+            op,
+        }],
+        prepared_collections: if op == TxCollectionOp::Create {
+            vec![child.clone()]
+        } else {
+            Vec::new()
+        },
+    };
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
-    record.locks = vec![TxLock::Directory {
-        collection: collection(),
-        typ: LockType::Write,
-    }];
-    record.collection_changes = vec![TxCollectionChange {
-        parent: collection(),
-        name: change.name.clone(),
-        collection: child.clone(),
-        op,
-    }];
-    if op == TxCollectionOp::Create {
-        record.prepared_collections = vec![child.clone()];
-    }
+    manifest.clone().apply_to(&mut record);
     if matches!(case, DirectoryWriteBack::LiveValue) {
         record.writes = committed(id, PAST_HORIZON, &[b"k"], &[]).writes;
     }
     owner
         .monitor
-        .begin_persisted_tx(&id, TxRecoveryManifest::from_record(&record))
+        .begin_persisted_tx(&id, manifest)
         .await
         .unwrap();
     let operation = owner.monitor.begin_owner_operation(&id).unwrap();

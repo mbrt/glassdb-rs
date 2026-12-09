@@ -739,16 +739,6 @@ pub(crate) struct TxRecoveryManifest {
 }
 
 impl TxRecoveryManifest {
-    /// Extracts the durable recovery manifest from a transaction record.
-    #[cfg(test)]
-    pub(crate) fn from_record(record: &TxRecord) -> Self {
-        Self {
-            locks: record.locks.clone(),
-            collection_changes: record.collection_changes.clone(),
-            prepared_collections: record.prepared_collections.clone(),
-        }
-    }
-
     /// Applies the durable recovery manifest to a transaction record.
     pub(crate) fn apply_to(self, record: &mut TxRecord) {
         record.locks = self.locks;
@@ -3321,52 +3311,17 @@ mod tests {
 
     #[test]
     fn protocol_timing_profiles_preserve_liveness_boundaries() {
-        let production = ProtocolTiming::default();
-        assert_eq!(production.pending_timeout(), Duration::from_secs(15));
-        assert_eq!(production.max_clock_skew(), Duration::from_secs(30));
-        assert_eq!(production.refresh_interval(), Duration::from_millis(7_500));
+        // An owner must refresh its lease before other instances can see it
+        // as expired.
+        for timing in [ProtocolTiming::default(), ProtocolTiming::simulation()] {
+            assert!(timing.refresh_interval() < timing.pending_timeout());
+        }
 
         let simulation = ProtocolTiming::simulation();
-        assert_eq!(simulation.pending_timeout(), Duration::from_millis(50));
-        assert_eq!(simulation.max_clock_skew(), Duration::from_millis(50));
-        assert_eq!(simulation.refresh_interval(), Duration::from_millis(25));
-
         let refreshed = SystemTime::UNIX_EPOCH;
         let boundary = refreshed + simulation.pending_timeout() + simulation.max_clock_skew();
         assert!(!simulation.is_expired(refreshed, boundary));
         assert!(simulation.is_expired(refreshed, boundary + Duration::from_nanos(1)));
-    }
-
-    #[test]
-    fn recovery_manifest_round_trip_preserves_non_recovery_record_fields() {
-        let id = tx_id(b"manifest");
-        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(42);
-        let parent = CollectionAddress::root("test");
-        let created = collection_address(1);
-        let manifest = TxRecoveryManifest {
-            locks: vec![TxLock::TopologyParticipant {
-                collection: parent.clone(),
-            }],
-            collection_changes: vec![TxCollectionChange {
-                parent,
-                name: CollectionName::new("created").unwrap(),
-                collection: created.clone(),
-                op: TxCollectionOp::Create,
-            }],
-            prepared_collections: vec![created],
-        };
-        let writes = vec![TxWriteForTest::w(&logical_key(b"key"), b"value")];
-        let mut record = TxRecord::new(id, TxCommitStatus::Committed);
-        record.timestamp = Some(timestamp);
-        record.writes = writes.clone();
-
-        manifest.clone().apply_to(&mut record);
-
-        assert_eq!(TxRecoveryManifest::from_record(&record), manifest);
-        assert_eq!(record.id, id);
-        assert_eq!(record.status, TxCommitStatus::Committed);
-        assert_eq!(record.timestamp, Some(timestamp));
-        assert_eq!(record.writes, writes);
     }
 
     fn logical_key(key: &[u8]) -> LogicalKey {

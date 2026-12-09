@@ -142,44 +142,44 @@ mod tests {
     fn transition_table_preserves_handle_invariants() {
         let mut direct = HandleState::new();
         direct.commit();
-        assert_eq!(direct.phase, IdentityPhase::Committed);
-        assert_eq!(direct.validation_mode, ReadValidationMode::Optimistic);
-        assert_eq!(direct.acquisition_mode, AcquisitionMode::Parallel);
+        assert!(!direct.needs_abort());
+        assert!(!direct.should_lock_reads());
+        assert!(!direct.should_acquire_serially());
 
         let mut replayed = HandleState::new();
         for _ in 1..LOCKED_READS_AFTER {
             replayed.fail_optimistic_validation();
-            assert_eq!(replayed.validation_mode, ReadValidationMode::Optimistic);
+            assert!(!replayed.should_lock_reads());
         }
         replayed.fail_optimistic_validation();
-        assert_eq!(replayed.phase, IdentityPhase::New);
-        assert_eq!(replayed.validation_mode, ReadValidationMode::Locked);
+        assert!(!replayed.needs_abort());
+        assert!(replayed.should_lock_reads());
 
         let mut engaged = HandleState::new();
         assert!(engaged.engage());
         assert!(!engaged.engage());
         assert!(engaged.needs_abort());
-        assert_eq!(engaged.phase, IdentityPhase::Engaged);
-        assert_eq!(engaged.validation_mode, ReadValidationMode::Locked);
+        assert!(engaged.should_lock_reads());
 
         engaged.renew();
-        assert_eq!(engaged.phase, IdentityPhase::New);
-        assert_eq!(engaged.validation_mode, ReadValidationMode::Locked);
-        assert_eq!(engaged.acquisition_mode, AcquisitionMode::Parallel);
-        assert_eq!(engaged.renewals, 1);
         assert!(!engaged.needs_abort());
+        assert!(engaged.should_lock_reads());
+        assert!(!engaged.should_acquire_serially());
+        assert_eq!(engaged.renewals(), 1);
+        // The renewed identity is new, so its first engagement is reported.
+        assert!(engaged.engage());
 
         let mut committed = HandleState::new();
         committed.engage();
         committed.commit();
-        assert_eq!(committed.phase, IdentityPhase::Committed);
-        assert_eq!(committed.validation_mode, ReadValidationMode::Locked);
         assert!(!committed.needs_abort());
+        assert!(committed.should_lock_reads());
 
         committed.renew();
-        assert_eq!(committed.phase, IdentityPhase::New);
-        assert_eq!(committed.validation_mode, ReadValidationMode::Locked);
-        assert_eq!(committed.renewals, 1);
+        assert!(!committed.needs_abort());
+        assert!(committed.should_lock_reads());
+        assert_eq!(committed.renewals(), 1);
+        assert!(committed.engage());
 
         let mut serial = HandleState::new();
         serial.engage();
