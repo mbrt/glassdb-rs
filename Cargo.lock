@@ -1638,6 +1638,7 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",
+ "glassdb-concurr",
  "rand 0.10.1",
  "thiserror",
  "tokio",

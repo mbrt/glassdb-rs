@@ -541,8 +541,7 @@ mod tests {
     // GC can reclaim the transaction record of a committed writer after its
     // write-back (ADR-104). So a writer without a record can have committed
     // before the barrier, and the validation waits for its final status. The
-    // paused clock advances past the timeout, but not past the grace for a
-    // missing record, which uses the system clock.
+    // wait ends before one pending timeout, the grace for a missing record.
     #[tokio::test(start_paused = true)]
     async fn read_only_validation_waits_for_a_writer_without_a_record() {
         let (catalog, records, _monitor, timeline, _background) = new_catalog();
@@ -551,7 +550,7 @@ mod tests {
         let generation = parent_with_writer(&records, &parent, &writer).await;
 
         let validation = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            crate::monitor::ProtocolTiming::default().pending_timeout() / 2,
             validate_listing(&catalog, &timeline, &parent, generation),
         )
         .await;

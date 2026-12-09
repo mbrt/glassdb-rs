@@ -3499,9 +3499,8 @@ mod tests {
 
     // An owner abort fails while shutdown drains, so no clean-shutdown work
     // can start any more. The caller runs the retry, and the identity still
-    // gets a final record. The lease expires on the wall clock, so the test
-    // runs in real time with a short lease.
-    #[tokio::test]
+    // gets a final record.
+    #[tokio::test(start_paused = true)]
     async fn an_abort_that_fails_during_shutdown_still_leaves_a_final_record() {
         let hook = Arc::new(HookBackend::new(Arc::new(MemoryBackend::new())));
         let (mon, ctx) = new_test_monitor_with_timing(hook.clone(), ProtocolTiming::simulation());
@@ -3529,8 +3528,7 @@ mod tests {
     // the failure, so the identity gets a final record about one lease after
     // the failure, not two. The clock skew is larger than the lease, as in
     // the default timing, so the absolute lease check cannot decide first.
-    // The lease expires on the wall clock, so the test runs in real time.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn peer_recovery_after_a_failed_abort_waits_one_lease() {
         let lease = Duration::from_secs(1);
         let hook = Arc::new(HookBackend::new(Arc::new(MemoryBackend::new())));
@@ -3731,7 +3729,7 @@ mod tests {
     // Each check counts the decision that it alone makes. A record timestamp
     // far in the past expires the lease at once. A record timestamp far in the
     // future leaves the decision to the observer's clock, as a clock skew can.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stats_count_each_liveness_decision_by_its_check() {
         let timing = ProtocolTiming::new(Duration::from_millis(1), Duration::from_millis(1));
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
@@ -4929,6 +4927,8 @@ mod tests {
             .await
             .unwrap();
         let mut refreshed = pending.value().unwrap().as_ref().clone();
+        // A later refresh, so that the record changes.
+        rt::sleep(Duration::from_secs(1)).await;
         refreshed.timestamp = Some(rt::system_now());
 
         let refresh = Arc::new(Mutex::new(Some((
@@ -5839,7 +5839,7 @@ mod tests {
         assert_eq!(mon.tx_status(&tx).await.unwrap(), TxCommitStatus::Pending);
 
         // No progress for longer than the timeout on the observer's own clock.
-        rt::yield_now().await;
+        rt::sleep(timing.pending_timeout() * 2).await;
 
         // The stalled holder is pinned as wounded, well before its absolute
         // lease would have expired.
@@ -5858,7 +5858,7 @@ mod tests {
             observer.tx_status(&tx).await.unwrap(),
             TxCommitStatus::Pending
         );
-        rt::yield_now().await;
+        rt::sleep(timing.pending_timeout() * 2).await;
 
         owner
             .tx_records

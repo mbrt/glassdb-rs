@@ -43,6 +43,22 @@ async fn timeout_prefers_a_future_that_is_ready_at_the_deadline() {
     }
 }
 
+// Leases expire on the wall clock, so with `test-util` a test on a paused clock
+// can wait for one.
+#[tokio::test(start_paused = true)]
+async fn paused_clock_moves_wall_time() {
+    let wait = Duration::from_secs(3600);
+    let wall = rt::system_now();
+    let clock = tokio::time::Instant::now();
+    assert_eq!(rt::system_now(), wall, "wall time moved without the clock");
+    rt::sleep(wait).await;
+    assert!(clock.elapsed() >= wait);
+    assert_eq!(
+        rt::system_now().duration_since(wall).unwrap(),
+        clock.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn live_clock_never_ends_a_wait_early() {
     for wait in WAITS {

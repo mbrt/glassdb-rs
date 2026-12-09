@@ -114,6 +114,11 @@ These rules add the problems that reviews of GlassDB found most often.
   production code to read it. If no public signal exists, put a `// Probe:`
   comment above the item that says why. Mark helpers for tests with
   `// Fixture:`.
+- Run tests on paused Tokio time (`start_paused = true`) or in the simulation
+  harness. Use real time only for real file or network I/O that a paused
+  clock would time out, or to test the live clock. If the paused tests of a
+  crate need wall time to follow the clock, the crate turns on the
+  `glassdb-concurr` feature `test-util` in its dev-dependencies.
 - Do not test performance-only internals, such as timer rounding or shard
   counts. Benchmarks measure them.
 - Assert the precondition that a test depends on, so that the test cannot

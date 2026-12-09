@@ -178,7 +178,7 @@ async fn a_worker_that_keeps_its_gate_lists_it_in_its_final_record() {
 // A worker whose gate CAS can still land is abandoned as pinned. If that
 // abort fails, a younger worker of the same database instance must still get
 // the gate, through the lease of the abandoned worker.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_younger_worker_gets_the_gate_after_an_abandoned_worker_abort_fails() {
     let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
     let s = store_with_backend(hook.clone());
@@ -186,8 +186,6 @@ async fn a_younger_worker_gets_the_gate_after_an_abandoned_worker_abort_fails() 
         .await
         .unwrap();
     let bg = Arc::new(Background::new());
-    // The lease expires on the wall clock, so the test runs in real time
-    // with a short lease.
     let mon = s.foundation.monitor_for(
         &bg,
         RetrySchedule::default(),
