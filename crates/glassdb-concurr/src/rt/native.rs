@@ -25,8 +25,9 @@ pub enum ModelTimeError {
 ///
 /// A speedup of `N` makes one wall second advance model time by `N` seconds.
 /// The setting must be installed before any model-time observation or wait.
-/// Explicit configuration also anchors wall timestamps to model monotonic time;
-/// an unconfigured process defaults to live real time at speed `1`.
+/// Explicit configuration also anchors wall timestamps to model monotonic time,
+/// as the `test-util` feature does. Otherwise a process runs at speed `1` and
+/// reads the host wall clock.
 pub fn set_model_time_speedup(speedup: f64) -> Result<(), ModelTimeError> {
     if !(speedup.is_finite()
         && speedup > 0.0
@@ -131,23 +132,34 @@ impl Add<Duration> for Instant {
 
 struct WallAnchor {
     system: SystemTime,
-    instant: Instant,
+    instant: tokio::time::Instant,
 }
 
 /// The current wall-clock time in the process's model-time domain.
+///
+/// With model time or the `test-util` feature, wall time follows the clock of
+/// the ambient runtime from one anchor per process. A paused Tokio clock
+/// starts at the real instant, so each runtime starts near the real wall time,
+/// and then wall time moves only when the runtime clock moves.
 pub fn system_now() -> SystemTime {
-    if !model_time().anchored_wall {
+    if !cfg!(feature = "test-util") && !model_time().anchored_wall {
         return SystemTime::now();
     }
     static ANCHOR: OnceLock<WallAnchor> = OnceLock::new();
     let anchor = ANCHOR.get_or_init(|| WallAnchor {
         system: SystemTime::now(),
-        instant: Instant::now(),
+        // The real instant, and not the runtime clock, so that the anchor of
+        // one paused runtime does not shift the wall time of the next one.
+        instant: tokio::time::Instant::from_std(std::time::Instant::now()),
     });
-    anchor
-        .system
-        .checked_add(anchor.instant.elapsed())
-        .expect("model wall time exceeded SystemTime's range")
+    let now = tokio::time::Instant::now();
+    match now.checked_duration_since(anchor.instant) {
+        Some(ahead) => anchor.system.checked_add(model_elapsed(ahead)),
+        None => anchor
+            .system
+            .checked_sub(model_elapsed(anchor.instant.duration_since(now))),
+    }
+    .expect("model wall time exceeded SystemTime's range")
 }
 
 /// The resolution of Tokio timers. On a live clock, the driver parks for a

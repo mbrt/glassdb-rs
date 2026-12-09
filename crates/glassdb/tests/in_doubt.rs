@@ -624,12 +624,12 @@ async fn local_write_after_in_doubt_locked_commit(landed: bool) {
     db.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn local_write_recovers_after_a_commit_did_not_land() {
     local_write_after_in_doubt_locked_commit(false).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn local_write_recovers_after_an_unconfirmed_commit_landed() {
     local_write_after_in_doubt_locked_commit(true).await;
 }
@@ -931,9 +931,8 @@ async fn a_pending_create_in_doubt_replays_under_a_new_identity() {
 /// the owner caches the object as absent when its abort reclaims the
 /// collection. The create then lands before GC deletes the aborted record. GC
 /// in the same instance must delete the object, and must not trust the cached
-/// absence. GC retention follows the system clock, so this test runs in real
-/// time with a short pending timeout.
-#[tokio::test]
+/// absence.
+#[tokio::test(start_paused = true)]
 async fn gc_deletes_a_prepared_object_whose_create_lands_after_the_abort() {
     for object in ["/_r", "/_i"] {
         gc_deletes_a_late_prepared_create(object).await;

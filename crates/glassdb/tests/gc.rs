@@ -202,7 +202,8 @@ async fn full_gc_checks_every_page_and_reports_records_it_keeps() {
     tx_records.set(&record).await.unwrap();
     let young = TxId::with_priority(2, b"young");
     let mut record = TxRecord::new(young, TxCommitStatus::Aborted);
-    record.timestamp = Some(glassdb_concurr::rt::system_now());
+    // Young, but old enough that it expires before one horizon passes.
+    record.timestamp = Some(glassdb_concurr::rt::system_now() - Duration::from_secs(1));
     tx_records.set(&record).await.unwrap();
 
     let before = db.stats().gc;
@@ -225,8 +226,10 @@ async fn full_gc_checks_every_page_and_reports_records_it_keeps() {
         (report.missing, report.reclaimed_effects, report.failed),
         (0, 0, 0)
     );
+    let timing = ProtocolTiming::default();
+    let horizon = timing.pending_timeout() + timing.max_clock_skew();
     let retry_after = report.retry_after.unwrap();
-    assert!(retry_after > Duration::ZERO && retry_after <= Duration::from_secs(45));
+    assert!(retry_after > Duration::ZERO && retry_after <= horizon);
     for id in aborted {
         assert!(!record_exists(backend.clone(), &id).await);
     }
@@ -348,9 +351,8 @@ async fn a_full_gc_completes_the_checks_of_a_dropped_one() {
 
 // The record of the writer holds a membership lock on the root leaf of the
 // collection. After the drop reclaims the collection, that leaf is missing, and
-// the release of the lock must succeed. GC retention follows the system clock,
-// so this test runs in real time with a short pending timeout.
-#[tokio::test]
+// the release of the lock must succeed.
+#[tokio::test(start_paused = true)]
 async fn full_gc_releases_the_locks_of_a_reclaimed_collection() {
     let backend = Arc::new(MemoryBackend::new());
     let db = Database::builder("gc", backend.clone())

@@ -470,7 +470,7 @@ async fn a_throttled_conditional_write_keeps_a_clean_precondition() {
     assert_eq!(fake.slowdown_remaining(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_conditional_write_throttled_past_its_budget_is_unavailable() {
     let fake = FakeS3::start().await;
     let b = backend(&fake);
@@ -752,7 +752,7 @@ async fn write_if_lost_ack_is_in_doubt() {
 
 // Throttles use up the budget without making the write in doubt, so only the
 // last attempt can have applied.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn write_if_not_exists_lost_ack_on_the_last_attempt_is_in_doubt() {
     let fake = FakeS3::start().await;
     let b = backend(&fake);

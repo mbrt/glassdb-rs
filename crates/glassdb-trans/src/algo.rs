@@ -1653,10 +1653,8 @@ mod tests {
 
     // Every retirement abort of a dropped identity fails. At lease expiry the
     // monitor drops the local owner state, so a younger transaction of the
-    // same database instance wounds the identity, as a peer does. The lease
-    // expires on the wall clock, so the test runs in real time with a short
-    // lease.
-    #[tokio::test]
+    // same database instance wounds the identity, as a peer does.
+    #[tokio::test(start_paused = true)]
     async fn local_waiter_recovers_identity_after_retirement_abort_keeps_failing() {
         let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
         let backend = Arc::new(HookBackend::new(inner));
@@ -1682,10 +1680,8 @@ mod tests {
 
     // Every retirement abort of a dropped identity fails, and no other
     // transaction waits for it. The monitor still gives the identity a final
-    // record and keeps its lock set, so that GC releases its lock. The lease
-    // expires on the wall clock, so the test runs in real time with a short
-    // lease.
-    #[tokio::test]
+    // record and keeps its lock set, so that GC releases its lock.
+    #[tokio::test(start_paused = true)]
     async fn a_dropped_identity_gets_a_final_record_when_its_abort_keeps_failing() {
         let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
         let backend = Arc::new(HookBackend::new(inner));
@@ -2382,7 +2378,7 @@ mod tests {
     // would take it after the kept key locks. Directory waits have no deadlock
     // timeout, so that order could make a wait cycle. The replay renews its
     // identity instead, and the renewed identity takes all its locks in order.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_replay_that_needs_another_directory_renews_the_identity() {
         let (tm, tctx) = new_algo().await;
         let (tm2, _t2) = new_algo_from_backend(tctx.backend.clone()).await;

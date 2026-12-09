@@ -137,13 +137,11 @@ async fn finalize_acknowledges_a_wound_of_the_participant() {
 // A participant whose join can still land is abandoned as pinned. If that
 // abort fails, a waiter of the same database instance must still see a final
 // status, through the lease of the participant.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_local_waiter_sees_a_final_status_after_an_abandoned_participant_abort_fails() {
     let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
     let s = store_with_backend(hook.clone());
     let bg = Arc::new(Background::new());
-    // The lease expires on the wall clock, so the test runs in real time
-    // with a short lease.
     let mon = s.foundation.monitor_for(
         &bg,
         RetrySchedule::default(),

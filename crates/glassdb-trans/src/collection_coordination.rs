@@ -944,7 +944,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_younger_writer_waits_for_an_older_reader() {
         let (locker, records, _background) = new_locker();
         let reader = TxId::with_priority(1_000_000_000, b"older");
