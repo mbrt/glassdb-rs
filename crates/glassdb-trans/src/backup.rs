@@ -343,7 +343,15 @@ impl Backups {
         };
         let mut manifest = BackupManifest::default();
         for collection in collections {
-            let chunks = self.write_collection(&collection, dest, &mut stats).await?;
+            let chunks = match self.write_collection(&collection, dest, &mut stats).await {
+                Ok(chunks) => chunks,
+                // A read of a record that GC deleted after a wound of `copy`
+                // fails. The wound is the cause.
+                Err(error) => {
+                    self.check_copy_pending(copy).await?;
+                    return Err(error);
+                }
+            };
             manifest.collections.push(BackupCollection {
                 chunks,
                 ..collection.entry
@@ -352,13 +360,20 @@ impl Backups {
         // A wound is final. So if `copy` is still pending now, it was pending
         // during each value read above, and GC kept each record that a
         // frozen leaf names.
+        self.check_copy_pending(copy).await?;
+        dest.write_manifest(&manifest).await?;
+        Ok(stats)
+    }
+
+    /// Returns [`TransError::Wounded`] if the copy identity `copy` is no
+    /// longer pending.
+    async fn check_copy_pending(&self, copy: &TxId) -> Result<(), TransError> {
         let status = self.tx_records.commit_status_at(copy, self.fresh()).await?;
         if status.status != TxCommitStatus::Pending {
             // Its lease expired, so GC can have deleted a record of a value.
             return Err(TransError::Wounded);
         }
-        dest.write_manifest(&manifest).await?;
-        Ok(stats)
+        Ok(())
     }
 
     /// Freezes every leaf and commits the freeze identity at the backup
