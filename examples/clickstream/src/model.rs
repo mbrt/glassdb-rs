@@ -172,16 +172,6 @@ impl Marks {
                 .collect(),
         ))
     }
-
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.0.len() * 12);
-        self.encode_into(&mut out);
-        out
-    }
-
-    pub(crate) fn decode_value(value: Option<&[u8]>) -> Result<Self, glassdb::Error> {
-        value.map_or(Ok(Self::default()), Self::decode)
-    }
 }
 
 /// The value of the `progress` key of a producer: the first segment that no
@@ -199,6 +189,10 @@ impl Progress {
         out
     }
 
+    pub(crate) fn decode_value(value: Option<&[u8]>) -> Result<Self, glassdb::Error> {
+        value.map_or(Ok(Self::default()), Self::decode)
+    }
+
     pub(crate) fn decode(value: &[u8]) -> Result<Self, glassdb::Error> {
         let next = value
             .get(..8)
@@ -206,6 +200,38 @@ impl Progress {
         Ok(Self {
             next: u64::from_be_bytes(next.try_into().unwrap()),
             marks: Marks::decode(&value[8..])?,
+        })
+    }
+}
+
+/// The value of the `archived` key of a producer: the key of the last archived
+/// micro-batch, and the marks of the archiver. Keys sort by segment, so one key
+/// is a position across all the epochs of a producer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Archived {
+    pub(crate) after: Option<Vec<u8>>,
+    pub(crate) marks: Marks,
+}
+
+impl Archived {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let after = self.after.as_deref().unwrap_or_default();
+        let mut out = vec![after.len() as u8];
+        out.extend_from_slice(after);
+        self.marks.encode_into(&mut out);
+        out
+    }
+
+    pub(crate) fn decode(value: Option<&[u8]>) -> Result<Self, glassdb::Error> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let bad = || glassdb::Error::internal("bad archive position");
+        let len = *value.first().ok_or_else(bad)? as usize;
+        let after = value.get(1..1 + len).ok_or_else(bad)?;
+        Ok(Self {
+            after: (len > 0).then(|| after.to_vec()),
+            marks: Marks::decode(&value[1 + len..])?,
         })
     }
 }

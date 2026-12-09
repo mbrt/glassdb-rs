@@ -3,49 +3,31 @@
 use std::collections::BTreeMap;
 
 use futures::future::try_join_all;
-use glassdb::{Collection, Error};
+use glassdb::{Collection, Error, ReadTransaction, Transaction};
 
-use crate::model::{Batch, Progress, decode_u64, encode_u64, minute, producer_name};
-use crate::{Pipeline, Rollup, closed, epochs, producers, progress};
+use crate::model::{Batch, Progress, decode_u64, encode_u64, minute, producer_name, segment_key};
+use crate::{Pipeline, Rollup, closed, epochs, producers, progress, read_batches};
 
-/// The number of segments that one poll consumes at most. A poll that
-/// catches up takes up to this many segments in one commit.
-pub const CONSUMER_SEGMENTS: u64 = 10;
-
-/// Consumes the closed segments of all producers.
-///
-/// It reads the micro-batches of closed segments in read-only transactions.
-/// So it never writes the collections of a producer, and a producer never
-/// waits for it. Then one transaction adds the clicks to the rollups of this
-/// consumer and moves the `progress` key of the producer past the segments.
-///
-/// Any number of consumers can run. Each consumer has home producers, and it
-/// takes the segments of another producer only when that producer falls
-/// [`STEAL_AFTER`] segments behind, for example because its consumer is slow
-/// or stopped. Two consumers that take the same segments conflict on the
-/// `progress` key: one commits, and the other moves to another producer.
-///
-/// Two consumers must not share an `id`, because each consumer owns its rollup
-/// keys.
-pub struct Consumer {
-    pipeline: Pipeline,
-    id: u32,
-    consumers: u32,
-}
+/// The micro-batches that one take reads at most, in whole segments. A read
+/// counts against the operation limit of a transaction (4,096 by default), so
+/// one segment must hold fewer micro-batches than that limit.
+pub const CONSUMER_BATCHES: usize = 2000;
 
 /// The closed segments that wait for a consumer, at which another consumer
 /// takes them.
 pub const STEAL_AFTER: u64 = 2;
 
-/// The result of one attempt on one producer.
-enum Take {
-    /// Nothing to consume.
-    Idle,
-    /// The segments were consumed. The list is empty when they had no
-    /// micro-batch.
-    Consumed(Vec<Batch>),
-    /// Another consumer took the segments first.
-    Lost,
+/// Consumes the closed segments of the producers.
+///
+/// Any number of consumers can run. Each consumer has home producers, and it
+/// takes the segments of another producer only when that producer falls
+/// [`STEAL_AFTER`] segments behind, for example because its consumer is slow
+/// or stopped. Two consumers must not share an `id`, because each consumer
+/// owns its rollup keys.
+pub struct Consumer {
+    pipeline: Pipeline,
+    id: u32,
+    consumers: u32,
 }
 
 impl Consumer {
@@ -59,128 +41,170 @@ impl Consumer {
         }
     }
 
-    /// Consumes the next closed segments of one producer, and returns their
-    /// micro-batches. Returns an empty list when no producer has a closed
-    /// segment for this consumer.
+    /// Takes the next closed segments of one producer, and returns their new
+    /// micro-batches. Returns an empty list when there is nothing to take.
     pub async fn poll(&self) -> Result<Vec<Batch>, Error> {
-        let log = &self.pipeline.log;
-        let producers = self
-            .pipeline
-            .read(|tx| async move { producers(&tx, log).await })
+        let p = &self.pipeline;
+        let producers = p
+            .read(|tx| async move { producers(&tx, &p.log).await })
             .await?;
         let (home, others): (Vec<_>, Vec<_>) = producers
             .iter()
-            .partition(|(p, _)| p % self.consumers == self.id);
-        let tries = home
-            .iter()
-            .map(|p| (p, 1))
-            .chain(others.iter().map(|p| (p, STEAL_AFTER)));
+            .partition(|(producer, _)| producer % self.consumers == self.id);
+        let tries = home.iter().map(|p| (p, 1));
+        let tries = tries.chain(others.iter().map(|p| (p, STEAL_AFTER)));
         for ((producer, dir), backlog) in tries {
-            match self.take(*producer, dir, backlog).await? {
-                Take::Consumed(batches) if !batches.is_empty() => return Ok(batches),
-                Take::Idle | Take::Consumed(_) | Take::Lost => {}
+            let batches = self.take(*producer, dir, backlog).await?;
+            if !batches.is_empty() {
+                return Ok(batches);
             }
         }
         Ok(Vec::new())
     }
 
-    /// Consumes the next closed segments of `producer`, when at least
-    /// `backlog` closed segments wait.
-    async fn take(&self, producer: u32, dir: &Collection, backlog: u64) -> Result<Take, Error> {
-        let p = &self.pipeline;
-        let (seen, closed, epochs) = p
-            .read(|tx| async move {
-                Ok((
-                    progress(&tx, &p.progress, producer).await?,
-                    closed(&tx, dir).await?,
-                    epochs(&tx, dir).await?,
-                ))
-            })
-            .await?;
-
-        // Segments of an epoch without a collection have no micro-batch: the
-        // producer creates the collection before its first write, and the
-        // archiver drops it only after the consumers took all of it.
-        let start = seen.clone().unwrap_or_default();
-        let from = start.next;
-        if closed.saturating_sub(from) < backlog {
-            return Ok(Take::Idle);
-        }
-        let t = p.timing;
-        let next = epochs.iter().find(|(e, _)| t.epoch_end(*e) > from);
-        let (from, upto, batches) = match next {
-            Some((epoch, collection)) if t.epoch_start(*epoch).max(from) < closed => {
-                let from = t.epoch_start(*epoch).max(from);
-                let upto = closed
-                    .min(t.epoch_end(*epoch))
-                    .min(from + CONSUMER_SEGMENTS);
-                (from, upto, p.read_segments(collection, from..upto).await?)
-            }
-            _ if from < closed => (from, closed, Vec::new()),
-            _ => return Ok(Take::Idle),
+    /// One take of `producer`, when at least `backlog` closed segments wait:
+    ///
+    /// 1. A small read-only transaction reads the progress and finds the closed
+    ///    segments (rule 1).
+    /// 2. A read-only transaction reads up to [`CONSUMER_BATCHES`] of their
+    ///    micro-batches, in whole segments. It reads nothing
+    ///    else: a closed segment changes only by a late copy, so this
+    ///    transaction validates cheaply even when it is large. If it also read
+    ///    the progress, which other consumers write, it would fail its
+    ///    validation often, and a replay would read all the micro-batches again.
+    /// 3. A small transaction checks that the progress did not move, adds the
+    ///    new clicks to the rollups, and moves the progress. When another
+    ///    consumer took the segments first, the progress moved, and nothing
+    ///    changes.
+    async fn take(
+        &self,
+        producer: u32,
+        dir: &Collection,
+        backlog: u64,
+    ) -> Result<Vec<Batch>, Error> {
+        let (p, id) = (&self.pipeline, self.id);
+        let Some((seen, upto, range)) = p
+            .read(|tx| async move { find_take(p, &tx, producer, dir, backlog).await })
+            .await?
+        else {
+            return Ok(Vec::new());
         };
-        debug_assert!(batches.iter().all(
-            |b| (from..upto).contains(&b.segment) && t.epoch_of(b.segment) == t.epoch_of(from)
-        ));
-
-        // The batches are in key order, so the copies of one micro-batch come
-        // after it. A copy of a micro-batch that an earlier take counted is at
-        // or below the mark of its stream.
-        let mut marks = start.marks;
+        let (upto, batches) = match &range {
+            Some((epoch, from)) => read_whole_segments(p, epoch, *from, upto).await?,
+            None => (upto, Vec::new()),
+        };
+        // Rule 2: the batches are in key order, so a copy comes after the
+        // micro-batch that it copies. Skip the copies.
+        let mut marks = seen.marks.clone();
         let batches: Vec<Batch> = batches.into_iter().filter(|b| marks.take(b)).collect();
-        let progress = Progress { next: upto, marks };
-        let mut deltas: BTreeMap<u64, Rollup> = BTreeMap::new();
-        for batch in &batches {
-            for click in &batch.clicks {
-                *deltas
-                    .entry(minute(click.ts_ms))
-                    .or_default()
-                    .entry(click.page.clone())
-                    .or_default() += 1;
-            }
-        }
-        let id = self.id;
+        let next = Progress { next: upto, marks };
+        let (seen, next, batches) = (&seen, &next, &batches);
         let committed =
-            p.db.tx(|tx| {
-                let (deltas, progress, seen) = (deltas.clone(), &progress, &seen);
-                async move {
-                    let key = producer_name(producer);
-                    let current = tx
-                        .read(&p.progress, &key)
-                        .await?
-                        .map(|v| Progress::decode(&v))
-                        .transpose()?;
-                    if current.as_ref() != seen.as_ref() {
-                        // Another consumer took these segments, or an earlier
-                        // attempt of this one whose result was in doubt.
-                        return Ok(false);
-                    }
-                    tx.write(&p.progress, &key, &progress.encode())?;
-                    // Only this consumer writes its rollup keys, so the
-                    // read-modify-write of a counter does not conflict with
-                    // other consumers.
-                    let keys: Vec<Vec<u8>> = deltas.keys().map(|m| rollup_key(*m, id)).collect();
-                    let values = try_join_all(keys.iter().map(|k| tx.read(&p.rollups, k))).await?;
-                    for ((key, delta), value) in keys.iter().zip(deltas.into_values()).zip(values) {
-                        let mut rollup = value
-                            .map(|v| decode_rollup(&v))
-                            .transpose()?
-                            .unwrap_or_default();
-                        for (page, n) in delta {
-                            *rollup.entry(page).or_default() += n;
-                        }
-                        tx.write(&p.rollups, key, &encode_rollup(&rollup))?;
-                    }
-                    Ok(true)
+            p.db.tx(|tx| async move {
+                let key = producer_name(producer);
+                if Progress::decode_value(tx.read(&p.progress, &key).await?.as_deref())? != *seen {
+                    return Ok(false);
                 }
+                tx.write(&p.progress, &key, &next.encode())?;
+                add_to_rollups(&tx, &p.rollups, id, batches).await?;
+                Ok(true)
             })
             .await?;
         Ok(if committed {
-            Take::Consumed(batches)
+            batches.clone()
         } else {
-            Take::Lost
+            Vec::new()
         })
     }
+}
+
+/// Reads up to [`CONSUMER_BATCHES`] micro-batches of the segments `from..upto`
+/// of `epoch`, in whole segments, and returns them with the segment after the
+/// last one read. When the first segment alone fills the limit, it reads that
+/// segment in full.
+async fn read_whole_segments(
+    p: &Pipeline,
+    epoch: &Collection,
+    from: u64,
+    upto: u64,
+) -> Result<(u64, Vec<Batch>), Error> {
+    let read = |upto: u64, limit: Option<usize>| async move {
+        let (start, end) = (segment_key(from), segment_key(upto));
+        p.read(|tx| async move { read_batches(&tx, epoch, (&start, &end), None, limit).await })
+            .await
+    };
+    let mut batches = read(upto, Some(CONSUMER_BATCHES)).await?;
+    if batches.len() < CONSUMER_BATCHES {
+        return Ok((upto, batches));
+    }
+    // The limit cut the last segment. Leave it for the next take.
+    let last = batches.last().expect("the limit is not zero").segment;
+    if last == from {
+        return Ok((from + 1, read(from + 1, None).await?));
+    }
+    batches.retain(|b| b.segment < last);
+    Ok((last, batches))
+}
+
+/// Finds the closed segments that a take of `producer` consumes: the progress,
+/// the segment after the take, and the epoch collection and first segment to
+/// read, if any. Returns `None` when fewer than `backlog` closed segments wait.
+async fn find_take(
+    p: &Pipeline,
+    tx: &ReadTransaction,
+    producer: u32,
+    dir: &Collection,
+    backlog: u64,
+) -> Result<Option<(Progress, u64, Option<(Collection, u64)>)>, Error> {
+    let seen = progress(tx, &p.progress, producer).await?;
+    let closed = closed(tx, dir).await?;
+    if closed.saturating_sub(seen.next) < backlog {
+        return Ok(None);
+    }
+    // Rule 1: only closed segments, of one epoch. An epoch without a
+    // collection has no micro-batch.
+    let t = p.timing;
+    let epochs = epochs(tx, dir).await?;
+    let found = epochs
+        .into_iter()
+        .find(|(e, _)| t.epoch_end(*e) > seen.next);
+    Ok(Some(match found {
+        Some((e, epoch)) if t.epoch_start(e) < closed => {
+            let from = seen.next.max(t.epoch_start(e));
+            let upto = closed.min(t.epoch_end(e));
+            (seen, upto, Some((epoch, from)))
+        }
+        _ => (seen, closed, None),
+    }))
+}
+
+/// Adds the clicks of `batches` to the rollup keys of consumer `id`. Only this
+/// consumer writes them, so the read-modify-write does not conflict with other
+/// consumers.
+async fn add_to_rollups(
+    tx: &Transaction,
+    rollups: &Collection,
+    id: u32,
+    batches: &[Batch],
+) -> Result<(), Error> {
+    let mut deltas: BTreeMap<u64, Rollup> = BTreeMap::new();
+    for click in batches.iter().flat_map(|b| &b.clicks) {
+        let minute = deltas.entry(minute(click.ts_ms)).or_default();
+        *minute.entry(click.page.clone()).or_default() += 1;
+    }
+    let keys: Vec<Vec<u8>> = deltas.keys().map(|m| rollup_key(*m, id)).collect();
+    let values = try_join_all(keys.iter().map(|k| tx.read(rollups, k))).await?;
+    for ((key, delta), value) in keys.iter().zip(deltas.into_values()).zip(values) {
+        let mut rollup = value
+            .map(|v| decode_rollup(&v))
+            .transpose()?
+            .unwrap_or_default();
+        for (page, n) in delta {
+            *rollup.entry(page).or_default() += n;
+        }
+        tx.write(rollups, key, &encode_rollup(&rollup))?;
+    }
+    Ok(())
 }
 
 /// The key of the counters of one consumer for one minute. It sorts by minute

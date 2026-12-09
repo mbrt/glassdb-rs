@@ -12,8 +12,9 @@ use glassdb::Collection;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::model::{Batch, Click, ClickId, Marks, epoch_name, producer_name};
-use crate::{BoxError, Pipeline, epochs, producers, progress};
+use crate::model::Archived;
+use crate::model::{Batch, Click, ClickId, producer_name, segment_key};
+use crate::{BoxError, Pipeline, archived, epochs, producers, progress, read_batches};
 
 /// A directory of Parquet files. It stands in for a bucket of object storage.
 ///
@@ -137,20 +138,22 @@ fn unique_file_name() -> String {
     format!("part-{nanos:024}-{:08x}-{n:06}.parquet", std::process::id())
 }
 
-/// One consumed epoch of one producer, which one archive step moves to one
-/// file.
+/// The micro-batches that one archive step reads at most.
+pub const ARCHIVE_BATCHES: usize = 1000;
+
+/// One archive step: consumed micro-batches of the oldest epoch of a producer,
+/// after the archiver's position.
 #[derive(Clone)]
 pub struct Plan {
     producer: u32,
-    dir: Collection,
-    epoch: u64,
-    collection: Collection,
-    /// The micro-batches of the epoch, without the copies of micro-batches that
-    /// the archive has already.
+    epoch: Collection,
+    /// The archiver's position and marks before and after this step.
+    seen: Archived,
+    next: Archived,
+    /// The micro-batches to archive, without copies.
     batches: Vec<Batch>,
-    /// The marks of the archiver before and after this step.
-    seen: Marks,
-    marks: Marks,
+    /// Whether this step archives the last micro-batches of the epoch.
+    last: bool,
 }
 
 impl Plan {
@@ -164,29 +167,26 @@ impl Plan {
     }
 }
 
-/// Moves consumed epochs to Parquet files.
+/// Moves consumed micro-batches to Parquet files.
 ///
 /// The upload of a file is a side effect outside GlassDB, so it is not in a
 /// transaction body: a body can run more than once. An archive step has three
 /// parts:
 ///
-/// 1. [`plan`](Self::plan): read-only transactions pick an epoch whose
-///    segments are all consumed, and read its micro-batches.
+/// 1. [`plan`](Self::plan): one read-only transaction reads up to
+///    [`ARCHIVE_BATCHES`] consumed micro-batches after the archiver's position,
+///    and skips the copies (rule 2).
 /// 2. [`upload`](Self::upload): writes them to a new file.
-/// 3. [`commit`](Self::commit): one transaction adds the file to the manifest,
-///    moves the marks of the archiver, and drops the collection of the epoch.
-///
-/// The archiver keeps its own [`Marks`], and skips the copies of the
-/// micro-batches that it archived. It archives the epochs of a producer oldest
-/// first, so the archive holds the first copy of each micro-batch.
-///
-/// The archiver never deletes single keys of a producer. It drops a whole
-/// epoch, after the consumers took all its segments. A late copy that comes
-/// after the drop is not archived. The archive gets the micro-batch from the
-/// copy that the source sends again, under the same ID.
+/// 3. [`commit`](Self::commit): one transaction adds the file to the manifest
+///    and moves the position. After the last micro-batches of an epoch, it
+///    also drops the epoch collection.
 ///
 /// When the archiver stops before the commit, or the commit finds that the
-/// epoch is gone, the file is an orphan. Queries do not see it.
+/// position moved, the file is an orphan. Queries do not see it.
+///
+/// A late copy that lands after the plan of the last step of its epoch is not
+/// archived, because the commit drops the epoch. The archive gets the
+/// micro-batch from the copy that the source sends again, under the same ID.
 pub struct Archiver {
     pipeline: Pipeline,
     lake: Lake,
@@ -197,7 +197,7 @@ impl Archiver {
         Self { pipeline, lake }
     }
 
-    /// Archives the next consumed epoch. Returns `false` when there is none.
+    /// Runs one archive step. Returns `false` when there is nothing to archive.
     pub async fn run_once(&self) -> Result<bool, BoxError> {
         let Some(plan) = self.plan().await? else {
             return Ok(false);
@@ -207,53 +207,55 @@ impl Archiver {
         Ok(true)
     }
 
-    /// Picks the oldest epoch whose segments are all consumed, and reads its
-    /// micro-batches.
+    /// Reads the next consumed micro-batches of the oldest epoch of a producer.
     pub async fn plan(&self) -> Result<Option<Plan>, glassdb::Error> {
         let p = &self.pipeline;
-        let found = p
-            .read(|tx| async move {
-                for (producer, dir) in producers(&tx, &p.log).await? {
-                    let next = progress(&tx, &p.progress, producer)
-                        .await?
-                        .map_or(0, |progress| progress.next);
-                    if let Some((epoch, collection)) = epochs(&tx, &dir)
-                        .await?
-                        .into_iter()
-                        .find(|(e, _)| p.timing.epoch_end(*e) <= next)
-                    {
-                        let seen = tx.read(&p.archived, &producer_name(producer)).await?;
-                        let seen = Marks::decode_value(seen.as_deref())?;
-                        return Ok(Some((producer, dir, epoch, collection, seen)));
-                    }
+        p.read(|tx| async move {
+            for (producer, dir) in producers(&tx, &p.log).await? {
+                let consumed = progress(&tx, &p.progress, producer).await?.next;
+                let Some((e, epoch)) = epochs(&tx, &dir).await?.into_iter().next() else {
+                    continue;
+                };
+                let t = p.timing;
+                if t.epoch_start(e) >= consumed {
+                    continue;
                 }
-                Ok(None)
-            })
-            .await?;
-        let Some((producer, dir, epoch, collection, seen)) = found else {
-            return Ok(None);
-        };
-        let batches = p
-            .read_segments(
-                &collection,
-                p.timing.epoch_start(epoch)..p.timing.epoch_end(epoch),
-            )
-            .await?;
-        let mut marks = seen.clone();
-        let batches = batches.into_iter().filter(|b| marks.take(b)).collect();
-        Ok(Some(Plan {
-            producer,
-            dir,
-            epoch,
-            collection,
-            batches,
-            seen,
-            marks,
-        }))
+                let seen = archived(&tx, &p.archived, producer).await?;
+                let end = segment_key(consumed.min(t.epoch_end(e)));
+                let range = (&[][..], &end[..]);
+                let all = read_batches(
+                    &tx,
+                    &epoch,
+                    range,
+                    seen.after.as_deref(),
+                    Some(ARCHIVE_BATCHES),
+                )
+                .await?;
+                let last = t.epoch_end(e) <= consumed && all.len() < ARCHIVE_BATCHES;
+                if all.is_empty() && !last {
+                    continue;
+                }
+                let mut next = seen.clone();
+                if let Some(batch) = all.last() {
+                    next.after = Some(batch.key());
+                }
+                let batches = all.into_iter().filter(|b| next.marks.take(b)).collect();
+                return Ok(Some(Plan {
+                    producer,
+                    epoch,
+                    seen,
+                    next,
+                    batches,
+                    last,
+                }));
+            }
+            Ok(None)
+        })
+        .await
     }
 
     /// Writes the micro-batches of `plan` to a new file in the lake. Returns
-    /// `None` for an epoch without micro-batches.
+    /// `None` when the step has no micro-batch.
     pub fn upload(&self, plan: &Plan) -> Result<Option<String>, BoxError> {
         if plan.batches.is_empty() {
             return Ok(None);
@@ -261,10 +263,10 @@ impl Archiver {
         Ok(Some(self.lake.write(&plan.batches)?))
     }
 
-    /// Adds `file` to the manifest, moves the marks of the archiver, and drops
-    /// the collection of the epoch, in one transaction. Returns `false` when
-    /// the epoch is gone already, or another step moved the marks. Then nothing
-    /// changes, and `file` is an orphan.
+    /// The transaction of the archiver: adds `file` to the manifest, moves the
+    /// position, and drops the epoch after its last micro-batches. Returns
+    /// `false` when the position moved since the plan. Then nothing changes,
+    /// and `file` is an orphan.
     pub async fn commit(&self, plan: &Plan, file: Option<&str>) -> Result<bool, glassdb::Error> {
         let p = &self.pipeline;
         let rows = plan
@@ -272,24 +274,18 @@ impl Archiver {
             .iter()
             .map(|b| b.clicks.len() as u64)
             .sum::<u64>();
-        let key = producer_name(plan.producer);
-        let key = &key;
         p.db.tx(|tx| async move {
-            if !tx
-                .collection_exists(&plan.dir, epoch_name(plan.epoch))
-                .await?
-            {
+            let key = producer_name(plan.producer);
+            if Archived::decode(tx.read(&p.archived, &key).await?.as_deref())? != plan.seen {
                 return Ok(false);
             }
-            let current = tx.read(&p.archived, key).await?;
-            if Marks::decode_value(current.as_deref())? != plan.seen {
-                return Ok(false);
-            }
-            tx.write(&p.archived, key, &plan.marks.encode())?;
             if let Some(file) = file {
                 tx.write(&p.manifest, file.as_bytes(), &rows.to_be_bytes())?;
             }
-            tx.drop_collection(&plan.collection).await?;
+            tx.write(&p.archived, &key, &plan.next.encode())?;
+            if plan.last {
+                tx.drop_collection(&plan.epoch).await?;
+            }
             Ok(true)
         })
         .await

@@ -72,7 +72,7 @@ async fn consume_past(
             .read(|tx| async move { crate::progress(&tx, &pipeline.progress, 0).await })
             .await
             .unwrap()
-            .map_or(0, |p| p.next);
+            .next;
         if next > segment {
             return next;
         }
