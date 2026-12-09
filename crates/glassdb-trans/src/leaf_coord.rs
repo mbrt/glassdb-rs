@@ -518,10 +518,12 @@ pub trait StructuralHinter: Send + Sync {
     fn lost_leaf_cas(&self, _path: &ObjectPath, _round_keys: &BTreeSet<Vec<u8>>) {}
 }
 
+// Fixture: a coordinator with no restructuring.
 /// A [`StructuralHinter`] that ignores all hints.
 #[cfg(test)]
 pub(crate) struct NoStructuralHints;
 
+// Fixture: see `NoStructuralHints`.
 #[cfg(test)]
 impl StructuralHinter for NoStructuralHints {
     fn observe_leaf(&self, _path: &ObjectPath, _leaf: &LeafBody) {}

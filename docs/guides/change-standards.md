@@ -102,7 +102,22 @@ These rules add the problems that reviews of GlassDB found most often.
 
 - Test intended behavior through public interfaces, not internals.
 - Prefer integration tests to mocks.
-- Do not write tautological tests.
+- Do not write tautological tests. Derive expected values from the constants
+  and the config. Do not copy a literal or a formula of the code.
+- Assert the property that the name of the test states. Assert an exact count,
+  order, or time only if a doc states it as a contract, for example the rule
+  in [`principles.md`](../principles.md) that a single value transaction with
+  warm caches takes a single backend operation, or a determinism guarantee.
+- Do not assert error or `Display` text. Match the variant, or check that the
+  source contains the cause.
+- Do not read private state, and do not add a `#[cfg(test)]` item to
+  production code to read it. If no public signal exists, put a `// Probe:`
+  comment above the item that says why. Mark helpers for tests with
+  `// Fixture:`.
+- Do not test performance-only internals, such as timer rounding or shard
+  counts. Benchmarks measure them.
+- Assert the precondition that a test depends on, so that the test cannot
+  pass without doing its work.
 - Add a deterministic regression test with every bug fix. It also documents
   the bug.
 - Test the default configuration. If a test passes only with a non-default
@@ -145,6 +160,8 @@ These rules add the problems that reviews of GlassDB found most often.
 - For changes to code, run `make test`. It runs format checks,
   linting, ordinary tests, and simulation tests.
 - For changes to benchmarks or CI comparison tools, also run `make test-bench`.
+- For each new or rewritten test, break the behavior that it covers, and check
+  that the test fails. Name the change that you made in the PR description.
 - Check that CI has every dependency of a new check. A check that passes only
   because a package is installed on your machine fails in CI.
 - For benchmark changes, check the "Compare to main" job in

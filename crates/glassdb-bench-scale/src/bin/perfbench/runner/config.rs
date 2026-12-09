@@ -591,6 +591,7 @@ fn parse_assignment(text: &str) -> Result<(String, Value), Box<dyn Error>> {
     Ok((path, value))
 }
 
+// Fixture: the tests load the experiments of the repository.
 /// The experiments of the repository.
 #[cfg(test)]
 const REPOSITORY_EXPERIMENTS: &str =

@@ -488,6 +488,7 @@ impl AssemblyFoundation {
     }
 }
 
+// Fixture: the stores of a dormant engine, for unit tests.
 /// Direct runtime access for focused unit fixtures.
 #[cfg(test)]
 #[derive(Clone)]
@@ -505,6 +506,7 @@ pub(crate) struct AssemblyFixture {
     pub(crate) gc_hints: GcHints,
 }
 
+// Fixture: see `AssemblyFixture`.
 #[cfg(test)]
 impl AssemblyFixture {
     /// Creates a dormant test foundation over the supplied backend.
@@ -772,6 +774,7 @@ impl DormantEngine {
     }
 }
 
+// Fixture: the components of a dormant engine, for Algo tests.
 /// Direct handles from a dormant complete engine for Algo tests.
 #[cfg(test)]
 pub(crate) struct EngineFixture {
@@ -781,6 +784,7 @@ pub(crate) struct EngineFixture {
     _engine: DormantEngine,
 }
 
+// Fixture: see `EngineFixture`.
 /// Extends a focused foundation into the complete dormant engine.
 #[cfg(test)]
 pub(crate) fn engine_fixture(

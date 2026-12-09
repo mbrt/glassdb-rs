@@ -148,7 +148,7 @@ impl From<&ObjectKey> for ObjectKey {
     }
 }
 
-// Cached-store protocol tests intentionally exercise arbitrary opaque keys.
+// Fixture: cached-store protocol tests use arbitrary opaque keys.
 // Production callers have no raw-string conversion and must use ObjectPath.
 // Each string gets its own path, so that two strings are two keys.
 #[cfg(test)]
@@ -164,6 +164,7 @@ impl From<&str> for ObjectKey {
     }
 }
 
+// Fixture: lets tests pass a `&String` key.
 #[cfg(test)]
 impl From<&String> for ObjectKey {
     fn from(encoded: &String) -> Self {

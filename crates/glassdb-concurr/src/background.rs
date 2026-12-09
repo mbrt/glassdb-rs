@@ -242,6 +242,8 @@ impl Background {
         Some(completion)
     }
 
+    // Probe: no public signal shows a task entry that stays after its task
+    // ends.
     #[cfg(test)]
     fn live_task_counts(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();

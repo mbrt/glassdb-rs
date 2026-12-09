@@ -51,6 +51,7 @@ impl Default for RetryTiming {
 }
 
 impl RetryTiming {
+    // Fixture: one schedule for all retries.
     /// Returns a timing that uses `schedule` for all retries.
     #[cfg(test)]
     pub(crate) fn uniform(schedule: RetrySchedule) -> Self {

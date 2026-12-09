@@ -698,6 +698,7 @@ impl OwnerOperation {
         }
     }
 
+    // Fixture: a short form of `settle(false)`.
     /// Records that the owner operation returned normally, including with a
     /// classified error, so it cannot publish anything after this point.
     #[cfg(test)]
@@ -3046,6 +3047,7 @@ fn notify_waiters(waiters: &mut Vec<oneshot::Sender<()>>) {
     }
 }
 
+// Fixture: tests in other modules inject failed owner aborts.
 /// Fault injection for tests of failed owner aborts.
 #[cfg(test)]
 pub(crate) mod testing {

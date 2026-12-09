@@ -140,6 +140,7 @@ impl PersistentCache {
         .await
     }
 
+    // Fixture: opens a cache with a small geometry.
     #[cfg(test)]
     pub(crate) async fn open_with_test_geometry(
         config: PersistentCacheConfig,
@@ -157,6 +158,7 @@ impl PersistentCache {
         .await
     }
 
+    // Fixture: opens a cache on simulated media.
     #[cfg(test)]
     pub(crate) async fn open_with_sim_media(
         config: PersistentCacheConfig,
@@ -494,6 +496,7 @@ impl PersistentCache {
         }
     }
 
+    // Fixture: the shared constructor of the test fixtures above.
     #[cfg(test)]
     async fn open_with_geometry(
         config: PersistentCacheConfig,

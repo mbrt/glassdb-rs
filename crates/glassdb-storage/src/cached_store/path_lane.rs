@@ -115,6 +115,8 @@ impl PathCoordinator {
         })
     }
 
+    // Probe: no public signal shows a path state that stays after its last
+    // permit is released.
     #[cfg(test)]
     fn tracked_path_count(&self) -> usize {
         let mut count = 0;
