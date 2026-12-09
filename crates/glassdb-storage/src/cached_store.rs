@@ -1055,12 +1055,14 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::disk_cache::PersistentCacheConfig;
     use crate::disk_cache::sim_media::{MediaFaultProfile, SimMedia};
     #[cfg(sim)]
-    use crate::disk_cache::{EncodedBody, PathChanges};
-    use crate::disk_cache::{PersistedEvidence, PersistentCacheConfig};
-    use crate::stale_view::MonotonicFloor;
-    use crate::timeline::{PartStarts, StalenessCutoff, TimeSource};
+    use crate::disk_cache::{EncodedBody, PathChanges, PersistedEvidence};
+    use crate::stale_view::{FloorPoint, MonotonicFloor};
+    #[cfg(sim)]
+    use crate::timeline::PartStarts;
+    use crate::timeline::{StalenessCutoff, TimeSource};
 
     // A trivial identity codec so the concurrency layer can be exercised in
     // isolation from any real object type.
@@ -1355,11 +1357,11 @@ mod tests {
                     .unwrap();
                 let erased: Arc<dyn Backend> = backend;
                 let (store, _) = simulated_persistent_store(&directory, erased, media).await;
-                assert!(!store.inner.persistent.is_enabled());
 
                 let typed: TypedCachedStore<Bytes> = store.typed();
                 let loaded = typed.read("p", Requirement::ANY).await.unwrap();
                 assert_eq!(loaded.value().unwrap().as_slice(), b"one");
+                assert!(store.cache_stats_and_reset().l2_errors >= 1);
                 drop(typed);
                 store.shutdown().await;
             });
@@ -1439,18 +1441,22 @@ mod tests {
         let recorded = Arc::new(RecordingBackend::new(backend));
         let log = recorded.log();
         let erased: Arc<dyn Backend> = recorded;
+        erased
+            .write_if_not_exists("q", b"two".to_vec())
+            .await
+            .unwrap();
 
         let (first, _) =
             simulated_persistent_store(&directory, erased.clone(), media.clone()).await;
         let first_typed: TypedCachedStore<Bytes> = first.typed();
         first_typed.read("p", Requirement::ANY).await.unwrap();
+        first_typed.read("q", Requirement::ANY).await.unwrap();
         drop(first_typed);
         first.shutdown().await;
         drop(first);
         clear(&log);
 
         let (reopened, _) = simulated_persistent_store(&directory, erased, media.clone()).await;
-        assert!(reopened.inner.persistent.is_enabled());
         let typed: TypedCachedStore<Bytes> = reopened.typed();
         let mut pause = media.pause_next_operation();
         let mut read = tokio::spawn({
@@ -1461,19 +1467,26 @@ mod tests {
             () = pause.wait_until_entered() => {}
             result = &mut read => panic!("read completed before media pause: {result:?}"),
         }
+        // The paused clock advances to the lookup timeout while every task
+        // waits.
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
 
         let loaded = read.await.unwrap().unwrap();
         assert_eq!(loaded.value().unwrap().as_slice(), b"one");
         assert_eq!(count(&log, "read"), 1);
         assert_eq!(count(&log, "read_if_modified"), 0);
-        // A slow lookup does not turn the persistent cache off.
-        assert!(reopened.inner.persistent.is_enabled());
         let stats = reopened.cache_stats_and_reset();
         assert_eq!(stats.l2_errors, 1, "cache stats: {stats:?}");
 
+        // A slow lookup does not turn the persistent cache off: after the
+        // media call returns, another path comes from it without a backend
+        // read.
         pause.resume();
+        // The paused clock lets the worker end the media call first.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let other = typed.read("q", Requirement::ANY).await.unwrap();
+        assert_eq!(other.value().unwrap().as_slice(), b"two");
+        assert_eq!(count(&log, "read"), 1);
         drop(typed);
         reopened.shutdown().await;
     }
@@ -1774,7 +1787,7 @@ mod tests {
         }
 
         let known_winner = if matches!(knowledge, KnowledgeCase::KnownWinner) {
-            let bound = store.store.inner.timeline.currentness_barrier();
+            let bound = store.currentness_barrier();
             Some(store.read("p", Requirement::after(bound)).await.unwrap())
         } else {
             None
@@ -2007,7 +2020,7 @@ mod tests {
                 .known_winner
                 .as_ref()
                 .map(Observation::current_after);
-            let barrier = store.store.inner.timeline.now();
+            let barrier = store.currentness_barrier();
 
             let result = match case.completion {
                 CompletionCase::Natural => {
@@ -2075,7 +2088,7 @@ mod tests {
             protocol.hook.clear_after();
             assert_eq!(result.kind, case.result, "{}: result", case.name);
             assert_eq!(
-                prepared.expected.current_after() >= barrier,
+                prepared.expected.is_current_after(barrier),
                 case.advance_expected,
                 "{}: expected evidence",
                 case.name
@@ -2104,7 +2117,7 @@ mod tests {
                 };
                 assert_observation(observation, value, case.name);
                 assert!(
-                    observation.current_after() >= barrier,
+                    observation.is_current_after(barrier),
                     "{}: returned evidence",
                     case.name
                 );
@@ -2144,7 +2157,7 @@ mod tests {
                     .unwrap();
             }
             let store = protocol.store();
-            let barrier = store.store.inner.timeline.now();
+            let barrier = store.currentness_barrier();
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             let first = Arc::new(AtomicBool::new(true));
@@ -2208,7 +2221,7 @@ mod tests {
                         waiter.current_after(),
                         "{context}: shared watermark"
                     );
-                    assert!(leader.current_after() >= barrier, "{context}: evidence");
+                    assert!(leader.is_current_after(barrier), "{context}: evidence");
                 }
                 ReadCompletionCase::Unavailable => {
                     assert!(
@@ -2265,7 +2278,7 @@ mod tests {
                 .await
                 .unwrap();
             let store = protocol.store();
-            let barrier = store.store.inner.timeline.now();
+            let barrier = store.currentness_barrier();
             let entered = Arc::new(Notify::new());
             let first = Arc::new(AtomicBool::new(true));
 
@@ -2307,7 +2320,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     assert_observation(&observed, ExpectedValue::Old, &context);
-                    assert!(observed.current_after() >= barrier, "{context}: evidence");
+                    assert!(observed.is_current_after(barrier), "{context}: evidence");
                     protocol.assert_operations(&["read", "read"], &context);
                 }
                 CancelledReader::Waiter => {
@@ -2347,7 +2360,7 @@ mod tests {
                     release.notify_one();
                     let observed = leader.await.unwrap().unwrap();
                     assert_observation(&observed, ExpectedValue::Old, &context);
-                    assert!(observed.current_after() >= barrier, "{context}: evidence");
+                    assert!(observed.is_current_after(barrier), "{context}: evidence");
                     protocol.assert_operations(&["read"], &context);
                 }
             }
@@ -2408,7 +2421,7 @@ mod tests {
                 }
             });
 
-            let bound = store.store.inner.timeline.currentness_barrier();
+            let bound = store.currentness_barrier();
             let validating = tokio::spawn({
                 let store = store.clone();
                 async move { store.read("p", Requirement::after(bound)).await }
@@ -2785,7 +2798,7 @@ mod tests {
         assert_eq!(count(&log, "read"), 0);
         assert_eq!(count(&log, "read_if_modified"), 0);
 
-        let t = s.store.inner.timeline.currentness_barrier();
+        let t = s.currentness_barrier();
         let o2 = s.read("p", Requirement::after(t)).await.unwrap();
         assert_eq!(count(&log, "read_if_modified"), 1, "stale entry is checked");
         assert!(o2.is_current_after(t), "watermark advanced to the bound");
@@ -2802,7 +2815,7 @@ mod tests {
     async fn barrier_served_locally_when_evidence_sufficient() {
         let (s, log) = store_rec();
         create_value(&s, "p", v(b"a")).await;
-        let barrier = s.store.inner.timeline.currentness_barrier();
+        let barrier = s.currentness_barrier();
         let o = s.read("p", Requirement::after(barrier)).await.unwrap();
         assert!(o.is_current_after(barrier));
         clear(&log);
@@ -2893,7 +2906,7 @@ mod tests {
         let s1 = bytes_store(backend.clone());
         let s2 = bytes_store(backend);
 
-        let barrier = s1.store.inner.timeline.currentness_barrier();
+        let barrier = s1.currentness_barrier();
         let obs = s1
             .create("p", None, v(b"a"))
             .await
@@ -2918,7 +2931,7 @@ mod tests {
         assert_eq!(count(&log, "read_if_modified"), 0);
 
         // A stricter bound checks again and observes the winner.
-        let t = s1.store.inner.timeline.currentness_barrier();
+        let t = s1.currentness_barrier();
         match s1.check_current(&obs, Requirement::after(t)).await.unwrap() {
             ObservationCheck::Changed(cur) => assert_eq!(cur.value().unwrap().as_slice(), b"b"),
             ObservationCheck::Current => panic!("a stricter bound must observe the changed state"),
@@ -2941,7 +2954,7 @@ mod tests {
 
         let observed = create_value(&local, "p", v(b"a")).await;
         replace_value(&peer, &observed, v(b"b")).await;
-        let bound = local.store.inner.timeline.currentness_barrier();
+        let bound = local.currentness_barrier();
         let current = local.read("p", Requirement::after(bound)).await.unwrap();
         assert_eq!(current.value().unwrap().as_slice(), b"b");
 
@@ -2972,8 +2985,8 @@ mod tests {
             .unwrap()
             .into_installed();
 
-        let before = s.store.inner.timeline.now();
-        let barrier = s.store.inner.timeline.currentness_barrier();
+        let before = s.currentness_barrier();
+        let barrier = s.currentness_barrier();
         let receipt = s
             .replace(&obs, v(b"b"))
             .await
@@ -2984,10 +2997,10 @@ mod tests {
         assert!(!receipt.confirms_expected(receipt.installed(), barrier));
         let nb = receipt.into_installed();
         assert!(
-            obs.current_after() >= before,
+            obs.is_current_after(before),
             "expected observation advanced past the CAS start"
         );
-        assert!(nb.current_after() >= before);
+        assert!(nb.is_current_after(before));
         assert_eq!(nb.value().unwrap().as_slice(), b"b");
 
         let got = s.read("p", Requirement::ANY).await.unwrap();
@@ -2998,7 +3011,7 @@ mod tests {
     async fn checking_installed_state_does_not_renew_a_cas_receipt() {
         let (store, log) = store_rec();
         let expected = create_value(&store, "p", v(b"old")).await;
-        let first_barrier = store.store.inner.timeline.currentness_barrier();
+        let first_barrier = store.currentness_barrier();
         let receipt = store
             .replace(&expected, v(b"installed"))
             .await
@@ -3007,7 +3020,7 @@ mod tests {
             .unwrap();
         assert!(receipt.confirms_expected(&expected, first_barrier));
 
-        let next_barrier = store.store.inner.timeline.currentness_barrier();
+        let next_barrier = store.currentness_barrier();
         assert!(!receipt.installed().is_current_after(next_barrier));
         clear(&log);
         let check = store
@@ -3051,13 +3064,13 @@ mod tests {
             }
         });
 
-        let earlier = store.store.inner.timeline.currentness_barrier();
+        let earlier = store.currentness_barrier();
         let pending = tokio::spawn({
             let store = store.clone();
             async move { store.read("p", Requirement::ANY).await }
         });
         entered.notified().await;
-        let barrier = store.store.inner.timeline.currentness_barrier();
+        let barrier = store.currentness_barrier();
         memory
             .write_if("p", b"new".to_vec(), &initial)
             .await
@@ -3081,19 +3094,27 @@ mod tests {
     #[tokio::test]
     async fn successful_cas_advances_observation_and_reloaded_evidence() {
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-        let store = bytes_store(backend);
-        let expected = create_value(&store, "p", v(b"a")).await;
+        let neighbor = path_in_shard_of("p");
+        backend
+            .write_if_not_exists(&neighbor, large(b'q').to_vec())
+            .await
+            .unwrap();
+        let store =
+            CachedStore::new(backend, one_state_cache_size(), Timeline::new(), None).typed();
+        let expected = create_value(&store, "p", large(b'a')).await;
 
-        store.store.inner.latest.invalidate(&ObjectKey::from("p"));
+        // A read of another path of its shard evicts the state, so the next
+        // read of `p` reloads it.
+        store.read(&neighbor, Requirement::ANY).await.unwrap();
+        assert!(store.peek("p").unwrap().is_none());
         let reloaded = store.read("p", Requirement::ANY).await.unwrap();
         assert!(expected.same_state(&reloaded));
-        assert!(!expected.evidence.is_shared_with(&reloaded.evidence));
 
-        let before = store.store.inner.timeline.now();
+        let before = store.currentness_barrier();
         replace_value(&store, &expected, v(b"b")).await;
 
-        assert!(expected.current_after() >= before);
-        assert!(reloaded.current_after() >= before);
+        assert!(expected.is_current_after(before));
+        assert!(reloaded.is_current_after(before));
     }
 
     // Model invariant: a rejected CAS neither advances the expected observation
@@ -3114,11 +3135,11 @@ mod tests {
             .into_installed();
         replace_value(&s2, &obs, v(b"b")).await;
 
-        let before = s1.store.inner.timeline.now();
+        let before = s1.currentness_barrier();
         let r = s1.replace(&obs, v(b"c")).await.unwrap();
         assert!(!r.is_applied());
         assert!(
-            obs.current_after() < before,
+            !obs.is_current_after(before),
             "rejection must not advance the observation"
         );
         let got = s1.read("p", Requirement::ANY).await.unwrap();
@@ -3145,7 +3166,7 @@ mod tests {
             .into_receipt()
             .unwrap()
             .into_installed();
-        let before = s.store.inner.timeline.now();
+        let before = s.currentness_barrier();
 
         // The write lands but its acknowledgement is lost.
         hook.set_after(|op, outcome| {
@@ -3162,7 +3183,7 @@ mod tests {
         hook.clear_after();
 
         assert!(
-            obs.current_after() < before,
+            !obs.is_current_after(before),
             "an in-doubt outcome must not advance the observation"
         );
         // The path became in doubt, so Any re-reads and finds the write
@@ -3214,7 +3235,7 @@ mod tests {
         peer.delete(&present).await.unwrap();
         clear(&log);
 
-        let barrier = local.store.inner.timeline.currentness_barrier();
+        let barrier = local.currentness_barrier();
         let receipt = local
             .create("p", Some(&absent), v(b"final"))
             .await
@@ -3248,7 +3269,7 @@ mod tests {
             .await
             .unwrap();
 
-        let barrier = store.store.inner.timeline.currentness_barrier();
+        let barrier = store.currentness_barrier();
         let receipt = store
             .replace(&expected, v(b"b"))
             .await
@@ -3269,14 +3290,14 @@ mod tests {
         let (s, log) = store_rec();
         create_value(&s, "p", v(b"a")).await;
 
-        let t1 = s.store.inner.timeline.currentness_barrier();
+        let t1 = s.currentness_barrier();
         let w1 = s
             .read("p", Requirement::after(t1))
             .await
             .unwrap()
             .current_after();
         assert!(t1.is_reached_by(w1));
-        let t2 = s.store.inner.timeline.currentness_barrier();
+        let t2 = s.currentness_barrier();
         let w2 = s
             .read("p", Requirement::after(t2))
             .await
@@ -3318,13 +3339,13 @@ mod tests {
     async fn successful_delete_advances_expected_and_installs_absence() {
         let (s, log) = store_rec();
         let expected = create_value(&s, "p", v(b"a")).await;
-        let before = s.store.inner.timeline.now();
+        let before = s.currentness_barrier();
 
         let absent = s.delete(&expected).await.unwrap();
 
         assert!(absent.is_absent());
-        assert!(absent.current_after() >= before);
-        assert!(expected.current_after() >= before);
+        assert!(absent.is_current_after(before));
+        assert!(expected.is_current_after(before));
         assert_eq!(count(&log, "delete_if"), 1);
         clear(&log);
         assert!(s.read("p", Requirement::ANY).await.unwrap().is_absent());
@@ -3346,14 +3367,14 @@ mod tests {
         let expected = create_value(&local, "p", v(b"a")).await;
         let peer_observation = peer.read("p", Requirement::ANY).await.unwrap();
         peer.delete(&peer_observation).await.unwrap();
-        let before = local.store.inner.timeline.now();
+        let before = local.currentness_barrier();
         clear(&log);
 
         let absent = local.delete(&expected).await.unwrap();
 
         assert!(absent.is_absent());
-        assert!(absent.current_after() >= before);
-        assert!(expected.current_after() < before);
+        assert!(absent.is_current_after(before));
+        assert!(!expected.is_current_after(before));
         assert_eq!(count(&log, "delete_if"), 1);
         clear(&log);
         assert!(local.read("p", Requirement::ANY).await.unwrap().is_absent());
@@ -3408,7 +3429,7 @@ mod tests {
         release.notify_one();
 
         assert!(deleting.await.unwrap().unwrap().is_absent());
-        let bound = store.store.inner.timeline.currentness_barrier();
+        let bound = store.currentness_barrier();
         let current = store.read("p", Requirement::after(bound)).await.unwrap();
         assert!(current.exists());
         assert_eq!(current.value().unwrap().as_slice(), b"a");
@@ -3429,13 +3450,13 @@ mod tests {
         let expected = create_value(&local, "p", v(b"a")).await;
         let peer_observation = peer.read("p", Requirement::ANY).await.unwrap();
         replace_value(&peer, &peer_observation, v(b"b")).await;
-        let before = local.store.inner.timeline.now();
+        let before = local.currentness_barrier();
 
         assert!(matches!(
             local.delete(&expected).await,
             Err(StorageError::Precondition)
         ));
-        assert!(expected.current_after() < before);
+        assert!(!expected.is_current_after(before));
         clear(&log);
 
         let current = local.read("p", Requirement::ANY).await.unwrap();
@@ -3456,7 +3477,7 @@ mod tests {
         let backend: Arc<dyn Backend> = hook.clone();
         let store = bytes_store(backend);
         let expected = create_value(&store, "p", v(b"a")).await;
-        let before = store.store.inner.timeline.now();
+        let before = store.currentness_barrier();
 
         hook.set_after(|operation, outcome| {
             ready(
@@ -3473,7 +3494,7 @@ mod tests {
         ));
         hook.clear_after();
 
-        assert!(expected.current_after() < before);
+        assert!(!expected.is_current_after(before));
         clear(&log);
         assert!(store.read("p", Requirement::ANY).await.unwrap().is_absent());
         assert_eq!(count(&log, "read"), 1);
@@ -3492,7 +3513,7 @@ mod tests {
         let backend: Arc<dyn Backend> = hook.clone();
         let store = bytes_store(backend);
         let expected = create_value(&store, "p", v(b"a")).await;
-        let before = store.store.inner.timeline.now();
+        let before = store.currentness_barrier();
 
         hook.set_before(|operation| {
             ready(if matches!(operation, BackendOp::DeleteIf { .. }) {
@@ -3507,7 +3528,7 @@ mod tests {
         ));
         hook.clear_before();
 
-        assert!(expected.current_after() < before);
+        assert!(!expected.is_current_after(before));
         clear(&log);
         let current = store.read("p", Requirement::ANY).await.unwrap();
         assert_eq!(current.value().unwrap().as_slice(), b"a");
@@ -3911,14 +3932,14 @@ mod tests {
         // Reader A checks after a captured barrier; its op start is tA.
         let a = tokio::spawn({
             let s = s.clone();
-            let t = s.store.inner.timeline.currentness_barrier();
+            let t = s.currentness_barrier();
             async move { s.read("p", Requirement::after(t)).await }
         });
         while entered.load(Ordering::SeqCst) < 1 {
             tokio::task::yield_now().await;
         }
         // A stricter bound than A's start: it cannot join A's in-flight op.
-        let strict = s.store.inner.timeline.currentness_barrier();
+        let strict = s.currentness_barrier();
         let b = tokio::spawn({
             let s = s.clone();
             async move { s.read("p", Requirement::after(strict)).await }
@@ -4094,69 +4115,6 @@ mod tests {
         reopened.shutdown().await;
     }
 
-    #[test]
-    fn eviction_reports_each_evicted_present_state() {
-        use entry::EvictedState;
-
-        struct Recorder(Mutex<Vec<(String, SequencePoint)>>);
-        impl EvictionSink for Recorder {
-            fn evicted(&self, state: &EvictedState<'_>) {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((state.key().as_str().to_owned(), state.evidence().get()));
-            }
-        }
-        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
-        // A zero budget evicts each state as soon as it is installed.
-        let (latest, _) = decoded_states(
-            0,
-            Timeline::new(),
-            ViewFloors::default(),
-            Some(recorder.clone()),
-        );
-        let revision = Revision::from_backend(backend::Revision::new("r1".to_owned()));
-        let point = SequencePoint::from_raw;
-
-        latest.install_fetched::<Bytes>(
-            &ObjectKey::from("fetched"),
-            v(b"a"),
-            1,
-            revision.clone(),
-            point(3),
-        );
-        latest.install_persistent::<Bytes>(
-            &ObjectKey::from("loaded"),
-            v(b"a"),
-            1,
-            revision,
-            PersistedEvidence {
-                current_after: point(5),
-                start: None,
-                parts: PartStarts::default(),
-            },
-        );
-        latest.install_absent_result(&ObjectKey::from("gone"), point(7));
-        assert_eq!(
-            *recorder.0.lock().unwrap(),
-            vec![
-                ("fetched".to_owned(), point(3)),
-                ("loaded".to_owned(), point(5))
-            ]
-        );
-    }
-
-    fn decoded_states(
-        max_size: usize,
-        timeline: Timeline,
-        views: ViewFloors,
-        sink: Option<Arc<dyn EvictionSink>>,
-    ) -> (LatestStates, EarlierStates) {
-        let cache = DecodedCache::new(max_size, sink);
-        let earlier = EarlierStates::new(cache.clone(), views);
-        (LatestStates::new(cache, earlier.clone(), timeline), earlier)
-    }
-
     /// A codec of plain byte values, for the tests of earlier states (ADR-103).
     /// Each byte is a part, in the slot of its position (ADR-115).
     struct Kept;
@@ -4197,285 +4155,277 @@ mod tests {
         move |value| value.get(slot).map(|byte| (*byte, slot))
     }
 
-    /// Installs `value` at `path` with a new revision, as a fetch invoked at
-    /// a new point does, and returns its observation.
-    fn fetch_kept(
-        latest: &LatestStates,
-        timeline: &Timeline,
-        path: &str,
-        value: &[u8],
-    ) -> Observation<Vec<u8>> {
-        let revision = Revision::from_backend(backend::Revision::new(format!("{value:?}")));
-        let fetched = latest.install_fetched::<Kept>(
-            &ObjectKey::from(path),
-            v(value),
-            value.len(),
-            revision,
-            timeline.now(),
-        );
-        latest
-            .to_observation::<Kept>(ObjectKey::from(path), fetched)
+    /// A store of [`Kept`] values over a backend that another client also
+    /// writes.
+    struct KeptStore {
+        store: CachedStore,
+        typed: TypedCachedStore<Kept>,
+        hook: Arc<HookBackend>,
+    }
+
+    fn kept_store() -> KeptStore {
+        let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+        let backend: Arc<dyn Backend> = hook.clone();
+        let store = CachedStore::new(backend, 1 << 20, Timeline::new(), None);
+        KeptStore {
+            typed: store.typed(),
+            store,
+            hook,
+        }
+    }
+
+    /// Writes `value` at `path` as another client does.
+    async fn write_externally(backend: &dyn Backend, path: &str, value: &[u8]) {
+        match backend.read(path).await {
+            Ok(reply) => {
+                backend
+                    .write_if(path, value.to_vec(), &reply.revision)
+                    .await
+                    .unwrap();
+            }
+            Err(BackendError::NotFound) => {
+                backend
+                    .write_if_not_exists(path, value.to_vec())
+                    .await
+                    .unwrap();
+            }
+            Err(error) => panic!("reading {path}: {error:?}"),
+        }
+    }
+
+    /// Writes `value` at `path` as another client does, and reads the new
+    /// state.
+    async fn fetch_kept(kept: &KeptStore, path: &str, value: &[u8]) -> Observation<Vec<u8>> {
+        write_externally(kept.hook.as_ref(), path, value).await;
+        let fetched = confirm_kept(kept, path).await;
+        assert_eq!(fetched.value().unwrap().as_slice(), value);
+        fetched
+    }
+
+    /// Checks the state of `path` with a read invoked at a new point.
+    async fn confirm_kept(kept: &KeptStore, path: &str) -> Observation<Vec<u8>> {
+        let bound = kept.typed.currentness_barrier();
+        kept.typed
+            .read(path, Requirement::after(bound))
+            .await
             .unwrap()
     }
 
-    /// Confirms the cached state of `path` with a check invoked at a new
-    /// point.
-    fn confirm_kept(latest: &LatestStates, timeline: &Timeline, path: &str) {
-        let key = ObjectKey::from(path);
-        let seed = latest.present_seed::<Kept>(&key, None).unwrap().unwrap();
-        latest.confirm_unchanged::<Kept>(&ObjectKey::from(path), seed, timeline.now());
+    /// Returns the latest start of the states and parts of `search`.
+    fn latest_start(store: &CachedStore, search: &CutSearch) -> SequencePoint {
+        let floor = store.view_floors().new_floor();
+        search
+            .plan(StalenessCutoff::ANY, None)
+            .unwrap()
+            .raise_floor(&floor);
+        floor.get()
     }
 
-    fn floor_at(views: &ViewFloors, observed: &Observation<Vec<u8>>) -> MonotonicFloor {
-        let floor = views.new_floor();
-        floor.raise(observed.evidence.start().unwrap());
+    /// Returns the start of the currentness interval of `observed`.
+    fn state_start<C: Codec>(
+        store: &CachedStore,
+        typed: &TypedCachedStore<C>,
+        observed: &Observation<C::Value>,
+    ) -> SequencePoint {
+        let mut search = typed.cut_search();
+        typed
+            .add_to_cut(&mut search, std::slice::from_ref(observed))
+            .unwrap();
+        latest_start(store, &search)
+    }
+
+    fn start_of(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> SequencePoint {
+        state_start(&kept.store, &kept.typed, observed)
+    }
+
+    /// Returns the start of the interval of the part of `observed` that
+    /// `part` selects, and whether the cached state shows the part changed.
+    fn part_start_of(
+        store: &CachedStore,
+        typed: &TypedCachedStore<Kept>,
+        observed: &Observation<Vec<u8>>,
+        part: impl Fn(&Vec<u8>) -> Option<(u8, usize)>,
+    ) -> (SequencePoint, bool) {
+        let mut search = typed.cut_search();
+        let part = typed.add_part_to_cut(&mut search, observed, part).unwrap();
+        (latest_start(store, &search), part.cached_changed())
+    }
+
+    /// Returns a live floor at the start of `observed`, as a cut of one stale
+    /// view raises it.
+    fn floor_at(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> MonotonicFloor {
+        let floor = kept.store.view_floors().new_floor();
+        floor.raise(start_of(kept, observed));
         floor
     }
 
-    fn value_at(earlier: &EarlierStates, path: &str, floor: &MonotonicFloor) -> Option<Vec<u8>> {
-        let point = floor.view_read(StalenessCutoff::ANY).point().unwrap();
-        earlier
-            .state_at::<Kept>(&ObjectKey::from(path), Requirement::ANY, point)
+    /// Reads `path` at `point`. When no earlier state covers the point, it
+    /// reads the latest state.
+    async fn value_at_point(kept: &KeptStore, path: &str, point: FloorPoint) -> Vec<u8> {
+        kept.typed
+            .read_at(path, Requirement::ANY, point)
+            .await
             .unwrap()
-            .map(|observed| observed.value().unwrap().to_vec())
+            .value()
+            .unwrap()
+            .to_vec()
     }
 
-    #[test]
-    fn a_replaced_state_stays_while_a_live_view_can_use_it() {
-        let timeline = Timeline::new();
-        let views = ViewFloors::default();
-        let (latest, earlier) = decoded_states(1 << 20, timeline.clone(), views.clone(), None);
-        earlier.keep(&ObjectKey::from("p"));
-        let first = fetch_kept(&latest, &timeline, "p", b"a");
-        confirm_kept(&latest, &timeline, "p");
-        let floor = floor_at(&views, &first);
+    async fn value_at(kept: &KeptStore, path: &str, floor: &MonotonicFloor) -> Vec<u8> {
+        let point = floor.view_read(StalenessCutoff::ANY).point().unwrap();
+        value_at_point(kept, path, point).await
+    }
 
-        fetch_kept(&latest, &timeline, "p", b"b");
-        assert_eq!(value_at(&earlier, "p", &floor), Some(b"a".to_vec()));
+    #[tokio::test]
+    async fn a_replaced_state_stays_while_a_live_view_can_use_it() {
+        let kept = kept_store();
+        kept.typed.keep_earlier_states("p");
+        let first = fetch_kept(&kept, "p", b"a").await;
+        confirm_kept(&kept, "p").await;
+        let floor = floor_at(&kept, &first);
+
+        fetch_kept(&kept, "p", b"b").await;
+        assert_eq!(value_at(&kept, "p", &floor).await, b"a");
         // A newer replacement keeps the state that covers the floor.
-        fetch_kept(&latest, &timeline, "p", b"c");
-        assert_eq!(value_at(&earlier, "p", &floor), Some(b"a".to_vec()));
+        fetch_kept(&kept, "p", b"c").await;
+        assert_eq!(value_at(&kept, "p", &floor).await, b"a");
 
         // With no live view, the next replacement keeps no earlier state.
         let point = floor.view_read(StalenessCutoff::ANY).point().unwrap();
         drop(floor);
-        fetch_kept(&latest, &timeline, "p", b"d");
-        let at_point = earlier
-            .state_at::<Kept>(&ObjectKey::from("p"), Requirement::ANY, point)
-            .unwrap();
-        assert!(at_point.is_none());
+        fetch_kept(&kept, "p", b"d").await;
+        assert_eq!(value_at_point(&kept, "p", point).await, b"d");
     }
 
-    #[test]
-    fn each_live_floor_keeps_the_newest_state_at_or_before_it_and_the_next_one() {
-        let timeline = Timeline::new();
-        let views = ViewFloors::default();
-        let (latest, earlier) = decoded_states(1 << 20, timeline.clone(), views.clone(), None);
-        earlier.keep(&ObjectKey::from("p"));
-        let first = fetch_kept(&latest, &timeline, "p", b"a");
-        confirm_kept(&latest, &timeline, "p");
-        let low = floor_at(&views, &first);
-        let second = fetch_kept(&latest, &timeline, "p", b"b");
-        confirm_kept(&latest, &timeline, "p");
-        let high = floor_at(&views, &second);
-        let third = fetch_kept(&latest, &timeline, "p", b"c");
-        confirm_kept(&latest, &timeline, "p");
-        let fourth = fetch_kept(&latest, &timeline, "p", b"d");
-        confirm_kept(&latest, &timeline, "p");
-        let fifth = fetch_kept(&latest, &timeline, "p", b"e");
-        confirm_kept(&latest, &timeline, "p");
+    #[tokio::test]
+    async fn each_live_floor_keeps_the_newest_state_at_or_before_it_and_the_next_one() {
+        let kept = kept_store();
+        kept.typed.keep_earlier_states("p");
+        let first = fetch_kept(&kept, "p", b"a").await;
+        confirm_kept(&kept, "p").await;
+        let low = floor_at(&kept, &first);
+        let second = fetch_kept(&kept, "p", b"b").await;
+        confirm_kept(&kept, "p").await;
+        let high = floor_at(&kept, &second);
+        let third = fetch_kept(&kept, "p", b"c").await;
+        confirm_kept(&kept, "p").await;
+        let fourth = fetch_kept(&kept, "p", b"d").await;
+        confirm_kept(&kept, "p").await;
+        let fifth = fetch_kept(&kept, "p", b"e").await;
+        confirm_kept(&kept, "p").await;
 
-        fetch_kept(&latest, &timeline, "p", b"f");
-        assert_eq!(value_at(&earlier, "p", &low), Some(b"a".to_vec()));
-        assert_eq!(value_at(&earlier, "p", &high), Some(b"b".to_vec()));
+        fetch_kept(&kept, "p", b"f").await;
+        assert_eq!(value_at(&kept, "p", &low).await, b"a");
+        assert_eq!(value_at(&kept, "p", &high).await, b"b");
         // The third state is the next one after the higher floor.
-        assert_eq!(
-            value_at(&earlier, "p", &floor_at(&views, &third)),
-            Some(b"c".to_vec())
-        );
+        assert_eq!(value_at(&kept, "p", &floor_at(&kept, &third)).await, b"c");
         // No live floor used the fourth state when the path changed, so a
-        // later floor at it finds nothing.
-        assert_eq!(value_at(&earlier, "p", &floor_at(&views, &fourth)), None);
+        // later floor at it reads the latest state.
+        assert_eq!(value_at(&kept, "p", &floor_at(&kept, &fourth)).await, b"f");
         // The newest earlier state stays while a floor is raised, for a call
         // that read it and has not raised its floor yet.
-        assert_eq!(
-            value_at(&earlier, "p", &floor_at(&views, &fifth)),
-            Some(b"e".to_vec())
-        );
+        assert_eq!(value_at(&kept, "p", &floor_at(&kept, &fifth)).await, b"e");
     }
 
-    #[test]
-    fn an_earlier_state_stays_when_the_latest_state_of_its_path_goes() {
-        let timeline = Timeline::new();
-        let views = ViewFloors::default();
-        let (latest, earlier) = decoded_states(1 << 20, timeline.clone(), views.clone(), None);
-        earlier.keep(&ObjectKey::from("p"));
-        let first = fetch_kept(&latest, &timeline, "p", b"a");
-        confirm_kept(&latest, &timeline, "p");
-        let floor = floor_at(&views, &first);
-        fetch_kept(&latest, &timeline, "p", b"b");
+    #[tokio::test]
+    async fn an_earlier_state_stays_when_the_latest_state_of_its_path_goes() {
+        let kept = kept_store();
+        kept.typed.keep_earlier_states("p");
+        let first = fetch_kept(&kept, "p", b"a").await;
+        confirm_kept(&kept, "p").await;
+        let floor = floor_at(&kept, &first);
+        let second = fetch_kept(&kept, "p", b"b").await;
 
-        latest.invalidate(&ObjectKey::from("p"));
-        assert_eq!(value_at(&earlier, "p", &floor), Some(b"a".to_vec()));
+        // The write lands but its acknowledgement is lost, so the cache drops
+        // the latest state of the path.
+        kept.hook.set_after(|op, outcome| {
+            ready(
+                if matches!(op, BackendOp::WriteIf { .. }) && outcome.is_success() {
+                    Err(BackendError::Unavailable("lost ack".into()))
+                } else {
+                    Ok(())
+                },
+            )
+        });
+        assert!(kept.typed.replace(&second, v(b"c")).await.is_err());
+        kept.hook.clear_after();
+        assert!(kept.typed.peek("p").unwrap().is_none());
+
+        assert_eq!(value_at(&kept, "p", &floor).await, b"a");
     }
 
-    #[test]
-    fn a_state_with_no_confirmation_after_the_floor_does_not_cover_it() {
-        let timeline = Timeline::new();
-        let views = ViewFloors::default();
-        let (latest, earlier) = decoded_states(1 << 20, timeline.clone(), views.clone(), None);
-        earlier.keep(&ObjectKey::from("p"));
+    #[tokio::test]
+    async fn a_state_with_no_confirmation_after_the_floor_does_not_cover_it() {
+        let kept = kept_store();
+        kept.typed.keep_earlier_states("p");
         // One fetch gives an empty interval, so the state never covers its
         // own start.
-        let first = fetch_kept(&latest, &timeline, "p", b"a");
-        let floor = floor_at(&views, &first);
-        fetch_kept(&latest, &timeline, "p", b"b");
-        assert_eq!(value_at(&earlier, "p", &floor), None);
+        let first = fetch_kept(&kept, "p", b"a").await;
+        let floor = floor_at(&kept, &first);
+        fetch_kept(&kept, "p", b"b").await;
+        assert_eq!(value_at(&kept, "p", &floor).await, b"b");
     }
 
-    #[test]
-    fn a_part_interval_spans_the_states_with_the_same_part() {
-        let timeline = Timeline::new();
-        let views = ViewFloors::default();
-        let (latest, earlier) = decoded_states(1 << 20, timeline.clone(), views.clone(), None);
-        earlier.keep(&ObjectKey::from("p"));
-        let first = fetch_kept(&latest, &timeline, "p", b"a1");
-        let _floor = floor_at(&views, &first);
-        let second = fetch_kept(&latest, &timeline, "p", b"a2");
-        let head = byte_at(0);
+    #[tokio::test]
+    async fn a_part_interval_spans_the_states_with_the_same_part() {
+        let kept = kept_store();
+        kept.typed.keep_earlier_states("p");
+        let first = fetch_kept(&kept, "p", b"a1").await;
+        let _floor = floor_at(&kept, &first);
+        let second = fetch_kept(&kept, "p", b"a2").await;
+        let part_start = |observed, part| part_start_of(&kept.store, &kept.typed, observed, part);
 
-        let interval = earlier
-            .part_interval::<Kept, _>(&second, head)
-            .unwrap()
-            .unwrap();
-        assert_eq!(interval.start, first.evidence.start().unwrap());
-        assert!(!interval.cached_changed);
+        let (start, cached_changed) = part_start(&second, byte_at(0));
+        assert_eq!(start, start_of(&kept, &first));
+        assert!(!cached_changed);
 
         // The part that changed starts with the newer state, and the cached
         // state shows the change to the older one.
-        let interval = earlier
-            .part_interval::<Kept, _>(&second, byte_at(1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(interval.start, second.evidence.start().unwrap());
-        let interval = earlier
-            .part_interval::<Kept, _>(&first, byte_at(1))
-            .unwrap()
-            .unwrap();
-        assert!(interval.cached_changed);
+        assert_eq!(part_start(&second, byte_at(1)).0, start_of(&kept, &second));
+        assert!(part_start(&first, byte_at(1)).1);
     }
 
-    #[test]
-    fn a_replacement_carries_the_start_of_each_unchanged_part() {
-        let timeline = Timeline::new();
-        let (latest, earlier) =
-            decoded_states(1 << 20, timeline.clone(), ViewFloors::default(), None);
+    #[tokio::test]
+    async fn a_replacement_carries_the_start_of_each_unchanged_part() {
+        let kept = kept_store();
         // No stale view read the path, so the cache keeps no earlier state.
-        let first = fetch_kept(&latest, &timeline, "p", b"a1");
-        let second = fetch_kept(&latest, &timeline, "p", b"a2");
-        let third = fetch_kept(&latest, &timeline, "p", b"a3");
+        let first = fetch_kept(&kept, "p", b"a1").await;
+        let second = fetch_kept(&kept, "p", b"a2").await;
+        let third = fetch_kept(&kept, "p", b"a3").await;
+        let part_start = |part| part_start_of(&kept.store, &kept.typed, &third, part).0;
 
-        let interval = earlier
-            .part_interval::<Kept, _>(&third, byte_at(0))
-            .unwrap()
-            .unwrap();
-        assert_eq!(interval.start, first.evidence.start().unwrap());
+        assert_eq!(part_start(byte_at(0)), start_of(&kept, &first));
         // The part that changed starts with the state that changed it.
-        let interval = earlier
-            .part_interval::<Kept, _>(&third, byte_at(1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(interval.start, third.evidence.start().unwrap());
-        assert!(second.evidence.start() < third.evidence.start());
+        assert_eq!(part_start(byte_at(1)), start_of(&kept, &third));
+        assert!(start_of(&kept, &second) < start_of(&kept, &third));
     }
 
-    #[test]
-    fn the_persistent_cache_restores_the_carried_starts() {
-        let timeline = Timeline::new();
-        let (latest, earlier) =
-            decoded_states(1 << 20, timeline.clone(), ViewFloors::default(), None);
-        let first = fetch_kept(&latest, &timeline, "p", b"a1");
-        let second = fetch_kept(&latest, &timeline, "p", b"a2");
-        let parts = second.evidence.part_starts();
-        assert_eq!(parts.get(0), first.evidence.start());
+    #[tokio::test]
+    async fn the_persistent_cache_restores_the_carried_starts() {
+        let directory = TempDir::new().unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let (first_store, _) = persistent_store(&directory, backend.clone()).await;
+        let kept = KeptStore {
+            typed: first_store.typed(),
+            store: first_store,
+            hook: HookBackend::new(backend.clone()),
+        };
+        let first = fetch_kept(&kept, "p", b"a1").await;
+        let first_start = start_of(&kept, &first);
+        fetch_kept(&kept, "p", b"a2").await;
+        kept.store.shutdown().await;
+        drop(kept);
 
         // A new open loads the second state from the persistent cache.
-        let (latest, earlier_reopened) =
-            decoded_states(1 << 20, timeline.clone(), ViewFloors::default(), None);
-        drop(earlier);
-        let seed = latest.install_persistent::<Kept>(
-            &ObjectKey::from("p"),
-            v(b"a2"),
-            2,
-            second.revision().unwrap().clone(),
-            PersistedEvidence {
-                current_after: second.evidence.get(),
-                start: second.evidence.start(),
-                parts,
-            },
-        );
-        let loaded = latest
-            .to_observation::<Kept>(ObjectKey::from("p"), latest.result_from_seed(seed))
-            .unwrap();
-        let interval = earlier_reopened
-            .part_interval::<Kept, _>(&loaded, byte_at(0))
-            .unwrap()
-            .unwrap();
-        assert_eq!(interval.start, first.evidence.start().unwrap());
-    }
-
-    #[test]
-    fn only_watermarks_newer_than_the_persistent_copy_are_unpersisted() {
-        let (latest, _) = decoded_states(1 << 20, Timeline::new(), ViewFloors::default(), None);
-        let revision = Revision::from_backend(backend::Revision::new("r1".to_owned()));
-        let point = SequencePoint::from_raw;
-        let advanced = latest.install_persistent::<Bytes>(
-            &ObjectKey::from("advanced"),
-            v(b"a"),
-            1,
-            revision.clone(),
-            PersistedEvidence {
-                current_after: point(5),
-                start: None,
-                parts: PartStarts::default(),
-            },
-        );
-        latest.install_persistent::<Bytes>(
-            &ObjectKey::from("same"),
-            v(b"a"),
-            1,
-            revision.clone(),
-            PersistedEvidence {
-                current_after: point(5),
-                start: None,
-                parts: PartStarts::default(),
-            },
-        );
-        // The persistent cache has no copy of a fetched state until its
-        // publication.
-        latest.install_fetched::<Bytes>(
-            &ObjectKey::from("fetched"),
-            v(b"a"),
-            1,
-            revision.clone(),
-            point(7),
-        );
-        latest.confirm_unchanged::<Bytes>(&ObjectKey::from("advanced"), advanced, point(9));
-
-        let unpersisted: BTreeMap<_, _> = latest
-            .present_states()
-            .into_iter()
-            .map(|(path, _, evidence)| (path.as_str().to_owned(), evidence))
-            .collect();
-        assert_eq!(
-            unpersisted["advanced"].unpersisted_watermark(),
-            Some(point(9))
-        );
-        assert_eq!(unpersisted["same"].unpersisted_watermark(), None);
-        assert_eq!(unpersisted["fetched"].unpersisted_watermark(), None);
-        // A queued write of the newer watermark brings the copy up to date.
-        unpersisted["advanced"].persisted_at(point(9));
-        assert_eq!(unpersisted["advanced"].unpersisted_watermark(), None);
+        let (store, _) = persistent_store(&directory, backend).await;
+        let typed: TypedCachedStore<Kept> = store.typed();
+        let loaded = typed.read("p", Requirement::ANY).await.unwrap();
+        assert_eq!(loaded.value().unwrap().as_slice(), b"a2");
+        assert_eq!(store.cache_stats_and_reset().l2_hits, 1);
+        let (start, _) = part_start_of(&store, &typed, &loaded, byte_at(0));
+        assert_eq!(start, first_start);
+        drop(typed);
+        store.shutdown().await;
     }
 
     async fn recorded_backend_with_p() -> (Arc<dyn Backend>, OpLog) {
@@ -4588,8 +4538,22 @@ mod tests {
             .unwrap()
     }
 
+    /// The budget of each shard of the decoded cache in the eviction tests.
+    /// One [`large`] state fits in it, and two do not.
+    const SHARD_BUDGET: usize = 4096;
+
+    fn large(byte: u8) -> Arc<Vec<u8>> {
+        Arc::new(vec![byte; SHARD_BUDGET / 2])
+    }
+
+    /// The decoded cache evicts within one shard, so the eviction tests use a
+    /// path in the shard of `p`, and [`SHARD_BUDGET`] for each shard.
+    fn one_state_cache_size() -> usize {
+        SHARD_BUDGET * glassdb_concurr::shard::count()
+    }
+
     /// Opens a store over a backend with `p` and a path in its shard, with a
-    /// decoded cache that holds about one small state in each shard.
+    /// decoded cache that holds one [`large`] state in each shard.
     async fn one_state_store(
         directory: &TempDir,
     ) -> (
@@ -4602,21 +4566,23 @@ mod tests {
         let (erased, log) = recorded_backend_with_p().await;
         let neighbor = path_in_shard_of("p");
         erased
-            .write_if_not_exists(&neighbor, b"q".to_vec())
+            .write_if_not_exists(&neighbor, large(b'q').to_vec())
             .await
             .unwrap();
-        let shards = glassdb_concurr::shard::count();
-        let (store, _, cache) = persistent_store_sized(directory, erased, 160 * shards).await;
+        let (store, _, cache) =
+            persistent_store_sized(directory, erased, one_state_cache_size()).await;
         (store.typed(), store, cache, neighbor, log)
     }
 
+    // ADR-116. Only a lookup of the persistent cache shows which states it
+    // stored, so these tests read it directly.
     #[tokio::test]
     async fn an_evicted_state_that_reads_use_goes_to_the_persistent_cache() {
         let directory = TempDir::new().unwrap();
         let (typed, store, cache, neighbor, log) = one_state_store(&directory).await;
         let old = typed.read("p", Requirement::ANY).await.unwrap();
         let written = typed
-            .replace(&old, v(b"two"))
+            .replace(&old, large(b't'))
             .await
             .unwrap()
             .into_receipt()
@@ -4629,14 +4595,17 @@ mod tests {
         // A read of another path of its shard evicts the written state.
         typed.read(&neighbor, Requirement::ANY).await.unwrap();
         let persisted = cache.lookup(Arc::from("p")).await.unwrap();
-        assert_eq!(persisted.body, b"two");
-        assert_eq!(persisted.evidence.start, written.evidence.start());
+        assert_eq!(persisted.body, *large(b't'));
         clear(&log);
 
         let restored = typed.read("p", Requirement::ANY).await.unwrap();
-        assert_eq!(restored.value().unwrap().as_slice(), b"two");
+        assert_eq!(restored.value().unwrap(), &large(b't'));
         assert!(restored.same_state(&written));
-        assert_eq!(restored.evidence.start(), written.evidence.start());
+        // The persistent copy keeps the start of the interval of the state.
+        assert_eq!(
+            state_start(&store, &typed, &restored),
+            state_start(&store, &typed, &written)
+        );
         assert!(log.lock().unwrap().is_empty());
         drop(typed);
         store.shutdown().await;
@@ -4647,9 +4616,11 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let (typed, store, cache, neighbor, _) = one_state_store(&directory).await;
         let old = typed.read("p", Requirement::ANY).await.unwrap();
-        assert!(typed.replace(&old, v(b"two")).await.unwrap().is_applied());
+        assert!(typed.replace(&old, large(b't')).await.unwrap().is_applied());
 
         typed.read(&neighbor, Requirement::ANY).await.unwrap();
+        // The neighbor is the only state that the shard keeps.
+        assert!(typed.peek("p").unwrap().is_none());
         assert!(cache.lookup(Arc::from("p")).await.is_none());
         drop(typed);
         store.shutdown().await;

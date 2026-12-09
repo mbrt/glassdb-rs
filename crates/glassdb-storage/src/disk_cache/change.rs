@@ -125,9 +125,4 @@ impl PendingChangeLimit {
             pending_changes: self.pending_changes.clone(),
         })
     }
-
-    #[cfg(test)]
-    pub(super) fn pending_count(&self) -> usize {
-        self.pending_changes.load(Ordering::Acquire)
-    }
 }

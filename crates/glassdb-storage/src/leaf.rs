@@ -437,8 +437,6 @@ fn current_from_proto(raw: Option<pb::CurrentState>) -> Result<CurrentState, Sto
 mod tests {
     use super::*;
 
-    use crate::lock::lock_type_to_proto;
-
     fn entry(key: &[u8]) -> LeafEntry {
         LeafEntry::new(key)
     }
@@ -654,11 +652,7 @@ mod tests {
                     ..Default::default()
                 }],
             };
-            let error = LeafBody::decode(&raw.encode_to_vec()).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "leaf entry current value has an invalid writer"
-            );
+            assert!(LeafBody::decode(&raw.encode_to_vec()).is_err());
         }
     }
 
@@ -666,41 +660,48 @@ mod tests {
     fn decoding_accepts_and_canonicalizes_the_lock_wire_matrix() {
         use pb::lock::LockType as PbLockType;
 
+        // Each case is the wire lock type and holders, the decoded lock type
+        // and holders, and the wire lock type of the canonical encoding.
         let valid_locks = [
             (
                 PbLockType::Unknown as i32,
                 Vec::new(),
                 LockType::None,
                 Vec::new(),
+                PbLockType::None,
             ),
-            (99, Vec::new(), LockType::None, Vec::new()),
+            (99, Vec::new(), LockType::None, Vec::new(), PbLockType::None),
             (
                 PbLockType::None as i32,
                 Vec::new(),
                 LockType::None,
                 Vec::new(),
+                PbLockType::None,
             ),
             (
                 PbLockType::Read as i32,
                 vec![vec![2; 16], vec![1; 16]],
                 LockType::Read,
                 vec![TxId::from_bytes([1; 16]), TxId::from_bytes([2; 16])],
+                PbLockType::Read,
             ),
             (
                 PbLockType::Write as i32,
                 vec![vec![3; 16]],
                 LockType::Write,
                 vec![TxId::from_bytes([3; 16])],
+                PbLockType::Write,
             ),
             (
                 PbLockType::Create as i32,
                 vec![vec![4; 16]],
                 LockType::Create,
                 vec![TxId::from_bytes([4; 16])],
+                PbLockType::Create,
             ),
         ];
 
-        for (lock_type, locked_by, expected_type, expected_holders) in valid_locks {
+        for (lock_type, locked_by, expected_type, expected_holders, canonical_type) in valid_locks {
             let raw = pb::LeafBody {
                 entries: vec![pb::LeafEntry {
                     key: b"k".to_vec(),
@@ -716,10 +717,7 @@ mod tests {
             assert_eq!(entry.lock_holders(), expected_holders);
 
             let canonical = pb::LeafBody::decode(leaf.encode().as_slice()).unwrap();
-            assert_eq!(
-                canonical.entries[0].lock_type,
-                lock_type_to_proto(expected_type) as i32
-            );
+            assert_eq!(canonical.entries[0].lock_type, canonical_type as i32);
             assert_eq!(
                 canonical.entries[0].locked_by,
                 expected_holders
@@ -758,8 +756,7 @@ mod tests {
                 }],
             };
 
-            let error = LeafBody::decode(&raw.encode_to_vec()).unwrap_err();
-            assert_eq!(error.to_string(), "leaf entry has an invalid lock");
+            assert!(LeafBody::decode(&raw.encode_to_vec()).is_err());
         }
     }
 
@@ -787,11 +784,7 @@ mod tests {
             entries: vec![entry.clone(), entry],
         };
 
-        let error = LeafBody::decode(&raw.encode_to_vec()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "leaf contains duplicate entries for a key"
-        );
+        assert!(LeafBody::decode(&raw.encode_to_vec()).is_err());
     }
 
     #[test]

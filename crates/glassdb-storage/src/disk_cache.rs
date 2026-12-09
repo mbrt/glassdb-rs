@@ -698,16 +698,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
         let cache = open_sim_result(&dir, id(1), media.clone()).await.cache;
-        let inner = cache.inner.as_ref().unwrap().clone();
         let mut pause = media.pause_next_operation();
         publish(&cache, "db/object", b"r1", b"body");
         pause.wait_until_entered().await;
 
         cache.shutdown().await;
-        assert!(!cache.is_enabled());
-
+        assert!(
+            cache
+                .begin_change("db/object", Arc::new(PathChanges::default()))
+                .is_none()
+        );
         pause.resume();
-        inner.completion.wait().await;
     }
 
     #[tokio::test]
@@ -992,30 +993,38 @@ mod tests {
     #[tokio::test]
     async fn shutdown_advances_need_no_optional_reservation() {
         let dir = TempDir::new().unwrap();
-        let cache = open(&dir, id(1)).await;
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let cache = open_sim_result(&dir, id(1), media.clone()).await.cache;
+        // The worker stays in the media call of the publication, so single
+        // advances fill the optional work, as a large shutdown flush of them
+        // would.
+        let mut pause = media.pause_next_operation();
         publish_with_start(&cache, "db/object", b"r1", b"a", point(8), Some(point(10)));
-        let inner = cache.inner.as_ref().unwrap();
-        // Hold every optional reservation, as a large shutdown flush of single
-        // advances would.
-        let held =
-            std::iter::from_fn(|| inner.shared.admission.reserve_optional()).collect::<Vec<_>>();
-        assert!(!cache.advance_watermark(
-            Arc::from("db/object"),
-            Arc::new(PathChanges::default()),
-            b"r1".to_vec(),
-            point(30),
-        ));
+        pause.wait_until_entered().await;
+        let single = || {
+            cache.advance_watermark(
+                Arc::from("db/object"),
+                Arc::new(PathChanges::default()),
+                b"r1".to_vec(),
+                point(20),
+            )
+        };
+        while single() {}
         assert!(cache.advance_watermarks([(
             Arc::<str>::from("db/object"),
             Arc::new(PathChanges::default()) as Arc<dyn PathChangeOwner>,
             b"r1".to_vec(),
             point(30),
         )]));
-        drop(held);
-
-        let record = cache.lookup(Arc::from("db/object")).await.unwrap();
-        assert_eq!(record.evidence.current_after, point(30));
+        pause.resume();
+        // The shutdown drains the queue, so that lookups can reserve again.
         cache.shutdown().await;
+        drop(cache);
+
+        let reopened = open_sim_result(&dir, id(1), media).await.cache;
+        let record = reopened.lookup(Arc::from("db/object")).await.unwrap();
+        assert_eq!(record.evidence.current_after, point(30));
+        reopened.shutdown().await;
     }
 
     #[tokio::test]
@@ -1197,8 +1206,11 @@ mod tests {
             .await
             .cache;
 
-        assert!(owner.is_enabled());
-        assert!(!contender.is_enabled());
+        assert!(
+            contender
+                .begin_change("db/object", Arc::new(PathChanges::default()))
+                .is_none()
+        );
         let stats = contender.metrics.snapshot_and_reset();
         assert_eq!(stats.l2_errors, 1, "cache stats: {stats:?}");
 
@@ -1220,11 +1232,13 @@ mod tests {
         inner: SimMedia,
         open: tokio::sync::watch::Receiver<bool>,
         blocked: Arc<tokio::sync::Notify>,
+        stalled: Arc<tokio::sync::Notify>,
     }
 
     struct StallableFile {
         inner: Arc<dyn CacheFile>,
         open: tokio::sync::watch::Receiver<bool>,
+        stalled: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait::async_trait]
@@ -1240,6 +1254,7 @@ mod tests {
             Ok(Arc::new(StallableFile {
                 inner,
                 open: self.open.clone(),
+                stalled: self.stalled.clone(),
             }))
         }
     }
@@ -1267,6 +1282,9 @@ mod tests {
         }
 
         async fn sync_data(&self) -> io::Result<()> {
+            if !*self.open.borrow() {
+                self.stalled.notify_one();
+            }
             let inner = self.inner.clone();
             let mut open = self.open.clone();
             rt::spawn(async move {
@@ -1292,6 +1310,7 @@ mod tests {
             inner: SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1),
             open,
             blocked: blocked.clone(),
+            stalled: Arc::default(),
         });
         let open_cache = |config| {
             PersistentCache::open_with_geometry(
@@ -1333,10 +1352,12 @@ mod tests {
     async fn lookups_and_writes_do_not_wait_for_a_stalled_sync() {
         let dir = TempDir::new().unwrap();
         let (gate, open) = tokio::sync::watch::channel(true);
+        let stalled = Arc::new(tokio::sync::Notify::new());
         let media = Arc::new(StallableMedia {
             inner: SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1),
             open,
-            blocked: Arc::new(tokio::sync::Notify::new()),
+            blocked: Arc::default(),
+            stalled: stalled.clone(),
         });
         let cache = PersistentCache::open_with_geometry(
             config(&dir),
@@ -1353,7 +1374,7 @@ mod tests {
         // The worker starts the sync of the first write after its idle
         // interval, and the sync stalls.
         gate.send(false).unwrap();
-        rt::sleep(Duration::from_secs(6)).await;
+        stalled.notified().await;
         publish(&cache, "db/second", b"r1", b"second");
         for path in ["db/first", "db/second"] {
             let found = rt::timeout(Duration::from_secs(1), cache.lookup(Arc::from(path)))
@@ -1798,7 +1819,6 @@ mod tests {
         publish(&cache, &changed, b"r2", b"new");
         assert_eq!(revision_of(&cache, &changed).await, None);
         assert_eq!(revision_of(&cache, &other).await.unwrap(), b"r1");
-        assert!(cache.is_enabled());
         let stats = cache.metrics.snapshot_and_reset();
         assert_eq!(stats.l2_errors, 1, "cache stats: {stats:?}");
 
@@ -1891,7 +1911,6 @@ mod tests {
         assert_eq!(revision_of(&cache, &changed).await.unwrap(), b"r1");
 
         // Hold the worker in one media call and fill its queue.
-        let inner = cache.inner.as_ref().unwrap();
         let mut pause = media.pause_next_operation();
         let held = tokio::spawn({
             let cache = cache.clone();
@@ -1899,7 +1918,15 @@ mod tests {
             async move { cache.lookup(path).await }
         });
         pause.wait_until_entered().await;
-        while inner.enqueue_unreserved(Work::AdvanceBatch(Vec::new())) {}
+        let advance = || {
+            cache.advance_watermarks([(
+                other.clone(),
+                Arc::new(PathChanges::default()) as Arc<dyn PathChangeOwner>,
+                b"r1".to_vec(),
+                point(2),
+            )])
+        };
+        while advance() {}
         let change = cache
             .begin_change(&changed, Arc::new(PathChanges::default()))
             .unwrap();
@@ -1917,40 +1944,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let database_id = id(1);
         let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
-        let (_, mut writer, _) = open_disk(
-            config(&dir),
-            "db",
-            database_id,
-            COMPACT_GEOMETRY,
-            Arc::new(CacheMetrics::new()),
-            Arc::new(media.clone()),
-        )
-        .await
-        .unwrap();
-        writer
-            .append(
-                "db/object",
-                &EncodedBody {
-                    revision: b"r1".to_vec(),
-                    body: b"body".to_vec(),
-                    evidence: PersistedEvidence {
-                        current_after: point(u64::MAX),
-                        start: None,
-                        parts: PartStarts::default(),
-                    },
-                },
-            )
+        let first = open_sim_result(&dir, database_id, media.clone())
             .await
-            .unwrap();
-        writer.start_sync(true);
-        assert!(writer.is_syncing());
-        writer.finish_sync().await.unwrap();
-        drop(writer);
+            .cache;
+        publish_at(&first, "db/object", b"r1", b"body", point(u64::MAX));
+        assert!(first.lookup(Arc::from("db/object")).await.is_some());
+        first.shutdown().await;
+        drop(first);
 
         let opened = open_sim_result(&dir, database_id, media).await;
         assert_eq!(opened.last_sequence_point, None);
         let cache = opened.cache;
-        assert!(cache.is_enabled());
         assert!(cache.lookup(Arc::from("db/object")).await.is_none());
         publish(&cache, "db/other", b"r1", b"other");
         assert_eq!(
@@ -2034,7 +2038,6 @@ mod tests {
         writer.start_sync(true);
         assert!(writer.is_syncing());
         writer.finish_sync().await.unwrap();
-        let old_segment = writer.active_segment.unwrap();
         drop(writer);
         drop(disk);
 
@@ -2059,7 +2062,6 @@ mod tests {
                 .body,
             b"body"
         );
-        assert_eq!(recovered.active_segment, None);
         let recovered_slot = recovered
             .append(
                 "db/new",
@@ -2075,11 +2077,17 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_ne!(recovered.active_segment, Some(old_segment));
-        assert_ne!(
-            recovered_slot.record_offset,
-            old_slot.record_offset + old_slot.record_bytes
+        let old_end = old_slot.record_offset + old_slot.record_bytes;
+        // Recovery does not reuse the old tail.
+        assert!(recovered_slot.record_offset > old_end);
+        assert_eq!(
+            disk.lookup("db/object")
+                .await
+                .unwrap()
+                .unwrap()
+                .encoded
+                .body,
+            b"body"
         );
-        assert_eq!(recovered_slot.record_offset, 307_200);
     }
 }

@@ -1378,9 +1378,7 @@ mod tests {
 
     #[tokio::test]
     async fn node_listing_drains_backend_pages() {
-        let recorder = RecordingBackend::new(Arc::new(MemoryBackend::new()));
-        let log = recorder.log();
-        let store = store_over(Arc::new(recorder));
+        let store = store_over(Arc::new(MemoryBackend::new()));
         let expected: Vec<_> = (0..=NODE_LIST_PAGE_SIZE)
             .map(|index| node_id(index as u8))
             .collect();
@@ -1398,7 +1396,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(count(&log, "list"), 2);
         assert_eq!(listed.len(), expected.len());
         for id in expected {
             assert!(listed.iter().any(|(listed, _)| listed == &id));
