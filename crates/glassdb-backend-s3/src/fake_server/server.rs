@@ -35,8 +35,6 @@ pub struct FakeS3 {
     state: Arc<FakeState>,
     shutdown: Option<oneshot::Sender<()>>,
     server_thread: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
-    server_thread_lifetime: std::sync::Weak<()>,
 }
 
 impl FakeS3 {
@@ -66,15 +64,9 @@ impl FakeS3 {
         let conns = opts.conn_counter.clone();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (shutdown, shutdown_rx) = oneshot::channel();
-        #[cfg(test)]
-        let thread_lifetime = Arc::new(());
-        #[cfg(test)]
-        let server_thread_lifetime = Arc::downgrade(&thread_lifetime);
         let server_thread = std::thread::Builder::new()
             .name("fake-s3".to_string())
             .spawn(move || {
-                #[cfg(test)]
-                let _thread_lifetime = thread_lifetime;
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     // A handful of threads drives thousands of (mostly idle,
                     // latency-sleeping) connections; keep it small so the server
@@ -101,8 +93,6 @@ impl FakeS3 {
             state,
             shutdown: Some(shutdown),
             server_thread: Some(server_thread),
-            #[cfg(test)]
-            server_thread_lifetime,
         }
     }
 
@@ -170,11 +160,6 @@ impl FakeS3 {
     /// A ready [`S3Backend`](crate::S3Backend) over this fake and `bucket`.
     pub fn backend(&self, bucket: impl Into<String>) -> crate::S3Backend {
         crate::S3Backend::new(self.client(), bucket)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn server_thread_lifetime(&self) -> std::sync::Weak<()> {
-        self.server_thread_lifetime.clone()
     }
 
     fn signal_shutdown(&mut self) {

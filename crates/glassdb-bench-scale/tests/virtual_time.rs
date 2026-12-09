@@ -209,6 +209,13 @@ fn a_chain_writes_its_log_progress_and_cells_as_events() {
     assert_eq!(output.stderr, b"");
 }
 
+/// Reports whether `line` has `run` as a whole token, so that `run=1` does not
+/// match `run=10`.
+fn names_run(line: &str, run: &str) -> bool {
+    line.split(|c: char| !c.is_ascii_alphanumeric() && c != '=')
+        .any(|token| token == run)
+}
+
 // Without `--verbose`, the log has only the notes about a cell, each after
 // the line that names its cell.
 #[test]
@@ -239,22 +246,21 @@ fn the_default_log_names_the_cell_of_each_note_and_nothing_else() {
         assert_eq!(arguments(jobs, "duration"), "", "{jobs}");
         // 1,000 commits of each shape do not fit in 1 s.
         let log = arguments(jobs, "converged");
-        let mut lines: Vec<&str> = log.lines().collect();
-        lines.sort();
-        let note = "  note: the measurement reached its maximum duration before its end condition";
-        assert_eq!(
-            lines,
-            [
-                note,
-                note,
-                "rmw-shared-leaf: run=1 cell",
-                "rmw-shared-leaf: run=2 cell"
-            ],
-            "{jobs}: {log}"
-        );
-        for block in log.split("rmw-shared-leaf: run=").skip(1) {
-            assert_eq!(block.lines().nth(1), Some(note), "{jobs}: {log}");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 4, "{jobs}: {log}");
+        let mut runs = Vec::new();
+        for pair in lines.chunks(2) {
+            let (cell, note) = (pair[0], pair[1]);
+            assert!(cell.contains("rmw-shared-leaf"), "{jobs}: {log}");
+            assert!(!note.contains("rmw-shared-leaf"), "{jobs}: {log}");
+            runs.extend(
+                ["run=1", "run=2"]
+                    .into_iter()
+                    .filter(|run| names_run(cell, run)),
+            );
         }
+        runs.sort();
+        assert_eq!(runs, ["run=1", "run=2"], "{jobs}: {log}");
     }
 }
 
@@ -283,10 +289,8 @@ fn the_error_of_a_cell_names_the_cell() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         let lines: Vec<&str> = stderr.lines().collect();
         assert_eq!(lines.len(), 1, "{jobs}: {stderr}");
-        assert!(
-            lines[0].starts_with("Error: \"split-merge-fight: run=1 start="),
-            "{jobs}: {stderr}"
-        );
+        assert!(lines[0].contains("split-merge-fight"), "{jobs}: {stderr}");
+        assert!(names_run(lines[0], "run=1"), "{jobs}: {stderr}");
     }
 }
 

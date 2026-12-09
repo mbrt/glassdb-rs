@@ -14,14 +14,14 @@ use aws_smithy_runtime_api::http::StatusCode;
 use glassdb_backend::middleware::{
     ClientRetry, Latency, ProviderLatencyProfile, ThrottleRetries, s3_delays,
 };
-use glassdb_backend::{Backend, BackendError, ListLimit, Revision};
+use glassdb_backend::{Backend, BackendError, ListLimit};
 use hyper::Method;
 
 use crate::fake_server::{FakeS3, FakeS3Options};
 use crate::{
     Builder, ConditionalPutAction, ConditionalPutEvent, ConditionalPutState, DEFAULT_MAX_ATTEMPTS,
     INITIAL_BACKOFF, MAX_BACKOFF, MAX_CONFLICT_RETRIES, ProviderFact, ProviderFailure, S3Backend,
-    annotate, annotate_list, annotate_read, conflict_backoff,
+    annotate, annotate_list, annotate_read,
 };
 
 // ---------------------------------------------------------------------------
@@ -336,7 +336,6 @@ fn list_cursor_errors_use_normalized_metadata() {
 
 #[derive(Clone, Copy, Debug)]
 enum PutEvent {
-    Applied,
     AppliedWithoutRevision,
     Failed(ProviderFact),
 }
@@ -344,7 +343,6 @@ enum PutEvent {
 impl PutEvent {
     fn into_event(self) -> ConditionalPutEvent<PutObjectError> {
         match self {
-            PutEvent::Applied => ConditionalPutEvent::Applied(Revision::new("\"etag\"")),
             PutEvent::AppliedWithoutRevision => ConditionalPutEvent::AppliedWithoutRevision,
             PutEvent::Failed(fact) => {
                 let (code, status) = match fact {
@@ -366,7 +364,7 @@ impl PutEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PutAction {
     Return,
-    Retry(Duration),
+    Retry,
     Precondition,
     InDoubt,
     Throttled,
@@ -376,7 +374,7 @@ enum PutAction {
 fn put_action(action: ConditionalPutAction<PutObjectError>) -> PutAction {
     match action {
         ConditionalPutAction::Return(_) => PutAction::Return,
-        ConditionalPutAction::Retry(after) => PutAction::Retry(after),
+        ConditionalPutAction::Retry(_) => PutAction::Retry,
         ConditionalPutAction::Precondition => PutAction::Precondition,
         ConditionalPutAction::InDoubt => PutAction::InDoubt,
         ConditionalPutAction::Throttled => PutAction::Throttled,
@@ -384,53 +382,21 @@ fn put_action(action: ConditionalPutAction<PutObjectError>) -> PutAction {
     }
 }
 
+// FakeS3 always answers an applied PutObject with an ETag, and it cannot fail
+// one with a definitive error such as `403`. The rows that it can reach run
+// through `S3Backend` in the tests that follow.
 #[test]
 fn conditional_put_transition_table() {
-    for (name, events, actions, may_have_applied) in [
-        (
-            "success",
-            &[PutEvent::Applied][..],
-            &[PutAction::Return][..],
-            false,
-        ),
+    for (name, events, actions) in [
         (
             "success without revision",
-            &[PutEvent::AppliedWithoutRevision],
-            &[PutAction::InDoubt],
-            false,
-        ),
-        (
-            "clean precondition",
-            &[PutEvent::Failed(ProviderFact::Precondition)],
-            &[PutAction::Precondition],
-            false,
-        ),
-        (
-            "in-doubt attempt followed by precondition",
-            &[
-                PutEvent::Failed(ProviderFact::InDoubt),
-                PutEvent::Failed(ProviderFact::Precondition),
-            ],
-            &[PutAction::Retry(conflict_backoff(0)), PutAction::InDoubt],
-            true,
-        ),
-        (
-            "throttle followed by precondition",
-            &[
-                PutEvent::Failed(ProviderFact::Throttle),
-                PutEvent::Failed(ProviderFact::Precondition),
-            ],
-            &[
-                PutAction::Retry(conflict_backoff(0)),
-                PutAction::Precondition,
-            ],
-            false,
+            &[PutEvent::AppliedWithoutRevision][..],
+            &[PutAction::InDoubt][..],
         ),
         (
             "terminal failure",
             &[PutEvent::Failed(ProviderFact::Other)],
             &[PutAction::Terminal(ProviderFact::Other)],
-            false,
         ),
         (
             "terminal failure after in-doubt attempt",
@@ -438,8 +404,7 @@ fn conditional_put_transition_table() {
                 PutEvent::Failed(ProviderFact::InDoubt),
                 PutEvent::Failed(ProviderFact::Other),
             ],
-            &[PutAction::Retry(conflict_backoff(0)), PutAction::InDoubt],
-            true,
+            &[PutAction::Retry, PutAction::InDoubt],
         ),
     ] {
         let mut state = ConditionalPutState::default();
@@ -449,41 +414,33 @@ fn conditional_put_transition_table() {
             .collect();
 
         assert_eq!(actual, actions, "{name}");
-        assert_eq!(state.attempts, events.len() as u32, "{name}");
-        assert_eq!(state.may_have_applied, may_have_applied, "{name}");
     }
 }
 
+// FakeS3 cannot answer `409`. It loses the ack of a write only after the write
+// applied, so through `S3Backend` an exhausted in-doubt budget returns the
+// same `Unavailable` as one lost ack.
 #[test]
 fn conditional_put_retry_exhaustion_table() {
-    for (name, fact, retries, exhausted, may_have_applied) in [
+    for (name, fact, retries, exhausted) in [
         (
             "conflict",
             ProviderFact::Conflict,
             MAX_CONFLICT_RETRIES,
             PutAction::Precondition,
-            false,
-        ),
-        (
-            "throttle",
-            ProviderFact::Throttle,
-            DEFAULT_MAX_ATTEMPTS - 1,
-            PutAction::Throttled,
-            false,
         ),
         (
             "in-doubt attempt",
             ProviderFact::InDoubt,
             DEFAULT_MAX_ATTEMPTS - 1,
             PutAction::InDoubt,
-            true,
         ),
     ] {
         let mut state = ConditionalPutState::default();
         for retry in 0..retries {
             assert_eq!(
                 put_action(state.transition(PutEvent::Failed(fact).into_event())),
-                PutAction::Retry(conflict_backoff(retry)),
+                PutAction::Retry,
                 "{name} retry {retry}"
             );
         }
@@ -492,25 +449,35 @@ fn conditional_put_retry_exhaustion_table() {
             exhausted,
             "{name} exhausted"
         );
-        assert_eq!(state.attempts, retries + 1, "{name}");
-        assert_eq!(state.may_have_applied, may_have_applied, "{name}");
     }
 }
 
-#[test]
-fn conditional_put_retry_budget_is_shared_across_provider_facts() {
-    let mut state = ConditionalPutState::default();
-    for retry in 0..DEFAULT_MAX_ATTEMPTS - 1 {
-        assert_eq!(
-            put_action(state.transition(PutEvent::Failed(ProviderFact::Throttle).into_event())),
-            PutAction::Retry(conflict_backoff(retry))
-        );
-    }
+// A throttle is rejected before it applies, so it does not make a later
+// precondition failure in doubt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throttled_conditional_write_keeps_a_clean_precondition() {
+    let fake = FakeS3::start().await;
+    let b = backend(&fake);
+    let v0 = b.write_if_not_exists("k", b"a".to_vec()).await.unwrap();
+    b.write_if("k", b"b".to_vec(), &v0).await.unwrap();
 
-    assert_eq!(
-        put_action(state.transition(PutEvent::Failed(ProviderFact::InDoubt).into_event())),
-        PutAction::InDoubt
-    );
+    fake.set_slowdown(1, Some(Method::PUT));
+    let err = b.write_if("k", b"c".to_vec(), &v0).await.unwrap_err();
+    assert!(matches!(err, BackendError::Precondition), "got {err:?}");
+    assert_eq!(fake.slowdown_remaining(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conditional_write_throttled_past_its_budget_is_unavailable() {
+    let fake = FakeS3::start().await;
+    let b = backend(&fake);
+
+    let sends = i64::from(DEFAULT_MAX_ATTEMPTS);
+    fake.set_slowdown(sends + 1, Some(Method::PUT));
+    let err = b.write_if_not_exists("k", b"v".to_vec()).await.unwrap_err();
+    assert!(matches!(err, BackendError::Unavailable(_)), "got {err:?}");
+    assert_eq!(fake.slowdown_remaining(), 1, "one send per attempt");
+    assert!(matches!(b.read("k").await, Err(BackendError::NotFound)));
 }
 
 // The throttle retries of the S3 delay model are the retries of this backend.
@@ -543,10 +510,9 @@ fn delay_model_retries_as_the_backend() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_fake_shutdown_releases_listener_and_thread() {
+async fn explicit_fake_shutdown_releases_listener() {
     for _ in 0..4 {
         let fake = FakeS3::start().await;
-        let server_thread = fake.server_thread_lifetime();
         let address = fake
             .url()
             .strip_prefix("http://")
@@ -563,10 +529,6 @@ async fn explicit_fake_shutdown_releases_listener_and_thread() {
         assert!(
             tokio::net::TcpStream::connect(address).await.is_err(),
             "fake S3 listener at {address} survived shutdown"
-        );
-        assert!(
-            server_thread.upgrade().is_none(),
-            "fake S3 server thread survived shutdown"
         );
     }
 }

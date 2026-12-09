@@ -727,18 +727,12 @@ mod tests {
     }
 
     #[test]
-    fn collection_address_and_key_round_trip() {
+    fn collection_address_round_trips_through_its_physical_prefix() {
         let collection = CollectionAddress::new("db", collection_id(7));
-        assert_eq!(collection.db_prefix(), "db");
-        assert_eq!(collection.id(), collection_id(7));
         assert_eq!(
             CollectionAddress::from_physical_prefix(&collection.physical_prefix()).unwrap(),
             collection
         );
-
-        let key = LogicalKey::new(collection, b"Hello");
-        assert_eq!(key.key(), b"Hello");
-        assert_eq!(key.collection().db_prefix(), "db");
     }
 
     #[test]

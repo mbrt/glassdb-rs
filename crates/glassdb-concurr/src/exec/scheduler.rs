@@ -131,17 +131,6 @@ impl Scheduler for PctScheduler {
     }
 }
 
-/// Picks the lowest task id, the fixed-order baseline used by executor tests.
-#[cfg(test)]
-pub(crate) struct LowestFirst;
-
-#[cfg(test)]
-impl Scheduler for LowestFirst {
-    fn pick(&mut self, _ready: &[TaskId]) -> usize {
-        0
-    }
-}
-
 #[cfg(test)]
 mod sim_tests {
     use super::*;
@@ -160,22 +149,25 @@ mod sim_tests {
         );
     }
 
+    /// Returns the first two picks of a PCT scheduler for `depth` over two
+    /// ready tasks.
+    fn first_two_pct_picks(depth: usize) -> [usize; 2] {
+        // A single estimated step puts every change point on the first pick.
+        let mut scheduler = PctScheduler::new(0, depth, 1);
+        let ready = [TaskId(1), TaskId(2)];
+        for id in ready {
+            scheduler.on_spawn(id);
+        }
+        [scheduler.pick(&ready), scheduler.pick(&ready)]
+    }
+
     #[test]
     fn pct_change_point_demotes_selected_task() {
-        let mut scheduler = PctScheduler {
-            rng: Rng::new(0),
-            priorities: BTreeMap::from([(TaskId(1), 100), (TaskId(2), 90)]),
-            change_points: vec![1],
-            step: 0,
-            low_next: 0,
-        };
-        let ready = [TaskId(1), TaskId(2)];
-
-        assert_eq!(scheduler.pick(&ready), 0);
-        assert_eq!(scheduler.priorities[&TaskId(1)], 1);
-        assert_eq!(
-            scheduler.pick(&ready),
-            1,
+        let [first, second] = first_two_pct_picks(1);
+        assert_eq!(first, second, "depth 1 must never preempt");
+        let [first, second] = first_two_pct_picks(2);
+        assert_ne!(
+            first, second,
             "the demoted task must yield to the next-highest priority"
         );
     }

@@ -516,13 +516,13 @@ fn run_loop<T>(
 
 #[cfg(test)]
 mod sim_tests {
-    use super::super::scheduler::LowestFirst;
+    use super::super::scheduler::TapeScheduler;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn runs_a_simple_future() {
-        let v = block_on_with(LowestFirst, 0, async { 1 + 2 });
+        let v = block_on_with(TapeScheduler::new(Vec::new()), 0, async { 1 + 2 });
         assert_eq!(v, 3);
     }
 
@@ -533,7 +533,7 @@ mod sim_tests {
         // deterministic non-termination guard and panic, instead of spinning
         // forever and hanging a sweep. A tiny budget keeps
         // the test fast: the workload below would otherwise take ~10k steps.
-        block_on_with_budget(LowestFirst, 0, 100, async {
+        block_on_with_budget(TapeScheduler::new(Vec::new()), 0, 100, async {
             for _ in 0..10_000 {
                 DetYield::default().await;
             }
@@ -553,7 +553,7 @@ mod sim_tests {
                 drop(det_spawn(async {}));
             }
         }
-        block_on_with(LowestFirst, 0, async {
+        block_on_with(TapeScheduler::new(Vec::new()), 0, async {
             let spawn = SpawnOnDrop;
             drop(det_spawn(async move {
                 let _spawn = spawn;
@@ -566,7 +566,7 @@ mod sim_tests {
     #[test]
     fn sleep_advances_virtual_time_instantly() {
         // The sleep is for 10s of virtual time; the test returns immediately.
-        let elapsed = block_on_with(LowestFirst, 0, async {
+        let elapsed = block_on_with(TapeScheduler::new(Vec::new()), 0, async {
             let start = now_nanos();
             super::det_sleep(Duration::from_secs(10)).await;
             now_nanos() - start
@@ -582,7 +582,7 @@ mod sim_tests {
         // `entropy_seed` (by entering a `RngSeed`-built runtime), so the sequence
         // must be a pure function of the seed.
         fn draws(seed: u64) -> Vec<u32> {
-            block_on_with(LowestFirst, seed, async {
+            block_on_with(TapeScheduler::new(Vec::new()), seed, async {
                 let mut out = Vec::new();
                 for _ in 0..32 {
                     let w: u32 = tokio::select! {
@@ -611,7 +611,7 @@ mod sim_tests {
 
     #[test]
     fn spawn_and_join_over_tokio_sync() {
-        let sum = block_on_with(LowestFirst, 0, async {
+        let sum = block_on_with(TapeScheduler::new(Vec::new()), 0, async {
             let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
             let h = det_spawn(async move {
                 let _ = tx.send(41);
@@ -626,7 +626,7 @@ mod sim_tests {
 
     #[test]
     fn notify_wakes_across_tasks() {
-        let order = block_on_with(LowestFirst, 0, async {
+        let order = block_on_with(TapeScheduler::new(Vec::new()), 0, async {
             let n = Arc::new(tokio::sync::Notify::new());
             let seen = Arc::new(AtomicUsize::new(0));
             let n2 = n.clone();

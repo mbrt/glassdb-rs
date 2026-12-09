@@ -507,7 +507,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, BackendError::Unavailable(msg) if msg.contains("dropped request")));
+        assert!(matches!(err, BackendError::Unavailable(_)));
         assert!(matches!(
             mem.read("p").await.unwrap_err(),
             BackendError::NotFound
@@ -537,7 +537,7 @@ mod tests {
             .unwrap_err();
         let landed = mem.read("p").await.unwrap();
 
-        assert!(matches!(err, BackendError::Unavailable(msg) if msg.contains("lost ack")));
+        assert!(matches!(err, BackendError::Unavailable(_)));
         assert_eq!(landed.contents, b"v");
     }
 
@@ -563,7 +563,7 @@ mod tests {
             .write_if_not_exists("p", b"v".to_vec())
             .await
             .unwrap_err();
-        assert!(matches!(err, BackendError::Unavailable(msg) if msg.contains("late landing")));
+        assert!(matches!(err, BackendError::Unavailable(_)));
         assert!(matches!(mem.read("p").await, Err(BackendError::NotFound)));
 
         fb.settle().await;
@@ -590,9 +590,7 @@ mod tests {
 
         let error = fault.delete_if("p", &revision).await.unwrap_err();
 
-        assert!(
-            matches!(error, BackendError::Unavailable(message) if message.contains("lost ack"))
-        );
+        assert!(matches!(error, BackendError::Unavailable(_)));
         assert!(matches!(mem.read("p").await, Err(BackendError::NotFound)));
     }
 

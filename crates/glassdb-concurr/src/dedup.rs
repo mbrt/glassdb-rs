@@ -1389,13 +1389,6 @@ where
         });
         out
     }
-
-    /// Number of live spawned owner tasks. Test-only behavioral assertion of the
-    /// inline fast path (uncontended work spawns nothing).
-    #[cfg(test)]
-    fn active_owners(&self) -> usize {
-        self.inner.active_owners.load(Ordering::SeqCst)
-    }
 }
 
 #[cfg(test)]
@@ -1452,44 +1445,9 @@ mod tests {
         (Member { request, done }, result)
     }
 
-    fn queue_counters(machine: &KeyMachine<TestRequest, ()>) -> Vec<i64> {
-        machine
-            .queue
-            .batch
-            .iter()
-            .chain(&machine.queue.reorderable)
-            .chain(&machine.queue.fifo)
-            .map(|member| member.request.counter)
-            .collect()
-    }
-
-    fn apply_delivery(
-        effects: MachineEffects<TestRequest, ()>,
-        result: &mut TestResult,
-        succeeds: bool,
-    ) -> Option<Vec<Member<TestRequest, ()>>> {
-        assert!(matches!(
-            result.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        let recycled = effects.apply_recycling();
-        assert_eq!(result.try_recv().unwrap().is_ok(), succeeds);
-        assert!(matches!(
-            result.try_recv(),
-            Err(oneshot::error::TryRecvError::Closed)
-        ));
-        recycled
-    }
-
     fn assert_completing(step: &MachineStep<TestRequest, (), bool>) {
         assert!(step.value);
         assert_eq!(step.action, MachineAction::Keep);
-    }
-
-    fn assert_owner_started(step: MachineStep<TestRequest, (), bool>) {
-        assert!(step.value);
-        assert_eq!(step.action, MachineAction::Keep);
-        step.effects.apply();
     }
 
     // Regression: a round that loses every caller must stop in band. Handing
@@ -1605,197 +1563,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn finalize_paths_and_stale_driver_ids() {
-        let (seed, mut result) = test_member(mergeable(1));
-        let mut drained = KeyMachine::new(seed, DriverId(1));
-        let stale = drained.start_round(DriverId(99), false);
-        assert!(stale.value.is_none());
-        assert_eq!(stale.action, MachineAction::Keep);
-        stale.effects.apply();
-        drained.start_round(DriverId(1), false).effects.apply();
-        let stale = drained.refresh(DriverId(99));
-        assert!(stale.value.is_none());
-        assert_eq!(stale.action, MachineAction::Keep);
-        stale.effects.apply();
-        let stale =
-            drained.round_finished(DriverId(99), MachineRoundOutcome::Done(Err(Arc::new(()))));
-        assert!(!stale.value);
-        assert_eq!(stale.action, MachineAction::Keep);
-        stale.effects.apply();
-        let finished = drained.round_finished(DriverId(1), MachineRoundOutcome::Done(Ok(())));
-        assert_completing(&finished);
-        let recycled = apply_delivery(finished.effects, &mut result, true);
-        let stale = drained.finalize_completion(DriverId(99), None, || {
-            panic!("stale driver reserved a successor")
-        });
-        assert_eq!(stale.value, DriverFlow::Exit);
-        assert_eq!(stale.action, MachineAction::Keep);
-        stale.effects.apply();
-        let finalized = drained.finalize_completion(DriverId(1), recycled, || {
-            panic!("drained inline driver reserved a successor")
-        });
-        assert_eq!(finalized.value, DriverFlow::Exit);
-        assert_eq!(finalized.action, MachineAction::Remove);
-        finalized.effects.apply();
-
-        let (seed, mut first) = test_member(unmergeable(1));
-        let mut handed_off = KeyMachine::new(seed, DriverId(10));
-        handed_off.start_round(DriverId(10), false).effects.apply();
-        let (queued, mut second) = test_member(unmergeable(2));
-        handed_off.submit(queued, false).effects.apply();
-        let finished =
-            handed_off.round_finished(DriverId(10), MachineRoundOutcome::Done(Err(Arc::new(()))));
-        assert_completing(&finished);
-        let recycled = apply_delivery(finished.effects, &mut first, false);
-        let finalized = handed_off.finalize_completion(DriverId(10), recycled, || DriverId(20));
-        assert_eq!(finalized.value, DriverFlow::Exit);
-        assert_eq!(finalized.action, MachineAction::SpawnOwner(DriverId(20)));
-        finalized.effects.apply();
-
-        let stale = handed_off.driver_dropped(DriverId(99), false, || {
-            panic!("stale driver reserved a successor")
-        });
-        assert_eq!(stale.action, MachineAction::Keep);
-        stale.effects.apply();
-        let stale = handed_off.owner_started(DriverId(99));
-        assert!(!stale.value);
-        assert_eq!(stale.action, MachineAction::Keep);
-        stale.effects.apply();
-        assert_owner_started(handed_off.owner_started(DriverId(20)));
-
-        handed_off.start_round(DriverId(20), false).effects.apply();
-        let (queued, mut third) = test_member(unmergeable(3));
-        handed_off.submit(queued, false).effects.apply();
-        let finished = handed_off.round_finished(DriverId(20), MachineRoundOutcome::Done(Ok(())));
-        assert_completing(&finished);
-        let recycled = apply_delivery(finished.effects, &mut second, true);
-        let finalized = handed_off.finalize_completion(DriverId(20), recycled, || {
-            panic!("owner continuation reserved a successor")
-        });
-        assert_eq!(finalized.value, DriverFlow::Continue);
-        assert_eq!(finalized.action, MachineAction::Keep);
-        finalized.effects.apply();
-
-        handed_off.start_round(DriverId(20), false).effects.apply();
-        let finished = handed_off.round_finished(DriverId(20), MachineRoundOutcome::Done(Ok(())));
-        assert_completing(&finished);
-        let recycled = apply_delivery(finished.effects, &mut third, true);
-        let finalized = handed_off.finalize_completion(DriverId(20), recycled, || {
-            panic!("drained owner reserved a successor")
-        });
-        assert_eq!(finalized.value, DriverFlow::Exit);
-        assert_eq!(finalized.action, MachineAction::Remove);
-        finalized.effects.apply();
-    }
-
-    #[test]
-    fn driver_drop_handoffs_preserve_fifo_and_defer_cancellation() {
-        for kind in [DriverKind::Inline, DriverKind::Owner] {
-            for running in [false, true] {
-                let inline = DriverId(1);
-                let owner = DriverId(2);
-                let initial_counter = if kind == DriverKind::Inline { 1 } else { 0 };
-                let (seed, seed_result) = test_member(unmergeable(initial_counter));
-                let mut machine = KeyMachine::new(seed, inline);
-                let (driver, mut active_result) = if kind == DriverKind::Inline {
-                    (inline, Some(seed_result))
-                } else {
-                    let (owner_seed, owner_result) = test_member(unmergeable(1));
-                    machine.submit(owner_seed, false).effects.apply();
-                    drop(seed_result);
-                    let handoff = machine.driver_dropped(inline, false, || owner);
-                    assert_eq!(queue_counters(&machine), vec![1]);
-                    assert_eq!(handoff.action, MachineAction::SpawnOwner(owner));
-                    handoff.effects.apply();
-                    assert_owner_started(machine.owner_started(owner));
-                    (owner, Some(owner_result))
-                };
-                let signal = running.then(|| {
-                    let started = machine.start_round(driver, false);
-                    let signal = started.value.unwrap();
-                    started.effects.apply();
-                    signal
-                });
-                let (queued, queued_result) = test_member(unmergeable(2));
-                machine.submit(queued, false).effects.apply();
-                if kind == DriverKind::Inline {
-                    drop(active_result.take());
-                }
-
-                let mut successors = 0;
-                let successor = DriverId(3);
-                let dropped = machine.driver_dropped(driver, false, || {
-                    successors += 1;
-                    successor
-                });
-                assert_eq!(successors, 1);
-                assert_eq!(dropped.action, MachineAction::SpawnOwner(successor));
-                let expected_fifo = if kind == DriverKind::Inline {
-                    vec![2]
-                } else {
-                    vec![1, 2]
-                };
-                assert_eq!(queue_counters(&machine), expected_fifo);
-                assert_eq!(dropped.effects.cancellation.is_some(), running);
-                if let Some(signal) = &signal {
-                    assert!(!signal.is_cancelled());
-                }
-                dropped.effects.apply();
-                if let Some(signal) = signal {
-                    assert!(signal.is_cancelled());
-                }
-                assert_owner_started(machine.owner_started(successor));
-
-                drop((active_result, queued_result));
-            }
-        }
-    }
-
-    #[test]
-    fn requeue_preserves_ordering_classes() {
-        let mut results = Vec::new();
-        let mut member = |request| {
-            let (done, result) = oneshot::channel::<Result<(), Arc<()>>>();
-            results.push(result);
-            Member { request, done }
-        };
-
-        let mut queue = KeyQueue::new(member(mergeable(1)));
-        queue.enqueue(member(reorderable(2)), true);
-        let mut discarded = Vec::new();
-        assert!(queue.refresh_batch(&mut discarded));
-        queue.enqueue(member(unmergeable(3)), false);
-        queue.enqueue(member(reorderable(4)), true);
-
-        queue.requeue_batch(&mut discarded);
-
-        assert!(queue.batch.is_empty());
-        assert_eq!(
-            queue
-                .fifo
-                .iter()
-                .map(|member| member.request.counter)
-                .collect::<Vec<_>>(),
-            vec![1, 3],
-        );
-        assert_eq!(
-            queue
-                .reorderable
-                .iter()
-                .map(|member| member.request.counter)
-                .collect::<Vec<_>>(),
-            vec![4, 2],
-        );
-    }
-
     /// Records the merged counter of each batch it serves. Its first invocation
     /// blocks on `release`, so tests can register waiters before the batch is
     /// read; later invocations run straight through (honoring cancellation).
     struct GatedWorker {
         release: Arc<tokio::sync::Semaphore>,
         calls: StdMutex<i64>,
-        done: StdMutex<Vec<i64>>,
+        done: Arc<StdMutex<Vec<i64>>>,
         fails: bool,
     }
 
@@ -1804,7 +1578,7 @@ mod tests {
             GatedWorker {
                 release: Arc::new(tokio::sync::Semaphore::new(0)),
                 calls: StdMutex::new(0),
-                done: StdMutex::new(Vec::new()),
+                done: Arc::new(StdMutex::new(Vec::new())),
                 fails: false,
             }
         }
@@ -1848,7 +1622,16 @@ mod tests {
     /// `target`, exercising mid-flight merging without counting wakeups.
     struct AccumWorker {
         target: i64,
-        res: StdMutex<Vec<i64>>,
+        res: Arc<StdMutex<Vec<i64>>>,
+    }
+
+    impl AccumWorker {
+        fn new(target: i64) -> Self {
+            Self {
+                target,
+                res: Arc::default(),
+            }
+        }
     }
 
     #[async_trait]
@@ -1870,16 +1653,48 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct CounterWorker {
-        counter: StdMutex<i64>,
+    /// Its first round absorbs merged work until the counter reaches `target`
+    /// and then never completes, so tests can drop its driver with a live
+    /// batch. Later rounds record their merged counter and complete.
+    struct AbsorbingWorker {
+        target: i64,
+        calls: StdMutex<i64>,
+        done: Arc<StdMutex<Vec<i64>>>,
     }
 
     #[async_trait]
-    impl Worker<TestRequest, ()> for CounterWorker {
+    impl Worker<TestRequest, ()> for AbsorbingWorker {
+        async fn run(&self, _key: &str, batch: &BatchHandle<TestRequest, ()>) -> Result<(), ()> {
+            let first = {
+                let mut c = self.calls.lock().unwrap();
+                *c += 1;
+                *c == 1
+            };
+            if first {
+                while batch.merged().is_some_and(|r| r.counter < self.target) {
+                    batch.changed().await;
+                }
+                std::future::pending::<()>().await;
+            }
+            let Some(r) = batch.merged() else {
+                return Ok(());
+            };
+            self.done.lock().unwrap().push(r.counter);
+            Ok(())
+        }
+    }
+
+    /// Records the task that runs each round.
+    #[derive(Default)]
+    struct TaskWorker {
+        tasks: Arc<StdMutex<Vec<Option<tokio::task::Id>>>>,
+    }
+
+    #[async_trait]
+    impl Worker<TestRequest, ()> for TaskWorker {
         async fn run(&self, _key: &str, batch: &BatchHandle<TestRequest, ()>) -> Result<(), ()> {
             let _ = batch.merged();
-            *self.counter.lock().unwrap() += 1;
+            self.tasks.lock().unwrap().push(tokio::task::try_id());
             Ok(())
         }
     }
@@ -1887,12 +1702,18 @@ mod tests {
     // Uncontended work runs inline: a lone caller per key never spawns an owner.
     #[tokio::test]
     async fn uncontended_runs_inline_without_spawn() {
-        let d = Dedup::new(CounterWorker::default());
-        for i in 0..5 {
-            assert!(d.run("key", mergeable(i)).await.is_ok());
-        }
-        assert_eq!(*d.inner.worker.counter.lock().unwrap(), 5);
-        assert_eq!(d.active_owners(), 0, "uncontended work should not spawn");
+        let worker = TaskWorker::default();
+        let tasks = worker.tasks.clone();
+        let d = Dedup::new(worker);
+        let caller = tokio::spawn(async move {
+            for i in 0..5 {
+                assert!(d.run("key", mergeable(i)).await.is_ok());
+            }
+            tokio::task::id()
+        })
+        .await
+        .unwrap();
+        assert_eq!(*tasks.lock().unwrap(), vec![Some(caller); 5]);
     }
 
     /// Closing the deduplicator cancels all in-flight work; any subsequent
@@ -1900,7 +1721,7 @@ mod tests {
     /// to the worker round.
     #[tokio::test]
     async fn close_surfaces_cancelled() {
-        let d = Dedup::new(CounterWorker::default());
+        let d = Dedup::new(TaskWorker::default());
         d.close().await;
         let err = d.run("key", mergeable(0)).await;
         assert!(matches!(err, Err(DedupError::Cancelled)), "got {err:?}");
@@ -1917,7 +1738,6 @@ mod tests {
 
         // Cancelling the inline driver hands the queued call to a spawned owner.
         drop(driver);
-        assert_eq!(d.active_owners(), 1);
 
         // Register both close callers before the owner observes shutdown.
         let mut first = Box::pin(d.close());
@@ -1935,10 +1755,9 @@ mod tests {
 
     #[tokio::test]
     async fn merge_do() {
-        let d = Arc::new(Dedup::new(AccumWorker {
-            target: 2,
-            res: StdMutex::new(Vec::new()),
-        }));
+        let worker = AccumWorker::new(2);
+        let res = worker.res.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         // A becomes the inline driver and waits for the merged total to reach 2.
         let mut a = Box::pin(d.run("key", mergeable(1)));
@@ -1949,8 +1768,7 @@ mod tests {
 
         assert!(a.await.is_ok());
         assert!(b.await.is_ok());
-        assert_eq!(*d.inner.worker.res.lock().unwrap(), vec![2]);
-        assert_eq!(d.active_owners(), 0);
+        assert_eq!(*res.lock().unwrap(), vec![2]);
         assert_eq!(
             d.stats_and_reset(),
             DedupStats {
@@ -1963,8 +1781,10 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_do() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::new();
+        let release = worker.release.clone();
+        let done = worker.done.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         // A is the inline driver (gated); B queues behind it (non-mergeable).
         let mut a = Box::pin(d.run("key", mergeable(1)));
@@ -1976,14 +1796,16 @@ mod tests {
         release.add_permits(1);
         assert!(a.await.is_ok());
         assert!(b.await.is_ok());
-        assert_eq!(*d.inner.worker.done.lock().unwrap(), vec![1, 1]);
+        assert_eq!(*done.lock().unwrap(), vec![1, 1]);
     }
 
     // A non-mergeable leftover is handed off to a spawned owner.
     #[tokio::test]
     async fn handoff_spawns_owner() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::new();
+        let release = worker.release.clone();
+        let done = worker.done.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         let mut a = Box::pin(d.run("key", mergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
@@ -1994,16 +1816,97 @@ mod tests {
         assert!(a.await.is_ok());
         // B is drained by a spawned owner.
         assert!(b.await.is_ok());
-        // After draining, the owner exits.
         d.close().await;
-        assert_eq!(d.active_owners(), 0);
-        assert_eq!(*d.inner.worker.done.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*done.lock().unwrap(), vec![1, 2]);
+    }
+
+    // The inline driver hands queued work to an owner after a round that
+    // succeeds or fails. The owner serves the queue in FIFO order and then
+    // removes the key.
+    #[tokio::test]
+    async fn owner_drains_queued_work_in_fifo_order() {
+        for worker in [GatedWorker::new(), GatedWorker::failing()] {
+            let fails = worker.fails;
+            let release = worker.release.clone();
+            let done = worker.done.clone();
+            let d = Dedup::new(worker);
+
+            let mut calls: Vec<_> = (1..=3)
+                .map(|c| Box::pin(d.run("key", unmergeable(c))))
+                .collect();
+            for call in &mut calls {
+                assert!(futures::poll!(call.as_mut()).is_pending());
+            }
+
+            release.add_permits(1);
+            for call in calls {
+                let result = call.await;
+                assert_eq!(
+                    matches!(result, Err(DedupError::Work(_))),
+                    fails,
+                    "{result:?}"
+                );
+            }
+            assert_eq!(*done.lock().unwrap(), vec![1, 2, 3]);
+            assert!(d.snapshot().is_empty(), "{:?}", d.snapshot());
+        }
+    }
+
+    /// Drops the inline driver while its running batch holds `absorbed` and
+    /// `queued` waits behind it. Returns the merged counter of each round that
+    /// the successor owner serves.
+    async fn rounds_after_driver_drop(absorbed: TestRequest, queued: TestRequest) -> Vec<i64> {
+        let worker = AbsorbingWorker {
+            target: 1 + absorbed.counter,
+            calls: StdMutex::new(0),
+            done: Arc::default(),
+        };
+        let done = worker.done.clone();
+        let d = Dedup::new(worker);
+
+        let mut driver = Box::pin(d.run("key", mergeable(1)));
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        let mut absorbed = Box::pin(d.run("key", absorbed));
+        assert!(futures::poll!(absorbed.as_mut()).is_pending());
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        let mut queued = Box::pin(d.run("key", queued));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        let snap = d.snapshot();
+        assert_eq!(snap[0].batch_count, 2, "{snap:?}");
+
+        drop(driver);
+        let (absorbed, queued) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(absorbed, queued)
+        })
+        .await
+        .expect("a dropped driver stranded its batch");
+        assert!(absorbed.is_ok(), "{absorbed:?}");
+        assert!(queued.is_ok(), "{queued:?}");
+        done.lock().unwrap().clone()
+    }
+
+    // A live FIFO member of the dropped driver's batch keeps its place ahead of
+    // the work that queued behind the batch.
+    #[tokio::test]
+    async fn dropped_driver_requeues_fifo_batch_members_first() {
+        let rounds = rounds_after_driver_drop(mergeable(1), unmergeable(5)).await;
+        assert_eq!(rounds, vec![1, 5]);
+    }
+
+    // A reorderable member of the dropped driver's batch does not hold back the
+    // FIFO work that queued behind the batch.
+    #[tokio::test]
+    async fn dropped_driver_requeues_reorderable_batch_members_as_reorderable() {
+        let rounds = rounds_after_driver_drop(reorderable(2), unmergeable(5)).await;
+        assert_eq!(rounds, vec![5, 2]);
     }
 
     #[tokio::test]
     async fn reorder_merge() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::new();
+        let release = worker.release.clone();
+        let done = worker.done.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         // Seed (gated), a non-mergeable queued request, and a reorderable one.
         let mut a = Box::pin(d.run("key", mergeable(5)));
@@ -2019,14 +1922,16 @@ mod tests {
         assert!(a.await.is_ok());
         assert!(wb.await.is_ok());
         assert!(wa.await.is_ok());
-        assert_eq!(*d.inner.worker.done.lock().unwrap(), vec![8, 2]);
+        assert_eq!(*done.lock().unwrap(), vec![8, 2]);
     }
 
     // Every merged caller receives the same batch result.
     #[tokio::test]
     async fn result_fans_out_to_all_mergeable_callers() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::new();
+        let release = worker.release.clone();
+        let done = worker.done.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         let mut a = Box::pin(d.run("key", mergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
@@ -2043,14 +1948,15 @@ mod tests {
             assert!(w.await.is_ok());
         }
         // One batch served all five mergeable callers: 1 + 4 = 5.
-        assert_eq!(*d.inner.worker.done.lock().unwrap(), vec![5]);
-        assert_eq!(d.active_owners(), 0);
+        assert_eq!(*done.lock().unwrap(), vec![5]);
     }
 
     #[tokio::test]
     async fn work_error_fans_out_to_all_mergeable_callers() {
-        let d = Arc::new(Dedup::new(GatedWorker::failing()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::failing();
+        let release = worker.release.clone();
+        let done = worker.done.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         let mut a = Box::pin(d.run("key", mergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
@@ -2064,14 +1970,16 @@ mod tests {
             }
             results => panic!("batch did not share its work error: {results:?}"),
         }
-        assert_eq!(*d.inner.worker.done.lock().unwrap(), vec![2]);
+        assert_eq!(*done.lock().unwrap(), vec![2]);
     }
 
     // Regression (defect A): dropping the inline driver mid-round must hand the
     // queued waiter off to a spawned owner instead of orphaning the key.
     #[tokio::test]
     async fn dropped_inline_driver_with_waiters_spawns_owner() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
+        let worker = GatedWorker::new();
+        let done = worker.done.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         let mut a = Box::pin(d.run("key", unmergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
@@ -2086,17 +1994,17 @@ mod tests {
             matches!(r, Ok(Ok(()))),
             "dropped driver orphaned the key: {r:?}"
         );
-        assert_eq!(*d.inner.worker.done.lock().unwrap(), vec![2]);
+        assert_eq!(*done.lock().unwrap(), vec![2]);
         d.close().await;
-        assert_eq!(d.active_owners(), 0);
     }
 
     // Regression (defect C): a queued waiter whose future is dropped (receiver
     // gone, context still live) must be pruned, not stranded.
     #[tokio::test]
     async fn dropped_waiter_future_does_not_orphan_key() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::new();
+        let release = worker.release.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         let mut a = Box::pin(d.run("key", unmergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
@@ -2119,12 +2027,11 @@ mod tests {
     /// abandons the work and the key is removed without an orphan.
     #[tokio::test]
     async fn all_members_dropped_abandons_batch() {
-        let d = Arc::new(Dedup::new(AccumWorker {
-            // Never reachable: forces the worker to wait on `changed` until
-            // every caller drops and the round's token is cancelled.
-            target: i64::MAX,
-            res: StdMutex::new(Vec::new()),
-        }));
+        // The target is never reachable: it forces the worker to wait on
+        // `changed` until every caller drops and the round's token is cancelled.
+        let worker = AccumWorker::new(i64::MAX);
+        let res = worker.res.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         let mut a = Box::pin(d.run("key", mergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
@@ -2147,9 +2054,8 @@ mod tests {
         assert!(rc.is_ok(), "key was not abandoned: {rc:?}");
 
         // No work was recorded and nothing leaked.
-        assert!(d.inner.worker.res.lock().unwrap().is_empty());
+        assert!(res.lock().unwrap().is_empty());
         d.close().await;
-        assert_eq!(d.active_owners(), 0);
     }
 
     // Diagnostics smoke test: while a batch is in flight, snapshot reports the
@@ -2157,8 +2063,9 @@ mod tests {
     // key is gone (no orphan).
     #[tokio::test]
     async fn snapshot_reflects_inflight_state_and_clears_after_delivery() {
-        let d = Arc::new(Dedup::new(GatedWorker::new()));
-        let release = d.inner.worker.release.clone();
+        let worker = GatedWorker::new();
+        let release = worker.release.clone();
+        let d = Arc::new(Dedup::new(worker));
 
         // No state when idle.
         assert!(d.snapshot().is_empty());

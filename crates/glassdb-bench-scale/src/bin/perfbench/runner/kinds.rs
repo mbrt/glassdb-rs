@@ -475,8 +475,15 @@ mod tests {
 
     #[test]
     fn a_read_modify_write_changes_the_value_and_keeps_its_size() {
-        assert_eq!(next_value(Some(vec![1, 2]), 2), vec![2, 2]);
-        assert_eq!(next_value(Some(vec![1]), 3), vec![0x5a; 3]);
-        assert_eq!(next_value(None, 2), vec![0x5a; 2]);
+        for (read, size) in [
+            (Some(vec![1, 2]), 2),
+            (Some(vec![0x5a; 3]), 3),
+            (Some(vec![1]), 3),
+            (None, 2),
+        ] {
+            let next = next_value(read.clone(), size);
+            assert_eq!(next.len(), size, "{read:?}");
+            assert_ne!(Some(next), read);
+        }
     }
 }
