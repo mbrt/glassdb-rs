@@ -17,20 +17,38 @@ use integration_support::{
     read_int_from_tx, rmw, try_read_int, write_int,
 };
 
-fn split_unsafe_boundary_key(policy: &NodeSizePolicy, value: &[u8], fill: u8) -> Vec<u8> {
-    let writer = TxId::with_priority(1, b"boundary");
-    let mut boundary = None;
-    for len in 1..policy.content_limit() {
-        let key = vec![fill; len];
-        let inline = LeafEntry::new(key.clone()).with_current(CurrentState::Inline {
-            writer,
-            value: Arc::from(value),
-        });
-        if policy.key_fits(&key) && !policy.entry_fits_split_budget(&inline) {
-            boundary = Some(key);
+/// Finds the longest key of `fill` bytes that `write` accepts under `policy`.
+/// The probe uses its own database, so the probe keys do not change the
+/// database under test.
+async fn largest_accepted_key(policy: NodeSizePolicy, fill: u8) -> Vec<u8> {
+    let db = Database::builder("probe", mem())
+        .node_size_policy(policy)
+        .open()
+        .await
+        .unwrap();
+    // Each probe writes to its own collection, so accepted keys do not fill
+    // one leaf.
+    let accepts = async |len: usize| {
+        let coll = create_top(&db, format!("probe-{len}").as_bytes()).await;
+        match coll.write(&vec![fill; len], b"v").await {
+            Ok(()) => true,
+            Err(Error::InvalidInput(_)) => false,
+            Err(err) => panic!("unexpected probe error: {err:?}"),
+        }
+    };
+    // Acceptance depends only on the key length and is monotone in it.
+    let (mut accepted, mut rejected) = (1, policy.content_limit());
+    assert!(accepts(accepted).await && !accepts(rejected).await);
+    while rejected - accepted > 1 {
+        let mid = accepted + (rejected - accepted) / 2;
+        if accepts(mid).await {
+            accepted = mid;
+        } else {
+            rejected = mid;
         }
     }
-    boundary.expect("test policy has no accepted key whose inline form exceeds its split budget")
+    db.shutdown().await;
+    vec![fill; accepted]
 }
 
 #[tokio::test(start_paused = true)]
@@ -112,14 +130,21 @@ async fn boundary_inline_falls_back_before_it_can_strand_a_leaf() {
         .build()
         .unwrap();
     let inline_value = vec![b'v'; 128];
-    let first = split_unsafe_boundary_key(&policy, &inline_value, b'a');
+    let first = largest_accepted_key(policy, b'a').await;
     let second = vec![b'z'; first.len()];
-    assert!(policy.key_fits(&second));
+    // No public view shows the encoded leaf, so these internal checks guard
+    // against a policy change that makes the test vacuous: the inline form of
+    // the largest accepted key must exceed the split budget, and together with
+    // a second accepted key it must overflow the leaf.
     let boundary_writer = TxId::with_priority(1, b"boundary");
     let inline_entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
         writer: boundary_writer,
         value: Arc::from(inline_value.as_slice()),
     });
+    assert!(
+        !policy.entry_fits_split_budget(&inline_entry),
+        "the inline form of the boundary key must exceed its split budget"
+    );
     let mut create_entry = LeafEntry::new(second.clone());
     create_entry.replace_create_lock(TxId::with_priority(2, b"creator"));
     assert!(

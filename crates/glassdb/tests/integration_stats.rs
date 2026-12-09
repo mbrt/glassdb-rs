@@ -1,10 +1,14 @@
 //! Statistics and diagnostics integration behavior.
 
+use std::time::Duration;
+
 use glassdb::{Database, Error, InlinePolicy};
 
 pub mod integration_support;
 
-use integration_support::{create_top, init_db, mem, open_top, read_int, rmw, write_int};
+use integration_support::{
+    DirectCommitControl, create_top, init_db, mem, open_top, read_int, rmw, write_int,
+};
 
 // The distributed locker's counters are surfaced through `Database::stats()`
 // (the same reset-on-read accumulation pattern as the backend object counters),
@@ -268,38 +272,36 @@ async fn point_reads_preserve_local_values_absence_and_staged_changes() {
     assert!(collection.read(b"missing").await.unwrap().is_none());
     db.shutdown().await;
 }
-// `Database::diagnostics` smoke test: a fresh Database has no coordinator
-// state, and the typed snapshot can be rendered after normal activity.
+
+// The leaf coordinator keeps dedup state for a leaf only while its CAS is in
+// flight, so the snapshot shows the parked leaf and is empty after it.
 #[tokio::test(start_paused = true)]
-async fn diagnostics_returns_typed_snapshot() {
-    let db = init_db(mem()).await;
-
-    // A fresh Database has no coordination state.
+async fn diagnostics_shows_coordinator_dedup_while_a_leaf_cas_is_in_flight() {
+    let control = DirectCommitControl::wrap(mem());
+    let db = Database::open("example", control.backend()).await.unwrap();
+    let coll = create_top(&db, b"c").await;
+    coll.write(b"k", &write_int(1)).await.unwrap();
+    // Let the seed's background write-back finish so the gate parks the
+    // commit under test, not a remaining leaf CAS.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let idle = db.diagnostics();
-    assert!(idle.coordinator_dedup.is_empty(), "fresh dedup: {idle:?}");
+    assert!(idle.coordinator_dedup.is_empty(), "idle dedup: {idle:?}");
 
-    // After running a transaction, the snapshot is still callable and renders
-    // through the Display impl; the schema (typed fields) is the contract we
-    // care about here.
-    let coll = db
-        .root_collection()
-        .create_collection_if_absent(b"demo-coll")
-        .await
-        .unwrap();
-    let coll_ref = &coll;
-    db.tx(|tx| async move {
-        tx.write(coll_ref, b"k1", b"v1")?;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    let (arrived, release) = control.arm();
+    let parked = tokio::spawn({
+        let coll = coll.clone();
+        async move { coll.write(b"k", &write_int(2)).await }
+    });
+    arrived.await.unwrap();
+    let busy = db.diagnostics();
+    assert!(!busy.coordinator_dedup.is_empty(), "parked dedup: {busy:?}");
 
-    let diag = db.diagnostics();
-    let rendered = format!("{diag}");
-    assert!(
-        rendered.starts_with("Diagnostics:"),
-        "unexpected dump: {rendered}",
-    );
+    release.send(()).unwrap();
+    parked.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let done = db.diagnostics();
+    assert!(done.coordinator_dedup.is_empty(), "final dedup: {done:?}");
+    db.shutdown().await;
 }
 
 // A warm database instance updates inline values with direct commits. Neither

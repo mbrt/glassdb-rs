@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
 use glassdb::{Backend, CollectionPath, Database, Error, InlinePolicy, KeyScan};
@@ -107,6 +108,61 @@ async fn transactional_key_scan_supports_ranges_prefixes_and_paging() {
         &[b"b".to_vec(), b"\xfe\xff".to_vec(), b"\xff".to_vec()]
     );
     assert!(first.keys().iter().all(|key| !second.keys().contains(key)));
+}
+
+#[tokio::test]
+async fn key_scan_bounds_carry_past_max_bytes_and_clamp_after_to_the_start() {
+    let db = init_db(mem()).await;
+    let coll = db
+        .root_collection()
+        .create_collection_if_absent(b"key-scan-bounds")
+        .await
+        .unwrap();
+    let keys: [&[u8]; 8] = [
+        b"ab\xfe",
+        b"ab\xfe\x01",
+        b"ab\xff",
+        b"ab\xff\x00",
+        b"ac",
+        b"\xff\xfe",
+        b"\xff\xff",
+        b"\xff\xff\x00",
+    ];
+    for key in keys {
+        coll.write(key, b"v").await.unwrap();
+    }
+    let scan = async |scan: KeyScan<'_>| coll.scan_keys(scan).await.unwrap().into_keys();
+    let owned = |keys: &[&[u8]]| keys.iter().map(|k| k.to_vec()).collect::<Vec<_>>();
+
+    assert_eq!(
+        scan(KeyScan::prefix(b"ab\xfe")).await,
+        owned(&[b"ab\xfe", b"ab\xfe\x01"])
+    );
+    // A trailing 0xff byte cannot be incremented, so the end carries to "ac".
+    assert_eq!(
+        scan(KeyScan::prefix(b"ab\xff")).await,
+        owned(&[b"ab\xff", b"ab\xff\x00"])
+    );
+    // An all-0xff prefix has no finite end.
+    assert_eq!(
+        scan(KeyScan::prefix(b"\xff\xff")).await,
+        owned(&[b"\xff\xff", b"\xff\xff\x00"])
+    );
+    assert_eq!(scan(KeyScan::prefix(b"")).await, owned(&keys));
+
+    // An `after` key below the inclusive start does not exclude the start.
+    assert_eq!(
+        scan(KeyScan::range(b"ab\xfe\x01", b"ac").after(b"ab")).await,
+        owned(&[b"ab\xfe\x01", b"ab\xff", b"ab\xff\x00"])
+    );
+    assert_eq!(
+        scan(KeyScan::range(b"ab\xff", b"ac").after(b"ab\xff")).await,
+        owned(&[b"ab\xff\x00"])
+    );
+    assert_eq!(
+        scan(KeyScan::range(b"ab\xfe", b"ac").after(b"ab\xfe\x01")).await,
+        owned(&[b"ab\xff", b"ab\xff\x00"])
+    );
 }
 
 #[tokio::test]
@@ -381,7 +437,7 @@ async fn subcollection_listing_is_root_driven_and_create_if_absent_is_idempotent
 
 // Concurrent registrations serialize their backend CASes on the parent-root
 // path and converge without introducing structural holders.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_subcollection_registration_is_serialized_and_converges() {
     let writes = ParentWriteControl::new();
     let db = init_db(writes.backend()).await;
@@ -394,9 +450,9 @@ async fn concurrent_subcollection_registration_is_serialized_and_converges() {
     let right_create = tokio::spawn(async move { right_parent.create_collection(b"right").await });
 
     writes.wait_until_entered().await;
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
+    // The paused clock advances only when no task can run, so the other
+    // registration has gone as far as it can while the first CAS is held.
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         writes.writes(),
         1,
@@ -411,6 +467,8 @@ async fn concurrent_subcollection_registration_is_serialized_and_converges() {
         list_collections_of(&parent).await,
         vec![b"left".to_vec(), b"right".to_vec()]
     );
+    // No public view shows structural holders, so the test reads the stored
+    // root of the parent.
     let parent_record = writes.recorded_path();
     let parent_root = format!(
         "{}_r",
