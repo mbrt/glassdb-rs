@@ -293,6 +293,8 @@ impl ConditionalPutState {
             // The last attempt of the budget was throttled, and no attempt
             // may have applied: the storage is unavailable rather than failed.
             ProviderFact::Throttle => ConditionalPutAction::Throttled,
+            // The last attempt of the budget may have applied.
+            ProviderFact::InDoubt => ConditionalPutAction::InDoubt,
             _ => ConditionalPutAction::Terminal(failure),
         }
     }

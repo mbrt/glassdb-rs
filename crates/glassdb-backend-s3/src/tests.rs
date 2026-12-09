@@ -509,9 +509,8 @@ fn conditional_put_retry_budget_is_shared_across_provider_facts() {
 
     assert_eq!(
         put_action(state.transition(PutEvent::Failed(ProviderFact::InDoubt).into_event())),
-        PutAction::Terminal(ProviderFact::InDoubt)
+        PutAction::InDoubt
     );
-    assert!(!state.may_have_applied);
 }
 
 // The throttle retries of the S3 delay model are the retries of this backend.
@@ -784,6 +783,26 @@ async fn write_if_lost_ack_is_in_doubt() {
 
     let r = b.read("k").await.unwrap();
     assert_eq!(r.contents, b"b");
+}
+
+// Throttles use up the budget without making the write in doubt, so only the
+// last attempt can have applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_if_not_exists_lost_ack_on_the_last_attempt_is_in_doubt() {
+    let fake = FakeS3::start().await;
+    let b = backend(&fake);
+
+    fake.set_slowdown(i64::from(DEFAULT_MAX_ATTEMPTS - 1), Some(Method::PUT));
+    fake.set_lost_ack(1);
+    let err = b.write_if_not_exists("k", b"v".to_vec()).await.unwrap_err();
+    assert!(
+        matches!(err, BackendError::Unavailable(_)),
+        "expected Unavailable (in-doubt), got {err:?}"
+    );
+    assert_eq!(fake.slowdown_remaining(), 0);
+
+    let r = b.read("k").await.unwrap();
+    assert_eq!(r.contents, b"v");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
