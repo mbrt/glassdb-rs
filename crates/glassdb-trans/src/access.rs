@@ -20,9 +20,10 @@ pub struct ReadEvidence {
 
 impl ReadEvidence {
     pub(crate) fn new(last_writer: Option<TxId>, leaf: LeafObservation) -> Self {
-        let absence_generation = last_writer
-            .is_none()
-            .then(|| leaf.value().map_or(0, |node| node.membership_generation()));
+        let absence_generation = last_writer.is_none().then(|| {
+            leaf.value()
+                .map_or(0, |node| node.locks().membership_generation())
+        });
         Self {
             predicate: ReadPredicate::new(last_writer, absence_generation),
             leaf,

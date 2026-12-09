@@ -41,6 +41,16 @@ impl DirectoryLocks {
         Self { locks }
     }
 
+    /// Returns read locks on `parents`.
+    pub(crate) fn reads(parents: impl IntoIterator<Item = CollectionAddress>) -> Self {
+        Self {
+            locks: parents
+                .into_iter()
+                .map(|parent| (parent, LockType::Read))
+                .collect(),
+        }
+    }
+
     /// Reports whether these locks include every lock of `other`. A write lock
     /// includes a read lock.
     pub(crate) fn covers(&self, other: &Self) -> bool {

@@ -1,0 +1,16 @@
+# A backup during the load of the worker grid (ADR-122). The backup starts in
+# the measurement, and the cell reports how long its writes paused. Compare
+# with the same cell without `cell.backup` for the cost of the backup.
+tags = ["extra", "area/backup"]
+include = ["../configs/workers.toml"]
+
+[cell]
+workers = 200
+
+# A fixed duration that holds the whole backup.
+[cell.measure]
+until = "duration"
+duration = "10s"
+
+[cell.backup]
+after = "3s"

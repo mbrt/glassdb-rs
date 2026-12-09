@@ -709,7 +709,7 @@ async fn structural_recovery_defers_while_the_source_writer_is_live() {
     sp.mon.begin_tx(&id);
 
     let mut source = leaf_node(&[b"a", b"b"], None, None);
-    source.set_structural_gate(id);
+    source.locks_mut().set_structural_gate(id);
     s.store_node(COLL, "L", &source, None).await.unwrap();
     s.store_node(COLL, "R", &leaf_node(&[b"m", b"n"], None, None), None)
         .await
@@ -805,7 +805,7 @@ async fn recovery_reads_a_live_split_freshly_and_keeps_its_child() {
         )
         .await
         .unwrap();
-    gated.set_structural_gate(id);
+    gated.locks_mut().set_structural_gate(id);
     assert!(
         peer.store_node(COLL, "L", &gated, Some(&observation))
             .await
@@ -873,7 +873,7 @@ async fn stage_recovery_split(
     intent.source_revision.clear();
     let prepared = s.write_structural_intent(sibling, &intent).await.unwrap();
     let (mut source, observed) = s.load_node(COLL, "L", Requirement::ANY).await.unwrap();
-    source.set_structural_gate(*worker);
+    source.locks_mut().set_structural_gate(*worker);
     assert!(
         s.store_node(COLL, "L", &source, Some(&observed))
             .await
@@ -881,7 +881,7 @@ async fn stage_recovery_split(
     );
     let (mut source, gated) = s.load_node(COLL, "L", Requirement::ANY).await.unwrap();
     let (right, split_key) = source.split(test_node_id(sibling)).unwrap();
-    source.remove_structural_gate(worker);
+    source.locks_mut().remove_structural_gate(worker);
     intent.source_revision = gated.revision().unwrap().serialize().to_string();
     if let StructuralChange::Split { split_key: key, .. } = &mut intent.change {
         *key = split_key;
@@ -939,7 +939,7 @@ async fn check_recovery_batch_reuses_source_reads(explicit: bool) {
         let worker = TxId::with_priority(1, sibling.as_bytes());
         stage_recovery_split(&s, &participant, &worker, sibling).await;
         let (mut source, observed) = s.load_node(COLL, "L", Requirement::ANY).await.unwrap();
-        source.remove_structural_gate(&worker);
+        source.locks_mut().remove_structural_gate(&worker);
         assert!(
             s.store_node(COLL, "L", &source, Some(&observed))
                 .await
@@ -1063,7 +1063,7 @@ async fn later_participant_discovery_checks_sources_after_its_own_ready_intents(
         let first_worker = TxId::with_priority(1, b"first-worker");
         stage_recovery_split(&s, &participant, &first_worker, "R").await;
         let (mut source, observed) = s.load_node(COLL, "L", Requirement::ANY).await.unwrap();
-        source.remove_structural_gate(&first_worker);
+        source.locks_mut().remove_structural_gate(&first_worker);
         assert!(
             s.store_node(COLL, "L", &source, Some(&observed))
                 .await
@@ -1160,7 +1160,7 @@ async fn recovery_reclaims_an_orphan_whose_source_a_later_split_now_gates() {
     sp.mon.begin_tx(&newcomer);
 
     let mut source = leaf_node(&[b"a", b"b"], None, None);
-    source.set_structural_gate(abandoned);
+    source.locks_mut().set_structural_gate(abandoned);
     s.store_node(COLL, "L", &source, None).await.unwrap();
     let mut intent = nonroot_intent("L", "R", b"m");
     intent.source_revision = gated_revision(&s, "L").await;
@@ -1174,8 +1174,8 @@ async fn recovery_reclaims_an_orphan_whose_source_a_later_split_now_gates() {
         )
         .await
         .unwrap();
-    source.remove_structural_gate(&abandoned);
-    source.set_structural_gate(newcomer);
+    source.locks_mut().remove_structural_gate(&abandoned);
+    source.locks_mut().set_structural_gate(newcomer);
     assert!(
         s.store_node(COLL, "L", &source, Some(&observation))
             .await
@@ -1282,7 +1282,7 @@ async fn recovery_defers_to_a_live_root_split_over_a_newer_stale_source() {
         )
         .await
         .unwrap();
-    root.set_structural_gate(worker);
+    root.locks_mut().set_structural_gate(worker);
     assert!(peer.store_root(COLL, &root, &observation).await.unwrap());
     let (_, gated) = peer
         .load_root_node(
@@ -1711,7 +1711,7 @@ async fn recovery_fences_an_aborted_writer_before_reclaiming_its_sibling() {
     let id = TxId::with_priority(1, b"racing-split");
 
     let mut original = leaf_node(&[b"a", b"b", b"m", b"n"], None, None);
-    original.set_structural_gate(id);
+    original.locks_mut().set_structural_gate(id);
     s.store_node(COLL, "L", &original, None).await.unwrap();
     let (mut shrunk, source_observation) = s
         .load_node(
@@ -1722,7 +1722,7 @@ async fn recovery_fences_an_aborted_writer_before_reclaiming_its_sibling() {
         .await
         .unwrap();
     let (right, split_key) = shrunk.split(test_node_id("R")).unwrap();
-    shrunk.remove_structural_gate(&id);
+    shrunk.locks_mut().remove_structural_gate(&id);
     s.store_node(COLL, "R", &right, None).await.unwrap();
     let root = Node::index(IndexNode::from_children([(Vec::new(), test_node_id("L"))]));
     s.create_root(COLL, &root).await.unwrap();

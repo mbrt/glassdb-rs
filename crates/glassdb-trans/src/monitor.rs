@@ -790,6 +790,8 @@ enum LockTarget {
     Directory(CollectionAddress),
     TopologyParticipant(CollectionAddress),
     StructuralGate(CollectionAddress, Option<NodeId>),
+    BackupFreeze(CollectionAddress),
+    LeafFreezes(CollectionAddress),
 }
 
 impl LockTarget {
@@ -804,6 +806,8 @@ impl LockTarget {
             TxLock::StructuralGate { collection, node } => {
                 Self::StructuralGate(collection.clone(), *node)
             }
+            TxLock::BackupFreeze { collection } => Self::BackupFreeze(collection.clone()),
+            TxLock::LeafFreezes { collection } => Self::LeafFreezes(collection.clone()),
         }
     }
 }
@@ -1181,15 +1185,23 @@ impl Monitor {
     }
 
     /// Commits the transaction `tid` from [`Self::begin_persisted_tx`] with no
-    /// writes. Its record keeps the registered recovery manifest, so that GC
-    /// releases each claim before it deletes the record. If `tid` cannot
-    /// commit, this aborts it, and the abort acknowledges a wound (ADR-059).
-    pub(crate) async fn finish_persisted_tx(&self, tid: &TxId) -> Result<(), TransError> {
+    /// writes, and returns its final status. Its record keeps the registered
+    /// recovery manifest, so that GC releases each claim before it deletes the
+    /// record. If `tid` cannot commit, this aborts it and returns `Aborted`,
+    /// and the abort acknowledges a wound (ADR-059).
+    pub(crate) async fn finish_persisted_tx(
+        &self,
+        tid: &TxId,
+    ) -> Result<TxFinalStatus, TransError> {
         let mut record = TxRecord::new(*tid, TxCommitStatus::Committed);
         self.apply_recovery(tid, &mut record);
         match self.commit_tx(record).await {
-            Err(TransError::AlreadyFinalized) => self.abort_owned_tx(tid).await.map(|_| ()),
-            result => result,
+            Ok(()) => Ok(TxFinalStatus::Committed),
+            Err(TransError::AlreadyFinalized) => {
+                self.abort_owned_tx(tid).await?;
+                Ok(TxFinalStatus::Aborted)
+            }
+            Err(error) => Err(error),
         }
     }
 

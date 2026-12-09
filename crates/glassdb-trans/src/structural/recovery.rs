@@ -1186,7 +1186,7 @@ impl StructuralRecovery {
                     }
                     // The worker recorded this revision while it held the gate, so
                     // a source still at it must still carry that gate.
-                    let gate = node.structural_gate();
+                    let gate = node.locks().structural_gate();
                     let holder = (gate.lock_type() == LockType::Write)
                         .then(|| gate.holders().first().copied())
                         .flatten()
@@ -1204,7 +1204,7 @@ impl StructuralRecovery {
                     // A holder with a final status can still have its publish CAS
                     // in flight. This CAS at the recorded revision either lands
                     // first and fences that publish, or loses to it.
-                    node.remove_structural_gate(&holder);
+                    node.locks_mut().remove_structural_gate(&holder);
                     Ok::<_, TransError>(Decision::Write(node, true))
                 },
             )

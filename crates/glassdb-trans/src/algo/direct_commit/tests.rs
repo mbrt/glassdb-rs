@@ -548,7 +548,7 @@ async fn single_rw_observing_a_gate_uses_a_locked_commit() {
         .load_root(&test_collection(), Requirement::ANY)
         .await
         .unwrap();
-    root.set_structural_gate(gate);
+    root.locks_mut().set_structural_gate(gate);
     assert!(
         tctx.nodes
             .store_root(&test_collection(), &root, &root_observation)
@@ -582,7 +582,7 @@ async fn single_rw_observing_a_gate_uses_a_locked_commit() {
         .load_root(&test_collection(), Requirement::ANY)
         .await
         .unwrap();
-    assert!(root.remove_structural_gate(&gate));
+    assert!(root.locks_mut().remove_structural_gate(&gate));
     assert!(
         tctx.nodes
             .store_root(&test_collection(), &root, &root_observation)
@@ -862,7 +862,7 @@ async fn direct_commit_blocked_after_in_doubt_cas_stays_in_doubt() {
     let mut gated = NodeLocks::default();
     gated.set_structural_gate(TxId::with_priority(1, b"restructurer"));
     let mut fenced = NodeLocks::default();
-    fenced.set_drop_intent(TxId::with_priority(1, b"dropper"));
+    assert!(fenced.install_drop_intent(TxId::with_priority(1, b"dropper")));
 
     for (what, locks) in [("a structural gate", &gated), ("a drop intent", &fenced)] {
         // Nothing was written yet, so locked commit may take over.
@@ -1010,7 +1010,7 @@ async fn direct_commit_neither_waits_for_nor_wounds_a_live_drop_intent() {
         b"value",
     );
     let mut locks = NodeLocks::default();
-    locks.set_drop_intent(dropper);
+    assert!(locks.install_drop_intent(dropper));
 
     let outcome =
         resolve_outcome(&direct, &tctx, ReloadCause::Fresh, &BTreeMap::new(), &locks).await;

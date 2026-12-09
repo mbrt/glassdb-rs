@@ -640,3 +640,33 @@ _Avoid_: Recovery scan (when referring to transaction-record GC)
 **Transaction prefix**:
 One of the fixed listing prefixes that partition the transaction records of one database by transaction identity.
 _Avoid_: Transaction shard
+
+## Backups
+
+**Backup**:
+A copy of the logical state of one database at one instant, stored outside the database in its own format.
+_Avoid_: Snapshot, dump
+
+**Backup instant**:
+The instant whose state a backup holds: the moment at which every leaf of the database has a leaf freeze of the backup, and every writer on those leaves has a final status.
+_Avoid_: Backup cut, snapshot time
+
+**Backup freeze**:
+A claim on a collection record, held by the freeze identity of a backup, that allows no new topology participant. Unlike a topology freeze, it does not change the bindings of the record.
+_Avoid_: Backup topology freeze
+
+**Leaf freeze**:
+A claim on one leaf, held by the freeze identity of a backup, that stops changes to the logical keys of the leaf while the holder can still commit.
+_Avoid_: Backup fence, backup lock
+
+**Freeze identity**:
+The transaction identity that holds the backup freezes, the directory locks, and the leaf freezes of one backup. It commits at the backup instant.
+
+**Copy identity**:
+The transaction identity that keeps GC from deleting the transaction records that a backup still reads, until the backup ends.
+
+**Backup registry**:
+The stored object that lists the copy identities of the backups of one database.
+
+**Restore**:
+The load of a backup into a new database.

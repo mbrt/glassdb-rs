@@ -150,7 +150,7 @@ async fn locked_validation_requires_its_own_cas_receipt() {
 
     let read = do_read(&tctx, &ka).await;
     let observed = read.observation().clone();
-    let observed_membership = observed.value().unwrap().membership_generation();
+    let observed_membership = observed.value().unwrap().locks().membership_generation();
     let barrier = tctx.timeline.currentness_barrier();
 
     // Another transaction's disjoint lock CAS validates the same pre-CAS

@@ -352,7 +352,7 @@ impl KeyResolver {
         };
         Ok(LeafCoverage {
             path: loc.path.to_string().into(),
-            membership_generation: node.map_or(0, |node| node.membership_generation()),
+            membership_generation: node.map_or(0, |node| node.locks().membership_generation()),
             pending_membership,
             observation: loc.observation.clone(),
         })
@@ -399,7 +399,7 @@ impl KeyResolver {
                     {
                         return vec![(first_ordinal, Err(error))];
                     }
-                    let membership_generation = node.membership_generation();
+                    let membership_generation = node.locks().membership_generation();
                     let leaf = match node.as_leaf() {
                         Some(leaf) => leaf,
                         None => {

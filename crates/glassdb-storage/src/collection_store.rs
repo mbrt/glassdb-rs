@@ -31,6 +31,7 @@ pub struct CollectionRecord {
     directory_lock: SharedExclusiveLock,
     directory_generation: u64,
     topology_freeze: Option<TxId>,
+    backup_freeze: Option<TxId>,
     topology_participants: BTreeSet<TxId>,
     /// Changes on each change of the record, from a random start at its
     /// creation (ADR-106, ADR-109). Only the collection store sets it.
@@ -56,6 +57,7 @@ impl CollectionRecord {
             directory_lock: SharedExclusiveLock::default(),
             directory_generation: 0,
             topology_freeze: None,
+            backup_freeze: None,
             topology_participants: BTreeSet::new(),
             record_sequence: 0,
         }
@@ -162,6 +164,34 @@ impl CollectionRecord {
         true
     }
 
+    /// Returns the freeze identity of a backup that allows no new topology
+    /// participant (ADR-122).
+    pub fn backup_freeze(&self) -> Option<&TxId> {
+        self.backup_freeze.as_ref()
+    }
+
+    /// Installs the backup freeze of `id` if no other backup holds one.
+    pub fn set_backup_freeze(&mut self, id: TxId) -> bool {
+        if self
+            .backup_freeze
+            .as_ref()
+            .is_some_and(|holder| holder != &id)
+        {
+            return false;
+        }
+        self.backup_freeze = Some(id);
+        true
+    }
+
+    /// Clears a backup freeze held by `id`.
+    pub fn remove_backup_freeze(&mut self, id: &TxId) -> bool {
+        if self.backup_freeze.as_ref() != Some(id) {
+            return false;
+        }
+        self.backup_freeze = None;
+        true
+    }
+
     /// Returns structural operations that joined collection topology.
     pub fn topology_participants(&self) -> impl Iterator<Item = &TxId> {
         self.topology_participants.iter()
@@ -169,11 +199,8 @@ impl CollectionRecord {
 
     /// Joins collection topology unless a different transaction froze it.
     pub fn add_topology_participant(&mut self, id: TxId) -> bool {
-        if self
-            .topology_freeze
-            .as_ref()
-            .is_some_and(|holder| holder != &id)
-        {
+        let frozen = |freeze: &Option<TxId>| freeze.as_ref().is_some_and(|holder| holder != &id);
+        if frozen(&self.topology_freeze) || frozen(&self.backup_freeze) {
             return false;
         }
         self.topology_participants.insert(id);
@@ -200,6 +227,7 @@ impl CollectionRecord {
         let mut record = self.clone();
         record.directory_lock = SharedExclusiveLock::default();
         record.topology_freeze = None;
+        record.backup_freeze = None;
         record.topology_participants.clear();
         record.encoded_len()
     }
@@ -238,6 +266,10 @@ impl CollectionRecord {
                 &raw.topology_freeze,
                 "collection record has an invalid topology freeze",
             )?,
+            backup_freeze: decode_optional_id(
+                &raw.backup_freeze,
+                "collection record has an invalid backup freeze",
+            )?,
             topology_participants: raw
                 .topology_participants
                 .iter()
@@ -271,6 +303,11 @@ impl CollectionRecord {
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),
             record_sequence: self.record_sequence,
+            backup_freeze: self
+                .backup_freeze
+                .as_ref()
+                .map(|id| id.as_bytes().to_vec())
+                .unwrap_or_default(),
         }
     }
 }
@@ -551,11 +588,13 @@ mod tests {
         record.advance_directory_generation();
         assert!(record.set_topology_freeze(freeze));
         assert!(record.add_topology_participant(freeze));
+        assert!(record.set_backup_freeze(freeze));
 
         let decoded = CollectionRecord::decode(&record.encode()).unwrap();
         assert_eq!(decoded.directory_generation(), 1);
         assert!(decoded.directory_lock().contains(&directory_reader));
         assert_eq!(decoded.topology_freeze(), Some(&freeze));
+        assert_eq!(decoded.backup_freeze(), Some(&freeze));
         assert!(
             decoded
                 .topology_participants()
@@ -793,7 +832,7 @@ mod tests {
             "metadata mutation must not advance the data-root revision"
         );
 
-        root.add_membership_reader(tx_id(&[1]));
+        root.locks_mut().add_membership_reader(tx_id(&[1]));
         assert!(
             nodes
                 .store_root(&collection, &root, &root_after_record_write)

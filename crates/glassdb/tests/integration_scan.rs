@@ -421,7 +421,7 @@ async fn concurrent_subcollection_registration_is_serialized_and_converges() {
     let stored = writes.inner().read(&parent_root).await.unwrap();
     let root = Node::decode(&stored.contents).unwrap();
     assert!(
-        root.structural_gate().holders().is_empty(),
+        root.locks().structural_gate().holders().is_empty(),
         "registration must not introduce a structural holder"
     );
 }

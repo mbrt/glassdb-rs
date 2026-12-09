@@ -11,10 +11,11 @@ use glassdb_concurr::rt;
 use glassdb_data::{DatabaseId, DbPrefix};
 use glassdb_storage::{InlinePolicy, NodeSizePolicy, PersistentCacheConfig, PersistentCacheMedia};
 use glassdb_trans::{
-    AccessSet, BodyDecision, CatalogAccesses, Engine, EngineConfig, EngineTransaction, GcLimits,
-    GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
+    AccessSet, BackupStats, BodyDecision, CatalogAccesses, Engine, EngineConfig, EngineTransaction,
+    GcLimits, GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::collection::{Collection, CollectionPath};
 use crate::diagnostics::Diagnostics;
@@ -63,6 +64,16 @@ impl DatabaseBuilder {
     /// multiple backend operations.
     pub fn gc_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
         self.engine_config.set_gc_parallelism(parallelism);
+        self
+    }
+
+    /// Limits the concurrent requests of each step of [`Database::backup`].
+    /// Defaults to 256. The writes of a backup pause for about the leaf count
+    /// divided by this limit, times one backend round trip. After the pause,
+    /// the backup reads the values with the same limit, while transactions
+    /// run again and share the backend with it.
+    pub fn backup_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
+        self.engine_config.set_backup_parallelism(parallelism);
         self
     }
 
@@ -445,6 +456,67 @@ impl Database {
             .map_err(Error::from_read_trans)
     }
 
+    /// Addresses the backup `name` at `source` for [`crate::restore`], with
+    /// the retry timing of this database.
+    pub(crate) fn backup_source(
+        &self,
+        source: Arc<dyn Backend>,
+        name: &str,
+    ) -> Result<glassdb_trans::BackupSource, Error> {
+        Ok(self.inner.engine.backup_source(source, name)?)
+    }
+
+    /// Writes a backup of the database at one instant to the objects under
+    /// `name/` in `dest` (ADR-122). `name` must have no object in `dest`.
+    /// Restore the backup with [`crate::restore`].
+    ///
+    /// The backup contains every key and child collection that committed
+    /// before its instant, and nothing that committed after it. Reads do not
+    /// wait. Writes wait from the moment the backup freezes their leaf until
+    /// the backup instant: about the leaf count divided by
+    /// [`DatabaseBuilder::backup_parallelism`], times one backend round trip.
+    /// After the instant, the backup reads the values and writes them to
+    /// `dest`, and writes continue.
+    ///
+    /// The backup keeps all of its leaves in memory, so it suits databases of
+    /// up to a few gigabytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] if `name` is not a valid name, or if `name`
+    /// has objects in `dest`. [`Error::Unavailable`] if the backup lost its
+    /// lease, or if `dest` stays unavailable, for example in an outage.
+    /// [`Error::ShuttingDown`] if [`Database::shutdown`] started. A failed
+    /// backup can leave objects under `name` without the manifest. A restore
+    /// rejects such a backup, and a new backup needs another name.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future stops the backup. Its identities then get a final
+    /// status in the background, so writes do not wait for it, and
+    /// [`Database::shutdown`] waits only for that cleanup. A stopped backup
+    /// leaves objects under `name` without the manifest.
+    ///
+    /// [`Database::shutdown`] stops a running backup in the same way, and the
+    /// backup returns [`Error::ShuttingDown`].
+    pub async fn backup(&self, dest: Arc<dyn Backend>, name: &str) -> Result<BackupStats, Error> {
+        let _guard = self.inner.admit_operation()?;
+        let result = tokio::select! {
+            result = self.inner.engine.backup(dest, name) => result,
+            () = self.inner.operations.stopping.cancelled() => return Err(Error::ShuttingDown),
+        };
+        result.map_err(|error| match error {
+            // The lease of the backup expired, usually in an outage.
+            TransError::Wounded => Error::Unavailable(
+                "the backup lost its lease; take it again with a new name".to_string(),
+            ),
+            TransError::Retry | TransError::ValidateRetry(_) | TransError::LockTimeout => {
+                Error::internal(format!("the backup was interrupted: {error}"))
+            }
+            error => error.into(),
+        })
+    }
+
     /// Retrieves cumulative foreground and background performance stats.
     ///
     /// Counters only increase; subtract snapshots for intervals. Collection is
@@ -643,6 +715,8 @@ async fn create_path_in_transaction(
 struct OperationLifecycle {
     state: Mutex<OperationState>,
     drained: Notify,
+    // Cancelled when shutdown starts, so that long operations stop early.
+    stopping: CancellationToken,
 }
 
 struct OperationState {
@@ -658,6 +732,7 @@ impl OperationLifecycle {
                 active: 0,
             }),
             drained: Notify::new(),
+            stopping: CancellationToken::new(),
         }
     }
 
@@ -671,6 +746,7 @@ impl OperationLifecycle {
     }
 
     async fn shutdown(&self) {
+        self.stopping.cancel();
         loop {
             let notified = self.drained.notified();
             {

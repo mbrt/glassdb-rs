@@ -410,7 +410,7 @@ async fn split_path(
 
 fn leaf_with_membership_reader(keys: &[&[u8]], holder: &TxId) -> Node {
     let mut node = leaf_node(keys, None, None);
-    node.add_membership_reader(*holder);
+    node.locks_mut().add_membership_reader(*holder);
     node
 }
 
@@ -501,6 +501,7 @@ fn gated_holder(op: &BackendOp<'_>, path: &str) -> Option<TxId> {
     }
     Node::decode(value)
         .ok()?
+        .locks()
         .structural_gate()
         .holders()
         .first()

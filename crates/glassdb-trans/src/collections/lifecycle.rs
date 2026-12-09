@@ -390,15 +390,17 @@ impl CollectionLifecycle {
                 Requirement::ANY,
                 CasRetries::Unbounded(self.retry),
                 |mut node, _| async move {
-                    if node.drop_intent() == Some(id) {
+                    if node.locks().drop_intent() == Some(id) {
                         return Ok(Decision::Done(()));
                     }
                     // A holder can leave the node before its final status is
                     // known here, so a wait reads the node again (ADR-024).
-                    if let Some(holder) = node.drop_intent().cloned()
-                        && !self.resolve_drop_intent_holder(&holder, id, wait).await?
-                    {
-                        return Ok(Decision::Reload(self.fresh()));
+                    if let Some(holder) = node.locks().drop_intent().cloned() {
+                        if !self.resolve_drop_intent_holder(&holder, id, wait).await? {
+                            return Ok(Decision::Reload(self.fresh()));
+                        }
+                        // The holder is final, so this CAS removes it.
+                        node.locks_mut().release_drop_intent(&holder);
                     }
                     if let Some(holder) = self.pending_node_holder(&node, id).await? {
                         return Ok(Decision::Reload(
@@ -415,7 +417,7 @@ impl CollectionLifecycle {
                     // CAS either lands first and makes us retry, or loses and then
                     // observes the intent. No separate gate is left to recover on
                     // abort.
-                    node.set_drop_intent(*id);
+                    assert!(node.locks_mut().install_drop_intent(*id));
                     Ok::<_, TransError>(Decision::Write(node, ()))
                 },
             )
@@ -443,8 +445,8 @@ impl CollectionLifecycle {
         own: &TxId,
     ) -> Result<Option<TxId>, TransError> {
         let mut holders = BTreeSet::new();
-        holders.extend(node.structural_gate().holders().iter().cloned());
-        holders.extend(node.membership_lock().holders().iter().cloned());
+        holders.extend(node.locks().structural_gate().holders().iter().cloned());
+        holders.extend(node.locks().membership().holders().iter().cloned());
         if let Some(leaf) = node.as_leaf() {
             for entry in leaf.entries() {
                 holders.extend(entry.lock_holders().iter().cloned());
@@ -526,11 +528,13 @@ impl CollectionLifecycle {
                 requirement,
                 CasRetries::Unbounded(self.retry),
                 |mut node, _| {
-                    ready(Ok::<_, TransError>(if node.remove_drop_intent(id) {
-                        Decision::Write(node, ())
-                    } else {
-                        Decision::Done(())
-                    }))
+                    ready(Ok::<_, TransError>(
+                        if node.locks_mut().release_drop_intent(id) {
+                            Decision::Write(node, ())
+                        } else {
+                            Decision::Done(())
+                        },
+                    ))
                 },
             )
             .await?
@@ -965,7 +969,10 @@ mod tests {
                 .load_node_at_state(&path, Requirement::ANY)
                 .await
                 .unwrap();
-            assert_eq!(observed.value().unwrap().drop_intent(), Some(expected));
+            assert_eq!(
+                observed.value().unwrap().locks().drop_intent(),
+                Some(expected)
+            );
         }
     }
 
@@ -1009,7 +1016,7 @@ mod tests {
         let drop_id = tx_id(&[1]);
 
         let mut source = Node::leaf(LeafBody::from_entries([live_entry(b"a"), live_entry(b"z")]));
-        source.set_structural_gate(split_id);
+        source.locks_mut().set_structural_gate(split_id);
         assert!(
             primary
                 .nodes
@@ -1023,7 +1030,7 @@ mod tests {
             .await
             .unwrap();
         let (right, _) = shrunk.split(RIGHT).unwrap();
-        shrunk.remove_structural_gate(&split_id);
+        shrunk.locks_mut().remove_structural_gate(&split_id);
         assert!(
             primary
                 .nodes
@@ -1077,7 +1084,7 @@ mod tests {
             .load_node(&collection(), &SOURCE, Requirement::ANY)
             .await
             .unwrap();
-        assert_eq!(final_source.drop_intent(), Some(&drop_id));
+        assert_eq!(final_source.locks().drop_intent(), Some(&drop_id));
         assert_eq!(final_source.right_sibling(), shrink_landed.then_some(RIGHT));
     }
 
@@ -1140,7 +1147,7 @@ mod tests {
         let (holder, drop_id) = older_holder_and_younger_requester();
         let (transactions, pending) = pending_record(backend, holder).await;
         let mut node = Node::leaf(LeafBody::from_entries([live_entry(b"a")]));
-        node.set_structural_gate(holder);
+        node.locks_mut().set_structural_gate(holder);
         assert!(
             owner
                 .nodes
@@ -1161,7 +1168,7 @@ mod tests {
             .load_node(&collection(), &SOURCE, Requirement::ANY)
             .await
             .unwrap();
-        assert!(node.remove_structural_gate(&holder));
+        assert!(node.locks_mut().remove_structural_gate(&holder));
         assert!(
             owner
                 .nodes
@@ -1181,7 +1188,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(fenced.drop_intent(), Some(&drop_id));
+        assert_eq!(fenced.locks().drop_intent(), Some(&drop_id));
     }
 
     // ADR-024: a drop that meets a foreign topology freeze reads the record

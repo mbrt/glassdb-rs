@@ -407,7 +407,7 @@ impl ParentReconciler {
             ));
         }
 
-        updated.remove_structural_gate(lock_id);
+        updated.locks_mut().remove_structural_gate(lock_id);
         if self
             .structure
             .store_structural_node(&updated, observation)

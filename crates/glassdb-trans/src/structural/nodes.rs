@@ -157,7 +157,7 @@ impl StructuralNodeAccess {
             if node.abandon_merge(intent, &target.boundary) {
                 return true;
             }
-            if node.is_drained() || node.membership_generation() != target.generation {
+            if node.is_drained() || node.locks().membership_generation() != target.generation {
                 return false;
             }
             let mut locks = node.locks().clone();
@@ -179,7 +179,7 @@ impl StructuralNodeAccess {
         proof: Requirement,
     ) -> Result<(), TransError> {
         self.update_node(collection, node_id, proof, |node| {
-            node.remove_merge_reservation(intent)
+            node.locks_mut().release_merge_reservation(intent)
         })
         .await
     }

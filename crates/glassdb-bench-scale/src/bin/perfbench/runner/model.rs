@@ -127,6 +127,19 @@ pub(crate) struct CellParams {
     pub(crate) database: DatabaseOptions,
     pub(crate) warm_up: WarmUpParams,
     pub(crate) measure: MeasureParams,
+    /// A backup of the database during the measurement (ADR-122).
+    #[serde(default)]
+    pub(crate) backup: Option<BackupParams>,
+}
+
+/// When a cell starts its backup.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct BackupParams {
+    /// The model time from the start of the measurement to the start of the
+    /// backup.
+    #[serde(deserialize_with = "duration")]
+    pub(crate) after: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

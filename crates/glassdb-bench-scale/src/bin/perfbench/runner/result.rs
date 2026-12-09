@@ -63,6 +63,9 @@ pub(crate) struct CellResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) full_gc: Option<Collected>,
     pub(crate) measure: MeasureResult,
+    /// The backup of the measurement, when the cell has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) backup: Option<BackupResult>,
     pub(crate) shapes: Vec<ShapeResult>,
     pub(crate) groups: Vec<GroupResult>,
     pub(crate) aggregate_ops: OpsPerTx,
@@ -151,6 +154,24 @@ pub(crate) struct MeasureResult {
     pub(crate) merge_completed: u64,
     /// The wall time after the measurement until all workers stopped.
     pub(crate) worker_drain_ms: f64,
+}
+
+/// What the backup of a cell did, in model time.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupResult {
+    /// The model time from the start of the measurement to the start of the
+    /// backup.
+    pub(crate) start_ms: f64,
+    /// The time from the first leaf freeze to the backup instant. The pause
+    /// of a write is its latency in the shape results, which also includes
+    /// the status poll that sees the commit.
+    pub(crate) freeze_ms: f64,
+    pub(crate) duration_ms: f64,
+    pub(crate) leaves: u64,
+    pub(crate) collections: u64,
+    pub(crate) keys: u64,
+    pub(crate) bytes: u64,
 }
 
 /// The GC counters of the database instances over one interval.
@@ -245,6 +266,9 @@ pub(crate) struct ShapeResult {
     pub(crate) mean_se_ms: f64,
     pub(crate) p50_ms: f64,
     pub(crate) p90_ms: f64,
+    pub(crate) p99_ms: f64,
+    /// The longest latency.
+    pub(crate) max_ms: f64,
     /// Relative half-width of the throughput 95% CI, from the batch means of
     /// the windows. Unlike a Poisson bound, it includes stalls and correlated
     /// commits. Smaller is tighter.
@@ -395,6 +419,8 @@ impl ShapeResult {
             mean_se_ms: standard_error_ms(results),
             p50_ms: percentile(0.5),
             p90_ms: percentile(0.9),
+            p99_ms: percentile(0.99),
+            max_ms: percentile(1.0),
             rel_ci: batch_means_rel_ci(&window_counts),
             window_ms: duration.as_secs_f64() * 1000.0 / THROUGHPUT_WINDOWS as f64,
             converged: target == 0 || windowed >= target,

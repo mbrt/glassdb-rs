@@ -191,6 +191,29 @@ impl<'a> NodeLockReconciler<'a> {
         Ok(Some(holder))
     }
 
+    /// Admits a change of the keys of a leaf by proving that no backup still
+    /// freezes it (ADR-122). Returns the freeze identity to wait for. A leaf
+    /// freeze whose holder has a final status is removed by the same CAS: the
+    /// backup either reached its backup instant or can no longer reach it.
+    pub(crate) async fn admit_key_change(
+        &self,
+        locks: &mut NodeLocks,
+    ) -> Result<Option<TxId>, TransError> {
+        let Some(holder) = locks.leaf_freeze().cloned() else {
+            return Ok(None);
+        };
+        if &holder == self.id {
+            return Ok(None);
+        }
+        // The CAS on the node checks that the freeze is current, and a final
+        // status does not change.
+        if self.monitor.tx_status(&holder).await?.is_final() {
+            locks.release_leaf_freeze(&holder);
+            return Ok(None);
+        }
+        Ok(Some(holder))
+    }
+
     /// Closes the structural gate in `locks` after quiescing membership
     /// holders. An index node needs only this. For a leaf, use
     /// [`Self::gate_leaf`]: its quiesced entries have no key lock of the
@@ -204,6 +227,11 @@ impl<'a> NodeLockReconciler<'a> {
         locks: &mut NodeLocks,
     ) -> Result<Option<GateBlocker>, TransError> {
         if let Some(holder) = self.reconcile_drop_intent(locks).await? {
+            return Ok(Some(GateBlocker::Holder(holder)));
+        }
+        // A split or a merge moves keys between leaves, so a frozen leaf
+        // keeps its shape until the backup instant.
+        if let Some(holder) = self.admit_key_change(locks).await? {
             return Ok(Some(GateBlocker::Holder(holder)));
         }
         if locks.merge_reservation().is_some() {
@@ -257,12 +285,12 @@ impl<'a> NodeLockReconciler<'a> {
             // nodes of a dropped collection before the record of the drop, so a
             // current node holds no committed drop of a blind-wounded holder.
             TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded => {
-                locks.remove_drop_intent(&holder);
+                locks.release_drop_intent(&holder);
                 Ok(None)
             }
             TxCommitStatus::Pending => match self.reclaim(&holder).await? {
                 Reclaim::Wounded => {
-                    locks.remove_drop_intent(&holder);
+                    locks.release_drop_intent(&holder);
                     Ok(None)
                 }
                 Reclaim::Wait => Ok(Some(holder)),
@@ -379,6 +407,10 @@ impl<'a> NodeLockReconciler<'a> {
         changes_membership: bool,
     ) -> Result<Option<TxId>, TransError> {
         if let Some(holder) = self.admit_non_structural(draft.locks_mut()).await? {
+            return Ok(Some(holder));
+        }
+        // A publication writes keys (ADR-122).
+        if let Some(holder) = self.admit_key_change(draft.locks_mut()).await? {
             return Ok(Some(holder));
         }
         if changes_membership {
@@ -677,11 +709,13 @@ impl GateLocker {
                 proof,
                 CasRetries::Bounded(NODE_CAS_ATTEMPTS),
                 |mut node, _| {
-                    ready(Ok::<_, TransError>(if node.remove_structural_gate(id) {
-                        Decision::Write(node, ())
-                    } else {
-                        Decision::Done(())
-                    }))
+                    ready(Ok::<_, TransError>(
+                        if node.locks_mut().remove_structural_gate(id) {
+                            Decision::Write(node, ())
+                        } else {
+                            Decision::Done(())
+                        },
+                    ))
                 },
             )
             .await?
@@ -741,8 +775,8 @@ impl GateLocker {
             .ok_or(StorageError::NotFound)?
             .as_ref()
             .clone();
-        if node.structural_gate().lock_type() == LockType::Write
-            && node.structural_gate().contains(id)
+        if node.locks().structural_gate().lock_type() == LockType::Write
+            && node.locks().structural_gate().contains(id)
         {
             Ok(Some((node, observation)))
         } else {
@@ -771,7 +805,7 @@ impl GateLocker {
                 Requirement::ANY,
                 CasRetries::Bounded(NODE_CAS_ATTEMPTS),
                 move |mut node, observation| async move {
-                    let gate = node.structural_gate();
+                    let gate = node.locks().structural_gate();
                     if gate.lock_type() == LockType::Write && gate.contains(id) {
                         return Ok(Decision::Done(Some((node, observation))));
                     }

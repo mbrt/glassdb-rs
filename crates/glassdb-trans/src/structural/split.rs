@@ -457,7 +457,7 @@ impl Splitter {
         let Some((right, split_key)) = split.divide(&mut source, right_id) else {
             return Prepared::Cancel(Ok(()));
         };
-        source.remove_structural_gate(worker);
+        source.locks_mut().remove_structural_gate(worker);
         Prepared::Ready {
             change: ReadyChange::Split {
                 split_key: split_key.clone(),
@@ -626,6 +626,6 @@ fn split_into_children(
     let (right, split_key) = split
         .divide(&mut source, right_id)
         .expect("a split source has entries or children in both halves");
-    source.remove_structural_gate(structure_holder);
+    source.locks_mut().remove_structural_gate(structure_holder);
     (source, right, split_key)
 }

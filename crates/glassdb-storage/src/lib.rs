@@ -1,6 +1,8 @@
 //! Decoded, byte-bounded physical-object storage plus leaf/root coordination,
 //! transaction-record persistence, and structural intents for split recovery.
 
+mod backup_format;
+mod backup_registry;
 pub mod cache;
 mod cache_stats;
 mod cached_store;
@@ -37,6 +39,10 @@ pub mod sim {
     }
 }
 
+pub use backup_format::{
+    BACKUP_FORMAT_VERSION, BackupCollection, BackupEntry, BackupManifest, BackupObjects,
+};
+pub use backup_registry::{BackupRegistry, BackupRegistryStore};
 pub use cache_stats::CacheStats;
 pub use cached_store::{
     CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutSearch, CutTarget, Decision,

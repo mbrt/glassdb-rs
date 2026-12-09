@@ -140,7 +140,10 @@ impl Codec for TxRecordCodec {
                     TxLock::Key { key, .. } => key.key().len(),
                     TxLock::Membership { leaf, .. } => leaf.node_id().map_or(0, |_| ID_BYTES),
                     TxLock::StructuralGate { node, .. } => node.map_or(0, |_| ID_BYTES),
-                    TxLock::Directory { .. } | TxLock::TopologyParticipant { .. } => 0,
+                    TxLock::Directory { .. }
+                    | TxLock::TopologyParticipant { .. }
+                    | TxLock::BackupFreeze { .. }
+                    | TxLock::LeafFreezes { .. } => 0,
                 })
                 .sum::<usize>()
             + record
@@ -214,6 +217,16 @@ fn decode_collection_writes(
             }
             if group_locks.topology_participant {
                 locks.push(TxLock::TopologyParticipant {
+                    collection: collection.clone(),
+                });
+            }
+            if group_locks.backup_freeze {
+                locks.push(TxLock::BackupFreeze {
+                    collection: collection.clone(),
+                });
+            }
+            if group_locks.leaf_freezes {
+                locks.push(TxLock::LeafFreezes {
                     collection: collection.clone(),
                 });
             }
@@ -402,7 +415,9 @@ fn append_lock(
         TxLock::Membership { leaf, .. } => leaf.collection(),
         TxLock::Directory { collection, .. }
         | TxLock::TopologyParticipant { collection }
-        | TxLock::StructuralGate { collection, .. } => collection,
+        | TxLock::StructuralGate { collection, .. }
+        | TxLock::BackupFreeze { collection }
+        | TxLock::LeafFreezes { collection } => collection,
     };
     let group = collection_writes
         .entry(collection.clone())
@@ -433,6 +448,12 @@ fn append_lock(
         }
         TxLock::TopologyParticipant { .. } => {
             locks.topology_participant = true;
+        }
+        TxLock::BackupFreeze { .. } => {
+            locks.backup_freeze = true;
+        }
+        TxLock::LeafFreezes { .. } => {
+            locks.leaf_freezes = true;
         }
         TxLock::StructuralGate { node, .. } => {
             let target = match node {
@@ -488,7 +509,9 @@ fn validate_database_membership(
             TxLock::Membership { leaf, .. } => check(leaf.collection())?,
             TxLock::Directory { collection, .. }
             | TxLock::TopologyParticipant { collection }
-            | TxLock::StructuralGate { collection, .. } => check(collection)?,
+            | TxLock::StructuralGate { collection, .. }
+            | TxLock::BackupFreeze { collection }
+            | TxLock::LeafFreezes { collection } => check(collection)?,
         }
     }
     for change in &record.collection_changes {
@@ -559,6 +582,12 @@ mod tests {
                 TxLock::Directory {
                     collection: parent.clone(),
                     typ: LockType::Write,
+                },
+                TxLock::BackupFreeze {
+                    collection: parent.clone(),
+                },
+                TxLock::LeafFreezes {
+                    collection: parent.clone(),
                 },
                 TxLock::TopologyParticipant {
                     collection: created.clone(),
@@ -682,7 +711,9 @@ mod tests {
             TxLock::Membership { leaf, .. } => leaf.collection().db_prefix() == "moved",
             TxLock::Directory { collection, .. }
             | TxLock::TopologyParticipant { collection }
-            | TxLock::StructuralGate { collection, .. } => collection.db_prefix() == "moved",
+            | TxLock::StructuralGate { collection, .. }
+            | TxLock::BackupFreeze { collection }
+            | TxLock::LeafFreezes { collection } => collection.db_prefix() == "moved",
         }));
         assert!(relocated.collection_changes.iter().all(|change| {
             change.parent.db_prefix() == "moved" && change.collection.db_prefix() == "moved"

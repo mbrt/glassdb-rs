@@ -9,14 +9,15 @@ use glassdb_concurr::{Background, DedupKeySnapshot, RetrySchedule, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DatabaseId, DbPrefix, TxId};
 use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
-    CacheStats, CachedStore, CollectionStore, InlinePolicy, MonotonicFloor, NodeReads,
-    NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig, PersistentCacheMedia,
-    Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter, ViewRead,
-    YieldRequestStore,
+    BackupObjects, BackupRegistryStore, CacheStats, CachedStore, CollectionStore, InlinePolicy,
+    MonotonicFloor, NodeReads, NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig,
+    PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter,
+    ViewRead, YieldRequestStore,
 };
 
 use crate::access::AccessSet;
 use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
+use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
@@ -39,6 +40,12 @@ use crate::tlocker::{Locker, LockerStats};
 const DEFAULT_CACHE_SIZE: usize = 512 * 1024 * 1024;
 const DEFAULT_TRANSACTION_LEAF_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const DEFAULT_COLLECTION_RESERVATION_LIMIT: usize = 1024;
+/// Leaf freezes of one backup in flight at a time. The pause of writes
+/// scales with the leaf count divided by this limit (ADR-122). At 256, the
+/// `backup` experiment pauses writes for about 2 s. The cost to the
+/// foreground is up to 256 more backend requests in flight while the backup
+/// freezes, and then while it reads the values, when writes run again.
+const DEFAULT_BACKUP_PARALLELISM: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 /// The in-place retries of the permanent-collection check of an open.
 const CHECK_UNAVAILABLE_RETRIES: usize = 5;
 
@@ -63,6 +70,7 @@ pub struct EngineConfig {
     collection_reservation_limit: usize,
     gc_parallelism: NonZeroUsize,
     gc_limits: GcLimits,
+    backup_parallelism: NonZeroUsize,
 }
 
 impl EngineConfig {
@@ -135,6 +143,12 @@ impl EngineConfig {
     pub fn set_gc_limits(&mut self, limits: GcLimits) {
         self.gc_limits = limits;
     }
+
+    /// Sets the maximum number of concurrent requests of each step of a
+    /// backup.
+    pub fn set_backup_parallelism(&mut self, parallelism: NonZeroUsize) {
+        self.backup_parallelism = parallelism;
+    }
 }
 
 impl Default for EngineConfig {
@@ -152,6 +166,7 @@ impl Default for EngineConfig {
             collection_reservation_limit: DEFAULT_COLLECTION_RESERVATION_LIMIT,
             gc_parallelism: DEFAULT_GC_PARALLELISM,
             gc_limits: GcLimits::default(),
+            backup_parallelism: DEFAULT_BACKUP_PARALLELISM,
         }
     }
 }
@@ -247,6 +262,8 @@ pub struct Engine {
     locker: Locker,
     restructurer: Restructurer,
     gc: Gc,
+    backups: Backups,
+    retry_wait: RetrySchedule,
     // Subsystems hold weak references so this sole strong owner breaks task
     // capture cycles when the engine is dropped.
     background: Arc<Background>,
@@ -356,6 +373,28 @@ impl Engine {
     /// Runs one full GC with at most `parallelism` checks at the same time.
     pub async fn collect_garbage(&self, parallelism: NonZeroUsize) -> Result<GcReport, TransError> {
         self.gc.collect(parallelism).await
+    }
+
+    /// Addresses the backup `name` at `source` for a restore. An outage is
+    /// retried as in [`Self::backup`].
+    pub fn backup_source(
+        &self,
+        source: Arc<dyn Backend>,
+        name: &str,
+    ) -> Result<BackupSource, TransError> {
+        BackupSource::new(source, name, self.retry_wait)
+    }
+
+    /// Writes the backup `name` of the database to `dest`, where `name` must
+    /// have no object (ADR-122). Dropping the future stops the backup, and
+    /// a waited background task gives its identities a final status.
+    pub async fn backup(
+        &self,
+        dest: Arc<dyn Backend>,
+        name: &str,
+    ) -> Result<BackupStats, TransError> {
+        let dest = BackupObjects::new(dest, backup_name(name)?, self.retry_wait);
+        self.backups.backup(dest).await
     }
 
     /// Gracefully drains background work and closes engine storage.
@@ -568,6 +607,7 @@ impl DormantEngine {
             transaction_leaf_parallelism,
             collection_reservation_limit,
             gc_parallelism,
+            backup_parallelism,
             ..
         } = config;
         let AssemblyFoundation {
@@ -615,7 +655,7 @@ impl DormantEngine {
                 batching_window,
                 node_size_policy,
             },
-            db_prefix,
+            db_prefix.clone(),
             inline_policy,
             topology_policy,
             gc_hints.clone(),
@@ -653,6 +693,20 @@ impl DormantEngine {
             retry.contention,
             Arc::new(restructurer.clone()),
         );
+        let backups = Backups::new(
+            db_prefix,
+            records.clone(),
+            nodes.clone(),
+            tx_records.clone(),
+            BackupRegistryStore::new(objects.clone()),
+            locker.collections().clone(),
+            Arc::new(restructurer.clone()),
+            monitor.clone(),
+            timeline.clone(),
+            retry.contention,
+            backup_parallelism,
+            background_weak.clone(),
+        );
         let gc = Gc::new(
             tx_records.clone(),
             nodes.clone(),
@@ -666,6 +720,7 @@ impl DormantEngine {
             gc_parallelism,
             Some(backend.write_meter()),
             retry.wait,
+            backups.clone(),
         );
         let collection_commit = CollectionCommit::new(
             collection_catalog.clone(),
@@ -709,6 +764,8 @@ impl DormantEngine {
             locker,
             restructurer,
             gc,
+            backups,
+            retry_wait: retry.wait,
             background,
         };
         Self { engine }

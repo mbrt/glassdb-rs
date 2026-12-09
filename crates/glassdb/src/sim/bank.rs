@@ -1,0 +1,335 @@
+//! Bank transfers with backups (ADR-122).
+//!
+//! The accounts start with the same balance, and each transfer moves money
+//! between two accounts, so the total does not change. A backup is a client
+//! operation: it runs on the instance of its client, with the faults of that
+//! instance. Each backup that completes must restore to a state with the same
+//! total. A backup that sees a transfer only in part breaks the total.
+//!
+//! A shared clock numbers the start and the end of each transfer. Each
+//! transfer also writes its start into the mark of its client. A restored
+//! backup must hold each transfer that ended before the backup started or
+//! before a restored transfer started, and no transfer that started after the
+//! backup returned. So a backup that holds a transfer, but not a transfer that
+//! ended before it started, fails.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arbitrary::{Arbitrary, Unstructured};
+use glassdb_backend::Backend;
+use glassdb_backend::memory::MemoryBackend;
+
+use crate::{CollectionPath, Database, Error, KeyScan};
+
+use super::harness::{InstanceId, SimCaches, SimWorkload, open_det_db};
+use super::{
+    CLIENT_COUNT, MAX_OPS_PER_CLIENT, key_name, read_int, tiny_node_size_policy, try_read_int,
+    write_int,
+};
+
+/// The accounts. With the tiny node size policy, they fill several leaves.
+pub const BANK_ACCOUNTS: usize = 8;
+/// The starting balance of each account.
+const START_BALANCE: i64 = 100;
+/// The collection of the accounts. A child collection, so that a backup has
+/// more than one collection.
+const BANK_COLLECTION: &[u8] = b"bank";
+/// The name of each backup in its own destination.
+const BACKUP_NAME: &str = "backup";
+/// The collection of the transfer marks: for each client, the start of its
+/// last transfer that committed.
+const MARK_COLLECTION: &[u8] = b"marks";
+
+/// One operation of a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BankOp {
+    /// Moves `amount` from `from` to `to`, if `from` has it, and increments
+    /// the counter of `client`, the client that runs the transfer.
+    Transfer {
+        client: usize,
+        from: usize,
+        to: usize,
+        amount: i64,
+    },
+    /// Takes a backup.
+    Backup,
+}
+
+/// Transfers and backups, one sequence for each client.
+#[derive(Debug, Clone)]
+pub struct BankWorkload {
+    /// The operations of each client.
+    pub clients: Vec<Vec<BankOp>>,
+}
+
+impl Default for BankWorkload {
+    fn default() -> Self {
+        Self {
+            clients: vec![Vec::new(); CLIENT_COUNT],
+        }
+    }
+}
+
+impl<'a> Arbitrary<'a> for BankWorkload {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut clients = Vec::with_capacity(CLIENT_COUNT);
+        for client in 0..CLIENT_COUNT {
+            let count = u.arbitrary::<u8>()? as usize % (MAX_OPS_PER_CLIENT + 1);
+            let mut ops = Vec::with_capacity(count);
+            for _ in 0..count {
+                ops.push(if u.arbitrary::<u8>()? % 4 == 0 {
+                    BankOp::Backup
+                } else {
+                    BankOp::Transfer {
+                        client,
+                        from: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
+                        to: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
+                        amount: 1 + i64::from(u.arbitrary::<u8>()? % 50),
+                    }
+                });
+            }
+            clients.push(ops);
+        }
+        Ok(Self { clients })
+    }
+}
+
+/// A transfer that returned success, as times of the shared clock.
+#[derive(Clone, Copy)]
+struct Completed {
+    start: i64,
+    end: i64,
+}
+
+/// A backup that completed.
+struct TakenBackup {
+    dest: Arc<dyn Backend>,
+    /// The clock when the backup started.
+    start: i64,
+    /// The clock when the backup returned.
+    end: i64,
+}
+
+/// The shared clock, the transfers that completed for each client, and the
+/// backups that completed.
+pub struct BankState {
+    clock: AtomicI64,
+    completed: Mutex<Vec<Vec<Completed>>>,
+    backups: Mutex<Vec<TakenBackup>>,
+}
+
+impl BankState {
+    /// Advances the shared clock and returns the new time. Times start at 1,
+    /// so a client with no mark has the mark 0.
+    fn tick(&self) -> i64 {
+        self.clock.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+fn balance(value: Option<Vec<u8>>) -> Result<i64, Error> {
+    let value = value.ok_or(Error::NotFound)?;
+    try_read_int(&value).ok_or_else(|| Error::internal("a balance has the wrong width"))
+}
+
+async fn transfer(
+    db: &Database,
+    client: usize,
+    start: i64,
+    from: usize,
+    to: usize,
+    amount: i64,
+) -> Result<(), Error> {
+    let bank = &db
+        .open_collection(&CollectionPath::new(BANK_COLLECTION)?)
+        .await?;
+    let marks = &db
+        .open_collection(&CollectionPath::new(MARK_COLLECTION)?)
+        .await?;
+    db.tx(|tx| async move {
+        tx.write(marks, &key_name(client), &write_int(start))?;
+        let from_balance = balance(tx.read(bank, &key_name(from)).await?)?;
+        let to_balance = balance(tx.read(bank, &key_name(to)).await?)?;
+        if from == to || from_balance < amount {
+            return Ok(());
+        }
+        tx.write(bank, &key_name(from), &write_int(from_balance - amount))?;
+        tx.write(bank, &key_name(to), &write_int(to_balance + amount))
+    })
+    .await
+}
+
+/// Asserts that the accounts of `db` hold the starting total.
+async fn assert_total(db: &Database, context: &str) {
+    let bank = db
+        .open_collection(&CollectionPath::new(BANK_COLLECTION).unwrap())
+        .await
+        .unwrap_or_else(|error| panic!("{context}: open the bank: {error}"));
+    let keys = bank
+        .scan_keys(KeyScan::all())
+        .await
+        .unwrap_or_else(|error| panic!("{context}: list the accounts: {error}"));
+    assert_eq!(keys.len(), BANK_ACCOUNTS, "{context}: the account count");
+    let mut total = 0;
+    for key in keys.keys() {
+        let value = bank
+            .read(key)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: read an account: {error}"))
+            .unwrap_or_else(|| panic!("{context}: a listed account is missing"));
+        total += read_int(&value);
+    }
+    assert_eq!(
+        total,
+        START_BALANCE * BANK_ACCOUNTS as i64,
+        "{context}: the total balance"
+    );
+}
+
+/// Asserts that `db` holds a strict cut of the transfers of `completed` at
+/// the time of `backup`.
+async fn assert_cut(
+    db: &Database,
+    backup: &TakenBackup,
+    completed: &[Vec<Completed>],
+    context: &str,
+) {
+    let marks = db
+        .open_collection(&CollectionPath::new(MARK_COLLECTION).unwrap())
+        .await
+        .unwrap_or_else(|error| panic!("{context}: open the marks: {error}"));
+    let mut restored = Vec::with_capacity(completed.len());
+    for client in 0..completed.len() {
+        let mark = marks
+            .read(&key_name(client))
+            .await
+            .unwrap_or_else(|error| panic!("{context}: read a mark: {error}"))
+            .map_or(0, |value| read_int(&value));
+        assert!(
+            mark < backup.end,
+            "{context}: client {client} has a transfer that started at {mark}, after the \
+             backup returned at {}",
+            backup.end
+        );
+        restored.push(mark);
+    }
+    // The transfers of a client run one after the other, so a mark covers
+    // each earlier transfer of the same client.
+    let cut = restored.iter().copied().fold(backup.start, i64::max);
+    for (client, transfers) in completed.iter().enumerate() {
+        for transfer in transfers.iter().filter(|transfer| transfer.end < cut) {
+            assert!(
+                restored[client] >= transfer.start,
+                "{context}: client {client} misses the transfer from {} to {}, which ended \
+                 before {cut}",
+                transfer.start,
+                transfer.end
+            );
+        }
+    }
+}
+
+impl SimWorkload for BankWorkload {
+    type Op = BankOp;
+    type State = BankState;
+    type Instance = ();
+
+    fn clients(&self) -> &[Vec<BankOp>] {
+        &self.clients
+    }
+
+    fn new_state(&self) -> BankState {
+        BankState {
+            clock: AtomicI64::new(0),
+            completed: Mutex::new(vec![Vec::new(); self.clients.len()]),
+            backups: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
+        // Small leaves, so that a backup freezes several of them.
+        open_det_db(
+            backend,
+            tiny_node_size_policy(),
+            glassdb_storage::InlinePolicy::default(),
+            caches,
+        )
+        .await
+    }
+
+    fn open_instance(_db: &Database, _id: InstanceId) {}
+
+    async fn seed(&self, db: &Database) {
+        let bank = db
+            .root_collection()
+            .create_collection_if_absent(BANK_COLLECTION)
+            .await
+            .expect("create the bank");
+        db.root_collection()
+            .create_collection_if_absent(MARK_COLLECTION)
+            .await
+            .expect("create the marks");
+        let bank = &bank;
+        db.tx(|tx| async move {
+            for account in 0..BANK_ACCOUNTS {
+                tx.write(bank, &key_name(account), &write_int(START_BALANCE))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed the accounts");
+    }
+
+    async fn run_op(
+        db: &Database,
+        _instance: &(),
+        op: &BankOp,
+        state: &BankState,
+    ) -> Result<(), Error> {
+        match op {
+            BankOp::Transfer {
+                client,
+                from,
+                to,
+                amount,
+            } => {
+                let start = state.tick();
+                transfer(db, *client, start, *from, *to, *amount).await?;
+                let end = state.tick();
+                state.completed.lock().unwrap()[*client].push(Completed { start, end });
+                Ok(())
+            }
+            BankOp::Backup => {
+                let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+                let start = state.tick();
+                db.backup(dest.clone(), BACKUP_NAME).await?;
+                let end = state.tick();
+                state
+                    .backups
+                    .lock()
+                    .unwrap()
+                    .push(TakenBackup { dest, start, end });
+                Ok(())
+            }
+        }
+    }
+
+    async fn verify(&self, db: &Database, state: &BankState, _allow_in_doubt: bool) {
+        assert_total(db, "the database").await;
+        let backups = std::mem::take(&mut *state.backups.lock().unwrap());
+        let completed = state.completed.lock().unwrap().clone();
+        for (index, backup) in backups.iter().enumerate() {
+            let context = format!("backup {index}");
+            let target: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+            let restored = Self::open_db(&target, SimCaches::default())
+                .await
+                .unwrap_or_else(|error| panic!("{context}: open the target: {error}"));
+            crate::restore(&restored, backup.dest.clone(), BACKUP_NAME)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: restore: {error}"));
+            assert_total(&restored, &context).await;
+            assert_cut(&restored, backup, &completed, &context).await;
+            restored.shutdown().await;
+        }
+    }
+}

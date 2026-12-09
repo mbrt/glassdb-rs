@@ -728,7 +728,7 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
         observation: &LeafObservation,
         reclaimed: &[TxId],
     ) -> ChangeAttemptOutcome {
-        node.remove_structural_gate(self.worker());
+        node.locks_mut().remove_structural_gate(self.worker());
         match self
             .lifecycle
             .structural_nodes

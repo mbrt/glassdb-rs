@@ -1,4 +1,5 @@
 mod api;
+mod bank;
 mod commit_recovery;
 mod concurrent;
 mod contended_keys;
