@@ -99,6 +99,7 @@ fn public_error(error: &BackendError) -> PublicError {
     }
 }
 
+// FakeS3 cannot send these failures, and the fact decides if a conditional put can have applied.
 #[test]
 fn http_status_provider_facts_preserve_public_errors() {
     for (status, fact, definitive, read) in [
@@ -182,6 +183,7 @@ fn http_status_provider_facts_preserve_public_errors() {
     }
 }
 
+// FakeS3 cannot send these failures, and the fact decides if a conditional put can have applied.
 #[test]
 fn service_code_provider_facts_preserve_public_errors() {
     for (code, fact, definitive, read) in [
@@ -253,6 +255,7 @@ fn service_code_provider_facts_preserve_public_errors() {
     }
 }
 
+// FakeS3 cannot send these failures, and the fact decides if a conditional put can have applied.
 #[test]
 fn transport_provider_facts_preserve_public_errors() {
     type FailureFactory = fn() -> SdkError<PutObjectError>;

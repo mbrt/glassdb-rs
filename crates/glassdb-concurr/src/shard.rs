@@ -114,6 +114,8 @@ mod tests {
         assert_eq!(n & (n - 1), 0, "count() must be a power of two, got {n}");
     }
 
+    // `count` gives `next_pow2` only the parallelism of this host, once per
+    // process, so no public call can give it other inputs.
     #[test]
     fn next_pow2_table() {
         let cases = [(0, 1), (1, 1), (2, 2), (3, 4), (5, 8), (8, 8), (9, 16)];

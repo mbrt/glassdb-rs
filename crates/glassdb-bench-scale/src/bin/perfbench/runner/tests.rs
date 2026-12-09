@@ -161,6 +161,13 @@ start = \"previous\"
             assert!(shape["committed"].as_u64().unwrap() > 0, "{shape}");
         }
     }
+    // The instance of the cell before already caches the tree and its own
+    // writes, so its reads find no change and return no body. A new instance
+    // would read the bodies of the nodes on its first accesses.
+    for cell in &cells[1..] {
+        let bytes = &cell["costs"]["workload"]["readBodyBytes"];
+        assert_eq!(bytes.as_f64(), Some(0.0), "{}", cell["costs"]);
+    }
     Ok(())
 }
 

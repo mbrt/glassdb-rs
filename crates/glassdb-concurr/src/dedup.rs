@@ -1450,23 +1450,11 @@ mod tests {
         assert_eq!(step.action, MachineAction::Keep);
     }
 
-    // Regression: a round that loses every caller must stop in band. Handing
-    // the worker the batch's former request let a round that reaches no
-    // `.await` keep acting on members that were already gone — in the leaf
-    // coordinator, publishing a new CAS for an abandoned transaction.
-    #[tokio::test]
-    async fn refresh_stops_a_round_that_lost_every_caller() {
-        let (seed, result) = test_member(mergeable(1));
-        let mut machine = KeyMachine::new(seed, DriverId(1));
-        machine.start_round(DriverId(1), false).effects.apply();
-        let refreshed = machine.refresh(DriverId(1));
-        assert_eq!(refreshed.value.map(|request| request.counter), Some(1));
-
-        drop(result);
-        let refreshed = machine.refresh(DriverId(1));
-        assert!(refreshed.value.is_none());
-    }
-
+    // `MachineEffects` only wake tasks, send results, and drop values, so
+    // their deferral has no `Dedup`-level signal. If the shard applied them
+    // under its lock, a `Dedup` caller would see only lock contention, or a
+    // deadlock when a dropped request or error calls the `Dedup` again. Thus
+    // this test drives `KeyMachine` directly.
     #[tokio::test]
     async fn machine_effects_are_deferred() {
         let (seed, mut result) = test_member(mergeable(1));
@@ -1563,11 +1551,13 @@ mod tests {
         ));
     }
 
-    /// Records the merged counter of each batch it serves. Its first invocation
-    /// blocks on `release`, so tests can register waiters before the batch is
-    /// read; later invocations run straight through (honoring cancellation).
+    /// Records the merged counter of each batch it serves. Its first
+    /// `gated_calls` invocations block on `release`, so tests can register
+    /// waiters before the batch is read; later invocations run straight through
+    /// (honoring cancellation).
     struct GatedWorker {
         release: Arc<tokio::sync::Semaphore>,
+        gated_calls: i64,
         calls: StdMutex<i64>,
         done: Arc<StdMutex<Vec<i64>>>,
         fails: bool,
@@ -1577,6 +1567,7 @@ mod tests {
         fn new() -> Self {
             GatedWorker {
                 release: Arc::new(tokio::sync::Semaphore::new(0)),
+                gated_calls: 1,
                 calls: StdMutex::new(0),
                 done: Arc::new(StdMutex::new(Vec::new())),
                 fails: false,
@@ -1599,11 +1590,11 @@ mod tests {
                 *c += 1;
                 *c
             };
-            // The first call gates on `release`; subsequent ones flow
+            // The gated calls wait for `release`; subsequent ones flow
             // through. Cancellation is by future-drop: if the dedup
             // machinery aborts the round, this `acquire().await` is
             // dropped at its await point.
-            if n == 1
+            if n <= self.gated_calls
                 && let Ok(p) = self.release.acquire().await
             {
                 p.forget();
@@ -1697,6 +1688,49 @@ mod tests {
             self.tasks.lock().unwrap().push(tokio::task::try_id());
             Ok(())
         }
+    }
+
+    // Regression: a round that loses every caller must stop in band. Handing
+    // the worker the batch's former request let a round that reaches no
+    // `.await` keep acting on members that were already gone — in the leaf
+    // coordinator, publishing a new CAS for an abandoned transaction.
+    #[tokio::test]
+    async fn a_round_that_lost_every_caller_stops_in_band() {
+        let worker = GatedWorker {
+            gated_calls: 2,
+            ..GatedWorker::new()
+        };
+        let release = worker.release.clone();
+        let done = worker.done.clone();
+        let d = Dedup::new(worker);
+
+        let mut a = Box::pin(d.run("key", unmergeable(1)));
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        let mut b = Box::pin(d.run("key", unmergeable(2)));
+        assert!(futures::poll!(b.as_mut()).is_pending());
+        release.add_permits(1);
+        assert!(a.await.is_ok());
+
+        // Drop B only when the owner's round for B waits for `release`. If B
+        // went away before, the round would not start, and the worker would
+        // not read a batch that lost its caller.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !d.snapshot().first().is_some_and(|key| key.has_active_op) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the owner did not start a round for B");
+        drop(b);
+        release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !d.snapshot().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the round that lost its caller did not end");
+        assert_eq!(*done.lock().unwrap(), vec![1]);
     }
 
     // Uncontended work runs inline: a lone caller per key never spawns an owner.

@@ -248,6 +248,10 @@ mod tests {
 
     use super::live_timer_request;
 
+    // The deadline timer prevents an early end of a wait, so the public bound
+    // test cannot see this request. The request only removes the lag of a live
+    // clock, and an upper bound on that lag depends on the load of the host.
+    // Thus this test checks the exact request.
     #[test]
     fn live_timer_request_is_one_tick_less_than_the_rounded_wait() {
         let us = Duration::from_micros;
