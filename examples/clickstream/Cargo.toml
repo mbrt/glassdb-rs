@@ -1,0 +1,26 @@
+[package]
+name = "glassdb-example-clickstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Example: many click streams with exactly-once real-time rollups and a Parquet archive."
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3.32"
+rand = "0.10.1"
+rand_distr = "0.6.0"
+glassdb = { path = "../../crates/glassdb" }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

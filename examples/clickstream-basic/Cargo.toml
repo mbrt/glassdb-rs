@@ -1,0 +1,23 @@
+[package]
+name = "glassdb-example-clickstream-basic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Example: a small click-stream pipeline with exactly-once rollups, in three transactions."
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+futures = "0.3.32"
+glassdb = { path = "../../crates/glassdb" }
+rand = "0.10.1"
+rand_distr = "0.6.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

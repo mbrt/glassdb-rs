@@ -196,6 +196,12 @@ duplicates). This can be ensured with transactions provided by GlassDB. If most
 transactions don't conflict with each other, the throughput will scale mostly
 linearly (See [Performance](#performance)).
 
+[`examples/clickstream`](examples/clickstream) builds this for click streams,
+with real-time rollups and a Parquet archive. It counts each click exactly once,
+at 10,000 streams with a click-to-rollup lag of about 3 s at p99.
+[`examples/clickstream-basic`](examples/clickstream-basic) is a shorter, more
+educational version, for a low load.
+
 ## Performance
 
 We are bound by the latency of object storage. These are the latencies of single

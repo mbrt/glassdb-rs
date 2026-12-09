@@ -11,6 +11,8 @@ members = [
     "crates/glassdb-trans",
     "crates/glassdb",
     "crates/glassdb-bench-scale",
+    "examples/clickstream",
+    "examples/clickstream-basic",
 ]
 
 [workspace.package]
