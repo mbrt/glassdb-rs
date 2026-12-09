@@ -1775,6 +1775,35 @@ mod tests {
         config: CoordinatorConfig,
         hinter: Arc<dyn StructuralHinter>,
     ) -> (LeafCoordinator, NodeStore, Timeline, Arc<Background>) {
+        let (coord, nodes, timeline, bg, _mon) =
+            coord_and_monitor_over_config(backend, config, hinter).await;
+        (coord, nodes, timeline, bg)
+    }
+
+    // As `coord_over`, and also returns the monitor that the coordinator uses.
+    async fn coord_and_monitor_over(
+        backend: Arc<dyn Backend>,
+    ) -> (LeafCoordinator, NodeStore, Monitor, Arc<Background>) {
+        let (coord, nodes, _timeline, bg, mon) = coord_and_monitor_over_config(
+            backend,
+            CoordinatorConfig::default(),
+            Arc::new(NoStructuralHints),
+        )
+        .await;
+        (coord, nodes, mon, bg)
+    }
+
+    async fn coord_and_monitor_over_config(
+        backend: Arc<dyn Backend>,
+        config: CoordinatorConfig,
+        hinter: Arc<dyn StructuralHinter>,
+    ) -> (
+        LeafCoordinator,
+        NodeStore,
+        Timeline,
+        Arc<Background>,
+        Monitor,
+    ) {
         let seed_timeline = Timeline::new();
         let seed_store = NodeStore::new(
             CachedStore::new(backend.clone(), 1 << 20, seed_timeline, None),
@@ -1803,11 +1832,11 @@ mod tests {
             nodes.clone(),
             foundation.yield_requests.clone(),
             key_state,
-            mon,
+            mon.clone(),
             config,
             hinter,
         );
-        (coord, nodes, timeline, bg)
+        (coord, nodes, timeline, bg, mon)
     }
 
     // A cold leaf store over `backend` (its own empty cache), for asserting what
@@ -2659,23 +2688,21 @@ mod tests {
         }
     }
 
-    /// Stages one lock on `key` in a leaf that holds `committed` entries, with
-    /// a policy whose create limit is below its content limit. Returns whether
-    /// the leaf admitted the stage.
-    async fn stage_in_leaf_with(committed: usize, key: &[u8], admission: StageAdmission) -> bool {
-        let policy = NodeSizePolicy::builder()
+    // A policy whose create limit is below its content limit.
+    fn create_limit_policy() -> NodeSizePolicy {
+        NodeSizePolicy::builder()
             .node_soft_max_bytes(256)
             .node_max_bytes(4096)
             .split_headroom_bytes(512)
             .build()
             .unwrap()
-            .with_largest_stage(2048);
-        assert!(policy.create_limit() < policy.content_limit());
-        let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-        let (coord, nodes, _timeline, _bg) =
-            coord_over_with(backend, policy, Arc::new(NoStructuralHints)).await;
+            .with_largest_stage(2048)
+    }
+
+    // `count` committed entries with the keys `k000`, `k001`, and so on.
+    fn committed_entries(count: usize) -> Vec<LeafEntry> {
         let writer = TxId::with_priority(1, b"writer");
-        let entries: Vec<_> = (0..committed)
+        (0..count)
             .map(|i| {
                 entry(
                     format!("k{i:03}").as_bytes(),
@@ -2684,7 +2711,19 @@ mod tests {
                     Some(&writer),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    /// Stages one lock on `key` in a leaf that holds `committed` entries, with
+    /// a policy whose create limit is below its content limit. Returns whether
+    /// the leaf admitted the stage.
+    async fn stage_in_leaf_with(committed: usize, key: &[u8], admission: StageAdmission) -> bool {
+        let policy = create_limit_policy();
+        assert!(policy.create_limit() < policy.content_limit());
+        let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let (coord, nodes, _timeline, _bg) =
+            coord_over_with(backend, policy, Arc::new(NoStructuralHints)).await;
+        let entries = committed_entries(committed);
         let content = Node::leaf(LeafBody::from_entries(entries.clone())).content_encoded_len();
         store_leaf_entries(&nodes, &leaf(), entries).await;
         // The stage of one small key fits under the content limit in every case,
@@ -2708,11 +2747,23 @@ mod tests {
     // land.
     #[tokio::test]
     async fn a_leaf_over_the_create_limit_admits_no_new_entries() {
-        // About 40 bytes for each entry: 10 entries are under the create limit
-        // of 1536 bytes, and 50 entries are over it.
-        assert!(stage_in_leaf_with(10, b"new", StageAdmission::AddsEntries).await);
-        assert!(!stage_in_leaf_with(50, b"new", StageAdmission::AddsEntries).await);
-        assert!(stage_in_leaf_with(50, b"k000", StageAdmission::ExistingKeys).await);
+        // The counts come from the encoded content, so that they stay on each
+        // side of the create limit when the encoding changes. The admitted
+        // leaf keeps one entry of margin, because the stored leaf can encode
+        // a little differently from the leaf that the test measures.
+        let create_limit = create_limit_policy().create_limit();
+        let entry_len = Node::leaf_entry_content_encoded_len(&committed_entries(1)[0]);
+        let content = |count| {
+            Node::leaf(LeafBody::from_entries(committed_entries(count))).content_encoded_len()
+        };
+        let over = (1..).find(|&count| content(count) > create_limit).unwrap();
+        let under = (0..over)
+            .rev()
+            .find(|&count| content(count) + entry_len <= create_limit)
+            .unwrap();
+        assert!(stage_in_leaf_with(under, b"new", StageAdmission::AddsEntries).await);
+        assert!(!stage_in_leaf_with(over, b"new", StageAdmission::AddsEntries).await);
+        assert!(stage_in_leaf_with(over, b"k000", StageAdmission::ExistingKeys).await);
     }
 
     // A round stages no member that adds holders for a transaction that this
@@ -2720,7 +2771,7 @@ mod tests {
     #[tokio::test]
     async fn a_round_stages_no_holder_for_a_final_transaction() {
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-        let (coord, nodes, _timeline, _bg) = coord_over(backend).await;
+        let (coord, nodes, mon, _bg) = coord_and_monitor_over(backend).await;
         store_leaf_entries(
             &nodes,
             &leaf(),
@@ -2728,7 +2779,6 @@ mod tests {
         )
         .await;
         let tx = TxId::with_priority(2, b"wounded");
-        let mon = &coord.inner.core.tmon;
         mon.begin_tx(&tx);
         assert_eq!(
             mon.preempt_tx(&tx).await.unwrap(),
@@ -3618,7 +3668,13 @@ mod tests {
         let took = started.elapsed();
         coord.close().await;
 
-        assert!(took < Duration::from_secs(6), "{took:?}");
+        // Each attempt loads the leaf and sends a CAS, and the peer does the
+        // same before it wins. Each loss then waits at most the longest delay
+        // of the default contention schedule.
+        let attempt = 2 * (LEAF_LOAD + LEAF_CAS);
+        let longest_wait = CoordinatorConfig::default().retry.contention.max_interval;
+        let bound = (LOSSES + 1) * attempt + LOSSES * longest_wait;
+        assert!(took <= bound, "{took:?} > {bound:?}");
     }
 
     // Regression: the keys of a round included each key that its CAS changed,
