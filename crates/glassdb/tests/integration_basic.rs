@@ -63,14 +63,16 @@ async fn rw() {
         .await
         .unwrap();
 
+    // Measure only the write and the read, so that the setup does not count.
+    let before = db.stats();
     coll.write(key, val).await.unwrap();
     let buf = coll.read(key).await.unwrap().unwrap();
     assert_eq!(buf, val);
 
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 3);
-    assert_eq!(stats.transactions.writes, 1);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 2);
+    assert_eq!(delta.transactions.writes, 1);
+    assert_eq!(delta.transactions.replays, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -176,7 +178,9 @@ async fn boundary_inline_falls_back_before_it_can_strand_a_leaf() {
     .await
     .unwrap();
     let direct = (db.stats() - before).direct_commit;
-    assert_eq!(direct.candidates, 1);
+    // Without a candidate, `completed == 0` holds vacuously: the transaction
+    // never tried direct commit, so it could not fall back.
+    assert!(direct.candidates >= 1, "the write must try direct commit");
     assert_eq!(
         direct.completed, 0,
         "the split-unsafe inline value fell back"
@@ -201,6 +205,8 @@ async fn delete() {
         .await
         .unwrap();
 
+    // Measure only the calls below, so that the setup does not count.
+    let before = db.stats();
     coll.write(key, val).await.unwrap();
     coll.delete(key).await.unwrap();
 
@@ -214,10 +220,10 @@ async fn delete() {
     );
 
     // A stale read is a stale read-only transaction (ADR-098).
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 5);
-    assert_eq!(stats.transactions.writes, 2);
-    assert!(stats.transactions.replays <= 1);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 4);
+    assert_eq!(delta.transactions.writes, 2);
+    assert!(delta.transactions.replays <= 1);
 }
 
 /// Regression: reading a found key and deleting that same key in one
@@ -322,13 +328,14 @@ async fn rmw_single() {
     let key = b"key";
 
     let coll = create_top(&db, b"rmw-c").await;
+    let before = db.stats();
     rmw(&db, &coll, key, 30).await.unwrap();
 
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 31);
-    assert_eq!(stats.transactions.reads, 30);
-    assert_eq!(stats.transactions.writes, 30);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 30);
+    assert_eq!(delta.transactions.reads, 30);
+    assert_eq!(delta.transactions.writes, 30);
+    assert_eq!(delta.transactions.replays, 0);
 
     let val = coll.read(key).await.unwrap().unwrap();
     assert_eq!(read_int(&val), 30);
@@ -406,14 +413,14 @@ async fn multiple_rmw_single() {
     let key2 = b"key2";
 
     let coll = create_top(&db, b"multiple-rmw-c").await;
+    let before = db.stats();
     multiple_rmw(&db, &coll, key1, key2, 30).await.unwrap();
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 30);
+    assert_eq!(delta.transactions.replays, 0);
 
     let val = coll.read(key1).await.unwrap().unwrap();
     assert_eq!(read_int(&val), 30);
-
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 32);
-    assert_eq!(stats.transactions.replays, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -463,6 +470,7 @@ async fn concurrent_reads() {
     .unwrap();
 
     // Read all (in parallel) and increment.
+    let before = db.stats();
     for _ in 0..30 {
         db.tx(|tx| async move {
             let vals = join_all(keys.iter().map(|k| tx.read(coll, k))).await;
@@ -479,9 +487,9 @@ async fn concurrent_reads() {
         .unwrap();
     }
 
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 32);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 30);
+    assert_eq!(delta.transactions.replays, 0);
 
     for k in keys {
         let b = coll.read(k).await.unwrap().unwrap();
@@ -506,6 +514,7 @@ async fn stale_read() {
     let max_behind = (staleness.as_millis() / sleep_time.as_millis()) as i64 + 1;
 
     let coll = &coll;
+    let before = db.stats();
     for i in 0..30i64 {
         // Increment the value. The read avoids making this a blind write.
         db.tx(|tx| async move {
@@ -526,9 +535,9 @@ async fn stale_read() {
     }
 
     // Each stale read is a stale read-only transaction (ADR-098).
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 61);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 60);
+    assert_eq!(delta.transactions.replays, 0);
 }
 #[tokio::test(start_paused = true)]
 async fn builder_custom_options() {

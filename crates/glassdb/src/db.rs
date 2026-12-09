@@ -933,20 +933,44 @@ impl<'a> TransactionDriver<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use glassdb_backend::memory::MemoryBackend;
     use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture};
     use glassdb_backend::{Backend, BackendError};
+    use glassdb_data::{ObjectPath, TxId};
 
     use super::*;
 
+    // `SERIAL_FALLBACK_AFTER` (3, in `algo`) acquisition passes of
+    // `CAS_RETRIES` (50, in `leaf_coord`) root conflicts each, from
+    // glassdb-trans. Parallel acquisition gives up at that threshold or at its
+    // parallel timeout, whichever comes first. The tests assert that the
+    // transaction renewed its identity, so if these constants change and
+    // parallel acquisition absorbs the conflicts, the tests fail. They do not
+    // pass without serial acquisition.
     const SERIAL_TRANSITION_CONFLICTS: usize = 3 * 50;
 
-    fn fail_root_conflicts(backend: &HookBackend, failures: usize) -> Arc<AtomicUsize> {
+    /// The conflicts that the hook can still inject, and the identities that
+    /// wrote a transaction record.
+    struct RootConflicts {
+        remaining: Arc<AtomicUsize>,
+        identities: Arc<Mutex<BTreeSet<TxId>>>,
+    }
+
+    fn fail_root_conflicts(backend: &HookBackend, failures: usize) -> RootConflicts {
         let remaining = Arc::new(AtomicUsize::new(failures));
+        let identities = Arc::new(Mutex::new(BTreeSet::new()));
         let hook_remaining = remaining.clone();
+        let hook_identities = identities.clone();
         backend.set_before(move |operation| {
+            if let BackendOp::WriteIf { path, .. } | BackendOp::WriteIfNotExists { path, .. } =
+                operation
+                && let Ok(ObjectPath::Transaction { id, .. }) = ObjectPath::try_from(*path)
+            {
+                hook_identities.lock().unwrap().insert(id);
+            }
             let fail = matches!(
                 operation,
                 BackendOp::WriteIf { path, .. } if path.ends_with("/_r")
@@ -963,7 +987,10 @@ mod tests {
             let future: HookFuture = Box::pin(async move { result });
             future
         });
-        remaining
+        RootConflicts {
+            remaining,
+            identities,
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -974,7 +1001,7 @@ mod tests {
             .open()
             .await
             .unwrap();
-        let remaining = fail_root_conflicts(&backend, SERIAL_TRANSITION_CONFLICTS);
+        let conflicts = fail_root_conflicts(&backend, SERIAL_TRANSITION_CONFLICTS);
         let bodies = Arc::new(AtomicUsize::new(0));
 
         db.tx({
@@ -990,7 +1017,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(remaining.load(Ordering::SeqCst), 0);
+        assert_eq!(conflicts.remaining.load(Ordering::SeqCst), 0);
+        // Each identity that acquires locks writes a transaction record. A
+        // second identity shows the renewal for serial acquisition happened.
+        assert!(
+            conflicts.identities.lock().unwrap().len() >= 2,
+            "the transaction must renew its identity for serial acquisition"
+        );
         assert_eq!(bodies.load(Ordering::SeqCst), 1);
         db.shutdown().await;
     }
@@ -1051,7 +1084,7 @@ mod tests {
             .open()
             .await
             .unwrap();
-        let remaining = fail_root_conflicts(&backend, SERIAL_TRANSITION_CONFLICTS);
+        let conflicts = fail_root_conflicts(&backend, SERIAL_TRANSITION_CONFLICTS);
         let bodies = Arc::new(AtomicUsize::new(0));
         let collection_ids = Arc::new(Mutex::new(Vec::new()));
 
@@ -1074,7 +1107,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(remaining.load(Ordering::SeqCst), 0);
+        assert_eq!(conflicts.remaining.load(Ordering::SeqCst), 0);
+        // See `serial_renewal_does_not_replay_a_point_transaction_body`.
+        assert!(
+            conflicts.identities.lock().unwrap().len() >= 2,
+            "the transaction must renew its identity for serial acquisition"
+        );
         assert_eq!(bodies.load(Ordering::SeqCst), 2);
         {
             let collection_ids = collection_ids.lock().unwrap();

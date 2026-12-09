@@ -302,10 +302,6 @@ async fn sustained_read_unavailability_surfaces_unavailable() {
         matches!(res, Err(Error::Unavailable(_))),
         "a sustained read outage must surface as Unavailable, got {res:?}"
     );
-    assert!(
-        !matches!(res, Err(Error::InDoubt(_)) | Err(Error::Internal { .. })),
-        "read unavailability must not be classified as in-doubt or internal"
-    );
 }
 
 fn no_delay() -> RetrySchedule {
