@@ -93,7 +93,7 @@ async fn each_click_counts_once_under_faults() {
             let mut rng = StdRng::seed_from_u64(100);
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = timeout(deadline(&mut rng), consume(&consumer)).await;
-                let _ = timeout(deadline(&mut rng), archiver.run_once()).await;
+                let _ = timeout(deadline(&mut rng), archiver.flush()).await;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

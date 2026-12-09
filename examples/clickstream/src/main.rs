@@ -15,8 +15,8 @@ use glassdb::memory::MemoryBackend;
 use glassdb::middleware::{DelayBackend, s3_delays};
 use glassdb::{Backend, BackendStats, Database};
 use glassdb_example_clickstream::{
-    Archiver, BoxError, Click, Consumer, Lake, Pipeline, Producer, Rollups, Snapshot, Stream,
-    minute,
+    Archiver, BoxError, Click, Compactor, Consumer, Lake, Pipeline, Producer, Rollups, Snapshot,
+    Stream, minute,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -86,6 +86,7 @@ struct Instances {
     producers: Vec<Pipeline>,
     consumer: Pipeline,
     archiver: Pipeline,
+    compactor: Pipeline,
     dashboard: Pipeline,
 }
 
@@ -99,16 +100,18 @@ impl Instances {
             producers: pipelines,
             consumer: open(backend).await?,
             archiver: open(backend).await?,
+            compactor: open(backend).await?,
             dashboard: open(backend).await?,
         })
     }
 
     async fn shutdown(&self) {
-        for p in self
-            .producers
-            .iter()
-            .chain([&self.consumer, &self.archiver, &self.dashboard])
-        {
+        for p in self.producers.iter().chain([
+            &self.consumer,
+            &self.archiver,
+            &self.compactor,
+            &self.dashboard,
+        ]) {
             p.db().shutdown().await;
         }
     }
@@ -153,6 +156,8 @@ async fn main() -> Result<(), BoxError> {
         .collect();
     let archiver = Archiver::new(dbs.archiver.clone(), lake.clone());
     workers.push(tokio::spawn(run_archiver(archiver, stop.clone())));
+    let compactor = Compactor::new(dbs.compactor.clone(), lake.clone());
+    workers.push(tokio::spawn(run_compactor(compactor, stop.clone())));
     let dashboard = tokio::spawn(run_dashboard(dbs.dashboard.clone(), stop.clone()));
 
     for task in streams {
@@ -306,6 +311,20 @@ async fn run_consumer(
     }
 }
 
+/// Merges small archive files into larger ones, every few seconds.
+async fn run_compactor(compactor: Compactor, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        match compactor.run_once().await {
+            Ok(true) => {}
+            Ok(false) => tokio::time::sleep(Duration::from_secs(5)).await,
+            Err(e) => {
+                eprintln!("compactor: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
 /// Moves the consumed epochs to Parquet files.
 async fn run_archiver(archiver: Archiver, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
@@ -396,8 +415,9 @@ impl Report<'_> {
         );
         println!("clicks in rollups:      {rolled_up}");
         println!(
-            "clicks in the archive:  {archived} in {} files ({unique} unique)",
-            snapshot.files.len()
+            "clicks in the archive:  {archived} in {} files ({unique} unique, {} clicks per file)",
+            snapshot.files.len(),
+            archived / snapshot.files.len().max(1) as u64
         );
         println!(
             "click-to-rollup lag:    p50 {} ms, p99 {} ms",

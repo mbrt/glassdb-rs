@@ -205,9 +205,9 @@ with three write transactions:
 - A producer writes each micro-batch of clicks into the collection `hot`.
 - The consumer moves micro-batches from `hot` to `staged`, and adds their
   clicks to the rollups, in one transaction.
-- The archiver writes micro-batches of `staged` to a file, outside any
-  transaction. Then one transaction deletes them from `staged`, and adds the
-  file to the manifest.
+- The archiver waits until 2,000 micro-batches are in `staged`, and writes
+  them to one file, outside any transaction. Then one transaction deletes them
+  from `staged`, and adds the file to the manifest.
 
 ```bash
 cargo run --release -p glassdb-example-clickstream-basic -- --streams 100 --seconds 90
@@ -225,9 +225,12 @@ keeps the data that changes small:
   writes the data of a producer. Then one transaction adds the clicks to the
   rollups and moves the progress of the producer, so each click counts once.
   Consumers that race for the same segments conflict only on that progress key.
-- The archiver writes consumed micro-batches to a Parquet file, outside any
-  transaction. Then one transaction adds the file to the manifest, and drops
-  the collection of a minute after its last micro-batches.
+- The archiver writes 3,000 consumed micro-batches at a time to a Parquet
+  file, outside any transaction. Then one transaction adds the file to the
+  manifest, and drops the collection of a minute after its last micro-batches.
+- The compactor merges small files of the manifest into one larger file. Then
+  one transaction replaces the small files with the larger one in the
+  manifest.
 - A click that a producer sends again after a crash keeps its ID. The consumer
   and the archiver skip copies of an ID that they took already.
 
@@ -242,12 +245,12 @@ has 4 producer instances and 4 consumers.
 
 | | Basic, 100 streams | Basic, 10,000 streams | `clickstream`, 10,000 streams |
 |---|---|---|---|
-| Micro-batches acknowledged | 862 | 86,629 | 86,079 to 86,090 |
-| Click-to-rollup lag, p50 and p99 | 0.45 s and 1.6 s | Grows without bound | 1.7 to 1.8 s, and 2.9 to 5.7 s |
-| Producer writes to object storage for each micro-batch | 1.87 | Not measured: the run did not finish | 1.25 to 1.29 |
+| Micro-batches acknowledged | 863 | 86,629 | 86,050 to 86,091 |
+| Click-to-rollup lag, p50 and p99 | 0.37 s and 1.7 s | Grows without bound | 1.7 to 1.8 s, and 2.7 to 3.1 s |
+| Producer writes to object storage for each micro-batch | 1.74 | Not measured: the run did not finish | 1.22 to 1.37 |
+| Archive files | 1, of 8,781 clicks | Not measured: the run did not finish | 8 to 10, of 90,000 to 113,000 clicks each |
 
-The `clickstream` numbers are from three runs. The p99 was 2.9 s and 3.0 s in
-two of them, and 5.7 s in one.
+The `clickstream` numbers are from five runs.
 
 At 10,000 streams, the basic consumer took about 70 micro-batches per second,
 against about 960 that the producer sent. When the streams stopped, it had
@@ -256,7 +259,7 @@ example changes these things:
 
 - The basic consumer scans `hot` while the producer adds keys to it, so the
   validation of the scan fails often, and the transaction runs again. At 100
-  streams, it ran again 319 times. A `clickstream` consumer reads only closed
+  streams, it ran again 318 times. A `clickstream` consumer reads only closed
   segments, which do not change.
 - In the basic example, the producer and the consumer write the same leaves
   of `hot`. A `clickstream` producer instance is the only writer of its

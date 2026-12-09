@@ -27,6 +27,8 @@
 //!   file. Then one transaction adds the file to the `manifest`. The upload is a
 //!   side effect, so it is never inside a transaction body, which can run more
 //!   than once.
+//! - The [`Compactor`] merges small files of the manifest into larger ones.
+//!   Then one transaction replaces the small files with the larger one.
 //!
 //! A large read-only transaction reads only data that does not change, such as
 //! closed segments. A key that other transactions write, such as `progress`,
@@ -59,7 +61,7 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use glassdb::{Collection, Database, Error, KeyScan, ReadTransaction, StaleDatabaseView};
 
-pub use archive::{ARCHIVE_BATCHES, Archiver, Lake, Plan};
+pub use archive::{ARCHIVE_BATCHES, Archiver, COMPACT_FILES, COMPACT_ROWS, Compactor, Lake, Plan};
 pub use consumer::{CONSUMER_BATCHES, Consumer, STEAL_AFTER};
 pub use model::{Batch, Click, ClickId, Marks, Timing, minute};
 pub use producer::{Producer, Stream, Unsent};

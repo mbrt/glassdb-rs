@@ -16,7 +16,7 @@ use glassdb::memory::MemoryBackend;
 use glassdb::middleware::{DelayBackend, s3_delays};
 use glassdb::{Backend, Database};
 use glassdb_example_clickstream_basic::{
-    Archiver, BoxError, Click, Lake, Pipeline, Stream, consume,
+    Archiver, BoxError, Click, Lake, Pipeline, Snapshot, Stream, consume,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -48,6 +48,19 @@ struct Args {
 
 const PAGES: [&str; 4] = ["/", "/cart", "/docs", "/pricing"];
 
+/// What the stages measure while they run.
+#[derive(Default)]
+struct Counters {
+    /// Acknowledged clicks.
+    clicks: AtomicU64,
+    /// Acknowledged micro-batches.
+    batches: AtomicU64,
+    /// Micro-batches that the consumer took.
+    consumed: AtomicU64,
+    /// The lag from a click to the rollups, in milliseconds, of each click.
+    lags: Mutex<Vec<u64>>,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let args = Args::parse();
@@ -64,121 +77,46 @@ async fn main() -> Result<(), BoxError> {
     let consumer = open(&backend).await?;
     let archiver = open(&backend).await?;
 
-    let (clicks, batches) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let lags = Arc::new(Mutex::new(Vec::new()));
-    let consumed = Arc::new(AtomicU64::new(0));
+    let counters = Arc::new(Counters::default());
     let stop = Arc::new(AtomicBool::new(false));
+    let streams_done = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
     let deadline = start + Duration::from_secs(args.seconds);
 
-    // Producer: each stream sends a micro-batch at random times.
     let interval = Exp::new(1.0 / args.interval)?;
     let streams: Vec<_> = (0..args.streams)
         .map(|id| {
-            let mut stream = Stream::new(producer.clone(), id);
-            let (clicks, batches, max_clicks) = (clicks.clone(), batches.clone(), args.max_clicks);
-            tokio::spawn(async move {
-                let mut rng = StdRng::seed_from_u64(u64::from(id));
-                loop {
-                    let wait = Duration::from_secs_f64(interval.sample(&mut rng));
-                    if Instant::now() + wait > deadline {
-                        return;
-                    }
-                    tokio::time::sleep(wait).await;
-                    for _ in 0..rng.random_range(1..=max_clicks) {
-                        let page = PAGES[rng.random_range(0..PAGES.len())].to_owned();
-                        stream.push(Click {
-                            ts_ms: now_ms(),
-                            page,
-                        });
-                    }
-                    while stream.has_unsent() {
-                        match stream.flush().await {
-                            Ok(Some(batch)) => {
-                                clicks.fetch_add(batch.clicks.len() as u64, Ordering::Relaxed);
-                                batches.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Ok(None) => {}
-                            Err(e) => eprintln!("stream {id}: {e}, sending again"),
-                        }
-                    }
-                }
-            })
+            let stream = Stream::new(producer.clone(), id);
+            let send = run_stream(
+                stream,
+                id,
+                interval,
+                args.max_clicks,
+                deadline,
+                counters.clone(),
+            );
+            tokio::spawn(send)
         })
         .collect();
-
-    // Consumer: moves micro-batches to `staged`, and records the lag of each
-    // click.
-    let consumer_task = {
-        let (p, stop, lags, consumed) = (
+    let workers = [
+        tokio::spawn(run_consumer(
             consumer.clone(),
             stop.clone(),
-            lags.clone(),
-            consumed.clone(),
-        );
-        tokio::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
-                match consume(&p).await {
-                    Ok(taken) if !taken.is_empty() => {
-                        consumed.fetch_add(taken.len() as u64, Ordering::Relaxed);
-                        let now = now_ms();
-                        let clicks = taken.iter().flat_map(|b| &b.clicks);
-                        lags.lock()
-                            .unwrap()
-                            .extend(clicks.map(|c| now.saturating_sub(c.ts_ms)));
-                    }
-                    Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                    Err(e) => eprintln!("consumer: {e}"),
-                }
-            }
-        })
-    };
-
-    // Archiver: moves micro-batches to files.
-    let archiver_task = {
-        let (archiver, stop) = (Archiver::new(archiver.clone(), lake.clone()), stop.clone());
-        tokio::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
-                match archiver.run_once().await {
-                    Ok(0) => tokio::time::sleep(Duration::from_secs(1)).await,
-                    Ok(_) => {}
-                    Err(e) => eprintln!("archiver: {e}"),
-                }
-            }
-        })
-    };
-
-    // Status: every 5 s, the progress and the lag of the clicks that the
-    // consumer took in the last 5 s.
-    let status_task = {
-        let (stop, lags, consumed, batches) = (
+            counters.clone(),
+        )),
+        tokio::spawn(run_archiver(
+            Archiver::new(archiver.clone(), lake.clone()),
+            streams_done.clone(),
             stop.clone(),
-            lags.clone(),
-            consumed.clone(),
-            batches.clone(),
-        );
-        tokio::spawn(async move {
-            let mut seen = 0;
-            while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let mut recent: Vec<u64> = lags.lock().unwrap()[seen..].to_vec();
-                seen += recent.len();
-                recent.sort_unstable();
-                let p50 = recent.get(recent.len() / 2).copied().unwrap_or(0);
-                println!(
-                    "[{:>3}s] micro-batches acknowledged {:>6}, consumed {:>6}, lag p50 {p50} ms",
-                    start.elapsed().as_secs(),
-                    batches.load(Ordering::Relaxed),
-                    consumed.load(Ordering::Relaxed),
-                );
-            }
-        })
-    };
+        )),
+        tokio::spawn(run_status(start, stop.clone(), counters.clone())),
+    ];
 
     for task in streams {
         task.await?;
     }
     let produce_time = start.elapsed();
+    streams_done.store(true, Ordering::Relaxed);
     let producer_writes = producer.db().stats().backend.writes;
     // Let the consumer and the archiver drain.
     let drain_deadline = Instant::now() + Duration::from_secs(args.drain_seconds);
@@ -190,14 +128,133 @@ async fn main() -> Result<(), BoxError> {
     }
     let snapshot = archiver.snapshot().await?;
     stop.store(true, Ordering::Relaxed);
-    consumer_task.await?;
-    archiver_task.await?;
-    status_task.await?;
+    for task in workers {
+        task.await?;
+    }
 
-    let (clicks, batches) = (
-        clicks.load(Ordering::Relaxed),
-        batches.load(Ordering::Relaxed),
+    println!("streams:                {}", args.streams);
+    println!("lake:                   {}", lake_dir.display());
+    println!(
+        "replays:                consumer {}, archiver {}",
+        consumer.db().stats().transactions.replays,
+        archiver.db().stats().transactions.replays
     );
+    let ok = report(&snapshot, &lake, &counters, produce_time, producer_writes)?;
+    for p in [&producer, &consumer, &archiver] {
+        p.db().shutdown().await;
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("the counts do not match".into())
+    }
+}
+
+/// The producer of one stream: sends a micro-batch at random times until the
+/// deadline, and sends it again until it is acknowledged.
+async fn run_stream(
+    mut stream: Stream,
+    id: u32,
+    interval: Exp<f64>,
+    max_clicks: u64,
+    deadline: Instant,
+    counters: Arc<Counters>,
+) {
+    let mut rng = StdRng::seed_from_u64(u64::from(id));
+    loop {
+        let wait = Duration::from_secs_f64(interval.sample(&mut rng));
+        if Instant::now() + wait > deadline {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+        for _ in 0..rng.random_range(1..=max_clicks) {
+            let page = PAGES[rng.random_range(0..PAGES.len())].to_owned();
+            stream.push(Click {
+                ts_ms: now_ms(),
+                page,
+            });
+        }
+        while stream.has_unsent() {
+            match stream.flush().await {
+                Ok(Some(batch)) => {
+                    let n = batch.clicks.len() as u64;
+                    counters.clicks.fetch_add(n, Ordering::Relaxed);
+                    counters.batches.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("stream {id}: {e}, sending again"),
+            }
+        }
+    }
+}
+
+/// The consumer: moves micro-batches to `staged`, and records the lag of each
+/// click.
+async fn run_consumer(pipeline: Pipeline, stop: Arc<AtomicBool>, counters: Arc<Counters>) {
+    while !stop.load(Ordering::Relaxed) {
+        match consume(&pipeline).await {
+            Ok(taken) if !taken.is_empty() => {
+                counters
+                    .consumed
+                    .fetch_add(taken.len() as u64, Ordering::Relaxed);
+                let now = now_ms();
+                let clicks = taken.iter().flat_map(|b| &b.clicks);
+                let lags = clicks.map(|c| now.saturating_sub(c.ts_ms));
+                counters.lags.lock().unwrap().extend(lags);
+            }
+            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(e) => eprintln!("consumer: {e}"),
+        }
+    }
+}
+
+/// The archiver: moves micro-batches from `staged` to files. It writes full
+/// files until the streams are done, and then the rest.
+async fn run_archiver(archiver: Archiver, streams_done: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        let step = if streams_done.load(Ordering::Relaxed) {
+            archiver.flush().await
+        } else {
+            archiver.run_once().await
+        };
+        match step {
+            Ok(0) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Ok(_) => {}
+            Err(e) => eprintln!("archiver: {e}"),
+        }
+    }
+}
+
+/// Prints the progress every 5 s, with the lag of the clicks that the
+/// consumer took in the last 5 s.
+async fn run_status(start: Instant, stop: Arc<AtomicBool>, counters: Arc<Counters>) {
+    let mut seen = 0;
+    while !stop.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut recent: Vec<u64> = counters.lags.lock().unwrap()[seen..].to_vec();
+        seen += recent.len();
+        recent.sort_unstable();
+        let p50 = recent.get(recent.len() / 2).copied().unwrap_or(0);
+        println!(
+            "[{:>3}s] micro-batches acknowledged {:>6}, consumed {:>6}, lag p50 {p50} ms",
+            start.elapsed().as_secs(),
+            counters.batches.load(Ordering::Relaxed),
+            counters.consumed.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Prints the counts, the lag, and the cost of a run. Returns `true` when each
+/// acknowledged click is in the rollups and in the archive exactly once.
+fn report(
+    snapshot: &Snapshot,
+    lake: &Lake,
+    counters: &Counters,
+    produce_time: Duration,
+    producer_writes: u64,
+) -> Result<bool, BoxError> {
+    let clicks = counters.clicks.load(Ordering::Relaxed);
+    let batches = counters.batches.load(Ordering::Relaxed);
     let mut archive = Vec::new();
     for file in &snapshot.files {
         archive.extend(lake.read(file)?);
@@ -208,7 +265,7 @@ async fn main() -> Result<(), BoxError> {
         .collect::<HashSet<_>>()
         .len() as u64;
     let rolled_up: u64 = snapshot.rollups.values().flat_map(|r| r.values()).sum();
-    let mut lags = lags.lock().unwrap().clone();
+    let mut lags = counters.lags.lock().unwrap().clone();
     lags.sort_unstable();
     let pct = |p: f64| {
         lags.get(((lags.len() as f64 - 1.0) * p) as usize)
@@ -216,7 +273,6 @@ async fn main() -> Result<(), BoxError> {
             .unwrap_or(0)
     };
 
-    println!("streams:                {}", args.streams);
     println!(
         "clicks acknowledged:    {clicks} in {batches} micro-batches ({:.0} clicks/s)",
         clicks as f64 / produce_time.as_secs_f64()
@@ -236,22 +292,9 @@ async fn main() -> Result<(), BoxError> {
         "producer writes:        {producer_writes} ({:.2} per micro-batch)",
         producer_writes as f64 / batches.max(1) as f64
     );
-    println!(
-        "replays:                consumer {}, archiver {}",
-        consumer.db().stats().transactions.replays,
-        archiver.db().stats().transactions.replays
-    );
-    println!("lake:                   {}", lake_dir.display());
     let ok = clicks == rolled_up && clicks == archive.len() as u64 && clicks == unique;
     println!("exactly once:           {}", if ok { "yes" } else { "NO" });
-    for p in [&producer, &consumer, &archiver] {
-        p.db().shutdown().await;
-    }
-    if ok {
-        Ok(())
-    } else {
-        Err("the counts do not match".into())
-    }
+    Ok(ok)
 }
 
 async fn open(backend: &Arc<dyn Backend>) -> Result<Pipeline, BoxError> {

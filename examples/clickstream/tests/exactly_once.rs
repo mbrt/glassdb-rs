@@ -11,8 +11,8 @@ use glassdb::memory::MemoryBackend;
 use glassdb::middleware::{FaultBackend, FaultOptions};
 use glassdb::{Database, ProtocolTiming};
 use glassdb_example_clickstream::{
-    Archiver, Click, ClickId, Consumer, Lake, Pipeline, Producer, Snapshot, Stream, Timing, Unsent,
-    minute,
+    Archiver, Click, ClickId, Compactor, Consumer, Lake, Pipeline, Producer, Snapshot, Stream,
+    Timing, Unsent, minute,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -270,6 +270,39 @@ async fn each_click_counts_once_under_faults() {
         }));
     }
 
+    // Compactor: an interrupted step leaves an orphan file, and the small
+    // files stay in the manifest.
+    let compactions = Arc::new(AtomicU64::new(0));
+    {
+        let (pipeline, _) = open(&memory, 5).await;
+        let compactor = Compactor::new(pipeline, lake.clone());
+        let (stop, calm, done) = (stop.clone(), calm.clone(), compactions.clone());
+        worker_tasks.push(tokio::spawn(async move {
+            let mut rng = StdRng::seed_from_u64(500);
+            while !stop.load(Ordering::Relaxed) {
+                let Ok(Some(files)) = compactor.plan().await else {
+                    pause().await;
+                    continue;
+                };
+                let (merged, rows) = compactor.merge(&files).unwrap();
+                let calm = calm.load(Ordering::Relaxed);
+                if !calm && rng.random_range(0..4) == 0 {
+                    continue;
+                }
+                let deadline = if calm {
+                    Duration::from_secs(30)
+                } else {
+                    deadline(&mut rng)
+                };
+                if let Ok(Ok(true)) =
+                    timeout(deadline, compactor.commit(&files, &merged, rows)).await
+                {
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
     // Queries: each snapshot must count each acknowledged click once.
     let query_task = {
         let (ledger, lake, stop) = (ledger.clone(), lake.clone(), stop.clone());
@@ -361,10 +394,11 @@ async fn each_click_counts_once_under_faults() {
     let orphans = lake.files().unwrap().len() - final_snapshot.files.len();
     println!(
         "clicks: {}, resent micro-batches: {resent}, snapshots checked: {checked}, files: {}, \
-         orphans: {orphans}, interrupted commits: {}",
+         orphans: {orphans}, interrupted commits: {}, compactions: {}",
         all.len(),
         final_snapshot.files.len(),
         interrupted_commits.load(Ordering::Relaxed),
+        compactions.load(Ordering::Relaxed),
     );
     assert!(checked > 0, "no query ran");
 }

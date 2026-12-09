@@ -40,8 +40,13 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// The click count of each page, for each minute.
 pub type Rollups = BTreeMap<u64, BTreeMap<String, u64>>;
 
-/// The micro-batches that one consume or archive step takes at most.
+/// The micro-batches that one consume step takes at most.
 pub const STEP: usize = 200;
+
+/// The micro-batches of one archive file. The archiver writes a file only when
+/// this many wait, so that the files are large. [`Archiver::flush`] writes the
+/// rest.
+pub const ARCHIVE_BATCHES: usize = 2000;
 
 /// One page view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,14 +379,27 @@ impl Archiver {
         Self { pipeline, lake }
     }
 
-    /// Archives up to [`STEP`] micro-batches. Returns how many.
+    /// Archives [`ARCHIVE_BATCHES`] micro-batches, when that many wait.
+    /// Returns how many it archived.
     pub async fn run_once(&self) -> Result<usize, BoxError> {
+        self.archive(ARCHIVE_BATCHES).await
+    }
+
+    /// Archives the micro-batches that wait, also fewer than
+    /// [`ARCHIVE_BATCHES`]. Returns how many it archived.
+    pub async fn flush(&self) -> Result<usize, BoxError> {
+        self.archive(1).await
+    }
+
+    /// Archives up to [`ARCHIVE_BATCHES`] micro-batches, when at least `min`
+    /// wait.
+    async fn archive(&self, min: usize) -> Result<usize, BoxError> {
         let p = &self.pipeline;
         // A read-only transaction picks the micro-batches.
         let staged =
-            p.db.tx(|tx| async move { read_all(&tx, &p.staged, STEP).await })
+            p.db.tx(|tx| async move { read_all(&tx, &p.staged, ARCHIVE_BATCHES).await })
                 .await?;
-        if staged.is_empty() {
+        if staged.len() < min {
             return Ok(0);
         }
         let batches = staged
