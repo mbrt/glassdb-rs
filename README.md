@@ -196,9 +196,26 @@ duplicates). This can be ensured with transactions provided by GlassDB. If most
 transactions don't conflict with each other, the throughput will scale mostly
 linearly (See [Performance](#performance)).
 
-[`examples/clickstream`](examples/clickstream) builds this for click streams,
-with real-time rollups and a Parquet archive. Its design gives each piece of
-data one writer, and keeps the data that changes small:
+Two examples build this for click streams, with real-time rollups and an
+archive. Both count each click exactly once.
+
+[`examples/clickstream-basic`](examples/clickstream-basic) is the short one,
+with three write transactions:
+
+- A producer writes each micro-batch of clicks into the collection `hot`.
+- The consumer moves micro-batches from `hot` to `staged`, and adds their
+  clicks to the rollups, in one transaction.
+- The archiver writes micro-batches of `staged` to a file, outside any
+  transaction. Then one transaction deletes them from `staged`, and adds the
+  file to the manifest.
+
+```bash
+cargo run --release -p glassdb-example-clickstream-basic -- --streams 100 --seconds 90
+```
+
+[`examples/clickstream`](examples/clickstream) does the same at a high load,
+with a Parquet archive. Its design gives each piece of data one writer, and
+keeps the data that changes small:
 
 - Each producer instance writes micro-batches only into its own collections,
   one for each minute, in segments of 1 s. When a segment's second ends and
@@ -218,12 +235,37 @@ data one writer, and keeps the data that changes small:
 cargo run --release -p glassdb-example-clickstream -- --seconds 90
 ```
 
-The demo runs 10,000 streams on 4 producer instances, 4 consumers, and one
-archiver, on an in-memory backend with the S3 latency model. In two runs of
-90 s, the producers sent about 9,900 clicks per second in 86,000 micro-batches,
-at 1.29 to 1.31 writes to object storage for each micro-batch. A click reached
-the rollups after 1.8 s at the median and 2.8 to 2.9 s at the 99th percentile.
-Every click was in the rollups and in the archive exactly once.
+Both demos run on an in-memory backend with the S3 latency model, and send
+clicks for 90 s. Each stream sends a micro-batch every 10 s on average. The
+basic demo has one producer instance and one consumer. The `clickstream` demo
+has 4 producer instances and 4 consumers.
+
+| | Basic, 100 streams | Basic, 10,000 streams | `clickstream`, 10,000 streams |
+|---|---|---|---|
+| Micro-batches acknowledged | 862 | 86,629 | 86,079 to 86,090 |
+| Click-to-rollup lag, p50 and p99 | 0.45 s and 1.6 s | Grows without bound | 1.7 to 1.8 s, and 2.9 to 5.7 s |
+| Producer writes to object storage for each micro-batch | 1.87 | Not measured: the run did not finish | 1.25 to 1.29 |
+
+The `clickstream` numbers are from three runs. The p99 was 2.9 s and 3.0 s in
+two of them, and 5.7 s in one.
+
+At 10,000 streams, the basic consumer took about 70 micro-batches per second,
+against about 960 that the producer sent. When the streams stopped, it had
+taken 5,200 of 86,629, and 120 s later it had taken 14,400. The `clickstream`
+example changes these things:
+
+- The basic consumer scans `hot` while the producer adds keys to it, so the
+  validation of the scan fails often, and the transaction runs again. At 100
+  streams, it ran again 319 times. A `clickstream` consumer reads only closed
+  segments, which do not change.
+- In the basic example, the producer and the consumer write the same leaves
+  of `hot`. A `clickstream` producer instance is the only writer of its
+  collections.
+- The basic example has one consumer. `clickstream` consumers share the
+  producers, and take over the segments of a consumer that falls behind.
+- A large read in `clickstream` is a read-only transaction that reads only
+  data that does not change. A key that other transactions write is read in a
+  small transaction.
 
 ## Performance
 
