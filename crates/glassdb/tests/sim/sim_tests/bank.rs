@@ -1,6 +1,8 @@
 //! Deterministic-simulation checks of backups among bank transfers
 //! (ADR-122). Each restored backup must keep the total balance and hold a
 //! strict cut of the transfers.
+use std::sync::atomic::Ordering;
+
 use crate::sim_support::{fault_tape, tape};
 
 use glassdb::exec::{TapeScheduler, block_on_with};
@@ -34,6 +36,7 @@ fn contended_bank() -> BankWorkload {
                 transfer(3, 1, 3, 45),
             ],
         ],
+        ..BankWorkload::default()
     }
 }
 
@@ -41,9 +44,16 @@ fn contended_bank() -> BankWorkload {
 fn backups_keep_the_total() {
     for seed in [0u64, 3, 99, 2024] {
         let workload = contended_bank();
+        let verified = workload.verified_backups.clone();
         block_on_with(TapeScheduler::new(tape(seed)), seed, async move {
             run_and_assert(workload).await
         });
+        // A run drops a backup that lost its lease. Without faults, the
+        // tape schedules must still let a backup complete.
+        assert!(
+            verified.load(Ordering::SeqCst) > 0,
+            "seed {seed}: no backup completed"
+        );
     }
 }
 
