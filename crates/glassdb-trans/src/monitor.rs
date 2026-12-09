@@ -463,7 +463,14 @@ impl OwnedTxRuntime {
             && self.lifecycle.is_quiescent()
     }
 
-    fn close(&mut self, reason: OwnerCloseReason) -> OwnerClosePlan {
+    /// Closes owner admission and selects the close plan. With an
+    /// acknowledgement, it also returns a copy of the recovery manifest for
+    /// the `Aborted` record. An acknowledgement needs a quiescent owner: no
+    /// owner operation is active, or an internal protocol closes only after
+    /// its mutations. So the manifest cannot grow after this copy. The copy
+    /// stays valid when this owner state becomes foreign before the write,
+    /// which removes the manifest from the state.
+    fn close(&mut self, reason: OwnerCloseReason) -> (OwnerClosePlan, TxRecoveryManifest) {
         let record = match self.record.as_mut() {
             Some(record) => {
                 record.refresh_state = RefreshState::Stopped;
@@ -475,7 +482,14 @@ impl OwnedTxRuntime {
             }
             None => OwnerRecordState::NotEngaged,
         };
-        self.lifecycle.close(reason, record)
+        let plan = self.lifecycle.close(reason, record);
+        let recovery = match (plan, &self.record) {
+            (OwnerClosePlan::Transition(AbortTransition::Acknowledge), Some(record)) => {
+                record.recovery.clone()
+            }
+            _ => TxRecoveryManifest::default(),
+        };
+        (plan, recovery)
     }
 }
 
@@ -1220,7 +1234,12 @@ impl Monitor {
         // The proof stays until eviction, so a later wound of the same
         // identity is acknowledged too.
         let (status, _) = self
-            .advance_abort_transition(tid, observed, AbortTransition::Acknowledge)
+            .advance_abort_transition(
+                tid,
+                observed,
+                AbortTransition::Acknowledge,
+                &TxRecoveryManifest::default(),
+            )
             .await?;
         Ok((status.status == TxCommitStatus::Aborted).then_some(status))
     }
@@ -1257,7 +1276,8 @@ impl Monitor {
     }
 
     async fn close_and_abort_owned_tx(&self, tid: &TxId) -> Result<OwnerAbortOutcome, TransError> {
-        let transition = match self.owner_close_plan(tid) {
+        let (plan, recovery) = self.owner_close_plan(tid);
+        let transition = match plan {
             OwnerClosePlan::Transition(transition) => transition,
             OwnerClosePlan::PreserveCommit => {
                 // The owner has stopped, but its commit outcome is unknown.
@@ -1285,7 +1305,7 @@ impl Monitor {
                 )));
             }
             status = self
-                .advance_abort_transition(tid, &status.observation, transition)
+                .advance_abort_transition(tid, &status.observation, transition, &recovery)
                 .await?
                 .0;
             let outcome = match status.status {
@@ -1327,7 +1347,7 @@ impl Monitor {
     /// defeat a wound: after each rejected wound, the wound is sent again
     /// until either the abort lands or the owner commits.
     pub(crate) async fn preempt_tx(&self, tid: &TxId) -> Result<TxFinalStatus, TransError> {
-        let transition = self.preemption_plan(tid);
+        let (transition, recovery) = self.preemption_plan(tid);
         // Proof for a pending or missing record: conditional mutation
         // (Rejected create). A rejected wound reads the record again at a new
         // barrier. Proof for a final record: stable fact (Transaction
@@ -1345,7 +1365,7 @@ impl Monitor {
         let mut unavailable = self.inner.retry.wait.backoff();
         loop {
             let settled = self
-                .advance_abort_transition(tid, &status.observation, transition)
+                .advance_abort_transition(tid, &status.observation, transition, &recovery)
                 .await?
                 .0;
             match settled.status {
@@ -1543,8 +1563,13 @@ impl Monitor {
         tid: &TxId,
         expected: &Observation<TxRecord>,
     ) -> Result<(TxStatus, bool), TransError> {
-        self.advance_abort_transition(tid, expected, AbortTransition::EnsureWounded)
-            .await
+        self.advance_abort_transition(
+            tid,
+            expected,
+            AbortTransition::EnsureWounded,
+            &TxRecoveryManifest::default(),
+        )
+        .await
     }
 
     /// Gives GC the lock list of the pending record `pending` that this
@@ -1715,6 +1740,7 @@ impl Monitor {
         tid: &TxId,
         expected: &Observation<TxRecord>,
         transition: AbortTransition,
+        recovery: &TxRecoveryManifest,
     ) -> Result<(TxStatus, bool), TransError> {
         let mut expected = expected.clone();
         let mut backoff = self.inner.retry.wait.backoff();
@@ -1728,7 +1754,7 @@ impl Monitor {
                 }
                 AbortObservationAction::Write(target) => target,
             };
-            let abort_record = self.build_abort_record(tid, target);
+            let abort_record = build_abort_record(tid, target, recovery);
             let r = if expected.is_absent() {
                 self.inner.tx_records.set(&abort_record).await
             } else {
@@ -1776,27 +1802,6 @@ impl Monitor {
             }
             rt::sleep(backoff.next_delay()).await;
         }
-    }
-
-    /// Builds an abort-side transaction record. An `Aborted` record keeps the
-    /// recovery manifest that GC needs to release the effects of the identity.
-    fn build_abort_record(&self, tid: &TxId, target: TxCommitStatus) -> TxRecord {
-        debug_assert!(matches!(
-            target,
-            TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
-        ));
-        let mut abort_record = TxRecord::new(*tid, target);
-        // Only the owner writes `Aborted`, and its own manifest is newer than
-        // the stored one. GC reads nothing of a `Wounded` record past its
-        // status, so a wound holds no manifest (ADR-095).
-        if matches!(
-            target,
-            TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
-        ) {
-            return abort_record;
-        }
-        self.apply_recovery(tid, &mut abort_record);
-        abort_record
     }
 
     /// Copies the recovery manifest that this owner registered for `tid` into
@@ -1883,34 +1888,45 @@ impl Monitor {
     }
 
     /// Closes local admission and selects the strongest transition justified
-    /// without waiting for owner work to finish.
-    fn preemption_plan(&self, tid: &TxId) -> AbortTransition {
+    /// without waiting for owner work to finish, with the recovery manifest
+    /// for its record (see [`OwnedTxRuntime::close`]).
+    fn preemption_plan(&self, tid: &TxId) -> (AbortTransition, TxRecoveryManifest) {
+        let wound = (
+            AbortTransition::EnsureWounded,
+            TxRecoveryManifest::default(),
+        );
         let mut st = self.shard_for(tid).lock().unwrap();
         let Some(entry) = st.transactions.get_mut(tid) else {
-            return AbortTransition::EnsureWounded;
+            return wound;
         };
         let TxRuntimeRole::Owned(owned) = &mut entry.role else {
-            return AbortTransition::EnsureWounded;
+            return wound;
         };
         match owned.close(OwnerCloseReason::Preemption) {
-            OwnerClosePlan::Transition(transition) => transition,
-            OwnerClosePlan::PreserveCommit | OwnerClosePlan::AlreadyFinished => {
+            (OwnerClosePlan::Transition(transition), recovery) => (transition, recovery),
+            (OwnerClosePlan::PreserveCommit | OwnerClosePlan::AlreadyFinished, _) => {
                 debug_assert!(false, "preemption must select an abort transition");
-                AbortTransition::EnsureWounded
+                wound
             }
         }
     }
 
     /// Closes owner admission and derives the strongest safe abort transition
     /// from facts recorded by [`OwnerOperation`]. Untracked internal protocols
-    /// call this only after their own mutation sequence has quiesced.
-    fn owner_close_plan(&self, tid: &TxId) -> OwnerClosePlan {
+    /// call this only after their own mutation sequence has quiesced. Also
+    /// returns the recovery manifest for the record of the transition (see
+    /// [`OwnedTxRuntime::close`]).
+    fn owner_close_plan(&self, tid: &TxId) -> (OwnerClosePlan, TxRecoveryManifest) {
+        let finished = (
+            OwnerClosePlan::AlreadyFinished,
+            TxRecoveryManifest::default(),
+        );
         let mut st = self.shard_for(tid).lock().unwrap();
         let Some(entry) = st.transactions.get_mut(tid) else {
-            return OwnerClosePlan::AlreadyFinished;
+            return finished;
         };
         let TxRuntimeRole::Owned(owned) = &mut entry.role else {
-            return OwnerClosePlan::AlreadyFinished;
+            return finished;
         };
         owned.close(OwnerCloseReason::OwnerAbort)
     }
@@ -2905,6 +2921,28 @@ impl Monitor {
     }
 }
 
+/// Builds an abort-side transaction record. An `Aborted` record keeps
+/// `recovery`, the manifest that GC needs to release the effects of the
+/// identity.
+fn build_abort_record(
+    tid: &TxId,
+    target: TxCommitStatus,
+    recovery: &TxRecoveryManifest,
+) -> TxRecord {
+    debug_assert!(matches!(
+        target,
+        TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+    ));
+    let mut abort_record = TxRecord::new(*tid, target);
+    // Only the owner writes `Aborted`, and its own manifest is newer than the
+    // stored one. GC reads nothing of a `Wounded` record past its status, so
+    // a wound holds no manifest (ADR-095).
+    if target == TxCommitStatus::Aborted {
+        recovery.clone().apply_to(&mut abort_record);
+    }
+    abort_record
+}
+
 /// Selects the abort-side action justified by one durable observation.
 fn classify_abort_observation(
     transition: AbortTransition,
@@ -3074,13 +3112,7 @@ pub(crate) mod testing {
             let failed = failed.clone();
             let mon = mon.clone();
             move |op| {
-                let fail = matches!(
-                    op,
-                    BackendOp::WriteIf { .. } | BackendOp::WriteIfNotExists { .. }
-                ) && matches!(
-                    ObjectPath::try_from(op.path()),
-                    Ok(ObjectPath::Transaction { id, .. }) if id == holder
-                ) && mon.is_tracked_local(&holder);
+                let fail = is_owned_record_write(op, &mon, holder);
                 if fail {
                     failed.store(true, Ordering::SeqCst);
                 }
@@ -3094,6 +3126,24 @@ pub(crate) mod testing {
             }
         });
         failed
+    }
+
+    /// Reports whether `op` is a conditional write of the transaction record
+    /// of `holder` while `mon` tracks `holder` as a local identity.
+    pub(crate) fn is_owned_record_write(op: &BackendOp<'_>, mon: &Monitor, holder: TxId) -> bool {
+        matches!(
+            op,
+            BackendOp::WriteIf { .. } | BackendOp::WriteIfNotExists { .. }
+        ) && is_record_op(op, holder)
+            && mon.is_tracked_local(&holder)
+    }
+
+    /// Reports whether `op` targets the transaction record of `holder`.
+    pub(crate) fn is_record_op(op: &BackendOp<'_>, holder: TxId) -> bool {
+        matches!(
+            ObjectPath::try_from(op.path()),
+            Ok(ObjectPath::Transaction { id, .. }) if id == holder
+        )
     }
 }
 
@@ -3357,6 +3407,96 @@ mod tests {
         assert!(!mon.is_recent_local(&local));
     }
 
+    // A younger local transaction preempts a quiescent owner whose abort keeps
+    // failing, and so plans an acknowledgement. Before the preemption writes
+    // `Aborted`, the abort retry reaches lease expiry and turns the owner state
+    // into foreign state. The `Aborted` record must still keep the manifest,
+    // or GC deletes it and leaves the locks and the prepared collection. The
+    // lease expires on the wall clock, so the test runs in real time with a
+    // short lease.
+    #[tokio::test]
+    async fn a_preemption_keeps_the_manifest_when_the_owner_turns_foreign() {
+        let hook = Arc::new(HookBackend::new(Arc::new(MemoryBackend::new())));
+        // No cache, so the preemption reads the record from the backend.
+        let (mon, ctx) = new_test_monitor_with_cache(
+            hook.clone(),
+            0,
+            RetryTiming::uniform(RetrySchedule::default()),
+            ProtocolTiming::simulation(),
+        );
+        let tid = tx_id(b"owner");
+        let created = collection_address(1);
+        let recovery = TxRecoveryManifest {
+            locks: vec![TxLock::TopologyParticipant {
+                collection: CollectionAddress::root("test"),
+            }],
+            collection_changes: Vec::new(),
+            prepared_collections: vec![created],
+        };
+        mon.begin_persisted_tx(&tid, recovery.clone())
+            .await
+            .unwrap();
+        // A finished owner operation gives the retirement proof that lets a
+        // preemption acknowledge.
+        mon.begin_owner_operation(&tid).unwrap().complete();
+
+        // While the owner state is local, each write of its record fails.
+        // While `gated`, each read of the record waits for `open`.
+        let gated = Arc::new(AtomicBool::new(false));
+        let (open, opened) = tokio::sync::watch::channel(false);
+        hook.set_before({
+            let mon = mon.clone();
+            let gated = gated.clone();
+            move |op| {
+                let fail = testing::is_owned_record_write(op, &mon, tid);
+                let wait = testing::is_record_op(op, tid)
+                    && matches!(
+                        op,
+                        BackendOp::Read { .. } | BackendOp::ReadIfModified { .. }
+                    )
+                    && gated.load(Ordering::SeqCst);
+                let mut opened = opened.clone();
+                let future: HookFuture = Box::pin(async move {
+                    if fail {
+                        return Err(BackendError::other("injected record write failure"));
+                    }
+                    if wait {
+                        let _ = opened.wait_for(|open| *open).await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+
+        assert!(mon.abort_owned_tx(&tid).await.is_err());
+        gated.store(true, Ordering::SeqCst);
+        let preempt = rt::spawn({
+            let mon = mon.clone();
+            async move { mon.preempt_tx(&tid).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mon.is_tracked_local(&tid) {
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the owner state never became foreign");
+        open.send(true).unwrap();
+
+        let status = tokio::time::timeout(Duration::from_secs(5), preempt)
+            .await
+            .expect("the preemption did not end")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, TxFinalStatus::Aborted);
+        let observed = ctx.tx_records.get_at(&tid, Requirement::ANY).await.unwrap();
+        let stored = observed.value().unwrap();
+        assert_eq!(stored.status, TxCommitStatus::Aborted);
+        assert_eq!(stored.locks, recovery.locks);
+        assert_eq!(stored.prepared_collections, recovery.prepared_collections);
+    }
+
     // An owner abort fails while shutdown drains, so no clean-shutdown work
     // can start any more. The caller runs the retry, and the identity still
     // gets a final record. The lease expires on the wall clock, so the test
@@ -3462,8 +3602,17 @@ mod tests {
         retry: RetryTiming,
         timing: ProtocolTiming,
     ) -> (Monitor, TestCtx) {
+        new_test_monitor_with_cache(b, 1 << 20, retry, timing)
+    }
+
+    fn new_test_monitor_with_cache(
+        b: Arc<dyn Backend>,
+        cache_size: usize,
+        retry: RetryTiming,
+        timing: ProtocolTiming,
+    ) -> (Monitor, TestCtx) {
         let timeline = Timeline::new();
-        let objects = CachedStore::new(b, 1 << 20, timeline.clone(), None);
+        let objects = CachedStore::new(b, cache_size, timeline.clone(), None);
         let tx_records = TxRecordStore::new(objects.clone(), DbPrefix::try_from("test").unwrap());
         let bg = Arc::new(Background::new());
         let mon = Monitor::with_config(
