@@ -1056,16 +1056,22 @@ impl StructuralRecovery {
         if !applied {
             for (id, linked) in created_node_ids.iter().zip(linked) {
                 if !linked {
-                    match self
+                    // Proof: publication and lifecycle (created before seen,
+                    // no reuse). The fenced worker can no longer link the
+                    // node, and no other change links it, so its current
+                    // state is safe to delete. Another writer can still
+                    // change it, for example a backup that freezes and
+                    // releases each listed node, but only a bounded number of
+                    // times. A late create can leave an orphan (ADR-043).
+                    let node = self
                         .nodes
                         .reads()
-                        .load_node_state(collection, id, Requirement::after(barrier))
-                        .await
-                    {
-                        Ok(node) => self.nodes.delete_node(&node).await?,
-                        Err(StorageError::NotFound) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                        .load_node_at_state(
+                            &ObjectPath::tree_node(collection, Some(id)),
+                            Requirement::after(barrier),
+                        )
+                        .await?;
+                    self.nodes.delete_current_node(node).await?;
                 }
             }
         }

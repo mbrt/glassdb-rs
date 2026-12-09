@@ -1213,6 +1213,91 @@ async fn recovery_reclaims_an_orphan_whose_source_a_later_split_now_gates() {
     );
 }
 
+// A backup freezes each listed node, so it can change an orphan between the
+// load and the delete of the recovery. The recovery deletes the new state.
+#[tokio::test]
+async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
+    let memory = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let s = store_with_backend(hooks.clone());
+    let peer = store_with_backend(memory);
+    let abandoned = TxId::with_priority(1, b"abandoned-split");
+    let newcomer = TxId::with_priority(2, b"later-split");
+    let freeze = TxId::with_priority(3, b"backup-freeze");
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    sp.mon.begin_tx(&newcomer);
+
+    let mut source = leaf_node(&[b"a", b"b"], None, None);
+    source.locks_mut().set_structural_gate(abandoned);
+    s.store_node(COLL, "L", &source, None).await.unwrap();
+    let mut intent = nonroot_intent("L", "R", b"m");
+    intent.source_revision = gated_revision(&s, "L").await;
+    // A later split takes the source, so the fence passes.
+    let (mut source, observation) = s
+        .load_node(
+            COLL,
+            "L",
+            Requirement::after(s.timeline.currentness_barrier()),
+        )
+        .await
+        .unwrap();
+    source.locks_mut().remove_structural_gate(&abandoned);
+    source.locks_mut().set_structural_gate(newcomer);
+    assert!(
+        s.store_node(COLL, "L", &source, Some(&observation))
+            .await
+            .unwrap()
+    );
+    s.store_node(COLL, "R", &leaf_node(&[b"m", b"n"], None, None), None)
+        .await
+        .unwrap();
+    let root = Node::index(IndexNode::from_children([(Vec::new(), test_node_id("L"))]));
+    s.create_root(COLL, &root).await.unwrap();
+    s.write_structural_intent("R", &intent).await.unwrap();
+
+    let frozen = Arc::new(AtomicBool::new(false));
+    hooks.set_before({
+        let peer = peer.clone();
+        let frozen = frozen.clone();
+        let orphan = node_path("R").to_string();
+        move |op| {
+            let freeze_first = matches!(op, BackendOp::DeleteIf { path, .. } if *path == orphan)
+                && !frozen.swap(true, Ordering::SeqCst);
+            let peer = peer.clone();
+            Box::pin(async move {
+                if freeze_first {
+                    let (mut node, observed) =
+                        peer.load_node(COLL, "R", Requirement::ANY).await.unwrap();
+                    assert!(node.locks_mut().install_leaf_freeze(freeze));
+                    assert!(
+                        peer.store_node(COLL, "R", &node, Some(&observed))
+                            .await
+                            .unwrap()
+                    );
+                }
+                Ok(())
+            })
+        }
+    });
+
+    assert!(sp.recover_structural_intents().await.unwrap());
+
+    assert!(
+        frozen.load(Ordering::SeqCst),
+        "the freeze ran before the delete"
+    );
+    assert!(matches!(
+        s.load_node(
+            COLL,
+            "R",
+            Requirement::after(s.timeline.currentness_barrier())
+        )
+        .await,
+        Err(StorageError::NotFound)
+    ));
+}
+
 /// Regression: recovery must classify a Ready intent under a currentness
 /// barrier it allocates after observing that intent, not under the watermark
 /// the observation carries.
