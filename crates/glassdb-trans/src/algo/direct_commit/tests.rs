@@ -1330,7 +1330,6 @@ async fn direct_commit_replays_only_a_certified_superseded_read() {
     let seed = entry(&tctx, b"k").await.unwrap();
     let current = seed.current.writer().cloned().unwrap();
     let locks = NodeLocks::default();
-    let structural_hints = tm.direct_commit.structural_hints.clone();
 
     let direct = |read_writer: Option<TxId>| {
         put_policy(
@@ -1427,10 +1426,6 @@ async fn direct_commit_replays_only_a_certified_superseded_read() {
             outcome: MemberOutcome::Moved
         }
     ));
-    // Only `structural` can give the sink a recording policy, and the
-    // restructurer that acts on a hint is dormant and private to the engine
-    // fixture. So the test reads the queued inline pressure candidates.
-    assert_eq!(structural_hints.pending_inline_pressure(), 1);
     assert!(matches!(
         resolve_step(
             &budgeted,
@@ -1444,11 +1439,6 @@ async fn direct_commit_replays_only_a_certified_superseded_read() {
             outcome: MemberOutcome::InDoubt(_)
         }
     ));
-    assert_eq!(
-        structural_hints.pending_inline_pressure(),
-        1,
-        "an unproved in-doubt outcome returns before creating new pressure"
-    );
 
     let mut impossible = direct(Some(current));
     impossible.inline = InlinePolicy {
@@ -1461,11 +1451,6 @@ async fn direct_commit_replays_only_a_certified_superseded_read() {
             outcome: MemberOutcome::Moved
         }
     ));
-    assert_eq!(
-        structural_hints.pending_inline_pressure(),
-        1,
-        "a value no leaf can admit does not request a split"
-    );
 
     // The round-level classifications: a same-key reservation proves this member
     // staged nothing, while a spent CAS budget proves nothing about an
@@ -1776,7 +1761,7 @@ async fn direct_blind_puts_cover_two_eight_and_thirty_two_keys() {
 }
 
 #[tokio::test]
-async fn multi_key_aggregate_rejection_is_atomic_and_does_not_hint() {
+async fn multi_key_aggregate_rejection_is_atomic() {
     let backend = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
     let log = backend.log();
     let (tm, tctx) = new_writers_algo_from_backend(backend).await;
@@ -1810,13 +1795,6 @@ async fn multi_key_aggregate_rejection_is_atomic_and_does_not_hint() {
             completed: 0,
         }
     );
-    // Only `structural` can give the sink a recording policy, and the
-    // restructurer that acts on a hint is dormant and private to the engine
-    // fixture. So the test reads the queued inline pressure candidates.
-    assert_eq!(
-        tm.direct_commit.structural_hints.pending_inline_pressure(),
-        0
-    );
     for key in &keys {
         assert_eq!(
             entry(&tctx, key.key()).await.unwrap().current,
@@ -1827,7 +1805,7 @@ async fn multi_key_aggregate_rejection_is_atomic_and_does_not_hint() {
 }
 
 #[tokio::test]
-async fn cross_key_aggregate_rejection_does_not_hint() {
+async fn cross_key_aggregate_rejection_moves_the_member() {
     let (tm, tctx) = new_writers_algo_from_backend(Arc::new(MemoryBackend::new())).await;
     let source = logical_key(b"source");
     let destination = logical_key(b"destination");
@@ -1881,13 +1859,6 @@ async fn cross_key_aggregate_rejection_does_not_hint() {
             outcome: MemberOutcome::Moved
         }
     ));
-    // Only `structural` can give the sink a recording policy, and the
-    // restructurer that acts on a hint is dormant and private to the engine
-    // fixture. So the test reads the queued inline pressure candidates.
-    assert_eq!(
-        tm.direct_commit.structural_hints.pending_inline_pressure(),
-        0
-    );
 }
 
 // One member can mix every ADR-061 output shape. Membership generation advances

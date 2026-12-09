@@ -60,3 +60,11 @@ async fn live_clock_never_ends_a_wait_early() {
         }
     }
 }
+
+// A wait longer than nanoseconds can hold still fits the clock, so the live
+// clock must take it without an overflow.
+#[tokio::test]
+async fn live_clock_takes_a_wait_longer_than_nanoseconds_can_hold() {
+    let wait = Duration::from_secs(u64::MAX / 1_000_000_000 + 1);
+    assert_eq!(rt::timeout(wait, std::future::ready(())).await, Ok(()));
+}

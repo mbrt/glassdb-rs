@@ -134,17 +134,6 @@ impl MaintenanceCandidates {
         TxId::new_at(rt::system_now())
     }
 
-    /// The number of queued inline pressure candidates.
-    #[cfg(test)]
-    pub(super) fn pending_inline_pressure(&self) -> usize {
-        self.queue
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|candidate| candidate.cause.is_inline_pressure())
-            .count()
-    }
-
     /// Adds one candidate while keeping the best-effort feed bounded.
     fn enqueue(&self, candidate: MaintenanceCandidate) {
         let mut q = self.queue.lock().unwrap();

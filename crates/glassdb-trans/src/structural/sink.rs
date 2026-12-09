@@ -62,11 +62,6 @@ impl StructuralHintSink {
                 .push_cause(path, CandidateCause::Merge(MergeReason::Underfull));
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn pending_inline_pressure(&self) -> usize {
-        self.queue.pending_inline_pressure()
-    }
 }
 
 impl StructuralHinter for StructuralHintSink {
