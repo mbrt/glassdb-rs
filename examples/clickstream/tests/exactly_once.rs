@@ -271,12 +271,14 @@ async fn each_click_counts_once_under_faults() {
     }
 
     // Compactor: an interrupted step leaves an orphan file, and the small
-    // files stay in the manifest.
+    // files stay in the manifest. After a commit, it deletes the small files,
+    // so a query that read the manifest before can miss them.
     let compactions = Arc::new(AtomicU64::new(0));
     {
         let (pipeline, _) = open(&memory, 5).await;
         let compactor = Compactor::new(pipeline, lake.clone());
         let (stop, calm, done) = (stop.clone(), calm.clone(), compactions.clone());
+        let lake = lake.clone();
         worker_tasks.push(tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(500);
             while !stop.load(Ordering::Relaxed) {
@@ -297,6 +299,9 @@ async fn each_click_counts_once_under_faults() {
                 if let Ok(Ok(true)) =
                     timeout(deadline, compactor.commit(&files, &merged, rows)).await
                 {
+                    for file in &files {
+                        lake.remove(file).unwrap();
+                    }
                     done.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -310,8 +315,8 @@ async fn each_click_counts_once_under_faults() {
             let mut checked = 0;
             while !stop.load(Ordering::Relaxed) {
                 let acked_before = ledger.lock().unwrap().clone();
-                if let Ok(snapshot) = queries.snapshot().await {
-                    check_snapshot(&snapshot, &lake, &acked_before);
+                if let Ok(snapshot) = queries.snapshot(&lake).await {
+                    check_snapshot(&snapshot, &acked_before);
                     checked += 1;
                 }
                 // A snapshot reads every key and every file, so space them out.
@@ -358,7 +363,7 @@ async fn each_click_counts_once_under_faults() {
     }
     let faulty_until = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < faulty_until {
-        let consumed = matches!(consumers.snapshot().await, Ok(s) if s.pending.is_empty());
+        let consumed = matches!(consumers.snapshot(&lake).await, Ok(s) if s.pending.is_empty());
         if consumed && archive_steps.load(Ordering::Relaxed) >= 3 {
             break;
         }
@@ -372,7 +377,7 @@ async fn each_click_counts_once_under_faults() {
         transport.settle().await;
     }
     let final_snapshot = loop {
-        let snapshot = consumers.snapshot().await.unwrap();
+        let snapshot = consumers.snapshot(&lake).await.unwrap();
         if snapshot.pending.is_empty() && snapshot.consumed.is_empty() {
             break snapshot;
         }
@@ -385,7 +390,7 @@ async fn each_click_counts_once_under_faults() {
     let checked = query_task.await.unwrap();
 
     let ledger = ledger.lock().unwrap().clone();
-    let all = check_snapshot(&final_snapshot, &lake, &ledger);
+    let all = check_snapshot(&final_snapshot, &ledger);
     assert_eq!(
         all.len(),
         ledger.len(),
@@ -411,19 +416,13 @@ async fn each_click_counts_once_under_faults() {
 ///   content. A snapshot can also hold clicks whose ack is still on the way.
 /// - The rollups count each ID at or below the consumer marks once, and no
 ///   other ID.
-fn check_snapshot(
-    snapshot: &Snapshot,
-    lake: &Lake,
-    acked_before: &HashMap<ClickId, Click>,
-) -> HashSet<ClickId> {
+fn check_snapshot(snapshot: &Snapshot, acked_before: &HashMap<ClickId, Click>) -> HashSet<ClickId> {
     let mut archived = HashSet::new();
-    for file in &snapshot.files {
-        for (id, _) in lake.read(file).unwrap() {
-            assert!(archived.insert(id), "click {id:?} is archived twice");
-        }
+    for (id, _) in &snapshot.archive {
+        assert!(archived.insert(*id), "click {id:?} is archived twice");
     }
     let mut by_id: HashMap<ClickId, Click> = HashMap::new();
-    for (id, click) in snapshot.clicks(lake).unwrap() {
+    for (id, click) in snapshot.clicks() {
         if let Some(other) = by_id.insert(id, click.clone()) {
             assert_eq!(other, click, "two copies of click {id:?} differ");
         }

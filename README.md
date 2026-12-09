@@ -207,7 +207,8 @@ with three write transactions:
   clicks to the rollups, in one transaction.
 - The archiver waits until 2,000 micro-batches are in `staged`, and writes
   them to one file, outside any transaction. Then one transaction deletes them
-  from `staged`, and adds the file to the manifest.
+  from `staged`, and adds the file to the manifest. When the streams stop, the
+  archiver writes the micro-batches that remain to one smaller file.
 
 ```bash
 cargo run --release -p glassdb-example-clickstream-basic -- --streams 100 --seconds 90
@@ -227,7 +228,8 @@ keeps the data that changes small:
   Consumers that race for the same segments conflict only on that progress key.
 - The archiver writes 3,000 consumed micro-batches at a time to a Parquet
   file, outside any transaction. Then one transaction adds the file to the
-  manifest, and drops the collection of a minute after its last micro-batches.
+  manifest. At the end of a minute, the archiver writes the micro-batches that
+  remain to a smaller file, and drops the collection of that minute.
 - The compactor merges small files of the manifest into one larger file. Then
   one transaction replaces the small files with the larger one in the
   manifest.
@@ -248,7 +250,7 @@ has 4 producer instances and 4 consumers.
 | Micro-batches acknowledged | 863 | 86,629 | 86,050 to 86,091 |
 | Click-to-rollup lag, p50 and p99 | 0.37 s and 1.7 s | Grows without bound | 1.7 to 1.8 s, and 2.7 to 3.1 s |
 | Producer writes to object storage for each micro-batch | 1.74 | Not measured: the run did not finish | 1.22 to 1.37 |
-| Archive files | 1, of 8,781 clicks | Not measured: the run did not finish | 8 to 10, of 90,000 to 113,000 clicks each |
+| Archive files | 1, of 8,781 clicks | Not measured: the run did not finish | 8 to 10, of 90,000 to 113,000 clicks on average |
 
 The `clickstream` numbers are from five runs.
 

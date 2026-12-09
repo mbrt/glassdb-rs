@@ -1,5 +1,4 @@
-//! A late copy of a micro-batch, from a producer instance that stopped, counts
-//! once in the rollups and in the archive.
+//! Deterministic tests of the steps of the pipeline.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -8,8 +7,11 @@ use std::time::Duration;
 use glassdb::Database;
 use glassdb::memory::MemoryBackend;
 
-use crate::model::{epoch_name, producer_name};
-use crate::{Archiver, Batch, Click, Consumer, Lake, Pipeline, Producer, Stream, Timing, Unsent};
+use crate::model::{ClickId, epoch_name, producer_name};
+use crate::{
+    ARCHIVE_BATCHES, Archiver, Batch, COMPACT_FILES, Click, Compactor, Consumer, Lake, Pipeline,
+    Producer, Stream, Timing, Unsent, read_files,
+};
 
 const TIMING: Timing = Timing {
     segment: Duration::from_millis(20),
@@ -81,6 +83,8 @@ async fn consume_past(
     panic!("the consumer did not take segment {segment}");
 }
 
+/// A late copy of a micro-batch, from a producer instance that stopped, counts
+/// once in the rollups and in the archive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_copy_counts_once() {
     let memory = Arc::new(MemoryBackend::new());
@@ -171,14 +175,14 @@ async fn a_late_copy_counts_once() {
         "the pipeline did not drain"
     );
 
-    let snapshot = consumers.snapshot().await.unwrap();
+    let snapshot = consumers.snapshot(&lake).await.unwrap();
     let expected = [&first_one, &first_two, &late_one, &late_two]
         .iter()
         .map(|b| b.clicks.len() as u64)
         .sum::<u64>();
     let rolled_up: u64 = snapshot.rollups.values().flat_map(|r| r.values()).sum();
     assert_eq!(rolled_up, expected, "the rollups count each click once");
-    let archived = snapshot.clicks(&lake).unwrap();
+    let archived = snapshot.archive;
     let ids: HashSet<_> = archived.iter().map(|(id, _)| *id).collect();
     assert_eq!(
         ids.len(),
@@ -190,4 +194,134 @@ async fn a_late_copy_counts_once() {
         expected,
         "the archive holds every click"
     );
+}
+
+/// The archiver writes a file for each full chunk, and waits with a partial
+/// chunk until the epoch ends. Then it writes the rest and drops the epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_archiver_writes_full_chunks() {
+    // One epoch holds all the micro-batches of the test. Epochs follow the
+    // clock, so an epoch of about 1.6 years makes a run that crosses the end
+    // of an epoch very rare.
+    const TIMING: Timing = Timing {
+        segment: Duration::from_millis(50),
+        epoch_segments: 1_000_000_000,
+    };
+    const SENT: usize = ARCHIVE_BATCHES + 10;
+    let memory = Arc::new(MemoryBackend::new());
+    let db = Database::open("chunks", memory.clone()).await.unwrap();
+    let p = Pipeline::open_with_timing(db, TIMING).await.unwrap();
+    let lake_dir = tempfile::tempdir().unwrap();
+    let lake = Lake::new(lake_dir.path()).unwrap();
+    let producer = Producer::open(p.clone(), 0).await.unwrap();
+    let consumer = Consumer::new(p.clone(), 0, 1);
+    let archiver = Archiver::new(p.clone(), lake.clone());
+
+    const STREAMS: usize = 30;
+    let sends = (0..STREAMS).map(|id| {
+        let mut stream = Stream::new(producer.clone(), id as u32);
+        async move {
+            for _ in (id..SENT).step_by(STREAMS) {
+                send(&mut stream, clicks("/", 1)).await;
+            }
+        }
+    });
+    futures::future::join_all(sends).await;
+    let rolled_up = async || {
+        let rollups = p.rollups(&p.db.stale(Duration::ZERO), 0).await.unwrap();
+        rollups.values().flat_map(|r| r.values()).sum::<u64>() as usize
+    };
+    for _ in 0..500 {
+        producer.close_segments().await.unwrap();
+        consumer.poll().await.unwrap();
+        if rolled_up().await == SENT {
+            break;
+        }
+        tokio::time::sleep(TIMING.segment / 4).await;
+    }
+    assert_eq!(rolled_up().await, SENT, "the consumer took all");
+
+    let file_rows = async || {
+        let files = p.snapshot(&lake).await.unwrap().files;
+        let mut rows: Vec<_> = files
+            .iter()
+            .map(|f| lake.read(f).unwrap().unwrap().len())
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert!(
+        archiver.run_once().await.unwrap(),
+        "a full chunk is archived"
+    );
+    assert_eq!(file_rows().await, [ARCHIVE_BATCHES]);
+    assert!(
+        !archiver.run_once().await.unwrap(),
+        "a partial chunk waits for the end of the epoch"
+    );
+
+    producer.finish().await.unwrap();
+    for _ in 0..500 {
+        consumer.poll().await.unwrap();
+        if archiver.run_once().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(TIMING.segment / 4).await;
+    }
+    assert_eq!(file_rows().await, [SENT - ARCHIVE_BATCHES, ARCHIVE_BATCHES]);
+    assert!(p.is_drained().await.unwrap(), "the epoch is dropped");
+}
+
+/// A query that read the manifest before a compaction finds the small files
+/// deleted, and does not count their clicks as gone. A new snapshot names the
+/// merged file, which holds each click once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_manifest_finds_files_missing() {
+    let memory = Arc::new(MemoryBackend::new());
+    let p = pipeline(&memory).await;
+    let lake_dir = tempfile::tempdir().unwrap();
+    let lake = Lake::new(lake_dir.path()).unwrap();
+    let click = Click {
+        ts_ms: 0,
+        page: "/".into(),
+    };
+    for seq in 0..COMPACT_FILES as u64 {
+        let id = ClickId {
+            stream: 1,
+            seq,
+            idx: 0,
+        };
+        let file = lake.write_rows(&[(id, &click)]).unwrap();
+        p.manifest
+            .write(file.as_bytes(), &1u64.to_be_bytes())
+            .await
+            .unwrap();
+    }
+
+    let before = p.read_state().await.unwrap();
+    let compactor = Compactor::new(p.clone(), lake.clone());
+    assert!(compactor.run_once().await.unwrap(), "the small files merge");
+    assert!(
+        read_files(&lake, &before.files).await.unwrap().is_err(),
+        "the small files are deleted"
+    );
+
+    let snapshot = p.snapshot(&lake).await.unwrap();
+    assert_eq!(snapshot.files.len(), 1);
+    assert_eq!(snapshot.archive.len(), COMPACT_FILES);
+}
+
+/// A file that the manifest names, but that is not in the lake, makes the
+/// query fail. The query does not wait for it.
+#[tokio::test]
+async fn a_lost_file_fails_the_query() {
+    let p = pipeline(&Arc::new(MemoryBackend::new())).await;
+    let lake_dir = tempfile::tempdir().unwrap();
+    let lake = Lake::new(lake_dir.path()).unwrap();
+    p.manifest
+        .write(b"lost.parquet", &1u64.to_be_bytes())
+        .await
+        .unwrap();
+    let err = p.snapshot(&lake).await.unwrap_err();
+    assert!(err.to_string().contains("lost.parquet"), "{err}");
 }

@@ -45,7 +45,9 @@ pub const STEP: usize = 200;
 
 /// The micro-batches of one archive file. The archiver writes a file only when
 /// this many wait, so that the files are large. [`Archiver::flush`] writes the
-/// rest.
+/// rest. The commit of a file reads and deletes each micro-batch of `staged`,
+/// and writes one manifest entry. Thus this value stays below half of the
+/// operation limit of a transaction.
 pub const ARCHIVE_BATCHES: usize = 2000;
 
 /// One page view.
@@ -506,5 +508,48 @@ mod tests {
         assert!(snapshot.hot.is_empty());
         let rolled_up: u64 = snapshot.rollups.values().flat_map(|r| r.values()).sum();
         assert_eq!(rolled_up, 1, "the rollups count the click once");
+    }
+
+    /// Sends `n` micro-batches of one click each, and consumes them all.
+    async fn send_and_consume(p: &Pipeline, streams: &mut [Stream], n: usize) {
+        let len = streams.len();
+        let sends = streams
+            .iter_mut()
+            .enumerate()
+            .map(|(i, stream)| async move {
+                for _ in (i..n).step_by(len) {
+                    stream.push(Click {
+                        ts_ms: 0,
+                        page: "/".into(),
+                    });
+                    stream.flush().await.unwrap().unwrap();
+                }
+            });
+        futures::future::join_all(sends).await;
+        while !consume(p).await.unwrap().is_empty() {}
+    }
+
+    /// The archiver writes a file only for a full chunk.
+    #[tokio::test]
+    async fn the_archiver_writes_full_chunks() {
+        let db = Database::open("chunks", Arc::new(MemoryBackend::new()))
+            .await
+            .unwrap();
+        let p = Pipeline::open(db).await.unwrap();
+        let lake_dir = tempfile::tempdir().unwrap();
+        let archiver = Archiver::new(p.clone(), Lake::new(lake_dir.path()).unwrap());
+        let mut streams: Vec<_> = (0..20).map(|id| Stream::new(p.clone(), id)).collect();
+
+        send_and_consume(&p, &mut streams, ARCHIVE_BATCHES - 1).await;
+        assert_eq!(
+            archiver.run_once().await.unwrap(),
+            0,
+            "a partial chunk waits"
+        );
+        send_and_consume(&p, &mut streams, 1).await;
+        assert_eq!(archiver.run_once().await.unwrap(), ARCHIVE_BATCHES);
+        let snapshot = p.snapshot().await.unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        assert!(snapshot.staged.is_empty());
     }
 }

@@ -175,7 +175,7 @@ async fn main() -> Result<(), BoxError> {
     while !dbs.archiver.is_drained().await? {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let snapshot = dbs.archiver.snapshot().await?;
+    let snapshot = dbs.archiver.snapshot(&lake).await?;
     stop.store(true, Ordering::Relaxed);
     for task in workers {
         task.await?;
@@ -193,7 +193,7 @@ async fn main() -> Result<(), BoxError> {
         dashboard_requests,
         lake_dir: &lake_dir,
     };
-    let ok = report.print(&snapshot, &lake)?;
+    let ok = report.print(&snapshot);
     dbs.shutdown().await;
     if ok {
         Ok(())
@@ -386,10 +386,10 @@ struct Report<'a> {
 impl Report<'_> {
     /// Prints the report, and returns `true` when each acknowledged click is
     /// in the rollups and in the archive exactly once.
-    fn print(&self, snapshot: &Snapshot, lake: &Lake) -> Result<bool, BoxError> {
+    fn print(&self, snapshot: &Snapshot) -> bool {
         let clicks = self.counters.clicks.load(Ordering::Relaxed);
         let batches = self.counters.batches.load(Ordering::Relaxed);
-        let archive = snapshot.clicks(lake)?;
+        let archive = snapshot.clicks();
         let archived = archive.len() as u64;
         let unique = archive
             .iter()
@@ -457,7 +457,7 @@ impl Report<'_> {
         // and a duplicate cannot cancel out in the counts.
         let ok = clicks == rolled_up && clicks == archived && archived == unique;
         println!("exactly once:           {}", if ok { "yes" } else { "NO" });
-        Ok(ok)
+        ok
     }
 }
 

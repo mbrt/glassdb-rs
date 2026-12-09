@@ -177,11 +177,36 @@ impl Pipeline {
         .await
     }
 
-    /// Reads the whole state of the pipeline at one point in time.
+    /// Reads the whole state of the pipeline at one point in time, with the
+    /// clicks of the archive.
     ///
     /// All the micro-batches in GlassDB count against the operation limit of
     /// one transaction, so the consumers and the archiver must keep up.
-    pub async fn snapshot(&self) -> Result<Snapshot, Error> {
+    pub async fn snapshot(&self, lake: &Lake) -> Result<Snapshot, BoxError> {
+        let mut missing: Option<String> = None;
+        loop {
+            let mut snapshot = self.read_state().await?;
+            // The compactor deletes a file only after the manifest stops
+            // naming it. Thus a missing file that the manifest still names is
+            // lost.
+            if let Some(file) = missing.filter(|f| snapshot.files.contains(f)) {
+                return Err(format!("the archive file {file} is missing").into());
+            }
+            // When a file is missing, a compaction replaced it after the read
+            // of the manifest. A new read names the merged file.
+            match read_files(lake, &snapshot.files).await? {
+                Ok(archive) => {
+                    snapshot.archive = archive;
+                    return Ok(snapshot);
+                }
+                Err(file) => missing = Some(file),
+            }
+        }
+    }
+
+    /// Reads the state of the pipeline in GlassDB, without the clicks of the
+    /// archive.
+    async fn read_state(&self) -> Result<Snapshot, Error> {
         self.read(|tx| async move {
             let files = scan_all(&tx, &self.manifest, KeyScan::all()).await?;
             let files = files
@@ -212,6 +237,7 @@ impl Pipeline {
             let values = try_join_all(keys.iter().map(|k| tx.read(&self.rollups, k))).await?;
             Ok(Snapshot {
                 files,
+                archive: Vec::new(),
                 consumed,
                 pending,
                 counted,
@@ -227,6 +253,8 @@ impl Pipeline {
 pub struct Snapshot {
     /// The archived files, from the manifest.
     pub files: Vec<String>,
+    /// The clicks of the archived files.
+    pub archive: Vec<(ClickId, Click)>,
     /// Micro-batches of consumed segments that wait for the archiver. A copy
     /// of a micro-batch can be here and in `pending` or in a file too.
     pub consumed: Vec<Batch>,
@@ -242,16 +270,33 @@ pub struct Snapshot {
 impl Snapshot {
     /// Returns every click of the pipeline: the archive and the micro-batches
     /// in GlassDB. A click that was sent twice can appear twice.
-    pub fn clicks(&self, lake: &Lake) -> Result<Vec<(ClickId, Click)>, BoxError> {
-        let mut clicks = Vec::new();
-        for file in &self.files {
-            clicks.extend(lake.read(file)?);
-        }
+    pub fn clicks(&self) -> Vec<(ClickId, Click)> {
+        let mut clicks = self.archive.clone();
         for batch in self.consumed.iter().chain(&self.pending) {
             clicks.extend(batch.ids().zip(batch.clicks.iter().cloned()));
         }
-        Ok(clicks)
+        clicks
     }
+}
+
+/// Reads the clicks of `files`. Returns `Err` with the name of the first file
+/// that is missing.
+async fn read_files(
+    lake: &Lake,
+    files: &[String],
+) -> Result<Result<Vec<(ClickId, Click)>, String>, BoxError> {
+    let (lake, files) = (lake.clone(), files.to_vec());
+    tokio::task::spawn_blocking(move || {
+        let mut clicks = Vec::new();
+        for file in files {
+            match lake.read(&file)? {
+                Some(rows) => clicks.extend(rows),
+                None => return Ok(Err(file)),
+            }
+        }
+        Ok(Ok(clicks))
+    })
+    .await?
 }
 
 /// Returns the producers and their collections.
@@ -309,6 +354,15 @@ async fn read_batches(
         Some(limit) => tx.scan_keys(epoch, scan.limit(limit)).await?.into_keys(),
         None => scan_all(tx, epoch, scan).await?,
     };
+    read_values(tx, epoch, &keys).await
+}
+
+/// Reads the micro-batches of `keys`.
+async fn read_values(
+    tx: &ReadTransaction,
+    epoch: &Collection,
+    keys: &[Vec<u8>],
+) -> Result<Vec<Batch>, Error> {
     let values = try_join_all(keys.iter().map(|k| tx.read(epoch, k))).await?;
     keys.iter()
         .zip(values)

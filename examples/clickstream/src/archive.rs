@@ -16,13 +16,14 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::model::Archived;
 use crate::model::{Batch, Click, ClickId, producer_name, segment_key};
-use crate::{BoxError, Pipeline, archived, epochs, producers, progress, read_batches, scan_all};
+use crate::{BoxError, Pipeline, archived, epochs, producers, progress, read_values, scan_all};
 
 /// A directory of Parquet files. It stands in for a bucket of object storage.
 ///
 /// A file is only part of the archive when the manifest in GlassDB names it.
-/// A file that the manifest does not name is an orphan of an interrupted
-/// archiver, and queries ignore it.
+/// A file that the manifest does not name is an orphan, and queries ignore it.
+/// An orphan is the file of an interrupted archive or compaction step, or a
+/// small file that a compaction replaced but did not delete.
 #[derive(Debug, Clone)]
 pub struct Lake {
     dir: PathBuf,
@@ -48,10 +49,15 @@ impl Lake {
         Ok(files)
     }
 
-    /// Reads the clicks of one file.
-    pub fn read(&self, name: &str) -> Result<Vec<(ClickId, Click)>, BoxError> {
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new(File::open(self.dir.join(name))?)?.build()?;
+    /// Reads the clicks of one file. Returns `None` when the file is not
+    /// there, because the compactor deleted it.
+    pub fn read(&self, name: &str) -> Result<Option<Vec<(ClickId, Click)>>, BoxError> {
+        let file = match File::open(self.dir.join(name)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
         let mut clicks = Vec::new();
         for batch in reader {
             let batch = batch?;
@@ -73,7 +79,7 @@ impl Lake {
                 clicks.push((id, click));
             }
         }
-        Ok(clicks)
+        Ok(Some(clicks))
     }
 
     /// Writes the clicks of `batches` to a new file and returns its name.
@@ -87,7 +93,7 @@ impl Lake {
 
     /// Writes `rows` to a new file and returns its name. The file appears
     /// complete or not at all.
-    fn write_rows(&self, rows: &[(ClickId, &Click)]) -> Result<String, BoxError> {
+    pub(crate) fn write_rows(&self, rows: &[(ClickId, &Click)]) -> Result<String, BoxError> {
         let columns: Vec<ArrayRef> = vec![
             Arc::new(UInt32Array::from_iter_values(
                 rows.iter().map(|(id, _)| id.stream),
@@ -117,7 +123,7 @@ impl Lake {
     }
 
     /// Deletes a file that the manifest does not name any more.
-    fn remove(&self, name: &str) -> std::io::Result<()> {
+    pub fn remove(&self, name: &str) -> std::io::Result<()> {
         fs::remove_file(self.dir.join(name))
     }
 }
@@ -257,19 +263,28 @@ impl Archiver {
         for (producer, e, epoch, consumed, seen) in candidates {
             let end = segment_key(consumed.min(t.epoch_end(e)));
             let (epoch_c, after) = (&epoch, seen.after.as_deref());
-            let all = p
-                .read(|tx| async move {
-                    let range = (&[][..], &end[..]);
-                    read_batches(&tx, epoch_c, range, after, Some(ARCHIVE_BATCHES)).await
-                })
-                .await?;
             // A file for a full chunk, or for the last micro-batches of an
             // epoch that the consumers took all of. The compactor merges the
             // small files later.
-            let last = t.epoch_end(e) <= consumed && all.len() < ARCHIVE_BATCHES;
-            if all.len() < ARCHIVE_BATCHES && !last {
+            let epoch_done = t.epoch_end(e) <= consumed;
+            let all = p
+                .read(|tx| async move {
+                    // Count the keys first, with one scan, and read the values
+                    // only when they make a file.
+                    let scan = KeyScan::range(&[], &end);
+                    let scan = after.map_or(scan, |after| scan.after(after));
+                    let keys = tx.scan_keys(epoch_c, scan.limit(ARCHIVE_BATCHES)).await?;
+                    let keys = keys.into_keys();
+                    if keys.len() < ARCHIVE_BATCHES && !epoch_done {
+                        return Ok(None);
+                    }
+                    Ok(Some(read_values(&tx, epoch_c, &keys).await?))
+                })
+                .await?;
+            let Some(all) = all else {
                 continue;
-            }
+            };
+            let last = epoch_done && all.len() < ARCHIVE_BATCHES;
             let mut next = seen.clone();
             if let Some(batch) = all.last() {
                 next.after = Some(batch.key());
@@ -328,9 +343,12 @@ impl Archiver {
 /// The clicks of a file that the compactor makes, at most.
 pub const COMPACT_ROWS: u64 = 200_000;
 
-/// The fewest small files that one compaction step merges. A file is small
-/// when it holds less than a quarter of [`COMPACT_ROWS`].
+/// The fewest small files that one compaction step merges.
 pub const COMPACT_FILES: usize = 4;
+
+/// A file is small when it holds fewer clicks than this. A merged file of
+/// very small files can be small again, and a later step merges it again.
+pub const SMALL_ROWS: u64 = COMPACT_ROWS / COMPACT_FILES as u64;
 
 /// Merges small archive files into larger ones.
 ///
@@ -388,7 +406,7 @@ impl Compactor {
             let mut total = 0;
             for (name, value) in names.into_iter().zip(values) {
                 let rows = value.map_or(0, |v| v.try_into().map_or(0, u64::from_be_bytes));
-                if rows >= COMPACT_ROWS / 4 {
+                if rows >= SMALL_ROWS {
                     continue;
                 }
                 if total + rows > COMPACT_ROWS {
@@ -407,7 +425,7 @@ impl Compactor {
     pub fn merge(&self, files: &[String]) -> Result<(String, u64), BoxError> {
         let mut rows = Vec::new();
         for file in files {
-            rows.extend(self.lake.read(file)?);
+            rows.extend(self.lake.read(file)?.ok_or("a file to merge is missing")?);
         }
         let refs: Vec<(ClickId, &Click)> = rows.iter().map(|(id, c)| (*id, c)).collect();
         Ok((self.lake.write_rows(&refs)?, rows.len() as u64))
