@@ -547,7 +547,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::disk::{Slot, open_disk};
-    use super::format::COMPACT_GEOMETRY;
+    use super::format::{COMPACT_GEOMETRY, CacheFormat};
     use super::media::CacheFile;
     use super::sim_media::{MediaFaultProfile, SimMedia};
     use super::*;
@@ -558,7 +558,13 @@ mod tests {
     // shutdown drops the clean-shutdown record and keeps the lock until the
     // blocked I/O returns.
     const TEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3600);
-    const RECORD_CONTENT_OFFSET: u64 = 56;
+    // The corruption tests damage the first body byte of this record.
+    const DAMAGED_REVISION: &[u8] = b"r1";
+    const DAMAGED_BODY: &[u8] = b"body";
+
+    fn body_offset(slot: &Slot) -> u64 {
+        slot.record_offset + CacheFormat::record_prefix_bytes(DAMAGED_REVISION.len()) as u64
+    }
 
     fn id(byte: u8) -> DatabaseId {
         DatabaseId::from_bytes([byte; 16])
@@ -1366,7 +1372,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let database_id = id(1);
         let first = open(&dir, database_id).await;
-        publish(&first, "db/object", b"r1", b"body");
+        publish(&first, "db/object", DAMAGED_REVISION, DAMAGED_BODY);
         first.shutdown().await;
         drop(first);
 
@@ -1384,15 +1390,16 @@ mod tests {
             .shared
             .disk
             .file
-            .read_exact_at(&mut damaged, slot.record_offset + RECORD_CONTENT_OFFSET)
+            .read_exact_at(&mut damaged, body_offset(&slot))
             .await
             .unwrap();
+        assert_eq!(damaged[0], DAMAGED_BODY[0]);
         damaged[0] ^= 0xff;
         inner
             .shared
             .disk
             .file
-            .write_all_at(&damaged, slot.record_offset + RECORD_CONTENT_OFFSET)
+            .write_all_at(&damaged, body_offset(&slot))
             .await
             .unwrap();
 
@@ -1459,9 +1466,15 @@ mod tests {
             let cache = open_sim_result(&dir, database_id, media.clone())
                 .await
                 .cache;
-            publish_at(&cache, "db/object", b"r1", b"body", point(17));
+            publish_at(
+                &cache,
+                "db/object",
+                DAMAGED_REVISION,
+                DAMAGED_BODY,
+                point(17),
+            );
             let record = cache.lookup(Arc::from("db/object")).await.unwrap();
-            assert_eq!(record.body, b"body");
+            assert_eq!(record.body, DAMAGED_BODY);
             let disk = &cache.inner.as_ref().unwrap().shared.disk;
             let slot = disk.current_slot("db/object").await.unwrap().unwrap();
             let segment = disk
@@ -1486,14 +1499,19 @@ mod tests {
                     .expect("published index slot was not durable")
                     as u64,
                 Region::SegmentHeader => segment_header_offset,
-                Region::Record => slot.record_offset + RECORD_CONTENT_OFFSET,
+                Region::Record => {
+                    let offset = body_offset(&slot);
+                    let durable = media.durable_bytes().unwrap();
+                    assert_eq!(durable[offset as usize], DAMAGED_BODY[0]);
+                    offset
+                }
             };
             assert!(media.corrupt(offset, 0x80), "could not corrupt {region:?}");
 
             let reopened = open_sim_result(&dir, database_id, media).await.cache;
             if let Some(record) = reopened.lookup(Arc::from("db/object")).await {
-                assert_eq!(record.revision, b"r1", "region: {region:?}");
-                assert_eq!(record.body, b"body", "region: {region:?}");
+                assert_eq!(record.revision, DAMAGED_REVISION, "region: {region:?}");
+                assert_eq!(record.body, DAMAGED_BODY, "region: {region:?}");
                 assert_eq!(
                     record.evidence.current_after,
                     point(17),
