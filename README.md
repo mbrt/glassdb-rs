@@ -196,81 +196,11 @@ duplicates). This can be ensured with transactions provided by GlassDB. If most
 transactions don't conflict with each other, the throughput will scale mostly
 linearly (See [Performance](#performance)).
 
-Two examples build this for click streams, with real-time rollups and an
-archive. Both count each click exactly once.
-
-[`examples/clickstream-basic`](examples/clickstream-basic) is the short one,
-with three write transactions:
-
-- A producer writes each micro-batch of clicks into the collection `hot`.
-- The consumer moves micro-batches from `hot` to `staged`, and adds their
-  clicks to the rollups, in one transaction.
-- The archiver waits until 2,000 micro-batches are in `staged`, and writes
-  them to one file, outside any transaction. Then one transaction deletes them
-  from `staged`, and adds the file to the manifest. When the streams stop, the
-  archiver writes the micro-batches that remain to one smaller file.
-
-```bash
-cargo run --release -p glassdb-example-clickstream-basic -- --streams 100 --seconds 90
-```
-
-[`examples/clickstream`](examples/clickstream) does the same at a high load,
-with a Parquet archive. Its design gives each piece of data one writer, and
-keeps the data that changes small:
-
-- Each producer instance writes micro-batches only into its own collections,
-  one for each minute, in segments of 1 s. When a segment's second ends and
-  all its micro-batches are acknowledged, the producer closes the segment, and
-  the segment does not change again.
-- A consumer reads closed segments in read-only transactions, so it never
-  writes the data of a producer. Then one transaction adds the clicks to the
-  rollups and moves the progress of the producer, so each click counts once.
-  Consumers that race for the same segments conflict only on that progress key.
-- The archiver writes 3,000 consumed micro-batches at a time to a Parquet
-  file, outside any transaction. Then one transaction adds the file to the
-  manifest. At the end of a minute, the archiver writes the micro-batches that
-  remain to a smaller file, and drops the collection of that minute.
-- The compactor merges small files of the manifest into one larger file. Then
-  one transaction replaces the small files with the larger one in the
-  manifest.
-- A click that a producer sends again after a crash keeps its ID. The consumer
-  and the archiver skip copies of an ID that they took already.
-
-```bash
-cargo run --release -p glassdb-example-clickstream -- --seconds 90
-```
-
-Both demos run on an in-memory backend with the S3 latency model, and send
-clicks for 90 s. Each stream sends a micro-batch every 10 s on average. The
-basic demo has one producer instance and one consumer. The `clickstream` demo
-has 4 producer instances and 4 consumers.
-
-| | Basic, 100 streams | Basic, 10,000 streams | `clickstream`, 10,000 streams |
-|---|---|---|---|
-| Micro-batches acknowledged | 863 | 86,629 | 86,050 to 86,091 |
-| Click-to-rollup lag, p50 and p99 | 0.37 s and 1.7 s | Grows without bound | 1.7 to 1.8 s, and 2.7 to 3.1 s |
-| Producer writes to object storage for each micro-batch | 1.74 | Not measured: the run did not finish | 1.22 to 1.37 |
-| Archive files | 1, of 8,781 clicks | Not measured: the run did not finish | 8 to 10, of 90,000 to 113,000 clicks on average |
-
-The `clickstream` numbers are from five runs.
-
-At 10,000 streams, the basic consumer took about 70 micro-batches per second,
-against about 960 that the producer sent. When the streams stopped, it had
-taken 5,200 of 86,629, and 120 s later it had taken 14,400. The `clickstream`
-example changes these things:
-
-- The basic consumer scans `hot` while the producer adds keys to it, so the
-  validation of the scan fails often, and the transaction runs again. At 100
-  streams, it ran again 318 times. A `clickstream` consumer reads only closed
-  segments, which do not change.
-- In the basic example, the producer and the consumer write the same leaves
-  of `hot`. A `clickstream` producer instance is the only writer of its
-  collections.
-- The basic example has one consumer. `clickstream` consumers share the
-  producers, and take over the segments of a consumer that falls behind.
-- A large read in `clickstream` is a read-only transaction that reads only
-  data that does not change. A key that other transactions write is read in a
-  small transaction.
+[`examples/clickstream`](examples/clickstream) builds this for click streams,
+with real-time rollups and a Parquet archive. It counts each click exactly once,
+at 10,000 streams with a click-to-rollup lag of about 3 s at p99.
+[`examples/clickstream-basic`](examples/clickstream-basic) is a shorter, more
+educational version, for a low load.
 
 ## Performance
 
