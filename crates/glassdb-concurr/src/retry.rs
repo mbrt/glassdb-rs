@@ -115,13 +115,23 @@ impl ScanCadence {
 mod tests {
     use super::*;
 
+    /// Draws the first delay of a fresh backoff that starts at `base`.
+    fn first_delay(base: Duration) -> Duration {
+        RetrySchedule {
+            initial_interval: base,
+            max_interval: Duration::MAX,
+        }
+        .backoff()
+        .next_delay()
+    }
+
     #[test]
     fn jitter_stays_within_half_to_one_and_a_half() {
         let base = Duration::from_millis(200);
         let lo = base.mul_f64(1.0 - JITTER_FACTOR);
         let hi = base.mul_f64(1.0 + JITTER_FACTOR);
         for _ in 0..10_000 {
-            let d = jittered(base, Duration::MAX);
+            let d = first_delay(base);
             assert!(d >= lo && d <= hi, "jittered {d:?} out of [{lo:?}, {hi:?}]");
         }
     }
@@ -129,32 +139,29 @@ mod tests {
     #[test]
     fn jitter_varies() {
         let base = Duration::from_millis(200);
-        let first = jittered(base, Duration::MAX);
+        let first = first_delay(base);
         // Over many draws at least one differs from the first; a fixed output
         // would mean jitter is not actually applied.
-        assert!((0..1000).any(|_| jittered(base, Duration::MAX) != first));
+        assert!((0..1000).any(|_| first_delay(base) != first));
     }
 
     #[test]
-    fn backoff_grows_exponentially_and_caps() {
+    fn backoff_grows_until_the_cap() {
         let cfg = RetrySchedule {
-            initial_interval: Duration::from_millis(100),
-            max_interval: Duration::from_millis(400),
+            initial_interval: Duration::from_millis(1),
+            max_interval: Duration::from_secs(1),
         };
         let mut b = cfg.backoff();
-        // Each delay is jittered, but its base interval should track
-        // 100 -> 150 -> 225 -> ... capped at 400. Check the delay stays within
-        // the jitter band of the expected (capped) base for many steps.
-        let mut base = cfg.initial_interval;
-        for _ in 0..20 {
-            let d = b.next_delay();
-            let lo = base.mul_f64(1.0 - JITTER_FACTOR);
-            let hi = base.mul_f64(1.0 + JITTER_FACTOR).min(cfg.max_interval);
-            assert!(d >= lo && d <= hi, "delay {d:?} out of [{lo:?}, {hi:?}]");
-            base = std::cmp::min(base.mul_f64(MULTIPLIER), cfg.max_interval);
-        }
-        // Once capped, the base no longer grows.
-        assert_eq!(base, cfg.max_interval);
+        let delays: Vec<_> = (0..40).map(|_| b.next_delay()).collect();
+        assert!(delays.iter().all(|d| *d <= cfg.max_interval), "{delays:?}");
+        assert!(
+            delays[0] <= cfg.initial_interval.mul_f64(1.0 + JITTER_FACTOR),
+            "{delays:?}"
+        );
+        // The ratio of the maximum to the initial interval is large, so only a
+        // base interval that grew to the cap keeps the jitter band this high.
+        let capped = cfg.max_interval.mul_f64(1.0 - JITTER_FACTOR);
+        assert!(delays[30..].iter().all(|d| *d >= capped), "{delays:?}");
     }
 
     #[test]

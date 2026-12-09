@@ -783,20 +783,25 @@ mod tests {
         media: SimMedia,
         inner: CacheInner,
         worker: Option<CacheWorker>,
+        /// The capacity of the cache before the test reserves any of it.
+        full: Capacity,
+    }
+
+    fn config(directory: &TempDir, shutdown_timeout: Duration) -> PersistentCacheConfig {
+        PersistentCacheConfig {
+            directory: directory.path().to_path_buf(),
+            capacity_bytes: TEST_CAPACITY,
+            open_timeout: PersistentCacheConfig::DEFAULT_OPEN_TIMEOUT,
+            shutdown_timeout,
+        }
     }
 
     async fn fixture() -> Fixture {
         let directory = TempDir::new().unwrap();
         let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
         let metrics = Arc::new(CacheMetrics::new());
-        let config = PersistentCacheConfig {
-            directory: directory.path().to_path_buf(),
-            capacity_bytes: TEST_CAPACITY,
-            open_timeout: PersistentCacheConfig::DEFAULT_OPEN_TIMEOUT,
-            shutdown_timeout: TEST_SHUTDOWN_TIMEOUT,
-        };
         let (disk, writer, _) = open_disk(
-            config,
+            config(&directory, TEST_SHUTDOWN_TIMEOUT),
             "db",
             DatabaseId::from_bytes([1; 16]),
             COMPACT_GEOMETRY,
@@ -806,11 +811,46 @@ mod tests {
         .await
         .unwrap();
         let (inner, worker) = CacheInner::prepare(disk, writer, metrics, TEST_SHUTDOWN_TIMEOUT);
+        let full = capacity(&inner.shared);
         Fixture {
             _directory: directory,
             media,
             inner,
             worker: Some(worker),
+            full,
+        }
+    }
+
+    /// A persistent cache with its worker, on simulated media.
+    struct OpenCache {
+        _directory: TempDir,
+        media: SimMedia,
+        cache: PersistentCache,
+        shared: Arc<Shared>,
+        full: Capacity,
+    }
+
+    async fn open_cache(shutdown_timeout: Duration) -> OpenCache {
+        let directory = TempDir::new().unwrap();
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 1);
+        let cache = PersistentCache::open_with_sim_media(
+            config(&directory, shutdown_timeout),
+            "db",
+            DatabaseId::from_bytes([1; 16]),
+            media.clone(),
+        )
+        .await
+        .cache;
+        // No public signal shows leaked admission capacity, so the tests
+        // measure it on the shared state.
+        let shared = cache.inner.as_ref().unwrap().shared.clone();
+        let full = capacity(&shared);
+        OpenCache {
+            _directory: directory,
+            media,
+            cache,
+            shared,
+            full,
         }
     }
 
@@ -818,38 +858,84 @@ mod tests {
         SequencePoint::from_raw(value)
     }
 
-    fn assert_no_reservations(shared: &Shared) {
-        assert_eq!(shared.admission.reservation_counts(), (0, 0, 0));
-        assert_eq!(shared.change_limit.pending_count(), 0);
+    fn encoded(revision: &[u8], body: &[u8]) -> EncodedBody {
+        EncodedBody {
+            revision: revision.to_vec(),
+            body: body.to_vec(),
+            evidence: PersistedEvidence {
+                current_after: point(1),
+                start: None,
+                parts: PartStarts::default(),
+            },
+        }
     }
 
-    async fn fail_work(fixture: &mut Fixture, work: Work) -> ControlFlow<()> {
-        fixture.media.make_permanently_unavailable();
-        let shared = fixture.inner.shared.clone();
-        let CacheWorker { mut writer, .. } = fixture.worker.take().unwrap();
-        let flow = handle_work(&shared, &mut writer, work).await;
-        assert_no_reservations(&shared);
-        flow
+    /// The reservations that the cache can still give.
+    #[derive(Debug, PartialEq)]
+    struct Capacity {
+        payload_bytes: u64,
+        optional: usize,
+        promotions: usize,
+        changes: usize,
     }
 
-    async fn cancel_work(
-        fixture: &mut Fixture,
-        work: Work,
-        in_flight_admission: (u64, usize, usize),
-        pending_changes: usize,
-    ) {
+    /// Measures the free capacity of each reservation kind. Each measured
+    /// reservation is released before it returns.
+    fn capacity(shared: &Shared) -> Capacity {
+        let admission = &shared.admission;
+        let (mut payload_bytes, mut over) = (0, u64::MAX);
+        while over - payload_bytes > 1 {
+            let bytes = payload_bytes + (over - payload_bytes) / 2;
+            if admission.reserve_payload(bytes).is_some() {
+                payload_bytes = bytes;
+            } else {
+                over = bytes;
+            }
+        }
+        let optional = std::iter::from_fn(|| admission.reserve_optional())
+            .collect::<Vec<_>>()
+            .len();
+        let promotions = (0..)
+            .map_while(|index| {
+                admission.reserve_promotion(&Arc::from(format!("db/capacity-{index}")))
+            })
+            .collect::<Vec<_>>()
+            .len();
+        let changes =
+            std::iter::from_fn(|| shared.change_limit.begin(Arc::new(PathChanges::default())))
+                .collect::<Vec<_>>()
+                .len();
+        Capacity {
+            payload_bytes,
+            optional,
+            promotions,
+            changes,
+        }
+    }
+
+    /// Queues a promotion of `path`: its second present hit admits it.
+    fn queue_promotion(cache: &PersistentCache, path: &str) {
+        let owner: Arc<dyn PathChangeOwner> = Arc::new(PathChanges::default());
+        let path = Arc::from(path);
+        cache.record_present_hit(&path, owner.clone());
+        cache.record_present_hit(&path, owner);
+    }
+
+    /// Cancels `work` while its handler is in a media call. The path change
+    /// of `changed`, if any, stays pending until then.
+    async fn cancel_work(fixture: &mut Fixture, work: Work, changed: Option<&PathChanges>) {
         let mut pause = fixture.media.pause_next_operation();
         let shared = fixture.inner.shared.clone();
-        let task_shared = shared.clone();
         let CacheWorker { mut writer, .. } = fixture.worker.take().unwrap();
-        let task = tokio::spawn(async move { handle_work(&task_shared, &mut writer, work).await });
+        let task = tokio::spawn(async move { handle_work(&shared, &mut writer, work).await });
         pause.wait_until_entered().await;
-        assert_eq!(shared.admission.reservation_counts(), in_flight_admission);
-        assert_eq!(shared.change_limit.pending_count(), pending_changes);
+        if let Some(changed) = changed {
+            assert!(changed.is_pending());
+        }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         pause.resume();
-        assert_no_reservations(&shared);
+        assert_eq!(capacity(&fixture.inner.shared), fixture.full);
     }
 
     #[tokio::test]
@@ -873,121 +959,47 @@ mod tests {
                     promotion,
                 })
         );
-        assert_no_reservations(&shared);
+        assert_eq!(capacity(&shared), fixture.full);
 
         let owner = Arc::new(PathChanges::default());
         let change = shared.change_limit.begin(owner.clone()).unwrap();
         let payload = shared.admission.reserve_payload(123).unwrap();
         fixture.inner.enqueue_required(Work::Replace {
             path: Arc::from("db/replace"),
-            encoded: EncodedBody {
-                revision: b"r1".to_vec(),
-                body: b"body".to_vec(),
-                evidence: PersistedEvidence {
-                    current_after: point(1),
-                    start: None,
-                    parts: PartStarts::default(),
-                },
-            },
+            encoded: encoded(b"r1", b"body"),
             change,
             payload,
         });
-        assert_no_reservations(&shared);
+        assert_eq!(capacity(&shared), fixture.full);
         assert!(!owner.is_pending());
     }
 
     #[tokio::test]
     async fn handler_errors_release_all_work_reservations() {
-        let mut lookup = fixture().await;
-        let shared = lookup.inner.shared.clone();
-        let optional = shared.admission.reserve_optional().unwrap();
-        let (completion, result) = oneshot::channel();
-        assert_eq!(
-            fail_work(
-                &mut lookup,
-                Work::Lookup {
-                    path: Arc::from("db/lookup"),
-                    completion,
-                    optional,
-                },
-            )
-            .await,
-            ControlFlow::Continue(())
-        );
-        assert!(result.await.unwrap().is_none());
+        let open = open_cache(TEST_SHUTDOWN_TIMEOUT).await;
+        let cache = &open.cache;
+        open.media.make_permanently_unavailable();
 
-        let mut replace = fixture().await;
-        let shared = replace.inner.shared.clone();
-        let owner = Arc::new(PathChanges::default());
-        let change = shared.change_limit.begin(owner.clone()).unwrap();
-        let payload = shared.admission.reserve_payload(123).unwrap();
-        assert_eq!(
-            fail_work(
-                &mut replace,
-                Work::Replace {
-                    path: Arc::from("db/replace"),
-                    encoded: EncodedBody {
-                        revision: b"r1".to_vec(),
-                        body: b"body".to_vec(),
-                        evidence: PersistedEvidence {
-                            current_after: point(1),
-                            start: None,
-                            parts: PartStarts::default()
-                        }
-                    },
-                    change,
-                    payload,
-                },
-            )
-            .await,
-            ControlFlow::Continue(())
-        );
-        assert!(!owner.is_pending());
+        assert!(cache.lookup(Arc::from("db/lookup")).await.is_none());
+        let replaced = Arc::new(PathChanges::default());
+        let change = cache.begin_change("db/replace", replaced.clone()).unwrap();
+        assert!(cache.replace(Arc::from("db/replace"), encoded(b"r1", b"body"), change));
+        let invalidated = Arc::new(PathChanges::default());
+        let change = cache
+            .begin_change("db/invalidate", invalidated.clone())
+            .unwrap();
+        cache.invalidate(Arc::from("db/invalidate"), change);
+        queue_promotion(cache, "db/promote");
+        assert!(capacity(&open.shared).promotions < open.full.promotions);
+        // The worker takes the work in order, so it handled the failed work
+        // before this lookup.
+        assert!(cache.lookup(Arc::from("db/lookup")).await.is_none());
 
-        let mut invalidate = fixture().await;
-        let shared = invalidate.inner.shared.clone();
-        let owner = Arc::new(PathChanges::default());
-        let change = shared.change_limit.begin(owner.clone()).unwrap();
-        assert_eq!(
-            fail_work(
-                &mut invalidate,
-                Work::Invalidate {
-                    path: Arc::from("db/invalidate"),
-                    change,
-                },
-            )
-            .await,
-            ControlFlow::Continue(())
-        );
-        assert!(!owner.is_pending());
-
-        let mut promote = fixture().await;
-        let shared = promote.inner.shared.clone();
-        let path = Arc::<str>::from("db/promote");
-        let optional = shared.admission.reserve_optional().unwrap();
-        let promotion = shared.admission.reserve_promotion(&path).unwrap();
-        let owner = Arc::new(PathChanges::default());
-        let (latest, pending) = owner.snapshot();
-        assert!(!pending);
-        assert_eq!(
-            fail_work(
-                &mut promote,
-                Work::Promote {
-                    owner,
-                    latest,
-                    optional,
-                    promotion,
-                },
-            )
-            .await,
-            ControlFlow::Continue(())
-        );
-
-        let mut shutdown = fixture().await;
-        assert_eq!(
-            fail_work(&mut shutdown, Work::Shutdown).await,
-            ControlFlow::Break(())
-        );
+        assert!(!replaced.is_pending());
+        assert!(!invalidated.is_pending());
+        assert_eq!(capacity(&open.shared), open.full);
+        // The clean shutdown fails too, and the worker stops after it.
+        cache.shutdown().await;
     }
 
     #[tokio::test]
@@ -1003,8 +1015,7 @@ mod tests {
                 completion,
                 optional,
             },
-            (0, 0, 0),
-            0,
+            None,
         )
         .await;
         assert!(result.await.is_err());
@@ -1018,20 +1029,11 @@ mod tests {
             &mut replace,
             Work::Replace {
                 path: Arc::from("db/replace"),
-                encoded: EncodedBody {
-                    revision: b"r1".to_vec(),
-                    body: b"body".to_vec(),
-                    evidence: PersistedEvidence {
-                        current_after: point(1),
-                        start: None,
-                        parts: PartStarts::default(),
-                    },
-                },
+                encoded: encoded(b"r1", b"body"),
                 change,
                 payload,
             },
-            (0, 0, 0),
-            1,
+            Some(&owner),
         )
         .await;
         assert!(!owner.is_pending());
@@ -1046,8 +1048,7 @@ mod tests {
                 path: Arc::from("db/invalidate"),
                 change,
             },
-            (0, 0, 0),
-            1,
+            Some(&owner),
         )
         .await;
         assert!(!owner.is_pending());
@@ -1068,104 +1069,52 @@ mod tests {
                 optional,
                 promotion,
             },
-            (0, 0, 1),
-            0,
+            None,
         )
         .await;
 
         let mut shutdown = fixture().await;
-        cancel_work(&mut shutdown, Work::Shutdown, (0, 0, 0), 0).await;
+        cancel_work(&mut shutdown, Work::Shutdown, None).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelling_worker_drops_in_flight_and_queued_reservations() {
-        let mut fixture = fixture().await;
-        let shared = fixture.inner.shared.clone();
-        let mut pause = fixture.media.pause_next_operation();
-
-        let active_owner = Arc::new(PathChanges::default());
-        let active_change = shared.change_limit.begin(active_owner.clone()).unwrap();
-        let active_payload = shared.admission.reserve_payload(111).unwrap();
-        fixture.inner.enqueue_required(Work::Replace {
-            path: Arc::from("db/active"),
-            encoded: EncodedBody {
-                revision: b"r1".to_vec(),
-                body: b"body".to_vec(),
-                evidence: PersistedEvidence {
-                    current_after: point(1),
-                    start: None,
-                    parts: PartStarts::default(),
-                },
-            },
-            change: active_change,
-            payload: active_payload,
-        });
-        let worker = fixture.worker.take().unwrap();
-        let task = tokio::spawn(worker.run());
+        let open = open_cache(Duration::from_millis(100)).await;
+        let cache = &open.cache;
+        let mut pause = open.media.pause_next_operation();
+        let active = Arc::new(PathChanges::default());
+        let change = cache.begin_change("db/active", active.clone()).unwrap();
+        assert!(cache.replace(Arc::from("db/active"), encoded(b"r1", b"body"), change));
         pause.wait_until_entered().await;
 
-        let (lookup_completion, lookup_result) = oneshot::channel();
-        assert!(
-            fixture
-                .inner
-                .enqueue_optional(move |optional| Work::Lookup {
-                    path: Arc::from("db/lookup"),
-                    completion: lookup_completion,
-                    optional,
-                })
-        );
+        // The first poll queues the lookup.
+        let mut lookup = std::pin::pin!(cache.lookup(Arc::from("db/lookup")));
+        std::future::poll_fn(|cx| {
+            assert!(lookup.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let replaced = Arc::new(PathChanges::default());
+        let change = cache.begin_change("db/replace", replaced.clone()).unwrap();
+        assert!(cache.replace(Arc::from("db/replace"), encoded(b"r2", b"queued"), change));
+        let invalidated = Arc::new(PathChanges::default());
+        let change = cache
+            .begin_change("db/invalidate", invalidated.clone())
+            .unwrap();
+        cache.invalidate(Arc::from("db/invalidate"), change);
+        queue_promotion(cache, "db/promote");
+        assert!(capacity(&open.shared).promotions < open.full.promotions);
 
-        let replace_owner = Arc::new(PathChanges::default());
-        let replace_change = shared.change_limit.begin(replace_owner.clone()).unwrap();
-        let replace_payload = shared.admission.reserve_payload(123).unwrap();
-        fixture.inner.enqueue_required(Work::Replace {
-            path: Arc::from("db/replace"),
-            encoded: EncodedBody {
-                revision: b"r2".to_vec(),
-                body: b"queued".to_vec(),
-                evidence: PersistedEvidence {
-                    current_after: point(2),
-                    start: None,
-                    parts: PartStarts::default(),
-                },
-            },
-            change: replace_change,
-            payload: replace_payload,
-        });
-
-        let invalidate_owner = Arc::new(PathChanges::default());
-        let invalidate_change = shared.change_limit.begin(invalidate_owner.clone()).unwrap();
-        fixture.inner.enqueue_required(Work::Invalidate {
-            path: Arc::from("db/invalidate"),
-            change: invalidate_change,
-        });
-
-        let promotion_path = Arc::<str>::from("db/promote");
-        let promotion = shared.admission.reserve_promotion(&promotion_path).unwrap();
-        let promotion_owner = Arc::new(PathChanges::default());
-        let (latest, pending) = promotion_owner.snapshot();
-        assert!(!pending);
-        assert!(
-            fixture
-                .inner
-                .enqueue_optional(move |optional| Work::Promote {
-                    owner: promotion_owner,
-                    latest,
-                    optional,
-                    promotion,
-                })
-        );
-
-        assert_eq!(shared.admission.reservation_counts(), (123, 2, 1));
-        assert_eq!(shared.change_limit.pending_count(), 3);
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        // The worker stays in the paused media call, so the shutdown times out
+        // and aborts it.
+        cache.shutdown().await;
+        // The lookup ends when the aborted worker drops its queue.
+        assert!(lookup.await.is_none());
         pause.resume();
 
-        assert_no_reservations(&shared);
-        assert!(!active_owner.is_pending());
-        assert!(!replace_owner.is_pending());
-        assert!(!invalidate_owner.is_pending());
-        assert!(lookup_result.await.is_err());
+        assert!(!active.is_pending());
+        assert!(!replaced.is_pending());
+        assert!(!invalidated.is_pending());
+        assert_eq!(capacity(&open.shared), open.full);
     }
 }

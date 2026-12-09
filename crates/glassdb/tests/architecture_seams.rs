@@ -270,3 +270,87 @@ fn the_public_crate_uses_only_public_storage_items() {
          (docs/architecture.md, \"Crates and boundaries\")",
     );
 }
+
+/// Reports whether `line` is an attribute that compiles its item only for
+/// tests: `#[cfg(test)]`, or `#[cfg(all(...))]` with `test` in it.
+fn is_test_only_attribute(line: &str) -> bool {
+    line == "#[cfg(test)]"
+        || line.starts_with("#[cfg(all(")
+            && contains_word(line, "test")
+            && !line.contains("not(test")
+}
+
+/// Reports whether `item` declares a module of tests: a module in its own
+/// file, or an inline module named `tests` or `<name>_tests`.
+fn is_test_module(item: &str) -> bool {
+    let item = item.strip_prefix("pub(crate) ").unwrap_or(item);
+    let Some(name) = item.strip_prefix("mod ") else {
+        return false;
+    };
+    name.ends_with(';')
+        || name
+            .strip_suffix(" {")
+            .is_some_and(|name| name == "tests" || name.ends_with("_tests"))
+}
+
+/// Returns the line numbers of the test-only attributes in `source` that are
+/// not on a module of tests. Any other item gives the tests a way into
+/// production code.
+fn test_only_items(source: &RustSource) -> Vec<usize> {
+    let lines: Vec<_> = source.text.lines().map(str::trim_start).collect();
+    let mut items = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !is_test_only_attribute(line) {
+            continue;
+        }
+        let item = lines[idx + 1..]
+            .iter()
+            .find(|line| !line.starts_with("#["))
+            .unwrap_or(&"");
+        if !is_test_module(item) {
+            items.push(idx + 1);
+        }
+    }
+    items
+}
+
+/// The kinds of a `#[cfg(test)]` item in production code
+/// (docs/guides/change-standards.md, "Tests").
+const TEST_ONLY_KINDS: &[&str] = &["// Probe: ", "// Fixture: "];
+
+/// Reports whether a comment that starts with a kind from `TEST_ONLY_KINDS`
+/// is above the attributes and the doc comments of the item at the 1-based
+/// `line_number`.
+fn names_test_only_kind(source: &RustSource, line_number: usize) -> bool {
+    let is_comment = |line: &&str| line.starts_with("//") && !line.starts_with("///");
+    let lines: Vec<_> = source.text.lines().take(line_number - 1).collect();
+    let mut above = lines
+        .iter()
+        .map(|line| line.trim_start())
+        .rev()
+        .skip_while(|line| line.starts_with("#[") || line.starts_with("///"))
+        .peekable();
+    let mut first = None;
+    while let Some(line) = above.next_if(is_comment) {
+        first = Some(line);
+    }
+    first.is_some_and(|line| TEST_ONLY_KINDS.iter().any(|kind| line.starts_with(kind)))
+}
+
+#[test]
+fn each_test_only_item_says_why() {
+    let mut violations = Vec::new();
+    for source in production_sources(&["crates"]) {
+        for line_number in test_only_items(&source) {
+            if !names_test_only_kind(&source, line_number) {
+                violations.push(format!("{}:{line_number}", source.path.display()));
+            }
+        }
+    }
+    assert_no_violations(
+        violations,
+        "a test-only item in production code needs a `// Probe: <why no public \
+         signal exists>` or `// Fixture: <what it sets up>` comment above it \
+         (docs/guides/change-standards.md, \"Tests\")",
+    );
+}

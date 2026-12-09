@@ -4,14 +4,6 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-fn causes(sp: &Restructurer) -> Vec<CandidateCause> {
-    sp.candidates
-        .drain()
-        .into_iter()
-        .map(|candidate| candidate.cause)
-        .collect()
-}
-
 // Gives `sp` the signals that not every policy uses: an inline pressure, and
 // lost leaf CASes on one key.
 fn send_policy_signals(sp: &Restructurer) {
@@ -31,14 +23,11 @@ async fn the_writers_policy_queues_inline_pressure_and_contention_splits() {
     let sp = restructurer_with_topology(&s, &bg, topology);
 
     send_policy_signals(&sp);
+    sp.run_once().await;
 
-    let causes = causes(&sp);
-    assert!(causes.iter().any(|cause| cause.is_inline_pressure()));
-    assert!(
-        causes
-            .iter()
-            .any(|cause| matches!(cause, CandidateCause::Split(SplitReason::Contention { .. })))
-    );
+    let splits = sp.stats_and_reset().splits;
+    assert!(splits.inline_pressure.candidates > 0);
+    assert!(splits.contention.candidates > 0);
 }
 
 // The size causes split only for the leaf sizes: inline pressure splits, and
@@ -52,12 +41,9 @@ async fn the_size_causes_queue_only_size_splits() {
     let sp = restructurer_with_topology(&s, &bg, topology);
 
     send_policy_signals(&sp);
+    sp.run_once().await;
 
-    let causes = causes(&sp);
-    assert!(causes.iter().any(|cause| cause.is_inline_pressure()));
-    assert!(
-        !causes
-            .iter()
-            .any(|cause| matches!(cause, CandidateCause::Split(SplitReason::Contention { .. })))
-    );
+    let splits = sp.stats_and_reset().splits;
+    assert!(splits.inline_pressure.candidates > 0);
+    assert_eq!(splits.contention.candidates, 0);
 }

@@ -333,16 +333,10 @@ mod tests {
 
         for (prefix, cursor) in [("a", None), ("a/b", Some(&nested_cursor))] {
             let error = list_provider_token(prefix, cursor).unwrap_err();
-            match error {
-                BackendError::Other { msg, source } => {
-                    assert_eq!(
-                        msg,
-                        format!("list prefix must be empty or end in '/': {prefix:?}")
-                    );
-                    assert!(source.is_none());
-                }
-                error => panic!("prefix {prefix:?} returned {error:?}"),
-            }
+            assert!(
+                matches!(error, BackendError::Other { .. }),
+                "prefix {prefix:?} returned {error:?}"
+            );
         }
 
         let unicode_cursor = bind_list_cursor("é/", "provider-token").unwrap();

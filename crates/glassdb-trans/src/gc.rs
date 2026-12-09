@@ -1365,6 +1365,8 @@ impl GcHints {
         }
     }
 
+    // Probe: the GC admits hints in the background, so the queue is the only
+    // signal that a test can read at a fixed point.
     #[cfg(test)]
     pub(crate) fn pending(&self) -> Vec<TxId> {
         self.queue.lock().unwrap().iter().cloned().collect()

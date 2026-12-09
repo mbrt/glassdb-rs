@@ -77,13 +77,6 @@ pub(crate) struct TransactionCpu {
 }
 
 impl TransactionCpu {
-    /// Adds no model time.
-    #[cfg(test)]
-    pub(crate) const ZERO: Self = Self {
-        unit: Duration::ZERO,
-        jitter: false,
-    };
-
     /// Returns the model time of a transaction of `units` units of CPU work.
     /// With jitter, it is uniform within [`CPU_JITTER`] of its mean. A
     /// transaction costs at least one unit, so that a transaction with no
@@ -232,12 +225,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_zero_charge_takes_no_core() {
         let cores = Cores::new();
-        let _all = cores
-            .0
-            .acquire_many(u32::try_from(VIRTUAL_CORES_PER_INSTANCE).unwrap())
-            .await
-            .unwrap();
+        for _ in 0..VIRTUAL_CORES_PER_INSTANCE {
+            let cores = cores.clone();
+            tokio::spawn(async move { cores.spend(Duration::from_secs(3600)).await });
+        }
+        tokio::task::yield_now().await;
+        let busy = cores.spend(Duration::from_millis(1));
+        assert!(futures::poll!(std::pin::pin!(busy)).is_pending());
+
         // Real time charges nothing, so it never waits for a core.
-        cores.spend(Duration::ZERO).await;
+        let zero = cores.spend(Duration::ZERO);
+        assert!(futures::poll!(std::pin::pin!(zero)).is_ready());
     }
 }

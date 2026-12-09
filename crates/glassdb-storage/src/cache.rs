@@ -565,198 +565,226 @@ mod tests {
         TestEntry(s.to_string())
     }
 
-    // The behavior tests drive a single shard directly so they are independent
-    // of the host's shard count.
+    /// Returns a cache whose shard 0 has a budget of `per_shard` bytes. The
+    /// behavior tests use only keys from [`k`], so that each one sees a single
+    /// eviction order on any host.
+    fn one_shard<V: Weighable + Clone>(per_shard: usize) -> Cache<String, V> {
+        Cache::new(per_shard * shard::count())
+    }
+
+    /// Returns a key in shard 0 that starts with `name`.
+    fn k(name: &str) -> String {
+        (0..)
+            .map(|i| format!("{name}{i}"))
+            .find(|key| shard_index(key.as_str(), shard::count()) == 0)
+            .unwrap()
+    }
+
     #[test]
     fn get_set() {
-        let c = CacheShard::new(100);
+        let c = one_shard(100);
+        let a = k("a");
         assert_eq!(c.size(), 0);
-        c.set(L, "a", e("foo"));
-        assert_eq!(c.get(L, "a"), Some(e("foo")));
+        c.set(L, &a, e("foo"));
+        assert_eq!(c.get(L, &a), Some(e("foo")));
         assert_eq!(c.size(), 3);
-        c.set(L, "a", e("barbaz"));
-        assert_eq!(c.get(L, "a"), Some(e("barbaz")));
+        c.set(L, &a, e("barbaz"));
+        assert_eq!(c.get(L, &a), Some(e("barbaz")));
         assert_eq!(c.size(), 6);
     }
 
     #[test]
     fn delete() {
-        let c = CacheShard::new(100);
-        c.set(L, "k1", e("k1"));
-        c.set(L, "k2", e("k2"));
+        let c = one_shard(100);
+        let (k1, k2) = (k("k1_"), k("k2_"));
+        c.set(L, &k1, e("k1"));
+        c.set(L, &k2, e("k2"));
         assert_eq!(c.size(), 4);
-        c.delete(L, "k1");
-        assert_eq!(c.get(L, "k1"), None);
-        assert!(c.get(L, "k2").is_some());
+        c.delete(L, &k1);
+        assert_eq!(c.get(L, &k1), None);
+        assert!(c.get(L, &k2).is_some());
         assert_eq!(c.size(), 2);
     }
 
     #[test]
     fn update_existing() {
-        let c = CacheShard::new(100);
-        c.set(L, "a", e("foo"));
+        let c = one_shard(100);
+        let a = k("a");
+        c.set(L, &a, e("foo"));
         assert_eq!(c.size(), 3);
-        c.update(L, "a", |_| Some(e("barbaz")));
-        assert_eq!(c.get(L, "a"), Some(e("barbaz")));
+        c.update(L, &a, |_| Some(e("barbaz")));
+        assert_eq!(c.get(L, &a), Some(e("barbaz")));
         assert_eq!(c.size(), 6);
-        c.update(L, "a", |_| Some(e("x")));
-        assert_eq!(c.get(L, "a"), Some(e("x")));
+        c.update(L, &a, |_| Some(e("x")));
+        assert_eq!(c.get(L, &a), Some(e("x")));
         assert_eq!(c.size(), 1);
     }
 
     #[test]
     fn update_new() {
-        let c = CacheShard::new(100);
-        c.update(L, "a", |old| {
+        let c = one_shard(100);
+        let a = k("a");
+        c.update(L, &a, |old| {
             assert!(old.is_none());
             Some(e("bar"))
         });
-        assert_eq!(c.get(L, "a"), Some(e("bar")));
+        assert_eq!(c.get(L, &a), Some(e("bar")));
         assert_eq!(c.size(), 3);
     }
 
     #[test]
     fn update_delete() {
-        let c = CacheShard::new(100);
-        c.set(L, "a", e("foo"));
-        c.update(L, "a", |_| None);
-        assert_eq!(c.get(L, "a"), None);
+        let c = one_shard(100);
+        let a = k("a");
+        c.set(L, &a, e("foo"));
+        c.update(L, &a, |_| None);
+        assert_eq!(c.get(L, &a), None);
         assert_eq!(c.size(), 0);
     }
 
     #[test]
     fn update_nope() {
-        let c: CacheShard<String, TestEntry> = CacheShard::new(100);
-        c.update(L, "a", |old| {
+        let c: Cache<String, TestEntry> = one_shard(100);
+        let a = k("a");
+        c.update(L, &a, |old| {
             assert!(old.is_none());
             None
         });
+        assert_eq!(c.get(L, &a), None);
         assert_eq!(c.size(), 0);
     }
 
     #[test]
     fn update_with_result_updates_and_returns() {
-        let c = CacheShard::new(100);
-        c.set(L, "a", e("before"));
+        let c = one_shard(100);
+        let a = k("a");
+        c.set(L, &a, e("before"));
 
-        let previous = c.update_with_result(L, "a", |old| (Some(e("after")), old));
+        let previous = c.update_with_result(L, &a, |old| (Some(e("after")), old));
 
         assert_eq!(previous, Some(e("before")));
-        assert_eq!(c.get(L, "a"), Some(e("after")));
+        assert_eq!(c.get(L, &a), Some(e("after")));
     }
 
     #[test]
     fn evicts_the_oldest_when_no_entry_was_hit() {
         // Budget for two 3-byte entries.
-        let c = CacheShard::new(6);
-        c.set(L, "a", e("aaa"));
-        c.set(L, "b", e("bbb"));
+        let c = one_shard(6);
+        let (a, b, cc) = (k("a"), k("b"), k("c"));
+        c.set(L, &a, e("aaa"));
+        c.set(L, &b, e("bbb"));
         assert_eq!(c.size(), 6);
         // A new entry counts as used, so the eviction for "c" clears every
         // bit, and then removes the oldest ("a").
-        c.set(L, "c", e("ccc"));
-        assert_eq!(c.get(L, "a"), None);
-        assert!(c.get(L, "b").is_some());
-        assert!(c.get(L, "c").is_some());
+        c.set(L, &cc, e("ccc"));
+        assert_eq!(c.get(L, &a), None);
+        assert!(c.get(L, &b).is_some());
+        assert!(c.get(L, &cc).is_some());
         assert_eq!(c.size(), 6);
     }
 
     #[test]
     fn a_hit_gives_the_oldest_entry_a_second_chance() {
         // Budget for two 3-byte entries.
-        let c = CacheShard::new(6);
-        c.set(L, "a", e("aaa"));
-        c.set(L, "b", e("bbb"));
+        let c = one_shard(6);
+        let (a, b, cc, d) = (k("a"), k("b"), k("c"), k("d"));
+        c.set(L, &a, e("aaa"));
+        c.set(L, &b, e("bbb"));
         // The eviction for "c" clears the bits of "b" and "c", and removes
         // "a", the oldest.
-        c.set(L, "c", e("ccc"));
+        c.set(L, &cc, e("ccc"));
         assert_eq!(c.size(), 6);
-        c.get(L, "b");
+        c.get(L, &b);
         // "b" is now the oldest, but a hit read it, so "c" goes first.
-        c.set(L, "d", e("ddd"));
-        assert_eq!(c.get(L, "c"), None);
-        assert_eq!(c.get(L, "b"), Some(e("bbb")));
-        assert_eq!(c.get(L, "d"), Some(e("ddd")));
+        c.set(L, &d, e("ddd"));
+        assert_eq!(c.get(L, &cc), None);
+        assert_eq!(c.get(L, &b), Some(e("bbb")));
+        assert_eq!(c.get(L, &d), Some(e("ddd")));
         assert_eq!(c.size(), 6);
     }
 
     #[test]
     fn the_two_slots_of_a_path_are_separate_entries() {
-        let c = CacheShard::new(100);
-        c.set(Slot::Latest, "p", e("new"));
-        c.set(Slot::Earlier, "p", e("older"));
-        assert_eq!(c.get(Slot::Latest, "p"), Some(e("new")));
-        assert_eq!(c.get(Slot::Earlier, "p"), Some(e("older")));
+        let c = one_shard(100);
+        let p = k("p");
+        c.set(Slot::Latest, &p, e("new"));
+        c.set(Slot::Earlier, &p, e("older"));
+        assert_eq!(c.get(Slot::Latest, &p), Some(e("new")));
+        assert_eq!(c.get(Slot::Earlier, &p), Some(e("older")));
         assert_eq!(c.size(), 8);
-        c.delete(Slot::Latest, "p");
-        assert_eq!(c.get(Slot::Latest, "p"), None);
-        assert_eq!(c.get(Slot::Earlier, "p"), Some(e("older")));
+        c.delete(Slot::Latest, &p);
+        assert_eq!(c.get(Slot::Latest, &p), None);
+        assert_eq!(c.get(Slot::Earlier, &p), Some(e("older")));
         assert_eq!(c.size(), 5);
     }
 
     #[test]
     fn update_both_moves_a_value_between_the_slots_in_one_step() {
-        let c = CacheShard::new(100);
-        c.set(Slot::Latest, "p", e("aaa"));
-        let (result, evicted) = c.update_both_evicting("p", |latest, earlier| {
+        let c = one_shard(100);
+        let p = k("p");
+        c.set(Slot::Latest, &p, e("aaa"));
+        let result = c.update_both(p.as_str(), |latest, earlier| {
             assert_eq!(earlier, None);
             (Some(e("bbbb")), latest, 7)
         });
         assert_eq!(result, 7);
-        assert!(evicted.is_empty());
-        assert_eq!(c.get(Slot::Latest, "p"), Some(e("bbbb")));
-        assert_eq!(c.get(Slot::Earlier, "p"), Some(e("aaa")));
+        assert_eq!(c.get(Slot::Latest, &p), Some(e("bbbb")));
+        assert_eq!(c.get(Slot::Earlier, &p), Some(e("aaa")));
         assert_eq!(c.size(), 7);
-        c.get(Slot::Earlier, "p");
-        c.update_both_evicting("p", |_, _| (Some(e("cccc")), None, ()));
-        assert_eq!(c.get(Slot::Earlier, "p"), Some(e("aaa")));
+        c.get(Slot::Earlier, &p);
+        c.update_both(p.as_str(), |_, _| (Some(e("cccc")), None, ()));
+        assert_eq!(c.get(Slot::Earlier, &p), Some(e("aaa")));
     }
 
     #[test]
     fn the_slots_of_a_path_leave_separately() {
-        let c = CacheShard::new(6);
-        c.set(Slot::Earlier, "p", e("aaa"));
-        c.set(Slot::Latest, "p", e("bbb"));
+        let c = one_shard(6);
+        let (p, q) = (k("p"), k("q"));
+        c.set(Slot::Earlier, &p, e("aaa"));
+        c.set(Slot::Latest, &p, e("bbb"));
         // The earlier slot is the oldest entry, so it leaves alone.
-        c.set(Slot::Latest, "q", e("ccc"));
-        assert_eq!(c.get(Slot::Earlier, "p"), None);
-        assert_eq!(c.get(Slot::Latest, "p"), Some(e("bbb")));
+        c.set(Slot::Latest, &q, e("ccc"));
+        assert_eq!(c.get(Slot::Earlier, &p), None);
+        assert_eq!(c.get(Slot::Latest, &p), Some(e("bbb")));
         // The latest slot of "p" is now the oldest, and a hit read it, so
         // "q" leaves first.
-        c.set(Slot::Earlier, "p", e("ddd"));
-        assert_eq!(c.get(Slot::Latest, "q"), None);
-        assert_eq!(c.get(Slot::Latest, "p"), Some(e("bbb")));
-        assert_eq!(c.get(Slot::Earlier, "p"), Some(e("ddd")));
+        c.set(Slot::Earlier, &p, e("ddd"));
+        assert_eq!(c.get(Slot::Latest, &q), None);
+        assert_eq!(c.get(Slot::Latest, &p), Some(e("bbb")));
+        assert_eq!(c.get(Slot::Earlier, &p), Some(e("ddd")));
     }
 
     #[test]
     fn rejects_an_entry_larger_than_the_budget() {
-        let c = CacheShard::new(2);
-        c.set(L, "a", e("aaaa"));
-        assert_eq!(c.get(L, "a"), None);
+        let c = one_shard(2);
+        let a = k("a");
+        c.set(L, &a, e("aaaa"));
+        assert_eq!(c.get(L, &a), None);
         assert_eq!(c.size(), 0);
     }
 
     #[test]
     fn oversized_entry_does_not_evict_other_keys() {
-        let c = CacheShard::new(3);
-        c.set(L, "kept", e("fit"));
-        c.set(L, "large", e("large"));
-        assert_eq!(c.get(L, "kept"), Some(e("fit")));
-        assert_eq!(c.get(L, "large"), None);
+        let c = one_shard(3);
+        let (kept, large) = (k("kept"), k("large"));
+        c.set(L, &kept, e("fit"));
+        c.set(L, &large, e("large"));
+        assert_eq!(c.get(L, &kept), Some(e("fit")));
+        assert_eq!(c.get(L, &large), None);
         assert_eq!(c.size(), 3);
     }
 
     #[test]
     fn oversized_update_removes_old_value_and_returns_its_result() {
-        let c = CacheShard::new(3);
-        c.set(L, "a", e("old"));
-        let result = c.update_with_result(L, "a", |_| (Some(e("large")), 42));
+        let c = one_shard(3);
+        let a = k("a");
+        c.set(L, &a, e("old"));
+        let result = c.update_with_result(L, &a, |_| (Some(e("large")), 42));
         assert_eq!(result, 42);
-        assert_eq!(c.get(L, "a"), None);
+        assert_eq!(c.get(L, &a), None);
         assert_eq!(c.size(), 0);
-        c.set(L, "a", e("new"));
-        assert_eq!(c.get(L, "a"), Some(e("new")));
+        c.set(L, &a, e("new"));
+        assert_eq!(c.get(L, &a), Some(e("new")));
         assert_eq!(c.size(), 3);
     }
 
@@ -770,6 +798,9 @@ mod tests {
         assert_eq!(c.size(), 0);
     }
 
+    // The overflow tests drive one shard, because a `Cache` splits its budget
+    // across the shards, so a shard of a multi-shard cache cannot have a
+    // budget near `usize::MAX`.
     #[test]
     fn accounts_for_usize_max_weight() {
         let c = CacheShard::new(usize::MAX);
@@ -812,12 +843,6 @@ mod tests {
         assert_eq!(c.size(), 2);
     }
 
-    #[test]
-    #[should_panic(expected = "cache weight removal exceeds the accounted size")]
-    fn weight_removal_underflow_panics() {
-        replace_weight(0, 1, 0);
-    }
-
     // Returns `count` distinct keys that hash to the given shard.
     fn keys_for_shard(target: usize, n: usize, count: usize) -> Vec<String> {
         let mut res = Vec::new();
@@ -832,11 +857,15 @@ mod tests {
         res
     }
 
+    // The shard count comes from the host parallelism, and no constructor sets
+    // it. The simulation has one shard, so the test cannot run there. A native
+    // host with one CPU also has one shard and skips the test.
+    #[cfg(not(sim))]
     #[test]
     fn sharded() {
         let n = shard::count();
         if n < 2 {
-            return; // sharded behavior requires parallelism >= 2
+            return;
         }
         // Per-shard budget of exactly 6 bytes.
         let c = Cache::new(6 * n);

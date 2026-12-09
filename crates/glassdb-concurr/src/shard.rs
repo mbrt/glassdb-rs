@@ -16,7 +16,7 @@ static SHARD_COUNT: OnceLock<usize> = OnceLock::new();
 /// Returns the recommended number of shards: the next power of two greater than
 /// or equal to the available parallelism (the Rust analog of `GOMAXPROCS`).
 pub fn count() -> usize {
-    *SHARD_COUNT.get_or_init(|| next_pow2(rt::available_parallelism()))
+    *SHARD_COUNT.get_or_init(|| rt::available_parallelism().next_power_of_two())
 }
 
 /// Returns the shard index for `key` given `n` shards. `n` must be a power of
@@ -90,19 +90,6 @@ fn fnv1a(key: &[u8]) -> u32 {
     h
 }
 
-/// Returns the smallest power of two greater than or equal to `n`, returning 1
-/// for `n <= 1`.
-fn next_pow2(n: usize) -> usize {
-    if n <= 1 {
-        return 1;
-    }
-    let mut p = 1;
-    while p < n {
-        p <<= 1;
-    }
-    p
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,14 +99,6 @@ mod tests {
         let n = count();
         assert!(n >= 1);
         assert_eq!(n & (n - 1), 0, "count() must be a power of two, got {n}");
-    }
-
-    #[test]
-    fn next_pow2_table() {
-        let cases = [(0, 1), (1, 1), (2, 2), (3, 4), (5, 8), (8, 8), (9, 16)];
-        for (input, want) in cases {
-            assert_eq!(next_pow2(input), want, "next_pow2({input})");
-        }
     }
 
     #[test]

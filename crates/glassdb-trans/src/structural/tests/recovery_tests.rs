@@ -348,6 +348,9 @@ async fn recovery_retries_a_cached_preparing_intent_after_the_peer_publishes_rea
     assert_eq!(record.topology_participants().count(), 0);
 }
 
+// A deterministic regression test: `Restructurer::run_once` gives no point to
+// settle the participant between intent preparation and node creation, so the
+// test drives the change lifecycle directly.
 #[tokio::test]
 async fn settlement_cancels_a_prepared_split_before_node_creation() {
     let recorder = RecordingBackend::new(Arc::new(MemoryBackend::new()));

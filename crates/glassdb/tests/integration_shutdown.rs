@@ -304,6 +304,9 @@ fn cold_name(execution: usize) -> String {
 
 /// If ordinary finalization fails, the body outcome still wins and the armed
 /// guard transfers the held identity to managed retirement.
+///
+/// No public trigger starts locked validation, so the test replays the body
+/// `LOCKED_READS_AFTER` times to reach it.
 #[tokio::test(start_paused = true)]
 async fn failed_finalization_keeps_the_retirement_guard_armed() {
     use std::time::Duration;

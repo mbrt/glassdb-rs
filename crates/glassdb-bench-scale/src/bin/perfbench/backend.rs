@@ -254,8 +254,10 @@ mod tests {
             elapsed.push(start.elapsed());
         }
         assert_eq!(elapsed[0], elapsed[1]);
-        assert!(elapsed[0] >= Duration::from_millis(57));
-        assert!(elapsed[0] <= Duration::from_millis(58));
+        // The timer rounds a sleep up to the next millisecond.
+        let read = gcs_delays().latency.read.mean;
+        assert!(elapsed[0] >= read, "{elapsed:?}");
+        assert!(elapsed[0] <= read + Duration::from_millis(1), "{elapsed:?}");
 
         // The object limiter admits an initial burst. Check the next window
         // after that burst has used more than its one-write-per-second budget.

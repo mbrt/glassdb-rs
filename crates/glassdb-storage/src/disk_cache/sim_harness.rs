@@ -570,35 +570,28 @@ mod sim_tests {
                 state.dispatch(command).await;
             }
             // Corrupt the high byte of the slot's `current_after`, which is
-            // zero. The Corrupt command selects the offset from its argument.
+            // zero.
             let bytes = state.media.durable_bytes().unwrap();
             let target = slot_point_offset(&bytes, 1) as u64 + 7;
-            let written = bytes.iter().rposition(|byte| *byte != 0).unwrap() as u64 + 1;
-            let argument = (0..=u16::MAX)
-                .find(|argument| u64::from(*argument) * 257 % written == target)
-                .expect("an argument selects the target offset");
-            for command in [
-                command(CommandKind::Corrupt, argument, 0x10),
-                command(CommandKind::Open, 0, 0),
-                command(CommandKind::Lookup, 0, 0),
-            ] {
-                state.dispatch(command).await;
-            }
+            state.corrupted |= state.media.corrupt(target, 0x10);
+            assert!(state.corrupted);
             // ADR-045: recovery does not verify slots, so the corrupt point
             // advances the timeline, and the lookup rejects the slot.
+            state.dispatch(command(CommandKind::Open, 0, 0)).await;
             assert!(matches!(
-                state.events[4],
-                DiskCacheEvent::Opened {
+                state.events.last(),
+                Some(DiskCacheEvent::Opened {
                     last_sequence_point: Some(point),
                     ..
-                } if point > 1 << 56
+                }) if *point > 1 << 56
             ));
+            state.dispatch(command(CommandKind::Lookup, 0, 0)).await;
             assert!(matches!(
-                state.events[5],
-                DiskCacheEvent::Lookup {
+                state.events.last(),
+                Some(DiskCacheEvent::Lookup {
                     record_digest: None,
                     ..
-                }
+                })
             ));
         });
     }

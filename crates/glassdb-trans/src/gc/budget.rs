@@ -247,22 +247,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn gc_writes_earn_no_budget() {
+    async fn full_gc_writes_earn_and_spend_no_budget() {
         let fixture = Fixture::new();
         let mut budget = fixture.budget(DEFAULT_BASE_RATE);
         run_checks(&mut budget, &fixture.background);
         fixture.write(60_000).await;
-        // Half of the writes come from a full GC, half from background checks
-        // that the budget already allowed.
-        fixture.full_gc.fetch_add(30_000, Ordering::Relaxed);
-        fixture.background.fetch_add(30_000, Ordering::Relaxed);
+        fixture.full_gc.fetch_add(60_000, Ordering::Relaxed);
 
-        budget.refresh(fixture.at(600));
+        budget.refresh(fixture.at(1));
 
-        // The background writes spend all the budget of 600 s, and the full
-        // GC writes spend none of it.
-        assert!(!budget.allows_checks());
-        assert_eq!(budget.earned, 0.0);
+        // As for an idle instance, GC runs one second of the base rate. Earned
+        // writes would run more checks, and spent writes fewer.
+        assert_eq!(
+            run_checks(&mut budget, &fixture.background),
+            DEFAULT_BASE_RATE as u64
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -270,22 +269,20 @@ mod tests {
         let fixture = Fixture::new();
         let mut budget = fixture.budget(DEFAULT_BASE_RATE);
         // The meter counts a GC write when it starts, before the check that
-        // estimates it completes.
+        // estimates it completes. Until then, the write earns budget.
         fixture.write(1_000).await;
         budget.refresh(fixture.at(1));
-        let earned = budget.earned;
+        assert!(budget.spend_limit() > DEFAULT_BASE_RATE);
+        // The estimate spends what the write earned.
         fixture.background.fetch_add(1_000, Ordering::Relaxed);
         budget.refresh(fixture.at(1));
+        assert_eq!(budget.spend_limit(), DEFAULT_BASE_RATE);
+
+        // The next GC writes are in flight again, but earn nothing.
         fixture.write(1_000).await;
-        fixture.background.fetch_add(1_000, Ordering::Relaxed);
-
         budget.refresh(fixture.at(1));
 
-        assert!(earned > 0.0);
-        assert_eq!(
-            budget.earned, 0.0,
-            "the first writes earned once, then GC spent them"
-        );
+        assert_eq!(budget.spend_limit(), DEFAULT_BASE_RATE);
     }
 
     #[tokio::test(start_paused = true)]

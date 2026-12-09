@@ -17,20 +17,38 @@ use integration_support::{
     read_int_from_tx, rmw, try_read_int, write_int,
 };
 
-fn split_unsafe_boundary_key(policy: &NodeSizePolicy, value: &[u8], fill: u8) -> Vec<u8> {
-    let writer = TxId::with_priority(1, b"boundary");
-    let mut boundary = None;
-    for len in 1..policy.content_limit() {
-        let key = vec![fill; len];
-        let inline = LeafEntry::new(key.clone()).with_current(CurrentState::Inline {
-            writer,
-            value: Arc::from(value),
-        });
-        if policy.key_fits(&key) && !policy.entry_fits_split_budget(&inline) {
-            boundary = Some(key);
+/// Finds the longest key of `fill` bytes that `write` accepts under `policy`.
+/// The probe uses its own database, so the probe keys do not change the
+/// database under test.
+async fn largest_accepted_key(policy: NodeSizePolicy, fill: u8) -> Vec<u8> {
+    let db = Database::builder("probe", mem())
+        .node_size_policy(policy)
+        .open()
+        .await
+        .unwrap();
+    // Each probe writes to its own collection, so accepted keys do not fill
+    // one leaf.
+    let accepts = async |len: usize| {
+        let coll = create_top(&db, format!("probe-{len}").as_bytes()).await;
+        match coll.write(&vec![fill; len], b"v").await {
+            Ok(()) => true,
+            Err(Error::InvalidInput(_)) => false,
+            Err(err) => panic!("unexpected probe error: {err:?}"),
+        }
+    };
+    // Acceptance depends only on the key length and is monotone in it.
+    let (mut accepted, mut rejected) = (1, policy.content_limit());
+    assert!(accepts(accepted).await && !accepts(rejected).await);
+    while rejected - accepted > 1 {
+        let mid = accepted + (rejected - accepted) / 2;
+        if accepts(mid).await {
+            accepted = mid;
+        } else {
+            rejected = mid;
         }
     }
-    boundary.expect("test policy has no accepted key whose inline form exceeds its split budget")
+    db.shutdown().await;
+    vec![fill; accepted]
 }
 
 #[tokio::test(start_paused = true)]
@@ -45,14 +63,16 @@ async fn rw() {
         .await
         .unwrap();
 
+    // Measure only the write and the read, so that the setup does not count.
+    let before = db.stats();
     coll.write(key, val).await.unwrap();
     let buf = coll.read(key).await.unwrap().unwrap();
     assert_eq!(buf, val);
 
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 3);
-    assert_eq!(stats.transactions.writes, 1);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 2);
+    assert_eq!(delta.transactions.writes, 1);
+    assert_eq!(delta.transactions.replays, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -112,14 +132,21 @@ async fn boundary_inline_falls_back_before_it_can_strand_a_leaf() {
         .build()
         .unwrap();
     let inline_value = vec![b'v'; 128];
-    let first = split_unsafe_boundary_key(&policy, &inline_value, b'a');
+    let first = largest_accepted_key(policy, b'a').await;
     let second = vec![b'z'; first.len()];
-    assert!(policy.key_fits(&second));
+    // No public view shows the encoded leaf, so these internal checks guard
+    // against a policy change that makes the test vacuous: the inline form of
+    // the largest accepted key must exceed the split budget, and together with
+    // a second accepted key it must overflow the leaf.
     let boundary_writer = TxId::with_priority(1, b"boundary");
     let inline_entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
         writer: boundary_writer,
         value: Arc::from(inline_value.as_slice()),
     });
+    assert!(
+        !policy.entry_fits_split_budget(&inline_entry),
+        "the inline form of the boundary key must exceed its split budget"
+    );
     let mut create_entry = LeafEntry::new(second.clone());
     create_entry.replace_create_lock(TxId::with_priority(2, b"creator"));
     assert!(
@@ -151,7 +178,9 @@ async fn boundary_inline_falls_back_before_it_can_strand_a_leaf() {
     .await
     .unwrap();
     let direct = (db.stats() - before).direct_commit;
-    assert_eq!(direct.candidates, 1);
+    // Without a candidate, `completed == 0` holds vacuously: the transaction
+    // never tried direct commit, so it could not fall back.
+    assert!(direct.candidates >= 1, "the write must try direct commit");
     assert_eq!(
         direct.completed, 0,
         "the split-unsafe inline value fell back"
@@ -176,6 +205,8 @@ async fn delete() {
         .await
         .unwrap();
 
+    // Measure only the calls below, so that the setup does not count.
+    let before = db.stats();
     coll.write(key, val).await.unwrap();
     coll.delete(key).await.unwrap();
 
@@ -189,10 +220,10 @@ async fn delete() {
     );
 
     // A stale read is a stale read-only transaction (ADR-098).
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 5);
-    assert_eq!(stats.transactions.writes, 2);
-    assert!(stats.transactions.replays <= 1);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 4);
+    assert_eq!(delta.transactions.writes, 2);
+    assert!(delta.transactions.replays <= 1);
 }
 
 /// Regression: reading a found key and deleting that same key in one
@@ -297,13 +328,14 @@ async fn rmw_single() {
     let key = b"key";
 
     let coll = create_top(&db, b"rmw-c").await;
+    let before = db.stats();
     rmw(&db, &coll, key, 30).await.unwrap();
 
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 31);
-    assert_eq!(stats.transactions.reads, 30);
-    assert_eq!(stats.transactions.writes, 30);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 30);
+    assert_eq!(delta.transactions.reads, 30);
+    assert_eq!(delta.transactions.writes, 30);
+    assert_eq!(delta.transactions.replays, 0);
 
     let val = coll.read(key).await.unwrap().unwrap();
     assert_eq!(read_int(&val), 30);
@@ -381,14 +413,14 @@ async fn multiple_rmw_single() {
     let key2 = b"key2";
 
     let coll = create_top(&db, b"multiple-rmw-c").await;
+    let before = db.stats();
     multiple_rmw(&db, &coll, key1, key2, 30).await.unwrap();
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 30);
+    assert_eq!(delta.transactions.replays, 0);
 
     let val = coll.read(key1).await.unwrap().unwrap();
     assert_eq!(read_int(&val), 30);
-
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 32);
-    assert_eq!(stats.transactions.replays, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -438,6 +470,7 @@ async fn concurrent_reads() {
     .unwrap();
 
     // Read all (in parallel) and increment.
+    let before = db.stats();
     for _ in 0..30 {
         db.tx(|tx| async move {
             let vals = join_all(keys.iter().map(|k| tx.read(coll, k))).await;
@@ -454,9 +487,9 @@ async fn concurrent_reads() {
         .unwrap();
     }
 
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 32);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 30);
+    assert_eq!(delta.transactions.replays, 0);
 
     for k in keys {
         let b = coll.read(k).await.unwrap().unwrap();
@@ -481,6 +514,7 @@ async fn stale_read() {
     let max_behind = (staleness.as_millis() / sleep_time.as_millis()) as i64 + 1;
 
     let coll = &coll;
+    let before = db.stats();
     for i in 0..30i64 {
         // Increment the value. The read avoids making this a blind write.
         db.tx(|tx| async move {
@@ -501,9 +535,9 @@ async fn stale_read() {
     }
 
     // Each stale read is a stale read-only transaction (ADR-098).
-    let stats = db.stats();
-    assert_eq!(stats.transactions.completed, 61);
-    assert_eq!(stats.transactions.replays, 0);
+    let delta = db.stats() - before;
+    assert_eq!(delta.transactions.completed, 60);
+    assert_eq!(delta.transactions.replays, 0);
 }
 #[tokio::test(start_paused = true)]
 async fn builder_custom_options() {

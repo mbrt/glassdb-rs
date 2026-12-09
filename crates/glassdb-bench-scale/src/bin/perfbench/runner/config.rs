@@ -591,18 +591,11 @@ fn parse_assignment(text: &str) -> Result<(String, Value), Box<dyn Error>> {
     Ok((path, value))
 }
 
+// Fixture: the tests load the experiments of the repository.
 /// The experiments of the repository.
 #[cfg(test)]
-pub(crate) const REPOSITORY_EXPERIMENTS: &str =
+const REPOSITORY_EXPERIMENTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../hack/perf/experiments");
-
-/// Returns the file of the repository experiment `name`.
-#[cfg(test)]
-pub(crate) fn repository_experiment(name: &str) -> PathBuf {
-    let path = Path::new(REPOSITORY_EXPERIMENTS).join(format!("{name}.toml"));
-    assert!(path.is_file(), "no repository experiment {name:?}");
-    path
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -978,20 +971,31 @@ pub(crate) mod tests {
     #[test]
     fn only_keeps_one_value_of_an_axis_in_each_experiment_that_has_it() -> Result<(), Box<dyn Error>>
     {
+        let dir = write(&[
+            (
+                "phased.toml",
+                "[[axes]]\nname = \"phase\"\nvalues = [\
+                 { label = \"fill\", set = { \"cell.workers\" = 1 } }, \
+                 { label = \"pressure\", set = { \"cell.workers\" = 2 } }]\n",
+            ),
+            (
+                "other.toml",
+                "[[axes]]\npath = \"cell.affinity\"\nvalues = [0, 100]\n",
+            ),
+        ]);
         let mut selection = Selection {
-            experiments: vec![
-                repository_experiment("inline-pressure"),
-                repository_experiment("read-warm"),
-            ],
+            experiments: vec![dir.join("phased.toml"), dir.join("other.toml")],
             only: vec!["phase=pressure".into()],
             ..Selection::default()
         };
         let resolved = selection.resolve()?;
-        assert_eq!(resolved[0].points().len(), 1);
-        assert_eq!(resolved[1].points().len(), 1);
+        let phased = resolved[0].points();
+        assert_eq!(phased.len(), 1);
+        assert_eq!(phased[0].labels, [("phase".into(), "pressure".into())]);
+        assert_eq!(resolved[1].points().len(), 2);
         for (only, message) in [
             ("phase=missing", "has no value"),
-            ("case=read-warm", "no experiment has axis"),
+            ("case=pressure", "no experiment has axis"),
         ] {
             selection.only = vec![only.into()];
             let error = selection.resolve().expect_err(only).to_string();

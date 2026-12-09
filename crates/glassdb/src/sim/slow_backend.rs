@@ -81,6 +81,8 @@ impl SlowMutationController {
         Some(self.plan.duration)
     }
 
+    // Probe: the elapsed time shows only that the delay ended. This shows that
+    // it started before the mutation landed.
     #[cfg(test)]
     fn injected(&self) -> bool {
         self.injected.load(Ordering::SeqCst)

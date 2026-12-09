@@ -45,11 +45,6 @@ impl PersistentBridge {
         self.cache.is_some()
     }
 
-    #[cfg(test)]
-    pub(super) fn is_enabled(&self) -> bool {
-        self.cache.as_ref().is_some_and(PersistentCache::is_enabled)
-    }
-
     /// Drains and syncs the persistent tier when one is configured.
     pub(super) async fn shutdown(&self) {
         if let Some(cache) = &self.cache {

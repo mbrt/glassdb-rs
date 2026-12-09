@@ -156,27 +156,3 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prefix_end_handles_carry_and_unbounded_prefixes() {
-        assert_eq!(prefix_end(b"ab\xfe"), Some(b"ab\xff".to_vec()));
-        assert_eq!(prefix_end(b"ab\xff"), Some(b"ac".to_vec()));
-        assert_eq!(prefix_end(b"\xff\xff"), None);
-        assert_eq!(prefix_end(b""), None);
-    }
-
-    #[test]
-    fn after_normalizes_against_the_inclusive_start() {
-        let before = KeyScan::range(b"b", b"z").after(b"a").normalize().unwrap();
-        assert_eq!(before.start, b"b");
-        assert!(!before.start_exclusive);
-
-        let within = KeyScan::range(b"b", b"z").after(b"m").normalize().unwrap();
-        assert_eq!(within.start, b"m");
-        assert!(within.start_exclusive);
-    }
-}

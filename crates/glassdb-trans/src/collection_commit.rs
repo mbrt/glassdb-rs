@@ -395,53 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn renewed_identity_keeps_accesses_without_old_physical_resources() {
-        let collection = address(1);
-        let mut handle = CollectionHandleState::new(
-            CatalogAccesses {
-                reads: Vec::new(),
-                changes: vec![create_change(collection.clone())],
-                missing_collection: false,
-            },
-            1,
-        );
-        handle.prepared.insert(collection.clone());
-        handle.drop_intent_targets.insert(address(2));
-        let retired_reservations = handle.reservations();
-        let parent = CollectionAddress::root("db");
-        let old_id = retired_reservations
-            .reserve(&parent, &name("child"))
-            .unwrap();
-
-        handle.renew();
-
-        let reservations = handle.reservations();
-        assert_ne!(
-            reservations.reserve(&parent, &name("child")).unwrap(),
-            old_id
-        );
-        assert_eq!(
-            retired_reservations
-                .reserve(&parent, &name("child"))
-                .unwrap(),
-            old_id
-        );
-        for reservations in [retired_reservations, reservations] {
-            assert_eq!(
-                reservations
-                    .reserve(&parent, &name("other"))
-                    .unwrap_err()
-                    .limit,
-                1
-            );
-        }
-        assert_eq!(handle.accesses.changes.len(), 1);
-        assert_eq!(handle.accesses.changes[0].collection, collection);
-        assert!(handle.prepared.is_empty());
-        assert!(handle.drop_intent_targets.is_empty());
-    }
-
-    #[test]
     fn durable_projections_preserve_prepared_roots_from_prior_body_runs() {
         let earlier = address(1);
         let active = address(2);

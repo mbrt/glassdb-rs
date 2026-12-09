@@ -838,63 +838,111 @@ mod tests {
         tokio::time::advance(d).await;
     }
 
-    // Ports the Go middleware `TestRateLimiter`, driving the model-time limiter
-    // with paused Tokio time.
-    #[tokio::test(start_paused = true)]
-    async fn rate_limiter_token_refill() {
-        let rl = RateLimiter::new(NonZeroU32::new(1).unwrap(), Duration::from_millis(1));
-
-        // Four requests sneak through within the first second (tokens go
-        // negative because the window has not elapsed).
-        assert!(rl.try_acquire_token("k"));
-        advance(Duration::from_millis(100)).await;
-        assert!(rl.try_acquire_token("k"));
-        advance(Duration::from_millis(100)).await;
-        assert!(rl.try_acquire_token("k"));
-        advance(Duration::from_millis(700)).await;
-        assert!(rl.try_acquire_token("k"));
-        advance(Duration::from_millis(150)).await;
-
-        // ~1050ms elapsed with 3 extra sneaked in, so we are rejected for
-        // roughly the next 4 seconds.
-        let mut elapsed = Duration::from_millis(1050);
-        while elapsed < Duration::from_secs(4) {
-            assert!(!rl.try_acquire_token("k"), "elapsed: {elapsed:?}");
-            advance(Duration::from_millis(250)).await;
-            elapsed += Duration::from_millis(250);
-        }
-
-        // The bucket has recovered enough to sneak in five more.
-        for i in 0..5 {
-            assert!(rl.try_acquire_token("k"), "i: {i}");
-        }
-
-        advance(Duration::from_secs(1)).await;
-        // And now we are blocked again for the next few seconds.
-        let mut elapsed = Duration::ZERO;
-        while elapsed < Duration::from_secs(4) {
-            assert!(!rl.try_acquire_token("k"), "elapsed: {elapsed:?}");
-            advance(Duration::from_millis(250)).await;
-            elapsed += Duration::from_millis(250);
-        }
-        assert!(rl.try_acquire_token("k"));
+    /// Zero latencies, and a limit of one write per second for each object.
+    fn object_limited_backend() -> DelayBackend {
+        let mut options = outcome_options();
+        options.latency = ProviderLatencyProfile::zero();
+        options.rate_limits.same_obj_write_ps = RateLimit::PerSecond(NonZeroU32::MIN);
+        options.rate_limits.same_obj_write_retry_delay = OBJECT_RETRY_DELAY;
+        DelayBackend::new(Arc::new(MemoryBackend::new()), options).unwrap()
     }
 
-    // The limiter admits a burst of one second of requests, rejects the next
-    // one, and admits one more after a token refills.
+    const OBJECT_RETRY_DELAY: Duration = Duration::from_millis(1);
+
+    /// The longest wait of a write between two checks of the object limiter.
+    const OBJECT_RETRY_MAX: Duration = OBJECT_RETRY_DELAY.saturating_mul(10);
+
+    // Ports the Go middleware `TestRateLimiter`. Within the first second, the
+    // writes to an object borrow tokens and go through at once. When the
+    // window is over, the object waits until the refill pays back the debt.
     #[tokio::test(start_paused = true)]
-    async fn prefix_limiter_rejects_over_the_rate() {
-        let l = PrefixLimiter::from_limit(RateLimit::PerSecond(NonZeroU32::new(100).unwrap()), 1)
-            .unwrap()
-            .expect("limiter enabled");
-        let now = Instant::now();
-        for _ in 0..100 {
-            assert!(l.try_acquire("bench/a", now));
+    async fn object_writes_borrow_tokens_and_then_wait_for_the_debt() {
+        let backend = object_limited_backend();
+        let start = tokio::time::Instant::now();
+        let mut revision = backend.write_if_not_exists("k", vec![0]).await.unwrap();
+        let mut write = async |value| {
+            let (written, elapsed) = timed(backend.write_if("k", vec![value], &revision)).await;
+            revision = written.unwrap();
+            elapsed
+        };
+
+        for wait in [100, 100, 700] {
+            advance(Duration::from_millis(wait)).await;
+            assert_eq!(write(1).await, Duration::ZERO);
         }
-        assert!(!l.try_acquire("bench/b", now));
-        assert!(!l.try_acquire("bench/a", now + Duration::from_millis(9)));
-        assert!(l.try_acquire("bench/a", now + Duration::from_millis(11)));
-        assert!(l.try_acquire("other", now));
+        advance(Duration::from_millis(150)).await;
+        // One write per second pays back the 3 borrowed tokens and the token
+        // of this write after 4 s.
+        write(2).await;
+        let repaid = start.elapsed();
+        assert!(repaid >= Duration::from_secs(4), "{repaid:?}");
+        assert!(
+            repaid < Duration::from_secs(4) + OBJECT_RETRY_MAX,
+            "{repaid:?}"
+        );
+
+        // The write that paid back the debt starts a new window, and 4 more
+        // writes borrow in it.
+        for _ in 0..4 {
+            assert_eq!(write(3).await, Duration::ZERO);
+        }
+        advance(Duration::from_secs(1)).await;
+        // The refill pays back the 4 borrowed tokens and the token of this
+        // write 5 s after the new window starts.
+        write(4).await;
+        let repaid = start.elapsed();
+        let window = Duration::from_secs(4 + 5);
+        assert!(repaid >= window, "{repaid:?}");
+        assert!(repaid < window + 2 * OBJECT_RETRY_MAX, "{repaid:?}");
+    }
+
+    /// Zero latencies, and requests that a prefix limiter rejects return at
+    /// once.
+    fn prefix_limited_backend(rate: u32, depth: usize) -> DelayBackend {
+        let mut options = outcome_options();
+        options.latency = ProviderLatencyProfile::zero();
+        options.rate_limits.prefix_read_ps = RateLimit::PerSecond(NonZeroU32::new(rate).unwrap());
+        options.rate_limits.prefix_depth = depth;
+        DelayBackend::new(Arc::new(MemoryBackend::new()), options).unwrap()
+    }
+
+    async fn admitted(backend: &DelayBackend, path: &str) -> bool {
+        !matches!(backend.read(path).await, Err(BackendError::Unavailable(_)))
+    }
+
+    // A prefix admits a burst of one second of requests, rejects the next one,
+    // and admits one more after a token refills.
+    #[tokio::test(start_paused = true)]
+    async fn a_prefix_rejects_reads_over_the_rate() {
+        let backend = prefix_limited_backend(100, 1);
+        for _ in 0..100 {
+            assert!(admitted(&backend, "bench/a").await);
+        }
+        assert!(!admitted(&backend, "bench/b").await);
+        advance(Duration::from_millis(9)).await;
+        assert!(!admitted(&backend, "bench/a").await);
+        advance(Duration::from_millis(2)).await;
+        assert!(admitted(&backend, "bench/a").await);
+        assert!(admitted(&backend, "other").await);
+    }
+
+    // Ports the Go middleware `TestPrefixKey`. The first `prefix_depth`
+    // segments of a path select its limiter. A path with fewer segments has a
+    // limiter of its own.
+    #[tokio::test(start_paused = true)]
+    async fn the_prefix_depth_selects_the_limiter_of_a_path() {
+        let backend = prefix_limited_backend(1, 1);
+        assert!(admitted(&backend, "bench/_c/abc/_n/def").await);
+        assert!(!admitted(&backend, "bench/_t/xyz").await);
+        assert!(admitted(&backend, "other").await);
+
+        let backend = prefix_limited_backend(1, 2);
+        assert!(admitted(&backend, "bench/_c/abc/_n/def").await);
+        assert!(!admitted(&backend, "bench/_c/xyz").await);
+        assert!(admitted(&backend, "bench/_t/xyz").await);
+        assert!(admitted(&backend, "bench").await);
+        assert!(admitted(&backend, "a/b").await);
+        assert!(!admitted(&backend, "a/b/c").await);
     }
 
     /// Fixed latencies, a limit of one read and one write per second for each
@@ -967,45 +1015,48 @@ mod tests {
         assert_eq!(memory.read("p/k").await.unwrap().contents, vec![1]);
     }
 
-    // A full-jitter backoff is at most its bound, which doubles up to the
-    // longest backoff.
-    #[test]
-    fn backoff_doubles_up_to_its_bound() {
-        let mut retry = retry(10);
+    // The backoff doubles after each rejection, up to the longest backoff.
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_doubles_up_to_its_bound() {
         let ms = Duration::from_millis;
+        let mut retry = retry(10);
         retry.initial_backoff = ms(25);
-        retry.max_backoff = ms(1000);
-        let bounds: Vec<_> = (0..7)
-            .map(|r| retry.backoff(r, &mut ActiveEntropy))
-            .collect();
-        assert_eq!(bounds, [25, 50, 100, 200, 400, 800, 1000].map(ms));
+        retry.max_backoff = ms(500);
+        let mut options = throttled_options(retry);
+        options.latency = ProviderLatencyProfile::zero();
+        let backend = DelayBackend::new(Arc::new(MemoryBackend::new()), options).unwrap();
+
+        let revision = backend.write_if_not_exists("p/k", vec![1]).await.unwrap();
+        // The token refills 1 s after the first write.
+        let (written, elapsed) = timed(backend.write_if("p/k", vec![2], &revision)).await;
+        written.unwrap();
+        assert_eq!(elapsed, ms(25 + 50 + 100 + 200 + 400 + 500));
+    }
+
+    // A full-jitter backoff is a sample between zero and its bound. Seven
+    // attempts make at most six backoffs, so with zero latencies a throttled
+    // request takes at most the sum of their bounds, admitted or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_jittered_backoff_is_at_most_its_bound() {
+        let ms = Duration::from_millis;
+        let mut retry = retry(7);
+        retry.initial_backoff = ms(25);
+        retry.max_backoff = ms(500);
         retry.full_jitter = true;
-        for (r, bound) in bounds.iter().enumerate() {
-            assert!(retry.backoff(r as u32, &mut ActiveEntropy) <= *bound);
-        }
-    }
+        let mut options = throttled_options(retry);
+        options.latency = ProviderLatencyProfile::zero();
+        let backend = DelayBackend::new(Arc::new(MemoryBackend::new()), options).unwrap();
+        let bounds = ms(25 + 50 + 100 + 200 + 400 + 500);
 
-    #[test]
-    fn prefix_limiter_unlimited() {
-        assert!(
-            PrefixLimiter::from_limit(RateLimit::Unlimited, 0)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    // Ports the Go middleware `TestPrefixKey`.
-    #[test]
-    fn prefix_key_segments() {
-        let cases = [
-            ("bench/_c/abc/_n/def", 1, "bench"),
-            ("bench/_c/abc/_n/def", 2, "bench/_c"),
-            ("bench/_t/xyz", 3, "bench/_t/xyz"),
-            ("bench", 2, "bench"),
-            ("a/b", 2, "a/b"),
-        ];
-        for (path, depth, want) in cases {
-            assert_eq!(prefix_key(path, depth), want, "path={path} depth={depth}");
+        // The first read takes the token, so the next ones are throttled.
+        let _ = backend.read("p/k").await;
+        let mut elapsed = Vec::new();
+        for _ in 0..20 {
+            elapsed.push(timed(backend.read("p/k")).await.1);
         }
+        assert!(elapsed.iter().all(|e| *e <= bounds), "{elapsed:?}");
+        // The native entropy has no seed. Twenty requests that all take the
+        // full bounds are practically impossible with jitter.
+        assert!(elapsed.iter().any(|e| *e != bounds), "{elapsed:?}");
     }
 }

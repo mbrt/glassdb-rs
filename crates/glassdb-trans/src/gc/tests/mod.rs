@@ -2418,26 +2418,31 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         change.expected = Some(child.id());
     }
     // GC retains this no-holder parent while the owner acquires its writer.
+    let manifest = TxRecoveryManifest {
+        locks: vec![TxLock::Directory {
+            collection: collection(),
+            typ: LockType::Write,
+        }],
+        collection_changes: vec![TxCollectionChange {
+            parent: collection(),
+            name: change.name.clone(),
+            collection: child.clone(),
+            op,
+        }],
+        prepared_collections: if op == TxCollectionOp::Create {
+            vec![child.clone()]
+        } else {
+            Vec::new()
+        },
+    };
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
-    record.locks = vec![TxLock::Directory {
-        collection: collection(),
-        typ: LockType::Write,
-    }];
-    record.collection_changes = vec![TxCollectionChange {
-        parent: collection(),
-        name: change.name.clone(),
-        collection: child.clone(),
-        op,
-    }];
-    if op == TxCollectionOp::Create {
-        record.prepared_collections = vec![child.clone()];
-    }
+    manifest.clone().apply_to(&mut record);
     if matches!(case, DirectoryWriteBack::LiveValue) {
         record.writes = committed(id, PAST_HORIZON, &[b"k"], &[]).writes;
     }
     owner
         .monitor
-        .begin_persisted_tx(&id, TxRecoveryManifest::from_record(&record))
+        .begin_persisted_tx(&id, manifest)
         .await
         .unwrap();
     let operation = owner.monitor.begin_owner_operation(&id).unwrap();
@@ -4241,31 +4246,40 @@ fn scan_admission_does_not_advance_a_hint_deadline() {
     assert_eq!(candidates.take_ready(), Some(id));
 }
 
+// Admits more scan candidates than any capacity, and returns how many the
+// queue kept.
+fn scan_room(candidates: &mut Candidates) -> usize {
+    let now = rt::Instant::now();
+    for i in 0..=MAX_CANDIDATES.max(MIN_SCAN_CAPACITY) as u64 {
+        candidates.admit(TxId::with_priority(0, &i.to_be_bytes()), true, now);
+    }
+    std::iter::from_fn(|| candidates.take_ready()).count()
+}
+
 #[test]
 fn scan_capacity_follows_the_spend_limit() {
     let delay = Duration::from_secs(45);
-    let mut candidates = Candidates::new(delay, GcLimits::default(), Arc::default());
+    let progress_delay = Duration::from_secs(15);
+    let capacity = |limits: GcLimits, spend_limit: f64| {
+        let mut candidates = Candidates::new(delay, limits, Arc::default());
+        candidates.set_scan_capacity(spend_limit, progress_delay);
+        scan_room(&mut candidates)
+    };
     // A small budget keeps the lower capacity.
-    candidates.set_scan_capacity(10.0, Duration::from_secs(15));
-    assert_eq!(candidates.scan_capacity, MIN_SCAN_CAPACITY);
-    // 500 writes in each second check about 30,000 scan candidates in a
-    // retention period and a progress delay.
-    candidates.set_scan_capacity(500.0, Duration::from_secs(15));
-    assert_eq!(candidates.scan_capacity, 30_000);
+    assert_eq!(capacity(GcLimits::default(), 10.0), MIN_SCAN_CAPACITY);
+    // Between the bounds, the capacity grows with the spend limit. The doc
+    // gives only about the checks that the limit allows, so no exact value.
+    let medium = capacity(GcLimits::default(), 500.0);
+    let large = capacity(GcLimits::default(), 1000.0);
+    assert!(MIN_SCAN_CAPACITY < medium && medium < large && large < MAX_CANDIDATES);
     // The limit caps a large budget.
-    candidates.set_scan_capacity(1e9, Duration::from_secs(15));
-    assert_eq!(candidates.scan_capacity, MAX_CANDIDATES);
+    assert_eq!(capacity(GcLimits::default(), 1e9), MAX_CANDIDATES);
     // A scan always has room for two pages, even with a lower limit.
-    let mut small = Candidates::new(
-        delay,
-        GcLimits {
-            max_scan_candidates: 10,
-            ..GcLimits::default()
-        },
-        Arc::default(),
-    );
-    small.set_scan_capacity(1e9, Duration::from_secs(15));
-    assert_eq!(small.scan_capacity, MIN_SCAN_CAPACITY);
+    let small = GcLimits {
+        max_scan_candidates: 10,
+        ..GcLimits::default()
+    };
+    assert_eq!(capacity(small, 1e9), MIN_SCAN_CAPACITY);
 }
 
 // While the write budget limits GC, hints wait instead of being dropped. A

@@ -43,3 +43,41 @@ async fn the_size_causes_merge_leaves_below_the_underfull_threshold() {
     assert_eq!(keys.keys(), [vec![0], vec![4]]);
     db.shutdown().await;
 }
+
+// Regression: an open dropped the local underfull thresholds and used the
+// defaults, so leaves below the default threshold merged. The layout is the
+// same as in `the_size_causes_merge_leaves_below_the_underfull_threshold`, but
+// the local threshold is below the default and each leaf keeps as many live
+// entries as it requires.
+#[tokio::test(start_paused = true)]
+async fn an_open_keeps_a_local_underfull_threshold_below_the_default() {
+    let leaf_min_entries = 1;
+    assert!(leaf_min_entries < NodeSizePolicy::default().leaf_min_entries());
+    let sizes = NodeSizePolicy::builder()
+        .leaf_max_entries(4)
+        .leaf_min_entries(leaf_min_entries)
+        .index_min_children(0)
+        .build()
+        .unwrap();
+    let db = Database::builder("example", mem())
+        .node_size_policy(sizes)
+        .topology_policy(TopologyPolicy::SizeCauses)
+        .open()
+        .await
+        .unwrap();
+    let coll = create_top(&db, b"sizes").await;
+    for key in 0..5u8 {
+        coll.write(&[key], &write_int(0)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(db.stats().topology.splits.completed, 1);
+
+    let before = db.stats();
+    for key in 1..4u8 {
+        coll.delete(&[key]).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    assert_eq!((db.stats() - before).topology.merges.completed, 0);
+    db.shutdown().await;
+}

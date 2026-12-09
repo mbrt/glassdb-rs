@@ -425,6 +425,8 @@ impl ChangeLifecycle {
         }
     }
 
+    // Fixture: lets recovery tests coordinate a change with a prepared intent
+    // of their own.
     /// Coordinates `change` after its intent `prepared` is written and its
     /// topology participant is admitted.
     #[cfg(test)]

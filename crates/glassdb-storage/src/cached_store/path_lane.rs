@@ -115,6 +115,8 @@ impl PathCoordinator {
         })
     }
 
+    // Probe: no public signal shows a path state that stays after its last
+    // permit is released.
     #[cfg(test)]
     fn tracked_path_count(&self) -> usize {
         let mut count = 0;
@@ -246,6 +248,8 @@ impl Drop for FlightLeader {
 mod tests {
     use super::*;
 
+    // A leak of released path states grows memory but changes no result, so
+    // only the size of the registry shows it.
     #[tokio::test]
     async fn released_path_states_are_removed_from_the_weak_registry() {
         let coordinator = PathCoordinator::new();

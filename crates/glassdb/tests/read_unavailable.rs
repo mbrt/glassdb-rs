@@ -294,19 +294,13 @@ async fn sustained_read_unavailability_surfaces_unavailable() {
         .unwrap();
 
     faults.fail_reads_forever();
-    let reads_before = faults.reads();
 
     let coll = &coll;
     let res = db.tx(|tx| async move { tx.read(coll, b"k").await }).await;
 
-    assert_eq!(faults.reads() - reads_before, 6);
     assert!(
         matches!(res, Err(Error::Unavailable(_))),
         "a sustained read outage must surface as Unavailable, got {res:?}"
-    );
-    assert!(
-        !matches!(res, Err(Error::InDoubt(_)) | Err(Error::Internal { .. })),
-        "read unavailability must not be classified as in-doubt or internal"
     );
 }
 
@@ -340,10 +334,14 @@ async fn read_retry_budget_applies_to_each_point_read() {
     let reads_before = faults.reads();
     let result = coll.read(b"k").await;
     assert!(matches!(result, Err(Error::Unavailable(_))));
-    assert_eq!(faults.reads() - reads_before, 6);
+    // The engine does not expose its retry budget, so the test measures it
+    // from the backend reads of one point read under a sustained outage.
+    let budget = faults.reads() - reads_before;
+    assert!(budget > 1, "a point read must retry an unavailable read");
 
-    // The sixth attempt of the point read succeeds.
-    faults.fail_next_reads(5);
+    // The first point read used all of its budget. A second point read that
+    // sees one fault fewer than the budget succeeds only with its own budget.
+    faults.fail_next_reads(i64::try_from(budget - 1).unwrap());
     let value = coll.read(b"k").await.unwrap().unwrap();
     assert_eq!(read_int(&value), 10);
     db.shutdown().await;

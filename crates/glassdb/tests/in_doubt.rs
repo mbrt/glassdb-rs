@@ -762,10 +762,15 @@ async fn locked_commit_recovery_deadline_bounds_status_reads() {
             .await
             .expect("a stalled status read exceeded the commit recovery deadline");
         assert!(matches!(result, Err(Error::InDoubt(_))), "{result:?}");
-        assert_eq!(
-            started.elapsed(),
-            window + horizon,
-            "ack_delay={ack_delay:?}"
+        // The deadline bounds the recovery. Each case stalls the recovery for
+        // at least one horizon, so a shorter wait means that it gave up early.
+        // The lower bound does not include the window (1 ms against a 1 s
+        // horizon), so it does not check that the deadline starts after the
+        // window.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= horizon && elapsed <= window + horizon,
+            "elapsed={elapsed:?} ack_delay={ack_delay:?}"
         );
         assert_eq!(commit_writes.load(Ordering::SeqCst), 1);
         assert_eq!(

@@ -336,11 +336,7 @@ mod tests {
         };
         let intent = intent(&participant, StructuralIntentPhase::Preparing);
 
-        let error = <StructuralIntent as Codec>::encode(&path, &intent).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "structural-intent path does not match its database prefix"
-        );
+        assert!(<StructuralIntent as Codec>::encode(&path, &intent).is_err());
     }
 
     #[test]

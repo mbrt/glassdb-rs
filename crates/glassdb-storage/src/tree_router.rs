@@ -1933,14 +1933,14 @@ mod tests {
         .await;
 
         assert_eq!(widths, vec![1, 2]);
-        assert_eq!(
-            groups
-                .unwrap()
-                .iter()
-                .map(|group| (group.path().clone(), group.keys.len()))
-                .collect::<Vec<_>>(),
-            vec![(node_path(0), 2), (node_path(1), 2)]
-        );
+        let mut groups: Vec<_> = groups
+            .unwrap()
+            .iter()
+            .map(|group| (group.path().clone(), group.keys.len()))
+            .collect();
+        // The order of the groups is not part of the contract.
+        groups.sort();
+        assert_eq!(groups, vec![(node_path(0), 2), (node_path(1), 2)]);
     }
 
     #[tokio::test]

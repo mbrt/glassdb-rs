@@ -30,7 +30,7 @@ mod tests {
 
     use super::*;
     use crate::memory::MemoryBackend;
-    use crate::{Backend, ListCursor, StatsBackend};
+    use crate::{Backend, StatsBackend};
 
     fn delay_options() -> DelayOptions {
         DelayOptions {
@@ -77,23 +77,6 @@ mod tests {
         }
     }
 
-    fn encoded_list_args(cursor: Option<&ListCursor>, limit: usize) -> Vec<u8> {
-        let mut encoded = Vec::new();
-        match cursor {
-            Some(cursor) => {
-                encoded.push(1);
-                let (prefix, provider_token) = cursor.recording_parts();
-                encoded.extend_from_slice(&(prefix.len() as u64).to_le_bytes());
-                encoded.extend_from_slice(prefix.as_bytes());
-                encoded.extend_from_slice(&(provider_token.len() as u64).to_le_bytes());
-                encoded.extend_from_slice(provider_token.as_bytes());
-            }
-            None => encoded.push(0),
-        }
-        encoded.extend_from_slice(&(limit as u64).to_le_bytes());
-        encoded
-    }
-
     #[tokio::test(start_paused = true)]
     async fn listing_arguments_flow_through_every_decorator() {
         let memory = Arc::new(MemoryBackend::new());
@@ -108,6 +91,13 @@ mod tests {
         let limit = NonZeroUsize::new(1).unwrap();
         let first = memory.list("a/", None, limit).await.unwrap();
         let cursor = first.next.unwrap();
+
+        // A bare recorder gives the record that the same call must leave
+        // after it passes every decorator above the recorder.
+        let bare = RecordingBackend::new(memory.clone());
+        bare.list("a/", Some(&cursor), limit).await.unwrap();
+        let bare_log = bare.log();
+        let expected = bare_log.lock().unwrap().clone();
 
         let stack = listing_stack(memory, vec![3]);
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -141,10 +131,6 @@ mod tests {
         );
         assert_eq!(stack.backend.stats_and_reset().lists, 1);
         assert_eq!(stack.provider_stats.stats_and_reset().lists, 1);
-        let recorded = stack.log.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].op, "list");
-        assert_eq!(recorded[0].path, "a/");
-        assert_eq!(recorded[0].args, encoded_list_args(Some(&cursor), 1));
+        assert_eq!(*stack.log.lock().unwrap(), expected);
     }
 }

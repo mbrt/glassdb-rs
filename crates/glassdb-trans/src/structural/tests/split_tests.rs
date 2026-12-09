@@ -84,7 +84,13 @@ async fn root_reclamation_can_avoid_an_actionable_split() {
             ..TopologyStats::default()
         }
     );
-    assert_eq!(gc_hints.pending(), vec![first, second]);
+    // The GC hint feed is the seam between restructuring and GC. Its queue
+    // order is not a contract.
+    let mut pending = gc_hints.pending();
+    pending.sort();
+    let mut expected = vec![first, second];
+    expected.sort();
+    assert_eq!(pending, expected);
 }
 
 // A worker that this instance knows as wounded takes no structural gate on a
@@ -363,6 +369,7 @@ async fn failed_compaction_does_not_publish_reclamation_outcomes() {
             ..TopologyStats::default()
         }
     );
+    // The GC hint feed is the seam between restructuring and GC.
     assert!(gc_hints.pending().is_empty());
     let (root, _) = s
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
@@ -435,6 +442,7 @@ async fn nonroot_split_partitions_the_compacted_leaf() {
             ..TopologyStats::default()
         }
     );
+    // The GC hint feed is the seam between restructuring and GC.
     assert_eq!(gc_hints.pending(), vec![writer]);
 }
 

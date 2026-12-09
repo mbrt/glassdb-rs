@@ -243,6 +243,7 @@ impl Timeline {
         }
     }
 
+    // Fixture: lets tests control the time source.
     #[cfg(test)]
     pub(crate) fn with_source(source: Arc<dyn TimeSource>) -> Self {
         Self::from_source(source, None)

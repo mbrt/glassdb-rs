@@ -241,28 +241,3 @@ where
         .await
         .map_err(|_| TimedOut)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::live_timer_request;
-
-    #[test]
-    fn live_timer_request_is_one_tick_less_than_the_rounded_wait() {
-        let us = Duration::from_micros;
-        let ms = Duration::from_millis;
-        // A wait of one tick or less needs the shortest park.
-        assert_eq!(live_timer_request(Duration::from_nanos(1)), us(1));
-        assert_eq!(live_timer_request(ms(1)), us(1));
-        // A whole number of ticks parks one tick more than the request.
-        assert_eq!(live_timer_request(ms(20)), ms(19));
-        // A fractional wait ends at the end of its last tick.
-        assert_eq!(live_timer_request(us(1001)), ms(1));
-        assert_eq!(live_timer_request(us(4400)), ms(4));
-        // The wait bounds a request that nanoseconds cannot hold.
-        assert_eq!(live_timer_request(Duration::MAX), Duration::MAX);
-        let long = Duration::from_secs(u64::MAX / 1_000_000_000 + 1);
-        assert_eq!(live_timer_request(long), long);
-    }
-}

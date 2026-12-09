@@ -94,15 +94,6 @@ impl Admission {
             admission: self.clone(),
         })
     }
-
-    #[cfg(test)]
-    pub(super) fn reservation_counts(&self) -> (u64, usize, usize) {
-        (
-            self.queued_payload_bytes.load(Ordering::Acquire),
-            self.optional_queued.load(Ordering::Acquire),
-            self.promotions.lock().unwrap().len(),
-        )
-    }
 }
 
 pub(super) struct PayloadReservation {
@@ -263,7 +254,18 @@ fn splitmix64_mix(mut value: u64) -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Admission, HitFilter};
+    use super::{Admission, HitFilter, MAX_QUEUED_PAYLOAD_BYTES, OPTIONAL_QUEUE_ITEMS};
+
+    /// Reports whether no payload and no optional reservation is held.
+    fn has_full_capacity(admission: &Arc<Admission>) -> bool {
+        admission
+            .reserve_payload(MAX_QUEUED_PAYLOAD_BYTES)
+            .is_some()
+            && (0..OPTIONAL_QUEUE_ITEMS)
+                .map(|_| admission.reserve_optional())
+                .collect::<Option<Vec<_>>>()
+                .is_some()
+    }
 
     #[test]
     fn reservations_release_all_accounting_on_drop() {
@@ -273,13 +275,13 @@ mod tests {
         let optional = admission.reserve_optional().unwrap();
         let promotion = admission.reserve_promotion(&path).unwrap();
 
-        assert_eq!(admission.reservation_counts(), (123, 1, 1));
+        assert!(!has_full_capacity(&admission));
         assert!(admission.reserve_promotion(&path).is_none());
 
         drop(payload);
         drop(optional);
         drop(promotion);
-        assert_eq!(admission.reservation_counts(), (0, 0, 0));
+        assert!(has_full_capacity(&admission));
         assert!(admission.reserve_promotion(&path).is_some());
     }
 
