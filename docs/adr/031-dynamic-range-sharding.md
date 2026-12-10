@@ -4,6 +4,10 @@
 
 Accepted — implemented.
 
+Refined by [ADR-124](124-a-leaf-with-large-keys-keeps-room-for-creates.md): a
+leaf split moves its key up from the median when the new leaf would be over the
+content limit.
+
 Supersedes the fixed-hash key→shard mapping and fixed shard count of
 [ADR-016](016-object-storage-native-layout.md) (the "fixed `C` shards" clause),
 [ADR-017](017-shard-object.md) (FNV-1a `key & (C-1)` mapping, the fixed `_s/<i>`

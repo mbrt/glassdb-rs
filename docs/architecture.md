@@ -418,6 +418,9 @@ stage of its local transaction limits. The default hard cap has room for that
 stage. So one transaction can take a leaf over the create limit, and the leaf
 then admits no new entries until its splits make it smaller. The check after the
 stage uses only shared settings, so these stages never use the split headroom.
+A split cannot divide a leaf with fewer than two entries, so the create limit
+does not apply to such a leaf
+([ADR-124](adr/124-a-leaf-with-large-keys-keeps-room-for-creates.md)).
 
 A rejected stage gets `LeafFull`. The transaction keeps the holds that landed on
 other leaves and retries, so the restructurer can make room. It retries when its
@@ -426,9 +429,18 @@ uses the new leaves before a merge can join them again. The first capacity
 result starts one bounded wait. Leaf revisions, reroutes, and other full leaves
 do not reset it. Without that bound, a split that cannot happen or continuous
 churn would make the foreground wait forever. A split divides the new keys of a
-stage only at an existing key between them. When the leaf has no such key and
-the stage alone is over the content limit, the transaction fails at once with
-invalid input.
+stage only at an existing key between them, and it does not separate them from
+the nearest entry below them. When the leaf has no such key, and the stage with
+that entry is over the content limit, the transaction fails at once with invalid
+input. The nearest entry counts only if it has a value and no lock holders.
+Otherwise it can get smaller, and the stage waits. A stage that does not fit in
+a leaf with fewer than two entries also fails at once, because that leaf cannot
+split.
+
+A split copies an existing key into a bound key of each new node. So one entry
+gets only a quarter of the content limit, and a leaf has room for two entries
+and its two bound keys
+([ADR-124](adr/124-a-leaf-with-large-keys-keeps-room-for-creates.md)).
 
 ### Transaction records
 

@@ -2229,10 +2229,13 @@ mod tests {
     async fn create_at_content_cap_reports_leaf_full_without_staging() {
         let writer = mk_tid(0, "seed");
         let tx = mk_tid(1, "tx");
-        let existing = LeafEntry::new(b"a").with_current(CurrentState::External { writer });
+        // Two existing entries, so that a split can make room for the create.
+        let existing = [b"a", b"m"]
+            .map(|key| LeafEntry::new(key).with_current(CurrentState::External { writer }));
         let mut created = LeafEntry::new(b"z");
         created.replace_create_lock(tx);
-        let mut node = Node::leaf(LeafBody::from_entries([existing, created]));
+        let [first, second] = existing;
+        let mut node = Node::leaf(LeafBody::from_entries([first, second, created]));
         node.locks_mut().add_membership_writer(tx);
         let content_limit = node.content_encoded_len() - 1;
         let node_max_bytes = node.encoded_len() + 64;
@@ -2245,6 +2248,7 @@ mod tests {
         let (locker, ctx) =
             new_test_locker_with_policy(Arc::new(MemoryBackend::new()), policy).await;
         seed_committed(&ctx, b"a", b"old").await;
+        seed_committed(&ctx, b"m", b"old").await;
         ctx.monitor.begin_tx(&tx);
 
         let outcome = locker
