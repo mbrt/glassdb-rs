@@ -2853,9 +2853,10 @@ mod tests {
     }
 
     // A database can contain an unsafe singleton written by an older database instance or
-    // admitted under a former policy. If capacity remains unavailable while the
-    // restructurer cannot relieve it, lock acquisition must report the bounded wait
-    // instead of retrying forever.
+    // admitted under a former policy. While a transaction holds a lock on it, the
+    // singleton can still get smaller, so a create next to it waits for capacity. If
+    // capacity remains unavailable while the restructurer cannot relieve it, lock
+    // acquisition must report the bounded wait instead of retrying forever.
     #[tokio::test(start_paused = true)]
     async fn leaf_capacity_retry_episode_is_bounded() {
         let policy = NodeSizePolicy::builder()
@@ -2882,11 +2883,13 @@ mod tests {
         assert!(policy.key_fits(&second));
 
         let writer = TxId::with_priority(1, b"old");
-        let unsafe_entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
+        let mut unsafe_entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
             writer,
             value: Arc::from(vec![b'v'; 128]),
         });
         assert!(!policy.entry_fits_split_budget(&unsafe_entry));
+        // The holder never ends, so the lock stays for the whole test.
+        unsafe_entry.replace_write_lock(TxId::with_priority(1, b"holder"));
         let creator = TxId::with_priority(2, b"new");
         let mut create_entry = LeafEntry::new(second.clone());
         create_entry.replace_create_lock(creator);

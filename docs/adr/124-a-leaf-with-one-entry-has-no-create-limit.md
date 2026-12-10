@@ -37,11 +37,11 @@ create a key, as the create limit does.
   within the create limit, nothing changes. If the entry is over the create
   limit, the largest stage does not fit next to it in any leaf, with or
   without this rule.
-- A stage that fits alone but not next to the one entry still gets `LeafFull`.
-  If no split can separate the stage from the entry, the stage waits until the
-  bounded wait for capacity ends with an error. Such a stage needs an entry
-  over the create limit, and only a limit on the size of each entry removes
-  that case.
+- A stage can fit alone but not next to the one entry. If no split can
+  separate the stage from the entry, and the entry has a value and no lock
+  holders, the stage fails at once with invalid input, as ADR-093 says. The
+  result depends on the entry: if another transaction deletes it, the same
+  stage can commit. If the entry can get smaller, the stage waits.
 - After the stage, the leaf can have two entries and be over the create limit.
   The next stage that adds entries gets `LeafFull`, and a capacity split can
   divide the leaf.

@@ -429,9 +429,11 @@ uses the new leaves before a merge can join them again. The first capacity
 result starts one bounded wait. Leaf revisions, reroutes, and other full leaves
 do not reset it. Without that bound, a split that cannot happen or continuous
 churn would make the foreground wait forever. A split divides the new keys of a
-stage only at an existing key between them. When the leaf has no such key and
-the stage alone is over the content limit, the transaction fails at once with
-invalid input.
+stage only at an existing key between them, and it does not separate them from
+the nearest entry below them. When the leaf has no such key, and the stage with
+that entry is over the content limit, the transaction fails at once with invalid
+input. The nearest entry counts only if it has a value and no lock holders.
+Otherwise it can get smaller, and the stage waits.
 
 ### Transaction records
 

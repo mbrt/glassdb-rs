@@ -275,6 +275,133 @@ async fn a_create_lands_next_to_one_large_key() {
     create_next_to_one_entry(&db, &first).await;
 }
 
+/// The keys that one collection holds before a stage of large new keys.
+#[derive(Clone, Copy)]
+struct BeforeStage<'a> {
+    /// Keys that the collection holds below the stage.
+    written: &'a [&'a [u8]],
+    /// Keys of `written` that are deleted again, so that tombstones stay.
+    deleted: &'a [&'a [u8]],
+    /// A key that the stage writes below its new keys, if any.
+    stage_low: Option<&'a [u8]>,
+}
+
+const EMPTY: BeforeStage<'static> = BeforeStage {
+    written: &[],
+    deleted: &[],
+    stage_low: None,
+};
+
+/// Writes three new keys of `len` bytes in one transaction, in a collection
+/// that holds the keys of `before`. Each call uses its own database. The
+/// transaction gets five seconds, so that a wait for a split ends early.
+async fn write_three_keys(
+    before: BeforeStage<'_>,
+    len: usize,
+) -> Result<Result<(), Error>, tokio::time::error::Elapsed> {
+    let db = Database::builder("example", mem())
+        .node_size_policy(low_create_limit_policy())
+        .inline_policy(InlinePolicy::none())
+        .open()
+        .await
+        .unwrap();
+    let coll = create_top(&db, b"three-keys").await;
+    for key in before.written {
+        coll.write(key, b"v").await.unwrap();
+    }
+    for key in before.deleted {
+        coll.delete(key).await.unwrap();
+    }
+    let keys: Vec<Vec<u8>> = b"bcd".map(|fill| vec![fill; len]).into();
+    let mut below = before.written.iter().chain(&before.stage_low);
+    assert!(below.all(|low| keys.iter().all(|key| *low < key.as_slice())));
+    let coll_ref = &coll;
+    let keys_ref = &keys;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        db.tx(|tx| async move {
+            if let Some(low) = before.stage_low {
+                tx.write(coll_ref, low, b"x")?;
+            }
+            for key in keys_ref {
+                tx.write(coll_ref, key, b"x")?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+}
+
+/// Returns the largest key length for which the stage commits in a collection
+/// that holds the keys of `before`.
+async fn largest_stage(before: BeforeStage<'_>) -> usize {
+    let mut largest = 0;
+    while matches!(write_three_keys(before, largest + 1).await, Ok(Ok(()))) {
+        largest += 1;
+    }
+    assert!(largest > 0, "some stage must fit");
+    largest
+}
+
+// A split cannot separate new keys from the nearest entry below them. So a
+// stage that fits only in an empty leaf fails at once next to that entry.
+#[tokio::test(start_paused = true)]
+async fn a_stage_that_cannot_fit_next_to_its_neighbor_fails_at_once() {
+    let largest = largest_stage(EMPTY).await;
+    let before = BeforeStage {
+        written: &[b"a"],
+        ..EMPTY
+    };
+
+    let result = write_three_keys(before, largest).await;
+    assert!(
+        matches!(result, Ok(Err(Error::InvalidInput(_)))),
+        "the stage must fail at once, not {result:?}"
+    );
+}
+
+// A tombstone below the stage can go away, so the stage waits for room.
+#[tokio::test(start_paused = true)]
+async fn a_stage_next_to_a_tombstone_waits_for_room() {
+    let largest = largest_stage(EMPTY).await;
+    let before = BeforeStage {
+        written: &[b"a"],
+        deleted: &[b"a"],
+        ..EMPTY
+    };
+
+    let result = write_three_keys(before, largest).await;
+    assert!(
+        !matches!(result, Ok(Err(Error::InvalidInput(_)))),
+        "the stage must not fail as if it never fits, got {result:?}"
+    );
+}
+
+// A split at an existing key of the stage separates the stage from the entries
+// below it. So the stage commits as it does without these entries.
+#[tokio::test(start_paused = true)]
+async fn a_stage_that_starts_at_an_existing_key_commits() {
+    let largest = largest_stage(BeforeStage {
+        written: &[b"aa"],
+        stage_low: Some(b"aa"),
+        ..EMPTY
+    })
+    .await;
+    // The leaf after the split also stores `aa` as its low key, so the stage
+    // keeps a few bytes for it. The neighbor is much larger than these bytes,
+    // so the stage does not fit next to it.
+    let len = largest - 2;
+    let neighbor = [0; 40];
+    let before = BeforeStage {
+        written: &[&neighbor, b"aa"],
+        stage_low: Some(b"aa"),
+        ..EMPTY
+    };
+
+    let result = write_three_keys(before, len).await;
+    assert!(matches!(result, Ok(Ok(()))), "got {result:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn delete() {
     let db = init_db(mem()).await;

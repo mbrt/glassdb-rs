@@ -955,7 +955,9 @@ impl CasWorker {
     /// A split moves the keys at or above an existing key to a new sibling, so
     /// it divides the keys of the stage only at an existing key above the
     /// smallest of them. When no such key is at or below the largest of them,
-    /// every leaf that holds the stage holds all of it.
+    /// every leaf that holds the stage holds all of it. That leaf also holds
+    /// the nearest entry below the stage, unless the smallest key of the stage
+    /// is an entry that a split can start at.
     fn never_fits(&self, entries: &BTreeMap<Vec<u8>, LeafEntry>, proposed: &ProposedStage) -> bool {
         let staged = || proposed.entries.iter().map(|(key, _)| key.as_slice());
         let (Some(low), Some(high)) = (staged().min(), staged().max()) else {
@@ -967,11 +969,24 @@ impl CasWorker {
         if divisible {
             return false;
         }
+        let separable = entries.get(low).is_some_and(|entry| !entry.is_vestigial());
+        let neighbor = entries
+            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(low)))
+            .rev()
+            .map(|(_, entry)| entry)
+            .find(|entry| !entry.is_vestigial())
+            .filter(|_| !separable);
+        // A tombstone, a lock on an absent key, or the holder of a lock on the
+        // entry can make the entry smaller, and the stage can then fit.
+        if neighbor.is_some_and(|entry| !entry.exists() || !entry.lock_holders().is_empty()) {
+            return false;
+        }
         let stage = LeafBody::from_entries(
             proposed
                 .entries
                 .iter()
                 .map(|(_, entry)| entry)
+                .chain(neighbor)
                 .filter(|entry| !entry.is_vestigial())
                 .cloned(),
         );
