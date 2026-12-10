@@ -4,6 +4,9 @@
 
 Accepted.
 
+Refined by [ADR-125](125-the-key-budget-counts-the-bound-keys-of-a-leaf.md),
+which counts the bound keys of a leaf in the key budget.
+
 Refines [ADR-093](093-one-transaction-can-overfill-a-leaf.md): the create
 limit does not apply to a leaf that a split cannot divide.
 

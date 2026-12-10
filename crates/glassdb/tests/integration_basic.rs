@@ -132,28 +132,34 @@ async fn boundary_inline_falls_back_before_it_can_strand_a_leaf() {
         .split_headroom_bytes(128)
         .build()
         .unwrap();
-    let inline_value = vec![b'v'; 128];
     let first = largest_accepted_key(policy, b'a').await;
     let second = vec![b'z'; first.len()];
+    let boundary_writer = TxId::with_priority(1, b"boundary");
+    let inline_entry = |value_len| {
+        LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
+            writer: boundary_writer,
+            value: Arc::from(vec![b'v'; value_len]),
+        })
+    };
+    let mut create_entry = LeafEntry::new(second.clone());
+    create_entry.replace_create_lock(TxId::with_priority(2, b"creator"));
     // No public view shows the encoded leaf, so these internal checks guard
     // against a policy change that makes the test vacuous: the inline form of
     // the largest accepted key must exceed the split budget, and together with
-    // a second accepted key it must overflow the leaf.
-    let boundary_writer = TxId::with_priority(1, b"boundary");
-    let inline_entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
-        writer: boundary_writer,
-        value: Arc::from(inline_value.as_slice()),
-    });
+    // a second accepted key it must overflow the leaf. The value is the
+    // shortest one that overflows.
+    let overflows = |value_len| {
+        Node::leaf(LeafBody::from_entries([
+            inline_entry(value_len),
+            create_entry.clone(),
+        ]))
+        .content_encoded_len()
+            > policy.content_limit()
+    };
+    let inline_value = vec![b'v'; (0..).find(|&len| overflows(len)).unwrap()];
     assert!(
-        !policy.entry_fits_split_budget(&inline_entry),
+        !policy.entry_fits_split_budget(&inline_entry(inline_value.len())),
         "the inline form of the boundary key must exceed its split budget"
-    );
-    let mut create_entry = LeafEntry::new(second.clone());
-    create_entry.replace_create_lock(TxId::with_priority(2, b"creator"));
-    assert!(
-        Node::leaf(LeafBody::from_entries([inline_entry, create_entry])).content_encoded_len()
-            > policy.content_limit(),
-        "the old inline publication must make the second accepted key hit LeafFull"
     );
 
     let db = Database::builder("example", mem())
@@ -278,7 +284,7 @@ async fn a_create_lands_next_to_one_large_key() {
 /// The keys that one collection holds before a stage of large new keys.
 #[derive(Clone, Copy)]
 struct BeforeStage<'a> {
-    /// Keys that the collection holds below the stage.
+    /// Keys that the collection holds.
     written: &'a [&'a [u8]],
     /// Keys of `written` that are deleted again, so that tombstones stay.
     deleted: &'a [&'a [u8]],
@@ -292,10 +298,14 @@ const EMPTY: BeforeStage<'static> = BeforeStage {
     stage_low: None,
 };
 
-/// Writes three new keys of `len` bytes in one transaction, in a collection
+/// The first bytes of the new keys of a stage. With six keys, the size of the
+/// stage reaches the content limit before each key reaches the key limit.
+const STAGE_FILLS: [u8; 6] = *b"bcdefg";
+
+/// Writes six new keys of `len` bytes in one transaction, in a collection
 /// that holds the keys of `before`. Each call uses its own database. The
 /// transaction gets five seconds, so that a wait for a split ends early.
-async fn write_three_keys(
+async fn write_new_keys(
     before: BeforeStage<'_>,
     len: usize,
 ) -> Result<Result<(), Error>, tokio::time::error::Elapsed> {
@@ -312,9 +322,12 @@ async fn write_three_keys(
     for key in before.deleted {
         coll.delete(key).await.unwrap();
     }
-    let keys: Vec<Vec<u8>> = b"bcd".map(|fill| vec![fill; len]).into();
-    let mut below = before.written.iter().chain(&before.stage_low);
-    assert!(below.all(|low| keys.iter().all(|key| *low < key.as_slice())));
+    let keys: Vec<Vec<u8>> = STAGE_FILLS.map(|fill| vec![fill; len]).into();
+    assert!(
+        before
+            .stage_low
+            .is_none_or(|low| keys.iter().all(|key| low < key.as_slice()))
+    );
     let coll_ref = &coll;
     let keys_ref = &keys;
     tokio::time::timeout(
@@ -333,13 +346,19 @@ async fn write_three_keys(
 }
 
 /// Returns the largest key length for which the stage commits in a collection
-/// that holds the keys of `before`.
+/// that holds the keys of `before`. The size of the stage decides it, not the
+/// key limit.
 async fn largest_stage(before: BeforeStage<'_>) -> usize {
     let mut largest = 0;
-    while matches!(write_three_keys(before, largest + 1).await, Ok(Ok(()))) {
+    while matches!(write_new_keys(before, largest + 1).await, Ok(Ok(()))) {
         largest += 1;
     }
     assert!(largest > 0, "some stage must fit");
+    let key_limit = largest_accepted_key(low_create_limit_policy(), b'b').await;
+    assert!(
+        largest < key_limit.len(),
+        "the size of the stage must decide"
+    );
     largest
 }
 
@@ -353,7 +372,20 @@ async fn a_stage_that_cannot_fit_next_to_its_neighbor_fails_at_once() {
         ..EMPTY
     };
 
-    let result = write_three_keys(before, largest).await;
+    let result = write_new_keys(before, largest).await;
+    assert!(
+        matches!(result, Ok(Err(Error::InvalidInput(_)))),
+        "the stage must fail at once, not {result:?}"
+    );
+}
+
+// An empty leaf cannot split, so a stage that does not fit in it with the
+// fields of its node fails at once.
+#[tokio::test(start_paused = true)]
+async fn a_stage_that_cannot_fit_in_an_empty_leaf_fails_at_once() {
+    let largest = largest_stage(EMPTY).await;
+
+    let result = write_new_keys(EMPTY, largest + 1).await;
     assert!(
         matches!(result, Ok(Err(Error::InvalidInput(_)))),
         "the stage must fail at once, not {result:?}"
@@ -370,7 +402,26 @@ async fn a_stage_next_to_a_tombstone_waits_for_room() {
         ..EMPTY
     };
 
-    let result = write_three_keys(before, largest).await;
+    let result = write_new_keys(before, largest).await;
+    assert!(
+        !matches!(result, Ok(Err(Error::InvalidInput(_)))),
+        "the stage must not fail as if it never fits, got {result:?}"
+    );
+}
+
+// A leaf with only a tombstone cannot split, but the tombstone can go away. So
+// the stage does not fail as if it never fits.
+#[tokio::test(start_paused = true)]
+async fn a_stage_below_a_tombstone_does_not_fail_at_once() {
+    let largest = largest_stage(EMPTY).await;
+    let above = [b'z'; 40];
+    let before = BeforeStage {
+        written: &[&above],
+        deleted: &[&above],
+        ..EMPTY
+    };
+
+    let result = write_new_keys(before, largest).await;
     assert!(
         !matches!(result, Ok(Err(Error::InvalidInput(_)))),
         "the stage must not fail as if it never fits, got {result:?}"
@@ -398,8 +449,116 @@ async fn a_stage_that_starts_at_an_existing_key_commits() {
         ..EMPTY
     };
 
-    let result = write_three_keys(before, len).await;
+    let result = write_new_keys(before, len).await;
     assert!(matches!(result, Ok(Ok(()))), "got {result:?}");
+}
+
+/// A policy whose largest keys fill a large part of a leaf, with values
+/// outside the leaves.
+async fn large_key_database() -> (Database, usize) {
+    let policy = NodeSizePolicy::builder()
+        .node_soft_max_bytes(384)
+        .node_max_bytes(512)
+        .split_headroom_bytes(128)
+        .build()
+        .unwrap();
+    let largest = largest_accepted_key(policy, b'a').await.len();
+    let db = Database::builder("example", mem())
+        .node_size_policy(policy)
+        .inline_policy(InlinePolicy::none())
+        .open()
+        .await
+        .unwrap();
+    (db, largest)
+}
+
+/// Runs `op` with a bound, so that a wait for a split that cannot happen ends.
+async fn bounded<T>(op: impl Future<Output = Result<T, Error>>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), op)
+        .await
+        .expect("the operation must not wait for a split")
+        .unwrap()
+}
+
+// A split copies its key into the low key of the new node, and the leaf on its
+// left keeps it as its high key. These bound keys stay within the budget of
+// each key, so a create of a key between two leaves still commits.
+#[tokio::test(start_paused = true)]
+async fn a_create_between_large_keys_commits() {
+    let (db, largest) = large_key_database().await;
+    let coll = create_top(&db, b"large").await;
+    let keys: Vec<Vec<u8>> = b"bdc".map(|fill| vec![fill; largest]).into();
+    for key in &keys {
+        bounded(coll.write(key, b"v")).await;
+    }
+    for key in &keys {
+        assert_eq!(bounded(coll.read(key)).await.unwrap(), b"v");
+    }
+}
+
+// A split keeps both of its nodes within the content limit, also when its key
+// becomes the low key of the new node. So the leaf still has room for the
+// locks of overwrites and deletes.
+#[tokio::test(start_paused = true)]
+async fn a_split_keeps_room_for_locks_next_to_large_keys() {
+    let (db, largest) = large_key_database().await;
+    let coll = create_top(&db, b"large").await;
+    let [b, c, d] = b"bcd".map(|fill| vec![fill; largest]);
+    for key in [b"a".as_slice(), &b, &d, &c] {
+        bounded(coll.write(key, b"v")).await;
+    }
+
+    bounded(coll.write(&d, b"w")).await;
+    assert_eq!(bounded(coll.read(&d)).await.unwrap(), b"w");
+    bounded(coll.delete(&d)).await;
+    assert!(bounded(coll.read(&d)).await.is_none());
+}
+
+// A split copies its key into the low key of the new node, so the new node can
+// be larger than the source. A median split of a leaf with short keys on the
+// left and long keys on the right must still keep the new leaf within the
+// content limit, so that it keeps room for creates and locks.
+#[tokio::test(start_paused = true)]
+async fn a_split_keeps_the_new_leaf_within_the_content_limit() {
+    let policy = NodeSizePolicy::builder()
+        .node_max_bytes(4096)
+        .split_headroom_bytes(128)
+        .node_soft_max_bytes(1 << 20)
+        .leaf_max_entries(1000)
+        .build()
+        .unwrap();
+    let longest = largest_accepted_key(policy, b'x').await.len();
+    let db = Database::builder("example", mem())
+        .node_size_policy(policy)
+        .inline_policy(InlinePolicy::none())
+        .open()
+        .await
+        .unwrap();
+    let coll = create_top(&db, b"large").await;
+    let long = |fill: u8, last: u8| {
+        let mut key = vec![fill; longest - 1];
+        key.push(last);
+        key
+    };
+    let write = async |key: &[u8]| {
+        bounded(coll.write(key, b"v")).await;
+        // Let the splits that the write asked for land.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    // The long `z` keys become the high key of the leaf that holds the short
+    // keys and the long `x` keys. Its median split is at the first `x` key.
+    for key in [b"a".to_vec(), b"b".to_vec()]
+        .into_iter()
+        .chain(b"012".map(|last| long(b'z', last)))
+        .chain(b"012".map(|last| long(b'x', last)))
+        .chain([b"c".to_vec()])
+    {
+        write(&key).await;
+    }
+
+    write(&long(b'x', b'3')).await;
+    bounded(coll.write(&long(b'x', b'1'), b"w")).await;
+    assert_eq!(bounded(coll.read(&long(b'x', b'1'))).await.unwrap(), b"w");
 }
 
 #[tokio::test(start_paused = true)]

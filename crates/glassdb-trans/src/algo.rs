@@ -2883,22 +2883,32 @@ mod tests {
         assert!(policy.key_fits(&second));
 
         let writer = TxId::with_priority(1, b"old");
-        let mut unsafe_entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
-            writer,
-            value: Arc::from(vec![b'v'; 128]),
-        });
-        assert!(!policy.entry_fits_split_budget(&unsafe_entry));
-        // The holder never ends, so the lock stays for the whole test.
-        unsafe_entry.replace_write_lock(TxId::with_priority(1, b"holder"));
         let creator = TxId::with_priority(2, b"new");
         let mut create_entry = LeafEntry::new(second.clone());
         create_entry.replace_create_lock(creator);
-        assert!(
-            Node::leaf(LeafBody::from_entries([unsafe_entry.clone(), create_entry]))
+        // The holder never ends, so the lock stays for the whole test.
+        let unsafe_entry = |value_len| {
+            let mut entry = LeafEntry::new(first.clone()).with_current(CurrentState::Inline {
+                writer,
+                value: Arc::from(vec![b'v'; value_len]),
+            });
+            entry.replace_write_lock(TxId::with_priority(1, b"holder"));
+            entry
+        };
+        // The value is the shortest one with which the accepted second key
+        // gets LeafFull.
+        let value_len = (0..)
+            .find(|&len| {
+                Node::leaf(LeafBody::from_entries([
+                    unsafe_entry(len),
+                    create_entry.clone(),
+                ]))
                 .content_encoded_len()
-                > policy.content_limit(),
-            "the accepted second key must reproduce LeafFull"
-        );
+                    > policy.content_limit()
+            })
+            .unwrap();
+        let unsafe_entry = unsafe_entry(value_len);
+        assert!(!policy.entry_fits_split_budget(&unsafe_entry));
         assert!(
             Node::leaf(LeafBody::from_entries([unsafe_entry.clone()])).encoded_len()
                 <= policy.node_max_bytes(),

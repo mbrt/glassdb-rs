@@ -310,15 +310,23 @@ impl NodeSizePolicy {
     /// Reports whether one exact leaf entry fits the per-entry budget that
     /// preserves room for another independently admissible entry.
     pub fn entry_fits_split_budget(&self, entry: &LeafEntry) -> bool {
-        Node::leaf_entry_content_encoded_len(entry) <= self.content_limit() / 2
+        Node::leaf_entry_content_encoded_len(entry) <= self.entry_budget()
     }
 
     /// Reports whether `key` can fit in both a splittable leaf entry and its
     /// eventual parent separator under this policy.
     pub fn key_fits(&self, key: &[u8]) -> bool {
-        let content_limit = self.content_limit();
-        Node::worst_case_leaf_entry_len(key.len()) <= content_limit / 2
+        Node::worst_case_leaf_entry_len(key.len()) <= self.entry_budget()
             && self.parent_separator_fits(key)
+    }
+
+    /// The largest content of a leaf with one entry. A leaf has room for two
+    /// such entries and for its two bound keys, which a split copies from
+    /// existing keys (ADR-125). A bound key is shorter than its entry by more
+    /// than the other node fields take, so a quarter of the content limit
+    /// leaves room for all of them.
+    fn entry_budget(&self) -> usize {
+        self.content_limit() / 4
     }
 
     fn parent_separator_fits(&self, key: &[u8]) -> bool {
@@ -1160,6 +1168,52 @@ mod tests {
         TxId::with_priority(0, prefix)
     }
 
+    // ADR-125: a leaf with two entries of the longest key, and with two bound
+    // keys of the same length, fits under the content limit, also when every
+    // other node field that stays in the content has its largest value.
+    #[test]
+    fn the_longest_key_leaves_room_for_two_entries_and_two_bound_keys() {
+        for node_max_bytes in [512, 4096, NodeSizePolicy::default().node_max_bytes()] {
+            let policy = NodeSizePolicy::builder()
+                .node_max_bytes(node_max_bytes)
+                .split_headroom_bytes(node_max_bytes / 4)
+                .build()
+                .unwrap();
+            let fits = |len| policy.key_fits(&vec![b'k'; len]);
+            let (mut longest, mut too_long) = (0, policy.content_limit());
+            assert!(fits(longest) && !fits(too_long));
+            while too_long - longest > 1 {
+                let middle = longest + (too_long - longest) / 2;
+                if fits(middle) {
+                    longest = middle;
+                } else {
+                    too_long = middle;
+                }
+            }
+
+            let holder = tx_id(b"holder");
+            let entries = b"bc".map(|fill| {
+                let mut entry = LeafEntry::new(vec![fill; longest])
+                    .with_current(CurrentState::External { writer: holder });
+                entry.replace_write_lock(holder);
+                entry
+            });
+            let mut node = Node::leaf(LeafBody::from_entries(entries))
+                .with_low_key(vec![b'a'; longest])
+                .with_high_key(Some(vec![b'z'; longest]))
+                .with_right_sibling(Some(id("right")));
+            node.node_sequence = u32::MAX;
+            node.locks.membership_generation = u64::MAX;
+            node.locks.drop_intent = SoleHolder(Some(holder));
+            node.locks.leaf_freeze = SoleHolder(Some(holder));
+
+            assert!(
+                node.content_encoded_len() <= policy.content_limit(),
+                "a leaf with the longest keys must fit for a hard cap of {node_max_bytes}"
+            );
+        }
+    }
+
     /// A node ID that shows `name` in its bytes, so tests stay readable.
     fn id(name: &str) -> NodeId {
         let mut bytes = [0; ID_BYTES];
@@ -1799,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_entry_split_budget_is_half_the_content_limit() {
+    fn exact_entry_split_budget_is_a_quarter_of_the_content_limit() {
         let exact_headroom = NodeSizePolicy::builder()
             .node_max_bytes(128)
             .split_headroom_bytes(128)
@@ -1817,14 +1871,14 @@ mod tests {
         let entry = entry(b"boundary", 1);
         let entry_len = Node::leaf(LeafBody::from_entries([entry.clone()])).content_encoded_len();
         let admitting = NodeSizePolicy::builder()
-            .node_max_bytes(entry_len * 2)
+            .node_max_bytes(entry_len * 4)
             .split_headroom_bytes(0)
             .build()
             .unwrap();
         assert!(admitting.entry_fits_split_budget(&entry));
 
         let rejecting = NodeSizePolicy::builder()
-            .node_max_bytes(entry_len * 2 - 1)
+            .node_max_bytes(entry_len * 4 - 1)
             .split_headroom_bytes(0)
             .build()
             .unwrap();
@@ -1848,7 +1902,7 @@ mod tests {
 
         let leaf_requirement = leaf
             .content_encoded_len()
-            .checked_mul(2)
+            .checked_mul(4)
             .expect("test leaf size fits usize");
         let required_limit = leaf_requirement.max(parent.content_encoded_len());
         let headroom = 17;

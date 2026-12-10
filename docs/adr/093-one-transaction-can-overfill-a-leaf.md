@@ -5,7 +5,9 @@
 Accepted.
 
 Refined by [ADR-124](124-a-leaf-with-one-entry-has-no-create-limit.md), which
-removes the create limit from a leaf with one entry.
+removes the create limit from a leaf with one entry, and by
+[ADR-125](125-the-key-budget-counts-the-bound-keys-of-a-leaf.md), which counts
+the bound keys of a leaf in the key budget.
 
 Refines [ADR-032](032-node-locking-and-coordinated-splits.md). It changes when
 a leaf admits a stage that adds leaf entries, for locked commits and for direct

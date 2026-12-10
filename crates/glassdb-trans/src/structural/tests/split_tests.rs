@@ -896,16 +896,13 @@ async fn nonroot_index_split_reconciles_the_index_above_it() {
 async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
     for recover in [false, true] {
         let s = store();
-        let children = [
-            (b"a".as_slice(), "L0"),
-            (b"b", "L1"),
-            (b"c", "L2"),
-            (b"d", "L3"),
-            (b"e", "L4"),
-            (b"f", "L5"),
-            (b"g", "L6"),
-            (b"h", "L7"),
-        ];
+        // Enough children that the parent, and not the budget of a one-byte
+        // key, decides the size of the policy.
+        let children: Vec<(Vec<u8>, String)> = (0..16u8)
+            .map(|i| (vec![b'a' + i], format!("L{i}")))
+            .collect();
+        let (last_key, last_name) = children.last().unwrap().clone();
+        let source_name = &children[children.len() - 2].1;
         for (i, (key, name)) in children.iter().enumerate() {
             let next = children.get(i + 1);
             s.store_node(
@@ -913,8 +910,8 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
                 name,
                 &leaf_node(
                     &[key],
-                    next.map(|(key, _)| *key),
-                    next.map(|(_, name)| *name),
+                    next.map(|(key, _)| key.as_slice()),
+                    next.map(|(_, name)| name.as_str()),
                 ),
                 None,
             )
@@ -922,15 +919,17 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
             .unwrap();
         }
         let mut index =
-            IndexNode::from_children(children[..7].iter().enumerate().map(|(i, (key, name))| {
-                (
-                    if i == 0 { Vec::new() } else { key.to_vec() },
-                    test_node_id(name),
-                )
-            }));
+            IndexNode::from_children(children[..children.len() - 1].iter().enumerate().map(
+                |(i, (key, name))| {
+                    (
+                        if i == 0 { Vec::new() } else { key.clone() },
+                        test_node_id(name),
+                    )
+                },
+            ));
         let root = Node::index(index.clone());
         s.create_root(COLL, &root).await.unwrap();
-        index.insert_child(b"h".to_vec(), test_node_id("L7"));
+        index.insert_child(last_key.clone(), test_node_id(&last_name));
         let required_bytes = Node::index(index).content_encoded_len();
         let policy = NodeSizePolicy::builder()
             .node_max_bytes(required_bytes + 128 - 1)
@@ -939,7 +938,7 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
             .index_max_children(usize::MAX)
             .build()
             .unwrap();
-        assert!(policy.key_fits(b"h"));
+        assert!(policy.key_fits(&last_key));
         assert!(!root.over_soft_cap(&policy));
         let bg = Arc::new(Background::new());
         let sp = restructurer(&s, &bg, policy);
@@ -961,14 +960,14 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
                 .unwrap();
             joining.complete();
             s.write_structural_intent(
-                "L7",
+                &last_name,
                 &StructuralIntent {
                     collection: collection(),
-                    source_node_id: Some(test_node_id("L6")),
+                    source_node_id: Some(test_node_id(source_name)),
                     source_revision: superseded_source_revision(),
                     change: StructuralChange::Split {
-                        created_node_ids: vec![test_node_id("L7")],
-                        split_key: b"h".to_vec(),
+                        created_node_ids: vec![test_node_id(&last_name)],
+                        split_key: last_key.clone(),
                     },
                     participant_id: participant,
                     phase: StructuralIntentPhase::Ready,
@@ -992,7 +991,7 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
                 sp.changes
                     .reconcile_parents(
                         &collection(),
-                        vec![(b"h".to_vec(), test_node_id("L7"))],
+                        vec![(last_key.clone(), test_node_id(&last_name))],
                         None
                     )
                     .await
@@ -1022,7 +1021,7 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
             );
         }
         let router = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN);
-        for (key, _) in children {
+        for (key, _) in &children {
             let located = router
                 .route_key(
                     &collection(),

@@ -433,7 +433,14 @@ stage only at an existing key between them, and it does not separate them from
 the nearest entry below them. When the leaf has no such key, and the stage with
 that entry is over the content limit, the transaction fails at once with invalid
 input. The nearest entry counts only if it has a value and no lock holders.
-Otherwise it can get smaller, and the stage waits.
+Otherwise it can get smaller, and the stage waits. A stage that does not fit in
+a leaf with fewer than two entries also fails at once, because that leaf cannot
+split.
+
+A split copies an existing key into a bound key of each new node. So one entry
+gets only a quarter of the content limit, and a leaf has room for two entries
+and its two bound keys
+([ADR-125](adr/125-the-key-budget-counts-the-bound-keys-of-a-leaf.md)).
 
 ### Transaction records
 

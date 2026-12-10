@@ -454,7 +454,8 @@ impl Splitter {
         let right_id = prepared
             .nonroot_sibling()
             .expect("a prepared non-root intent always reserves one sibling");
-        let Some((right, split_key)) = split.divide(&mut source, right_id) else {
+        let content_limit = self.sizes.content_limit();
+        let Some((right, split_key)) = split.divide(&mut source, right_id, content_limit) else {
             return Prepared::Cancel(Ok(()));
         };
         source.locks_mut().remove_structural_gate(worker);
@@ -485,7 +486,9 @@ impl Splitter {
         let (left_id, right_id) = prepared
             .root_children()
             .expect("a prepared root intent always reserves two children");
-        let (left, right, split_key) = split_into_children(split, node, right_id, worker);
+        let content_limit = self.sizes.content_limit();
+        let (left, right, split_key) =
+            split_into_children(split, node, right_id, worker, content_limit);
         let index = Node::index(IndexNode::from_children([
             (Vec::new(), left_id),
             (split_key.clone(), right_id),
@@ -596,11 +599,41 @@ struct Split<'a> {
 
 impl Split<'_> {
     /// Divides `node` like [`Node::split`], at the key of the split, if any.
-    fn divide(&self, node: &mut Node, right_id: NodeId) -> Option<(Node, Vec<u8>)> {
-        match self.at {
-            Some(key) => node.split_leaf_at(right_id, key),
-            None => node.split(right_id),
+    ///
+    /// A split copies its key into the low key of the right node, so the right
+    /// leaf can be larger than its source. When it is over `content_limit`, the
+    /// split moves to the next key up, which moves an entry to the left. The
+    /// last key always fits (ADR-125). Only long keys make the first key fail,
+    /// and leaves of long keys have few entries, so the copies are cheap.
+    fn divide(
+        &self,
+        node: &mut Node,
+        right_id: NodeId,
+        content_limit: usize,
+    ) -> Option<(Node, Vec<u8>)> {
+        let Some(leaf) = node.as_leaf() else {
+            return node.split(right_id);
+        };
+        let first = match self.at {
+            Some(key) => key.to_vec(),
+            None => leaf.median_key()?.to_vec(),
+        };
+        let later = leaf
+            .entries()
+            .map(|entry| entry.key.clone())
+            .filter(|key| *key > first);
+        let candidates: Vec<Vec<u8>> = std::iter::once(first.clone()).chain(later).collect();
+        for key in &candidates {
+            let mut source = node.clone();
+            let Some((right, split_key)) = source.split_leaf_at(right_id, key) else {
+                continue;
+            };
+            if right.content_encoded_len() <= content_limit {
+                *node = source;
+                return Some((right, split_key));
+            }
         }
+        node.split_leaf_at(right_id, &first)
     }
 }
 
@@ -621,10 +654,11 @@ fn split_into_children(
     node: &Node,
     right_id: NodeId,
     structure_holder: &TxId,
+    content_limit: usize,
 ) -> (Node, Node, Vec<u8>) {
     let mut source = node.clone();
     let (right, split_key) = split
-        .divide(&mut source, right_id)
+        .divide(&mut source, right_id, content_limit)
         .expect("a split source has entries or children in both halves");
     source.locks_mut().remove_structural_gate(structure_holder);
     (source, right, split_key)
