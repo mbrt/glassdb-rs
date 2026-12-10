@@ -435,7 +435,7 @@ impl CollectionLifecycle {
         for holder in holders {
             if matches!(
                 self.monitor.tx_status(&holder).await?,
-                TxCommitStatus::Pending | TxCommitStatus::Unknown
+                TxCommitStatus::Pending
             ) {
                 return Ok(Some(holder));
             }

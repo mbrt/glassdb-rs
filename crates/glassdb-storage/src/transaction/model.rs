@@ -4,14 +4,11 @@ use std::time::SystemTime;
 use glassdb_data::{CollectionAddress, CollectionName, LeafRef, LogicalKey, NodeId, TxId};
 
 use crate::cached_store::Observation;
-use crate::error::StorageError;
 use crate::lock::LockType;
 
 /// The commit state of a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxCommitStatus {
-    #[default]
-    Unknown,
     Committed,
     Aborted,
     Pending,
@@ -41,10 +38,8 @@ impl TxCommitStatus {
     }
 }
 
-/// The normalized durable state of a transaction record.
-///
-/// Missing records are represented explicitly; [`TxCommitStatus::Unknown`] is
-/// never a persisted state.
+/// The normalized durable state of a transaction record, with an explicit
+/// state for a missing record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxRecordState {
     Missing,
@@ -70,24 +65,21 @@ pub enum TxLifecycleRelation {
 }
 
 impl TxRecordState {
-    /// Normalizes an optional persisted status, rejecting `Unknown`.
-    pub fn try_from_status(status: Option<TxCommitStatus>) -> Result<Self, StorageError> {
+    /// Normalizes an optional persisted status. `None` is a missing record.
+    pub fn from_status(status: Option<TxCommitStatus>) -> Self {
         match status {
-            None => Ok(TxRecordState::Missing),
-            Some(TxCommitStatus::Pending) => Ok(TxRecordState::Pending),
-            Some(TxCommitStatus::Wounded) => Ok(TxRecordState::Wounded),
-            Some(TxCommitStatus::BlindWounded) => Ok(TxRecordState::BlindWounded),
-            Some(TxCommitStatus::Committed) => Ok(TxRecordState::Committed),
-            Some(TxCommitStatus::Aborted) => Ok(TxRecordState::Aborted),
-            Some(TxCommitStatus::Unknown) => Err(StorageError::other(
-                "unknown is not a persisted transaction status",
-            )),
+            None => TxRecordState::Missing,
+            Some(TxCommitStatus::Pending) => TxRecordState::Pending,
+            Some(TxCommitStatus::Wounded) => TxRecordState::Wounded,
+            Some(TxCommitStatus::BlindWounded) => TxRecordState::BlindWounded,
+            Some(TxCommitStatus::Committed) => TxRecordState::Committed,
+            Some(TxCommitStatus::Aborted) => TxRecordState::Aborted,
         }
     }
 
     /// Returns the normalized state represented by an exact observation.
-    pub fn try_from_observation(observed: &Observation<TxRecord>) -> Result<Self, StorageError> {
-        Self::try_from_status(observed.value().map(|record| record.status))
+    pub fn from_observation(observed: &Observation<TxRecord>) -> Self {
+        Self::from_status(observed.value().map(|record| record.status))
     }
 
     /// Relates this state to a desired durable state using the transaction

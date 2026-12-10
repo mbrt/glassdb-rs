@@ -529,7 +529,7 @@ async fn an_overwrite_over_the_inline_budget_uses_a_locked_commit() {
         .commit_status_at(&tid, Requirement::ANY)
         .await
         .unwrap();
-    assert_eq!(status.status, TxCommitStatus::Committed);
+    assert_eq!(status.status(), Some(TxCommitStatus::Committed));
     let r = do_read(&tctx, &keyp).await;
     assert!(r.validates(Some(&tid), 0));
 }
@@ -1499,8 +1499,8 @@ async fn direct_commit_superseded_read_replays_in_place() {
         .await
         .unwrap();
     assert_eq!(
-        status.status,
-        TxCommitStatus::Unknown,
+        status.status(),
+        None,
         "a commit pass that asks for a body replay leaves no transaction record"
     );
 
@@ -1604,8 +1604,8 @@ async fn direct_commit_same_key_round_loser_replays_its_body() {
         .await
         .unwrap();
     assert_eq!(
-        status.status,
-        TxCommitStatus::Unknown,
+        status.status(),
+        None,
         "the commit pass that asked for a body replay leaves no transaction record"
     );
 

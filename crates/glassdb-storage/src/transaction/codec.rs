@@ -55,7 +55,7 @@ impl TxRecordCodec {
             })
             .collect();
 
-        let status = encode_status(record.status)?;
+        let status = encode_status(record.status);
         let encoded = pb::TransactionRecord {
             timestamp: Some(system_to_proto_ts(timestamp)),
             status: status as i32,
@@ -169,14 +169,13 @@ fn parse_record(bytes: &[u8]) -> Result<pb::TransactionRecord, StorageError> {
         .map_err(|error| StorageError::with_source("unmarshalling transaction record", error))
 }
 
-fn encode_status(status: TxCommitStatus) -> Result<pb::transaction_record::Status, StorageError> {
+fn encode_status(status: TxCommitStatus) -> pb::transaction_record::Status {
     match status {
-        TxCommitStatus::Committed => Ok(pb::transaction_record::Status::Committed),
-        TxCommitStatus::Aborted => Ok(pb::transaction_record::Status::Aborted),
-        TxCommitStatus::Pending => Ok(pb::transaction_record::Status::Pending),
-        TxCommitStatus::Wounded => Ok(pb::transaction_record::Status::Wounded),
-        TxCommitStatus::BlindWounded => Ok(pb::transaction_record::Status::BlindWounded),
-        TxCommitStatus::Unknown => Err(StorageError::other("unsupported commit status")),
+        TxCommitStatus::Committed => pb::transaction_record::Status::Committed,
+        TxCommitStatus::Aborted => pb::transaction_record::Status::Aborted,
+        TxCommitStatus::Pending => pb::transaction_record::Status::Pending,
+        TxCommitStatus::Wounded => pb::transaction_record::Status::Wounded,
+        TxCommitStatus::BlindWounded => pb::transaction_record::Status::BlindWounded,
     }
 }
 
@@ -669,7 +668,6 @@ mod tests {
             );
         }
 
-        assert!(TxRecordCodec::encode(&record_with_status(TxCommitStatus::Unknown)).is_err());
         for status in [pb::transaction_record::Status::Default as i32, 99] {
             let mut encoded = encoded_record();
             encoded.status = status;

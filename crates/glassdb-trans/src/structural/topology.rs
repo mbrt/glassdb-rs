@@ -116,7 +116,7 @@ impl TopologyMembership {
                         Ok(Decision::Advance(record))
                     }
                     TxCommitStatus::Committed => Err(TransError::StaleCollection),
-                    TxCommitStatus::Pending | TxCommitStatus::Unknown => Err(TransError::Retry),
+                    TxCommitStatus::Pending => Err(TransError::Retry),
                 };
             }
             if let Some(holder) = record.backup_freeze().copied() {

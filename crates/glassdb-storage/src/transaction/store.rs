@@ -20,7 +20,6 @@ const TRANSACTION_PREFIX_COUNT: usize = 64 * 64;
 /// The commit status of a transaction along with its timestamp and revision.
 #[derive(Debug, Clone)]
 pub struct TxStatus {
-    pub status: TxCommitStatus,
     pub last_update: SystemTime,
     pub observation: Observation<TxRecord>,
 }
@@ -28,15 +27,18 @@ pub struct TxStatus {
 impl TxStatus {
     /// Creates a transaction status view from an observed transaction record.
     pub fn from_observation(observation: Observation<TxRecord>) -> Self {
-        let (status, last_update) = match observation.value() {
-            Some(record) => (record.status, record.timestamp.unwrap_or(UNIX_EPOCH)),
-            None => (TxCommitStatus::Unknown, UNIX_EPOCH),
-        };
+        let last_update = observation
+            .value()
+            .map_or(UNIX_EPOCH, |record| record.timestamp.unwrap_or(UNIX_EPOCH));
         Self {
-            status,
             last_update,
             observation,
         }
+    }
+
+    /// The stored status, or `None` for a missing record.
+    pub fn status(&self) -> Option<TxCommitStatus> {
+        self.observation.value().map(|record| record.status)
     }
 }
 
@@ -232,8 +234,8 @@ fn validate_lifecycle_transition(
     current: Option<TxCommitStatus>,
     next: Option<TxCommitStatus>,
 ) -> Result<(), StorageError> {
-    let current = TxRecordState::try_from_status(current)?;
-    let next = TxRecordState::try_from_status(next)?;
+    let current = TxRecordState::from_status(current);
+    let next = TxRecordState::from_status(next);
     if current == TxRecordState::Missing && next == TxRecordState::Missing {
         return Err(StorageError::other(
             "transaction lifecycle transition has no source or destination",
@@ -446,8 +448,8 @@ mod tests {
                     .commit_status_at(&id, Requirement::ANY)
                     .await
                     .unwrap()
-                    .status,
-                current
+                    .status(),
+                Some(current)
             );
             assert_operations(&operations, &[]);
         }
@@ -493,28 +495,9 @@ mod tests {
                 .commit_status_at(&pending_id, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Pending
+                .status(),
+            Some(TxCommitStatus::Pending)
         );
-        assert_operations(&operations, &[]);
-
-        assert!(matches!(
-            logger
-                .set_if(
-                    &TxRecord::new(pending_id, TxCommitStatus::Unknown),
-                    &pending,
-                )
-                .await,
-            Err(StorageError::Other { .. })
-        ));
-        assert_operations(&operations, &[]);
-
-        assert!(matches!(
-            logger
-                .set(&TxRecord::new(tx_id(&[10, 4]), TxCommitStatus::Unknown,))
-                .await,
-            Err(StorageError::Other { .. })
-        ));
         assert_operations(&operations, &[]);
     }
 
@@ -584,17 +567,17 @@ mod tests {
         assert_eq!(got.prepared_collections, record.prepared_collections);
 
         let status = t.commit_status_at(&id, Requirement::ANY).await.unwrap();
-        assert_eq!(status.status, TxCommitStatus::Committed);
+        assert_eq!(status.status(), Some(TxCommitStatus::Committed));
     }
 
     #[tokio::test]
-    async fn commit_status_unknown_when_absent() {
+    async fn commit_status_missing_when_absent() {
         let t = new_tx_record_store();
         let status = t
             .commit_status_at(&tx_id(&[7]), Requirement::ANY)
             .await
             .unwrap();
-        assert_eq!(status.status, TxCommitStatus::Unknown);
+        assert_eq!(status.status(), None);
     }
 
     // Regression for the false-NotFound race: once a transaction-record create
@@ -673,7 +656,7 @@ mod tests {
         release_create.notify_one();
         creating.await.unwrap().unwrap();
         let status = reading.await.unwrap().unwrap();
-        assert_eq!(status.status, TxCommitStatus::Committed);
+        assert_eq!(status.status(), Some(TxCommitStatus::Committed));
         assert_eq!(
             reads.load(Ordering::SeqCst),
             0,
@@ -730,8 +713,8 @@ mod tests {
             assert_eq!(observed.value().unwrap().status, status);
             assert!(!observed.satisfies(bound));
             assert_eq!(
-                logger.commit_status_at(&id, bound).await.unwrap().status,
-                status,
+                logger.commit_status_at(&id, bound).await.unwrap().status(),
+                Some(status),
             );
             assert!(
                 operations.lock().unwrap().is_empty(),

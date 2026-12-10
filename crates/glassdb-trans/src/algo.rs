@@ -1704,7 +1704,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                if status.status.is_final() {
+                if status.status().is_some_and(TxCommitStatus::is_final) {
                     return;
                 }
                 rt::sleep(Duration::from_millis(10)).await;
@@ -1744,7 +1744,7 @@ mod tests {
             .commit_status_at(&tid, Requirement::ANY)
             .await
             .unwrap();
-        assert_eq!(status.status, TxCommitStatus::Unknown);
+        assert_eq!(status.status(), None);
         assert!(
             matches!(
                 tctx.tx_records.get_at(&tid, Requirement::ANY).await,
@@ -2563,8 +2563,8 @@ mod tests {
                 .commit_status_at(&old_id, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::BlindWounded
+                .status(),
+            Some(TxCommitStatus::BlindWounded)
         );
 
         acknowledgement.add_permits(1);
@@ -2767,7 +2767,7 @@ mod tests {
     }
 
     async fn await_tx_status(tctx: &Tctx, id: &TxId, expected: TxCommitStatus) {
-        let mut status = TxCommitStatus::Unknown;
+        let mut status = None;
         for _ in 0..100 {
             let requirement = Requirement::after(tctx.timeline.currentness_barrier());
             status = tctx
@@ -2775,8 +2775,8 @@ mod tests {
                 .commit_status_at(id, requirement)
                 .await
                 .unwrap()
-                .status;
-            if status == expected {
+                .status();
+            if status == Some(expected) {
                 return;
             }
             rt::sleep(Duration::from_millis(10)).await;
@@ -2835,7 +2835,7 @@ mod tests {
             .commit_status_at(&id_before, Requirement::ANY)
             .await
             .unwrap();
-        assert_eq!(old_status.status, TxCommitStatus::Wounded);
+        assert_eq!(old_status.status(), Some(TxCommitStatus::Wounded));
 
         // The replacement commits after the older holder becomes abort-side.
         tctx.tmon.abort_owned_tx(&holder).await.unwrap();
@@ -3106,7 +3106,7 @@ mod tests {
             .commit_status_at(&id_before, Requirement::ANY)
             .await
             .unwrap();
-        assert_eq!(old_status.status, TxCommitStatus::Aborted);
+        assert_eq!(old_status.status(), Some(TxCommitStatus::Aborted));
         engine.end(&mut h).await.unwrap();
 
         // The whole budget was consumed, so the transaction did exhaust the

@@ -525,7 +525,7 @@ impl CollectionStateResolver {
                 TxCommitStatus::Aborted
                 | TxCommitStatus::Wounded
                 | TxCommitStatus::BlindWounded => HolderState::Final(TxFinalStatus::Aborted),
-                TxCommitStatus::Pending | TxCommitStatus::Unknown => HolderState::Kept,
+                TxCommitStatus::Pending => HolderState::Kept,
             }),
             RecordHolders::SkipIfPendingAt(requirement) => {
                 if self.monitor.is_pending_at(holder, requirement).await? {
