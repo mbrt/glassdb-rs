@@ -603,7 +603,7 @@ impl Split<'_> {
     /// A split copies its key into the low key of the right node, so the right
     /// leaf can be larger than its source. When it is over `content_limit`, the
     /// split moves to the next key up, which moves an entry to the left. The
-    /// last key always fits (ADR-125). Only long keys make the first key fail,
+    /// last key always fits (ADR-124). Only long keys make the first key fail,
     /// and leaves of long keys have few entries, so the copies are cheap.
     fn divide(
         &self,

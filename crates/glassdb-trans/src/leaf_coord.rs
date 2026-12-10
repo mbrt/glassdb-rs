@@ -961,7 +961,7 @@ impl CasWorker {
     ///
     /// The caller found that the stage does not fit in the leaf. A leaf with
     /// fewer than two entries cannot split, so no other leaf can hold the
-    /// stage (ADR-125).
+    /// stage (ADR-124).
     fn never_fits(&self, entries: &BTreeMap<Vec<u8>, LeafEntry>, proposed: &ProposedStage) -> bool {
         let staged = || proposed.entries.iter().map(|(key, _)| key.as_slice());
         let (Some(low), Some(high)) = (staged().min(), staged().max()) else {

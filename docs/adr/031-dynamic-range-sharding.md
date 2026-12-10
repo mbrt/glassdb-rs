@@ -4,7 +4,7 @@
 
 Accepted — implemented.
 
-Refined by [ADR-125](125-the-key-budget-counts-the-bound-keys-of-a-leaf.md): a
+Refined by [ADR-124](124-a-leaf-with-large-keys-keeps-room-for-creates.md): a
 leaf split moves its key up from the median when the new leaf would be over the
 content limit.
 

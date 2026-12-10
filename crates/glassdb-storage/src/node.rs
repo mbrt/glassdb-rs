@@ -322,7 +322,7 @@ impl NodeSizePolicy {
 
     /// The largest content of a leaf with one entry. A leaf has room for two
     /// such entries and for its two bound keys, which a split copies from
-    /// existing keys (ADR-125). A bound key is shorter than its entry by more
+    /// existing keys (ADR-124). A bound key is shorter than its entry by more
     /// than the other node fields take, so a quarter of the content limit
     /// leaves room for all of them.
     fn entry_budget(&self) -> usize {
@@ -1168,7 +1168,7 @@ mod tests {
         TxId::with_priority(0, prefix)
     }
 
-    // ADR-125: a leaf with two entries of the longest key, and with two bound
+    // ADR-124: a leaf with two entries of the longest key, and with two bound
     // keys of the same length, fits under the content limit, also when every
     // other node field that stays in the content has its largest value.
     #[test]
