@@ -1591,6 +1591,7 @@ mod tests {
     use crate::key_state_resolver::KeyStateResolver;
     use crate::leaf_coord::{CoordinatorConfig, NoStructuralHints};
     use crate::monitor::{ProtocolTiming, TxFinalStatus};
+    use crate::parallelism::Parallelism;
     use futures::future::poll_fn;
     use glassdb_backend::middleware::{
         BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend,
@@ -1652,7 +1653,10 @@ mod tests {
         let mut config = EngineConfig::default();
         config.set_cache_size(1 << 20);
         config.set_protocol_timing(ProtocolTiming::simulation());
-        config.set_transaction_leaf_parallelism(parallelism);
+        config.set_parallelism(Parallelism {
+            transaction_leaf: parallelism,
+            ..Parallelism::default()
+        });
         let foundation = AssemblyFixture::new(b, DbPrefix::try_from("test").unwrap(), &config);
         let timeline = foundation.timeline.clone();
         let tx_records = foundation.tx_records.clone();

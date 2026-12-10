@@ -71,8 +71,8 @@ pub use glassdb_storage::{
 };
 pub use glassdb_trans::{
     BackupStats, CoordinatorStats, DirectCommitStats, GcLimits, GcReport, GcStats, LockerStats,
-    MergeStats, MonitorStats, ProtocolTiming, RetryTiming, SplitCauseStats, SplitStats,
-    TopologyPolicy, TopologyStats,
+    MergeStats, MonitorStats, Parallelism, ProtocolTiming, RetryTiming, SplitCauseStats,
+    SplitStats, TopologyPolicy, TopologyStats,
 };
 // Re-export the schedule type so callers can build a `RetryTiming` without
 // depending on the concurrency crate directly.

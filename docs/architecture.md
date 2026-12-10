@@ -1238,7 +1238,7 @@ instead of being dropped while the budget limits GC
 ([ADR-101](adr/101-hints-wait-while-the-write-budget-limits-gc.md)).
 Concurrency starts at one check. Below 8 it grows while ready work waits. Above
 8 it grows only while most checks of a round write, so checks that only read, of
-records that stay live, keep it at 8. `gc_parallelism` is only a safety limit.
+records that stay live, keep it at 8. `Parallelism::gc` is only a safety limit.
 
 Checks run in a pipeline. Status reads run without pauses. A reclaimable record
 joins an epoch, which gets one currentness barrier when it is full, when it has

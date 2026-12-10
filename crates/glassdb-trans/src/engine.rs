@@ -23,7 +23,7 @@ use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, DirectorySnapshot};
 use crate::error::TransError;
-use crate::gc::{DEFAULT_GC_PARALLELISM, Gc, GcDiagnostics, GcHints, GcLimits, GcReport, GcStats};
+use crate::gc::{Gc, GcDiagnostics, GcHints, GcLimits, GcReport, GcStats};
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
@@ -31,6 +31,7 @@ use crate::leaf_coord::{
 };
 use crate::monitor::{Monitor, MonitorStats, ProtocolTiming};
 use crate::node_locking::GateLocker;
+use crate::parallelism::Parallelism;
 use crate::reader::BodyReader;
 use crate::retry_timing::RetryTiming;
 use crate::structural::{Restructurer, TopologyMembership, TopologyPolicy, TopologyStats};
@@ -38,14 +39,7 @@ use crate::tlocker::{Locker, LockerStats};
 
 /// Balances backend traffic and memory use for a default production database instance.
 const DEFAULT_CACHE_SIZE: usize = 512 * 1024 * 1024;
-const DEFAULT_TRANSACTION_LEAF_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const DEFAULT_COLLECTION_RESERVATION_LIMIT: usize = 1024;
-/// Leaf freezes of one backup in flight at a time. The pause of writes
-/// scales with the leaf count divided by this limit (ADR-122). At 256, the
-/// `backup` experiment pauses writes for about 2 s. The cost to the
-/// foreground is up to 256 more backend requests in flight while the backup
-/// freezes, and then while it reads the values, when writes run again.
-const DEFAULT_BACKUP_PARALLELISM: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 /// The in-place retries of the permanent-collection check of an open.
 const CHECK_UNAVAILABLE_RETRIES: usize = 5;
 
@@ -66,11 +60,9 @@ pub struct EngineConfig {
     inline_policy: InlinePolicy,
     topology_policy: TopologyPolicy,
     protocol_timing: ProtocolTiming,
-    transaction_leaf_parallelism: NonZeroUsize,
+    parallelism: Parallelism,
     collection_reservation_limit: usize,
-    gc_parallelism: NonZeroUsize,
     gc_limits: GcLimits,
-    backup_parallelism: NonZeroUsize,
 }
 
 impl EngineConfig {
@@ -124,9 +116,9 @@ impl EngineConfig {
         self.protocol_timing = timing;
     }
 
-    /// Sets how many leaf operations one transaction can run in parallel in each bounded phase.
-    pub fn set_transaction_leaf_parallelism(&mut self, parallelism: NonZeroUsize) {
-        self.transaction_leaf_parallelism = parallelism;
+    /// Sets the parallelism limits.
+    pub fn set_parallelism(&mut self, parallelism: Parallelism) {
+        self.parallelism = parallelism;
     }
 
     /// Sets the maximum new collection bindings reserved by one transaction identity.
@@ -134,20 +126,9 @@ impl EngineConfig {
         self.collection_reservation_limit = limit;
     }
 
-    /// Sets the maximum number of concurrent GC candidate checks.
-    pub fn set_gc_parallelism(&mut self, parallelism: NonZeroUsize) {
-        self.gc_parallelism = parallelism;
-    }
-
     /// Sets the GC limits.
     pub fn set_gc_limits(&mut self, limits: GcLimits) {
         self.gc_limits = limits;
-    }
-
-    /// Sets the maximum number of concurrent requests of each step of a
-    /// backup.
-    pub fn set_backup_parallelism(&mut self, parallelism: NonZeroUsize) {
-        self.backup_parallelism = parallelism;
     }
 }
 
@@ -162,11 +143,9 @@ impl Default for EngineConfig {
             inline_policy: InlinePolicy::default(),
             topology_policy: TopologyPolicy::default(),
             protocol_timing: ProtocolTiming::default(),
-            transaction_leaf_parallelism: DEFAULT_TRANSACTION_LEAF_PARALLELISM,
+            parallelism: Parallelism::default(),
             collection_reservation_limit: DEFAULT_COLLECTION_RESERVATION_LIMIT,
-            gc_parallelism: DEFAULT_GC_PARALLELISM,
             gc_limits: GcLimits::default(),
-            backup_parallelism: DEFAULT_BACKUP_PARALLELISM,
         }
     }
 }
@@ -457,8 +436,8 @@ impl AssemblyFoundation {
         let dyn_backend: Arc<dyn Backend> = backend.clone();
         let objects =
             CachedStore::new(dyn_backend, config.cache_size, timeline.clone(), persistent);
-        let records = CollectionStore::new(objects.clone(), config.transaction_leaf_parallelism);
-        let nodes = NodeStore::new(objects.clone(), config.transaction_leaf_parallelism);
+        let records = CollectionStore::new(objects.clone(), config.parallelism.transaction_leaf);
+        let nodes = NodeStore::new(objects.clone(), config.parallelism.transaction_leaf);
         let structural_intents = StructuralIntentStore::new(objects.clone());
         let yield_requests = YieldRequestStore::new(objects.clone());
         let tx_records = TxRecordStore::new(objects.clone(), db_prefix);
@@ -606,10 +585,8 @@ impl DormantEngine {
             node_size_policy,
             inline_policy,
             topology_policy,
-            transaction_leaf_parallelism,
+            parallelism,
             collection_reservation_limit,
-            gc_parallelism,
-            backup_parallelism,
             ..
         } = config;
         let AssemblyFoundation {
@@ -635,7 +612,7 @@ impl DormantEngine {
         );
         let collection_catalog = CollectionCatalog::new(collection_state.clone(), timeline.clone());
         let key_state = KeyStateResolver::new(monitor.clone());
-        let router = TreeRouter::new(nodes.clone(), transaction_leaf_parallelism);
+        let router = TreeRouter::new(nodes.clone(), parallelism.transaction_leaf);
         // Structural changes and GC remove the same topology participants.
         let topology = TopologyMembership::new(
             records.clone(),
@@ -665,7 +642,7 @@ impl DormantEngine {
         let views = ViewReaders {
             nodes: nodes.clone(),
             key_state: key_state.clone(),
-            parallelism: transaction_leaf_parallelism,
+            parallelism: parallelism.transaction_leaf,
             timeline: timeline.clone(),
             wait: retry.wait,
         };
@@ -675,16 +652,16 @@ impl DormantEngine {
             key_state.clone(),
             monitor.clone(),
         );
-        let resolver = KeyResolver::new(router.clone(), key_state, transaction_leaf_parallelism);
+        let resolver = KeyResolver::new(router.clone(), key_state, parallelism.transaction_leaf);
         let body = BodyReader::new(resolver.clone(), timeline.clone(), retry.wait);
         let locker = Locker::new(
             coord.clone(),
-            TreeRouter::new(nodes.clone(), transaction_leaf_parallelism),
+            TreeRouter::new(nodes.clone(), parallelism.transaction_leaf),
             gates,
             collection_state,
             monitor.clone(),
             retry,
-            transaction_leaf_parallelism,
+            parallelism.transaction_leaf,
         );
         let collection_lifecycle = CollectionLifecycle::new(
             records.clone(),
@@ -706,7 +683,7 @@ impl DormantEngine {
             monitor.clone(),
             timeline.clone(),
             retry.contention,
-            backup_parallelism,
+            parallelism.backup,
             background_weak.clone(),
         );
         let gc = Gc::new(
@@ -719,7 +696,7 @@ impl DormantEngine {
             collection_lifecycle.clone(),
             monitor.clone(),
             gc_hints.clone(),
-            gc_parallelism,
+            parallelism.gc,
             Some(backend.write_meter()),
             retry.wait,
             backups.clone(),

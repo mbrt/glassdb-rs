@@ -12,7 +12,8 @@ use glassdb_data::{DatabaseId, DbPrefix};
 use glassdb_storage::{InlinePolicy, NodeSizePolicy, PersistentCacheConfig, PersistentCacheMedia};
 use glassdb_trans::{
     AccessSet, BackupStats, BodyDecision, CatalogAccesses, Engine, EngineConfig, EngineTransaction,
-    GcLimits, GcReport, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy, TransError,
+    GcLimits, GcReport, Parallelism, ProtocolTiming, RetryTiming, StaleView, TopologyPolicy,
+    TransError,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -49,31 +50,11 @@ impl DatabaseBuilder {
         self
     }
 
-    /// Sets the maximum parallel leaf operations per bounded transaction phase.
-    /// Defaults to 16. Concurrent phases each have their own capacity.
-    pub fn transaction_leaf_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
-        self.engine_config
-            .set_transaction_leaf_parallelism(parallelism);
-        self
-    }
-
-    /// Limits concurrent GC candidate checks per database instance.
-    /// Defaults to 256. GC adjusts concurrency between one and this maximum:
-    /// above 8 only while its checks write, and only within its write budget
-    /// (see [`GcLimits::base_write_rate`]). Each candidate check can issue
-    /// multiple backend operations.
-    pub fn gc_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
-        self.engine_config.set_gc_parallelism(parallelism);
-        self
-    }
-
-    /// Limits the concurrent requests of each step of [`Database::backup`].
-    /// Defaults to 256. The writes of a backup pause for about the leaf count
-    /// divided by this limit, times one backend round trip. After the pause,
-    /// the backup reads the values with the same limit, while transactions
-    /// run again and share the backend with it.
-    pub fn backup_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
-        self.engine_config.set_backup_parallelism(parallelism);
+    /// Sets the parallelism limits: the leaf operations of each transaction
+    /// phase, the GC candidate checks, and the requests of each backup step.
+    /// See [`Parallelism`] for defaults.
+    pub fn parallelism(mut self, parallelism: Parallelism) -> Self {
+        self.engine_config.set_parallelism(parallelism);
         self
     }
 
@@ -474,7 +455,7 @@ impl Database {
     /// before its instant, and nothing that committed after it. Reads do not
     /// wait. Writes wait from the moment the backup freezes their leaf until
     /// the backup instant: about the leaf count divided by
-    /// [`DatabaseBuilder::backup_parallelism`], times one backend round trip.
+    /// [`Parallelism::backup`], times one backend round trip.
     /// After the instant, the backup reads the values and writes them to
     /// `dest`, and writes continue.
     ///

@@ -65,9 +65,6 @@ const BACKUP_PIN_DELAY: Duration = Duration::from_secs(2);
 const LIST_UNAVAILABLE_RETRIES: usize = 5;
 // About 10 MB of candidates of each kind (ADR-078).
 const MAX_CANDIDATES: usize = 65_536;
-// A safety limit for memory and backend connections. The write budget, not the
-// parallelism, limits how fast GC writes (ADR-078).
-pub(crate) const DEFAULT_GC_PARALLELISM: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 // GC raises its concurrency above this only while its checks write. Checks that
 // only read, of records that stay live, need no more.
 const READ_ONLY_CONCURRENCY: usize = 8;

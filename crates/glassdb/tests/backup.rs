@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use glassdb::backend::Backend;
 use glassdb::backend::memory::MemoryBackend;
-use glassdb::{Collection, Database, Error, KeyScan, NodeSizePolicy, restore};
+use glassdb::{Collection, Database, Error, KeyScan, NodeSizePolicy, Parallelism, restore};
 
 fn small_nodes() -> NodeSizePolicy {
     NodeSizePolicy::builder()
@@ -134,7 +134,10 @@ async fn concurrent_transfers_keep_the_total() {
     const TOTAL: u64 = ACCOUNTS as u64 * 100;
     let db = Database::builder("db", Arc::new(MemoryBackend::new()) as Arc<dyn Backend>)
         .node_size_policy(small_nodes())
-        .backup_parallelism(NonZeroUsize::new(4).unwrap())
+        .parallelism(Parallelism {
+            backup: NonZeroUsize::new(4).unwrap(),
+            ..Parallelism::default()
+        })
         .open()
         .await
         .unwrap();

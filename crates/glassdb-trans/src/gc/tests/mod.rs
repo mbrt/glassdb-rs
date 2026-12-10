@@ -6,6 +6,7 @@ use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{LeafCoordinator, NoStructuralHints};
 use crate::monitor::{Monitor, OwnerAbortOutcome};
 use crate::node_locking::GateLocker;
+use crate::parallelism::Parallelism;
 use crate::retry_timing::RetryTiming;
 use crate::tlocker::LockOutcome;
 use async_trait::async_trait;
@@ -354,7 +355,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         ),
         mon.clone(),
         hints.clone(),
-        DEFAULT_GC_PARALLELISM,
+        Parallelism::default().gc,
         None,
         RetrySchedule::default(),
         Backups::new(
