@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use glassdb::{
-    Database, Error, InlinePolicy, NodeSizePolicy, ProtocolTiming, RetrySchedule, RetryTiming,
+    Database, Error, InlinePolicy, NodeSizePolicy, Parallelism, ProtocolTiming, RetrySchedule,
+    RetryTiming,
 };
 use glassdb_data::TxId;
 use glassdb_storage::{CurrentState, LeafBody, LeafEntry, Node};
@@ -546,7 +547,10 @@ async fn builder_custom_options() {
 
     let db = Database::builder("example", mem())
         .cache_size(8 * 1024 * 1024)
-        .transaction_leaf_parallelism(NonZeroUsize::new(2).unwrap())
+        .parallelism(Parallelism {
+            transaction_leaf: NonZeroUsize::new(2).unwrap(),
+            ..Parallelism::default()
+        })
         .retry_timing(RetryTiming {
             contention: RetrySchedule {
                 initial_interval: Duration::from_millis(1),

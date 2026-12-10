@@ -5,7 +5,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use glassdb::backend::{BackendError, memory::MemoryBackend};
 use glassdb::middleware::{BackendOp, HookBackend};
-use glassdb::{Backend, Database, GcLimits, ProtocolTiming, RetrySchedule, RetryTiming};
+use glassdb::{
+    Backend, Database, GcLimits, Parallelism, ProtocolTiming, RetrySchedule, RetryTiming,
+};
 use glassdb_data::{DbPrefix, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord, TxRecordStore};
 use glassdb_storage::{CachedStore, Requirement, StorageError, Timeline};
@@ -98,7 +100,10 @@ async fn writers_complete_while_gc_is_saturated_and_stalled() {
         old_objects(&tx_records, 100).await;
         let mut builder = Database::builder("gc", backend.clone());
         if let Some(configured) = configured_limit {
-            builder = builder.gc_parallelism(NonZeroUsize::new(configured).unwrap());
+            builder = builder.parallelism(Parallelism {
+                gc: NonZeroUsize::new(configured).unwrap(),
+                ..Parallelism::default()
+            });
         }
         let db = builder.open().await.unwrap();
         backend.set_before(|operation| {
@@ -415,7 +420,10 @@ async fn background_gc_without_transactions_keeps_to_the_base_rate() {
     let tx_records = tx_record_store(backend.clone());
     old_objects(&tx_records, 2_000).await;
     let db = Database::builder("gc", backend.clone())
-        .gc_parallelism(NonZeroUsize::new(512).unwrap())
+        .parallelism(Parallelism {
+            gc: NonZeroUsize::new(512).unwrap(),
+            ..Parallelism::default()
+        })
         .open()
         .await
         .unwrap();
@@ -443,7 +451,10 @@ async fn a_full_gc_does_not_spend_the_background_budget() {
     let tx_records = tx_record_store(backend.clone());
     old_objects(&tx_records, 3_000).await;
     let db = Database::builder("gc", backend.clone())
-        .gc_parallelism(NonZeroUsize::new(512).unwrap())
+        .parallelism(Parallelism {
+            gc: NonZeroUsize::new(512).unwrap(),
+            ..Parallelism::default()
+        })
         .open()
         .await
         .unwrap();
