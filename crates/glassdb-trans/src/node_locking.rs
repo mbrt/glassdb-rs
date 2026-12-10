@@ -881,6 +881,7 @@ impl MemberPolicy for StructuralGateOperation {
             self.acquisition,
         );
         let mut draft = staged.draft();
+        let prior_generation = draft.locks().membership_generation();
         match reconciler
             .gate_leaf(&mut draft, leaf_collection(&self.path)?, ctx.requirement)
             .await?
@@ -902,6 +903,7 @@ impl MemberPolicy for StructuralGateOperation {
             MemberOutcome::Locked {
                 typ: LockType::Write,
                 membership: LockType::None,
+                prior_generation,
             },
         ))
     }

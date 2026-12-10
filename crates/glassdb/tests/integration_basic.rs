@@ -582,3 +582,53 @@ async fn builder_custom_options() {
     let buf = coll.read(b"key1").await.unwrap().unwrap();
     assert_eq!(buf, b"value1");
 }
+
+/// Runs a locked commit that reads the absent key `k` of `a` and then creates
+/// it. A write to `b` keeps the transaction off direct commit. With
+/// `create_other`, the first pass creates the key `x` of `a` in another
+/// transaction after the read. Returns the number of passes and the replays.
+async fn create_if_absent_on_locked_path(create_other: bool) -> (usize, u64) {
+    let db = init_db(mem()).await;
+    let a = create_top(&db, b"a").await;
+    let b = create_top(&db, b"b").await;
+    a.write(b"other", b"v").await.unwrap();
+
+    let before = db.stats();
+    let passes = AtomicUsize::new(0);
+    let (a_ref, b_ref, passes_ref) = (&a, &b, &passes);
+    db.tx(|tx| async move {
+        if tx.read(a_ref, b"k").await?.is_some() {
+            return Err(Error::internal("the key exists before the create"));
+        }
+        if passes_ref.fetch_add(1, Ordering::SeqCst) == 0 && create_other {
+            a_ref.write(b"x", b"v").await?;
+        }
+        tx.write(a_ref, b"k", b"v")?;
+        tx.write(b_ref, b"j", b"v")
+    })
+    .await
+    .unwrap();
+    let delta = db.stats() - before;
+    assert!(delta.locker.calls >= 1, "the commit takes the locked path");
+    assert_eq!(a.read(b"k").await.unwrap().unwrap(), b"v");
+    (passes.load(Ordering::SeqCst), delta.transactions.replays)
+}
+
+// The membership lock that the create takes advances the membership
+// generation of the leaf. Validation does not count that advance against the
+// absent read, so the body runs once.
+#[tokio::test(start_paused = true)]
+async fn locked_create_if_absent_commits_in_one_pass() {
+    let (passes, replays) = create_if_absent_on_locked_path(false).await;
+    assert_eq!(passes, 1);
+    assert_eq!(replays, 0);
+}
+
+// A create of another key of the leaf between the absent read and the lock
+// changes the membership generation before the lock, so the read is invalid.
+#[tokio::test(start_paused = true)]
+async fn membership_change_before_the_lock_invalidates_an_absent_read() {
+    let (passes, replays) = create_if_absent_on_locked_path(true).await;
+    assert_eq!(passes, 2);
+    assert_eq!(replays, 1);
+}

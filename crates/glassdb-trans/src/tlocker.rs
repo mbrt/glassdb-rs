@@ -60,6 +60,9 @@ const RELEASE_CONTENTION_ROUNDS: usize = 8;
 struct HeldLeaf {
     key_lock: LockType,
     membership: LockType,
+    /// The membership generation of the leaf before the lock CAS of this
+    /// transaction changed it.
+    prior_generation: u64,
 }
 
 /// Snapshot of distributed-locker activity.
@@ -228,6 +231,29 @@ impl LockedTx {
                         node.locks().membership_generation() == membership_generation
                     })
         })
+    }
+
+    /// Returns the membership generation that the leaf of `observed` had
+    /// before the lock CAS of this transaction, if this transaction holds a
+    /// lock on `raw_key` in that leaf. A leaf that moved after `observed`
+    /// returns `None`.
+    ///
+    /// The lock of an absent key adds an entry (ADR-093), so no other
+    /// transaction changes the membership of the key after that CAS. An absent
+    /// read that observed this generation is still valid, also when this
+    /// transaction or another membership writer advanced the generation after
+    /// the CAS.
+    pub(crate) fn prior_generation(
+        &self,
+        observed: &LeafObservation,
+        raw_key: &[u8],
+    ) -> Option<u64> {
+        let group = self.groups.get(observed.path())?;
+        group
+            .intents
+            .binary_search_by(|intent| intent.raw_key.as_slice().cmp(raw_key))
+            .ok()
+            .map(|_| group.proof.held().prior_generation)
     }
 
     /// The typed entry and leaf locks that this acquisition holds. The owner
@@ -413,6 +439,8 @@ struct AcquireOperation {
 impl MemberPolicy for AcquireOperation {
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
         let mut draft = staged.draft();
+        // Read before this member changes the draft.
+        let prior_generation = draft.locks().membership_generation();
         let reconciler = NodeLockReconciler::new(ctx.key_state, ctx.tmon, &self.id);
         if let Some(holder) = reconciler.admit_non_structural(draft.locks_mut()).await? {
             return Ok(Step::Skip {
@@ -487,6 +515,7 @@ impl MemberPolicy for AcquireOperation {
         let outcome = MemberOutcome::Locked {
             typ: key_lock_type(&self.intents),
             membership,
+            prior_generation,
         };
         if draft.is_unchanged() {
             return Ok(Step::Skip { outcome });
@@ -544,10 +573,15 @@ impl LeafOperation for AcquireOperation {
         };
         let CoordinatedOutcome { outcome, evidence } = coordinated;
         match outcome {
-            MemberOutcome::Locked { typ, membership } => {
+            MemberOutcome::Locked {
+                typ,
+                membership,
+                prior_generation,
+            } => {
                 let held = HeldLeaf {
                     key_lock: typ,
                     membership,
+                    prior_generation,
                 };
                 evidence
                     .map(|evidence| AcquireOutcome::Locked(LeafHoldProof { evidence, held }))

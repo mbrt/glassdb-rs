@@ -257,7 +257,7 @@ impl ReadValidator {
             .await?;
         let reads_valid = physical_reads_valid
             || self
-                .validate_reads_inner(accesses, own_lock_holder, barrier)
+                .validate_reads_inner(accesses, own_lock_holder, lock_validation, barrier)
                 .await?;
         if !reads_valid {
             return Ok(false);
@@ -358,10 +358,15 @@ impl ReadValidator {
     /// still match what the transaction observed (a consistent snapshot exists).
     /// The read set is resolved in one leaf-batched pass (each touched leaf is
     /// loaded once) rather than one leaf load per key.
+    ///
+    /// With locks held, an absent read of a locked key compares the membership
+    /// generation from before the lock CAS. The lock itself can advance the
+    /// generation, but it keeps the membership of that key unchanged after it.
     async fn validate_reads_inner(
         &self,
         accesses: &AccessSet,
         own_lock_holder: Option<&TxId>,
+        locked: Option<&LockedTx>,
         barrier: CurrentnessBarrier,
     ) -> Result<bool, TransError> {
         if accesses.point_reads().is_empty() {
@@ -377,7 +382,10 @@ impl ReadValidator {
             .effective_point_states(&keys, own_lock_holder, Requirement::after(barrier))
             .await?;
         for (r, state) in accesses.point_reads().iter().zip(current) {
-            if !r.validates(state.writer.as_ref(), state.membership_generation) {
+            let generation = locked
+                .and_then(|locked| locked.prior_generation(r.observation(), r.key().key()))
+                .unwrap_or(state.membership_generation);
+            if !r.validates(state.writer.as_ref(), generation) {
                 return Ok(false);
             }
         }

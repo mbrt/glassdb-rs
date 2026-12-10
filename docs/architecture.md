@@ -381,7 +381,10 @@ writer can have no transaction record ([ADR-054](adr/054-reserve-inline-publicat
 
 A read of a key whose current state is absent records the membership generation
 of its leaf. If the physical leaf changes, validation requires that the key is
-still absent and that the generation is the same. A tombstone read records its
+still absent and that the generation is the same. In a locked commit, the
+generation to compare is the one before the lock CAS: the key lock keeps the
+key membership unchanged after it, but the membership lock of the transaction
+itself advances the generation. A tombstone read records its
 writer instead. A structural change never returns a leaf to an
 earlier generation. The restructurer removes tombstones without holders under
 its structural gate, before its final split decision. If that removes the

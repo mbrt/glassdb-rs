@@ -134,8 +134,13 @@ impl Sub for CoordinatorStats {
 #[derive(Clone, Debug)]
 pub(crate) enum MemberOutcome {
     /// A lock was installed (Acquire), carrying the strongest entry intention
-    /// and the membership scope held on the leaf.
-    Locked { typ: LockType, membership: LockType },
+    /// and the membership scope held on the leaf. `prior_generation` is the
+    /// membership generation of the staged leaf before this member changed it.
+    Locked {
+        typ: LockType,
+        membership: LockType,
+        prior_generation: u64,
+    },
     /// A touched key is held by a live holder this transaction does not
     /// outrank: wait for `holder` to finalize, then re-submit (hold-and-wait,
     /// ADR-024). Nothing was staged for this transaction in the round's CAS.
@@ -1951,12 +1956,14 @@ mod tests {
                 e.replace_write_lock(self.tx);
             }
             let mut draft = staged.draft();
+            let prior_generation = draft.locks().membership_generation();
             draft.put(self.key.clone(), e);
             Ok(draft.stage(
                 self.admission,
                 MemberOutcome::Locked {
                     typ: LockType::Write,
                     membership: LockType::None,
+                    prior_generation,
                 },
             ))
         }
