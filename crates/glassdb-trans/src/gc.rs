@@ -606,7 +606,7 @@ impl Gc {
             .tx_records
             .commit_status_at(tid, Requirement::after(barrier))
             .await?;
-        match TxRecordState::try_from_observation(&status.observation)? {
+        match TxRecordState::from_observation(&status.observation) {
             TxRecordState::Missing => return Ok(GcEligibility::Missing),
             TxRecordState::Pending => return Ok(GcEligibility::Retained),
             // A wound stays pinned, unless this instance retired the identity
@@ -713,10 +713,9 @@ impl Gc {
                 self.reclaim_committed(tid, record, observed, barrier).await
             }
             TxCommitStatus::Aborted => self.reclaim_aborted(tid, record, observed, barrier).await,
-            TxCommitStatus::Pending
-            | TxCommitStatus::Unknown
-            | TxCommitStatus::Wounded
-            | TxCommitStatus::BlindWounded => Ok(GcOutcome::Retained),
+            TxCommitStatus::Pending | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded => {
+                Ok(GcOutcome::Retained)
+            }
         }
     }
 

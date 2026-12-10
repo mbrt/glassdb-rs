@@ -239,10 +239,7 @@ impl KeyStateResolver {
                 let after = self.monitor.no_value_requirement(holder);
                 require_no_value(after, requirement, ObservationUse::Read)
             }
-            TxCommitStatus::Aborted
-            | TxCommitStatus::Wounded
-            | TxCommitStatus::Pending
-            | TxCommitStatus::Unknown => Ok(()),
+            TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::Pending => Ok(()),
         }
     }
 
@@ -310,7 +307,7 @@ impl KeyStateResolver {
                     continue;
                 }
                 let status = self.monitor.tx_status_at(holder, requirement).await?;
-                if matches!(status, TxCommitStatus::Pending | TxCommitStatus::Unknown) {
+                if status == TxCommitStatus::Pending {
                     resolved.pending.push(*holder);
                 }
             }
@@ -401,7 +398,7 @@ impl KeyStateResolver {
                     resolved.deleted = committed.value.deleted;
                 }
             }
-            TxCommitStatus::Pending | TxCommitStatus::Unknown => {
+            TxCommitStatus::Pending => {
                 resolved.pending.push(*holder);
             }
             // A blind wound comes as a value after a requirement.

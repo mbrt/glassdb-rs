@@ -101,9 +101,9 @@ impl<'a> NodeLockReconciler<'a> {
     /// leaves the membership lock only with its key locks (ADR-077).
     ///
     /// The draft is a candidate for CAS against the staged observation, not
-    /// proof that the stored node is quiescent. With `ANY`, stale Pending or
-    /// Unknown status must lead to waiting or a durable wound; final decisions
-    /// are stable.
+    /// proof that the stored node is quiescent. With `ANY`, a stale Pending
+    /// status must lead to waiting or a durable wound; final decisions are
+    /// stable.
     pub(crate) async fn gate_leaf(
         &self,
         draft: &mut StageDraft<'_>,
@@ -146,9 +146,6 @@ impl<'a> NodeLockReconciler<'a> {
                 )
                 .await?;
             for holder in &resolved.pending {
-                if self.monitor.tx_status(holder).await? == TxCommitStatus::Unknown {
-                    return Ok(QuiescedEntries::Wait(*holder));
-                }
                 if matches!(self.reclaim(holder).await?, Reclaim::Wait) {
                     return Ok(QuiescedEntries::Wait(*holder));
                 }
@@ -248,7 +245,6 @@ impl<'a> NodeLockReconciler<'a> {
                         return Ok(Some(GateBlocker::Holder(holder)));
                     }
                 }
-                TxCommitStatus::Unknown => return Ok(Some(GateBlocker::Holder(holder))),
                 // The CAS on the node checks that the gate is current.
                 TxCommitStatus::Committed
                 | TxCommitStatus::Aborted
@@ -295,7 +291,6 @@ impl<'a> NodeLockReconciler<'a> {
                 }
                 Reclaim::Wait => Ok(Some(holder)),
             },
-            TxCommitStatus::Unknown => Ok(Some(holder)),
         }
     }
 
@@ -520,8 +515,8 @@ impl<'a> NodeLockReconciler<'a> {
     }
 
     /// Removes membership holders with a final status after their entry state was
-    /// reconciled. Unknown holders remain live until the monitor classifies
-    /// them through its missing-transaction grace period.
+    /// reconciled. A holder with a missing record stays pending until the
+    /// monitor wounds it after the missing-transaction grace period.
     async fn prune_final_membership(&self, locks: &mut NodeLocks) -> Result<(), TransError> {
         let holders = self.foreign_membership_holders(locks);
         let statuses = self.holder_statuses(&holders).await?;
@@ -588,7 +583,6 @@ impl<'a> NodeLockReconciler<'a> {
         let mut pending = Vec::new();
         for (holder, status) in holders.iter().zip(&statuses) {
             match status {
-                TxCommitStatus::Unknown => return Ok(Reclaimed::Wait(*holder)),
                 TxCommitStatus::Pending if !self.may_wound(holder) => {
                     return Ok(Reclaimed::Wait(*holder));
                 }

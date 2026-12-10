@@ -369,7 +369,7 @@ impl Backups {
     /// longer pending.
     async fn check_copy_pending(&self, copy: &TxId) -> Result<(), TransError> {
         let status = self.tx_records.commit_status_at(copy, self.fresh()).await?;
-        if status.status != TxCommitStatus::Pending {
+        if status.status() != Some(TxCommitStatus::Pending) {
             // Its lease expired, so GC can have deleted a record of a value.
             return Err(TransError::Wounded);
         }
@@ -749,7 +749,7 @@ impl Backups {
             |holder| async move {
                 if !matches!(
                     self.monitor.tx_status(&holder).await?,
-                    TxCommitStatus::Pending | TxCommitStatus::Unknown
+                    TxCommitStatus::Pending
                 ) {
                     return Ok(true);
                 }
@@ -951,9 +951,7 @@ impl Backups {
                     TxCommitStatus::Committed if committed.value.deleted => return Ok(Some(None)),
                     TxCommitStatus::Committed => return Ok(Some(Some(committed.value.value))),
                     TxCommitStatus::Aborted | TxCommitStatus::Wounded => return Ok(None),
-                    TxCommitStatus::Pending | TxCommitStatus::Unknown
-                        if requirement == Requirement::ANY =>
-                    {
+                    TxCommitStatus::Pending if requirement == Requirement::ANY => {
                         // Barrier: fresh state. Each writer of a frozen leaf
                         // has a final status before the backup instant.
                         requirement = self.fresh();

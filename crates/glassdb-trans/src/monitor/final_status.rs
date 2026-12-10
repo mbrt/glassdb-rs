@@ -41,7 +41,7 @@ impl KnownFinal {
             TxCommitStatus::Committed => FinalStatus::Committed,
             TxCommitStatus::Wounded => FinalStatus::Wounded,
             TxCommitStatus::Aborted => FinalStatus::Aborted,
-            TxCommitStatus::BlindWounded | TxCommitStatus::Unknown | TxCommitStatus::Pending => {
+            TxCommitStatus::BlindWounded | TxCommitStatus::Pending => {
                 return None;
             }
         };
@@ -179,11 +179,7 @@ mod tests {
 
     #[test]
     fn only_final_statuses_are_known() {
-        for status in [
-            TxCommitStatus::Unknown,
-            TxCommitStatus::Pending,
-            TxCommitStatus::BlindWounded,
-        ] {
+        for status in [TxCommitStatus::Pending, TxCommitStatus::BlindWounded] {
             assert_eq!(KnownFinal::observed(status), None, "{status:?}");
         }
         for status in [

@@ -2228,8 +2228,12 @@ async fn a_participant_whose_join_stays_in_doubt_is_pinned() {
             )
             .await
             .unwrap()
-            .status;
-        assert_eq!(status, TxCommitStatus::Wounded, "participant {participant}");
+            .status();
+        assert_eq!(
+            status,
+            Some(TxCommitStatus::Wounded),
+            "participant {participant}"
+        );
     }
 }
 

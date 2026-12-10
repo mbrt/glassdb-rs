@@ -252,8 +252,8 @@ async fn gc_preserves_prepared_collections_until_wounded_owner_retires() {
                 .commit_status_at(&old_id, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Aborted
+                .status(),
+            Some(TxCommitStatus::Aborted)
         );
         engine.algo.end(&mut handle).await.unwrap();
     }

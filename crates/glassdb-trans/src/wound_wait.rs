@@ -62,7 +62,6 @@ pub(crate) async fn resolve_tx_conflict(
                 wait.final_status(holder).await
             }
         }
-        TxCommitStatus::Unknown => wait.final_status(holder).await,
     }
 }
 

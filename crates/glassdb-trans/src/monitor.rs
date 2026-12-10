@@ -871,35 +871,34 @@ struct TxStatusEvidence {
 }
 
 impl TxStatusEvidence {
-    fn local(record: Option<&TxStatusEntry>) -> Result<Self, TransError> {
+    fn local(record: Option<&TxStatusEntry>) -> Self {
         match record {
-            Some(record) => Self::new(Some(record.status), record.last_observation.clone()),
+            Some(record) => Self {
+                stored: Some(record.status),
+                observation: record.last_observation.clone(),
+            },
             // An owner operation may precede entry into the locked commit.
             // Like a freshly observed absent foreign record, it is not yet
             // final and is exposed as pending.
-            None => Self::new(None, None),
+            None => Self {
+                stored: None,
+                observation: None,
+            },
         }
     }
 
-    fn observed(status: TxStatus) -> Result<Self, TransError> {
-        let stored = status.observation.value().map(|record| record.status);
-        Self::new(stored, Some(status.observation))
+    fn observed(status: TxStatus) -> Self {
+        Self {
+            stored: status.status(),
+            observation: Some(status.observation),
+        }
     }
 
-    fn cached_final(status: TxCommitStatus) -> Result<Self, TransError> {
-        Self::new(Some(status), None)
-    }
-
-    fn new(
-        stored: Option<TxCommitStatus>,
-        observation: Option<Observation<TxRecord>>,
-    ) -> Result<Self, TransError> {
-        // Rejects `Unknown`, which is never a persisted status.
-        TxRecordState::try_from_status(stored)?;
-        Ok(Self {
-            stored,
-            observation,
-        })
+    fn cached_final(status: TxCommitStatus) -> Self {
+        Self {
+            stored: Some(status),
+            observation: None,
+        }
     }
 
     fn status(&self) -> TxCommitStatus {
@@ -1241,7 +1240,7 @@ impl Monitor {
                 &TxRecoveryManifest::default(),
             )
             .await?;
-        Ok((status.status == TxCommitStatus::Aborted).then_some(status))
+        Ok((status.status() == Some(TxCommitStatus::Aborted)).then_some(status))
     }
 
     /// Aborts a transaction owned by this Database, deriving the strongest safe
@@ -1308,18 +1307,20 @@ impl Monitor {
                 .advance_abort_transition(tid, &status.observation, transition, &recovery)
                 .await?
                 .0;
-            let outcome = match status.status {
-                TxCommitStatus::Committed => Some(OwnerAbortOutcome::Committed),
-                TxCommitStatus::Aborted => Some(OwnerAbortOutcome::Acknowledged),
-                TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+            let outcome = match status.status() {
+                Some(TxCommitStatus::Committed) => Some(OwnerAbortOutcome::Committed),
+                Some(TxCommitStatus::Aborted) => Some(OwnerAbortOutcome::Acknowledged),
+                Some(TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
                     if transition != AbortTransition::Acknowledge =>
                 {
                     Some(OwnerAbortOutcome::Pinned)
                 }
-                TxCommitStatus::Wounded
-                | TxCommitStatus::BlindWounded
-                | TxCommitStatus::Pending
-                | TxCommitStatus::Unknown => None,
+                Some(
+                    TxCommitStatus::Wounded
+                    | TxCommitStatus::BlindWounded
+                    | TxCommitStatus::Pending,
+                )
+                | None => None,
             };
             if let Some(outcome) = outcome {
                 tracing::debug!(
@@ -1368,20 +1369,22 @@ impl Monitor {
                 .advance_abort_transition(tid, &status.observation, transition, &recovery)
                 .await?
                 .0;
-            match settled.status {
-                TxCommitStatus::Committed => return Ok(TxFinalStatus::Committed),
-                TxCommitStatus::Aborted => return Ok(TxFinalStatus::Aborted),
+            match settled.status() {
+                Some(TxCommitStatus::Committed) => return Ok(TxFinalStatus::Committed),
+                Some(TxCommitStatus::Aborted) => return Ok(TxFinalStatus::Aborted),
                 // The caller removes the holder with a CAS on the current
                 // object, so a blind wound holds no committed effect there.
-                TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+                Some(TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
                     if transition != AbortTransition::Acknowledge =>
                 {
                     return Ok(TxFinalStatus::Aborted);
                 }
-                TxCommitStatus::Wounded
-                | TxCommitStatus::BlindWounded
-                | TxCommitStatus::Pending
-                | TxCommitStatus::Unknown => {}
+                Some(
+                    TxCommitStatus::Wounded
+                    | TxCommitStatus::BlindWounded
+                    | TxCommitStatus::Pending,
+                )
+                | None => {}
             }
             // Lease expiry must stop here because the refresh proves liveness.
             // Wound-wait is authorized by priority instead, so the wound is
@@ -1397,6 +1400,8 @@ impl Monitor {
     }
 
     /// Returns the commit status, checking locally first then remote storage.
+    /// A missing record is pending until the grace period ends, and then
+    /// wounded.
     pub(crate) async fn tx_status(&self, tid: &TxId) -> Result<TxCommitStatus, TransError> {
         Ok(self
             .resolve_tx_status_at(tid, self.current_requirement())
@@ -1453,8 +1458,8 @@ impl Monitor {
         // The owner asks before its commit write, so it has not committed and
         // a blind wound is a wound of this identity too.
         let wounded = matches!(
-            status.status,
-            TxCommitStatus::Wounded | TxCommitStatus::BlindWounded | TxCommitStatus::Aborted
+            status.status(),
+            Some(TxCommitStatus::Wounded | TxCommitStatus::BlindWounded | TxCommitStatus::Aborted)
         );
         if wounded {
             self.record_durable_observation(tid, &status.observation);
@@ -1485,7 +1490,7 @@ impl Monitor {
                 | TxCommitStatus::BlindWounded => {
                     return Ok(TxFinalStatus::Aborted);
                 }
-                TxCommitStatus::Pending | TxCommitStatus::Unknown => {}
+                TxCommitStatus::Pending => {}
             }
 
             // Notifications and poll failures are only wake-up hints. Resolve
@@ -1610,7 +1615,7 @@ impl Monitor {
             return Ok(evidence);
         }
         if let Some(status) = self.cached_final_status(tid) {
-            return TxStatusEvidence::cached_final(status);
+            return Ok(TxStatusEvidence::cached_final(status));
         }
         let status = self
             .inner
@@ -1684,7 +1689,7 @@ impl Monitor {
                     }
                 };
 
-                let record_state = TxRecordState::try_from_observation(&status.observation)?;
+                let record_state = TxRecordState::from_observation(&status.observation);
                 match classify_commit_observation(record_state, attempts)? {
                     CommitResolution::Committed => {
                         self.record_durable_observation(tid, &status.observation);
@@ -1746,7 +1751,7 @@ impl Monitor {
         let mut backoff = self.inner.retry.wait.backoff();
         loop {
             let current = TxStatus::from_observation(expected.clone());
-            let record_state = TxRecordState::try_from_observation(&current.observation)?;
+            let record_state = TxRecordState::from_observation(&current.observation);
             let target = match classify_abort_observation(transition, record_state) {
                 AbortObservationAction::Settled => {
                     self.record_durable_observation(tid, &current.observation);
@@ -1790,7 +1795,7 @@ impl Monitor {
                         .read_tx_status_retrying_unavailable(tid, &mut backoff)
                         .await?;
                     self.record_durable_observation(tid, &st.observation);
-                    let record_state = TxRecordState::try_from_observation(&st.observation)?;
+                    let record_state = TxRecordState::from_observation(&st.observation);
                     if classify_abort_observation(transition, record_state)
                         == AbortObservationAction::Settled
                     {
@@ -2344,7 +2349,9 @@ impl Monitor {
                     // stamps `pending`, so it cannot have been the reclaimed
                     // final status: the transaction is durably dead and must
                     // not be re-created over its own tombstone.
-                    if status.status.is_final() || status.observation.is_absent() {
+                    if status.status().is_some_and(TxCommitStatus::is_final)
+                        || status.observation.is_absent()
+                    {
                         self.record_durable_observation(tid, &status.observation);
                         return Err(TransError::AlreadyFinalized);
                     }
@@ -2437,7 +2444,7 @@ impl Monitor {
             {
                 Ok(None)
             }
-            TxRuntimeRole::Owned(owned) => TxStatusEvidence::local(owned.record.as_ref()).map(Some),
+            TxRuntimeRole::Owned(owned) => Ok(Some(TxStatusEvidence::local(owned.record.as_ref()))),
             TxRuntimeRole::Foreign(_) => Ok(None),
         }
     }
@@ -2603,7 +2610,7 @@ impl Monitor {
             return Ok(evidence);
         }
 
-        match TxRecordState::try_from_observation(&status.observation)? {
+        match TxRecordState::from_observation(&status.observation) {
             TxRecordState::Missing => self.resolve_missing_tx(tid, status).await,
             TxRecordState::Pending => self.resolve_pending_tx(tid, status).await,
             TxRecordState::Wounded
@@ -2611,7 +2618,7 @@ impl Monitor {
             | TxRecordState::Committed
             | TxRecordState::Aborted => {
                 self.record_durable_observation(tid, &status.observation);
-                TxStatusEvidence::observed(status)
+                Ok(TxStatusEvidence::observed(status))
             }
         }
     }
@@ -2640,13 +2647,13 @@ impl Monitor {
         };
         match observation {
             RemoteLivenessDecision::Owned(evidence) => Ok(evidence),
-            RemoteLivenessDecision::Live => TxStatusEvidence::observed(status),
+            RemoteLivenessDecision::Live => Ok(TxStatusEvidence::observed(status)),
             RemoteLivenessDecision::Expired => {
                 let (wounded, changed) = self.try_wound_observed(tid, &status.observation).await?;
                 if changed {
                     self.release_expired_locks(tid, &status.observation);
                 }
-                TxStatusEvidence::observed(wounded)
+                Ok(TxStatusEvidence::observed(wounded))
             }
         }
     }
@@ -2666,8 +2673,9 @@ impl Monitor {
             .or_insert_with(TxRuntimeEntry::foreign);
         let foreign = match &mut entry.role {
             TxRuntimeRole::Owned(owned) => {
-                return TxStatusEvidence::local(owned.record.as_ref())
-                    .map(RemoteLivenessDecision::Owned);
+                return Ok(RemoteLivenessDecision::Owned(TxStatusEvidence::local(
+                    owned.record.as_ref(),
+                )));
             }
             TxRuntimeRole::Foreign(foreign) => foreign,
         };
@@ -2698,7 +2706,7 @@ impl Monitor {
     ) -> Result<TxStatusEvidence, TransError> {
         match self.observe_remote_missing(tid, rt::system_now())? {
             RemoteLivenessDecision::Owned(evidence) => return Ok(evidence),
-            RemoteLivenessDecision::Live => return TxStatusEvidence::observed(status),
+            RemoteLivenessDecision::Live => return Ok(TxStatusEvidence::observed(status)),
             RemoteLivenessDecision::Expired => {}
         }
 
@@ -2716,16 +2724,16 @@ impl Monitor {
                 .missing_record
                 .fetch_add(1, Ordering::Relaxed);
             let (wounded, _) = self.try_wound_observed(tid, &refreshed.observation).await?;
-            return TxStatusEvidence::observed(wounded);
+            return Ok(TxStatusEvidence::observed(wounded));
         }
-        match TxRecordState::try_from_observation(&refreshed.observation)? {
+        match TxRecordState::from_observation(&refreshed.observation) {
             TxRecordState::Pending => self.resolve_pending_tx(tid, refreshed).await,
             TxRecordState::Wounded
             | TxRecordState::BlindWounded
             | TxRecordState::Committed
             | TxRecordState::Aborted => {
                 self.record_durable_observation(tid, &refreshed.observation);
-                TxStatusEvidence::observed(refreshed)
+                Ok(TxStatusEvidence::observed(refreshed))
             }
             TxRecordState::Missing => Err(TransError::other(
                 "present transaction read normalized to a missing record",
@@ -2745,8 +2753,9 @@ impl Monitor {
             .or_insert_with(TxRuntimeEntry::foreign);
         let foreign = match &mut entry.role {
             TxRuntimeRole::Owned(owned) => {
-                return TxStatusEvidence::local(owned.record.as_ref())
-                    .map(RemoteLivenessDecision::Owned);
+                return Ok(RemoteLivenessDecision::Owned(TxStatusEvidence::local(
+                    owned.record.as_ref(),
+                )));
             }
             TxRuntimeRole::Foreign(foreign) => foreign,
         };
@@ -2897,7 +2906,7 @@ impl Monitor {
                         .commit_status_at(&tid, self.current_requirement())
                         .await
                     {
-                        Ok(st) if st.status.is_final() => {
+                        Ok(st) if st.status().is_some_and(TxCommitStatus::is_final) => {
                             self.record_durable_observation(&tid, &st.observation);
                             return;
                         }
@@ -3521,7 +3530,11 @@ mod tests {
             .commit_status_at(&tid, Requirement::ANY)
             .await
             .unwrap();
-        assert!(status.status.is_final(), "status {:?}", status.status);
+        assert!(
+            status.status().is_some_and(TxCommitStatus::is_final),
+            "status {:?}",
+            status.status()
+        );
     }
 
     // Peer recovery after a failed owner abort starts its liveness timers at
@@ -3550,7 +3563,7 @@ mod tests {
                 .commit_status_at(&tid, Requirement::ANY)
                 .await
                 .unwrap();
-            if status.status.is_final() {
+            if status.status().is_some_and(TxCommitStatus::is_final) {
                 break;
             }
             assert!(
@@ -4193,8 +4206,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Committed
+                .status(),
+            Some(TxCommitStatus::Committed)
         );
     }
 
@@ -4340,8 +4353,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::BlindWounded
+                .status(),
+            Some(TxCommitStatus::BlindWounded)
         );
 
         tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
@@ -4769,8 +4782,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::BlindWounded
+                .status(),
+            Some(TxCommitStatus::BlindWounded)
         );
     }
 
@@ -4896,8 +4909,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::BlindWounded
+                .status(),
+            Some(TxCommitStatus::BlindWounded)
         );
     }
 
@@ -5051,8 +5064,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Aborted
+                .status(),
+            Some(TxCommitStatus::Aborted)
         );
     }
 
@@ -5106,8 +5119,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Aborted
+                .status(),
+            Some(TxCommitStatus::Aborted)
         );
     }
 
@@ -5132,8 +5145,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::BlindWounded
+                .status(),
+            Some(TxCommitStatus::BlindWounded)
         );
     }
 
@@ -5544,8 +5557,8 @@ mod tests {
                 .await
                 .unwrap()
                 .0
-                .status,
-            TxCommitStatus::BlindWounded
+                .status(),
+            Some(TxCommitStatus::BlindWounded)
         );
         assert_eq!(
             mon.tx_status(&tx).await.unwrap(),
@@ -5633,7 +5646,7 @@ mod tests {
             .commit_status_at(&tx, Requirement::ANY)
             .await
             .unwrap();
-        assert_eq!(st.status, TxCommitStatus::Pending);
+        assert_eq!(st.status(), Some(TxCommitStatus::Pending));
 
         // A separate monitor should still see it as pending (not expired).
         let (mon2, _t2) = new_test_monitor(b);
@@ -5712,8 +5725,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Aborted
+                .status(),
+            Some(TxCommitStatus::Aborted)
         );
     }
 
@@ -5877,8 +5890,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Committed
+                .status(),
+            Some(TxCommitStatus::Committed)
         );
     }
 
@@ -5901,8 +5914,8 @@ mod tests {
                 .await
                 .unwrap()
                 .0
-                .status,
-            TxCommitStatus::Committed
+                .status(),
+            Some(TxCommitStatus::Committed)
         );
         assert!(
             operations.lock().unwrap().is_empty(),
@@ -5915,8 +5928,8 @@ mod tests {
                 .commit_status_at(&tx, Requirement::ANY)
                 .await
                 .unwrap()
-                .status,
-            TxCommitStatus::Committed
+                .status(),
+            Some(TxCommitStatus::Committed)
         );
     }
 
