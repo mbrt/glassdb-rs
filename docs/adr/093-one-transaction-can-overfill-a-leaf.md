@@ -4,6 +4,9 @@
 
 Accepted.
 
+Refined by [ADR-124](124-a-leaf-with-one-entry-has-no-create-limit.md), which
+removes the create limit from a leaf with one entry.
+
 Refines [ADR-032](032-node-locking-and-coordinated-splits.md). It changes when
 a leaf admits a stage that adds leaf entries, for locked commits and for direct
 commits. It also adds a local transaction limit.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use glassdb::{
     Database, Error, InlinePolicy, NodeSizePolicy, Parallelism, ProtocolTiming, RetrySchedule,
-    RetryTiming,
+    RetryTiming, TransactionLimits,
 };
 use glassdb_data::TxId;
 use glassdb_storage::{CurrentState, LeafBody, LeafEntry, Node};
@@ -194,6 +194,87 @@ async fn boundary_inline_falls_back_before_it_can_strand_a_leaf() {
     assert_eq!(coll.read(&first).await.unwrap().unwrap(), inline_value);
     assert_eq!(coll.read(&second).await.unwrap().unwrap(), b"second");
 }
+
+/// A policy whose create limit is at its soft cap floor, far below the
+/// content limit, so that one entry can be over the create limit.
+fn low_create_limit_policy() -> NodeSizePolicy {
+    let policy = NodeSizePolicy::builder()
+        .node_soft_max_bytes(64)
+        .node_max_bytes(512)
+        .split_headroom_bytes(128)
+        .build()
+        .unwrap();
+    let limits = TransactionLimits::default();
+    policy.with_stage_limits(limits.max_operations, limits.max_key_access_bytes)
+}
+
+/// Writes a second key into a leaf whose only entry is `first`, and checks
+/// that it commits. A split cannot divide that leaf, so a wait for capacity
+/// would only end with its bound.
+async fn create_next_to_one_entry(db: &Database, first: &LeafEntry) {
+    let policy = low_create_limit_policy();
+    assert!(
+        Node::leaf_entry_content_encoded_len(first) > policy.create_limit(),
+        "the only entry must be over the create limit"
+    );
+    let coll = create_top(db, b"one-entry").await;
+    let value = first
+        .current
+        .inline()
+        .map_or(b"v".to_vec(), |value| value.to_vec());
+    coll.write(&first.key, &value).await.unwrap();
+
+    let second = b"\xff";
+    assert!(second.as_slice() > first.key.as_slice());
+    tokio::time::timeout(Duration::from_secs(5), coll.write(second, b"x"))
+        .await
+        .expect("a create next to one large entry must not wait for a split")
+        .unwrap();
+    assert_eq!(coll.read(&first.key).await.unwrap().unwrap(), value);
+    assert_eq!(coll.read(second).await.unwrap().unwrap(), b"x");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_lands_next_to_one_large_inline_value() {
+    let policy = low_create_limit_policy();
+    let db = Database::builder("example", mem())
+        .node_size_policy(policy)
+        .open()
+        .await
+        .unwrap();
+    let writer = TxId::with_priority(1, b"writer");
+    let first = (1..)
+        .map(|len| {
+            LeafEntry::new(b"a".to_vec()).with_current(CurrentState::Inline {
+                writer,
+                value: Arc::from(vec![b'v'; len]),
+            })
+        })
+        .find(|entry| Node::leaf_entry_content_encoded_len(entry) > policy.create_limit())
+        .unwrap();
+    // The direct commit keeps the value inline only within the split budget.
+    assert!(policy.entry_fits_split_budget(&first));
+    create_next_to_one_entry(&db, &first).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_lands_next_to_one_large_key() {
+    let policy = low_create_limit_policy();
+    let db = Database::builder("example", mem())
+        .node_size_policy(policy)
+        .inline_policy(InlinePolicy::none())
+        .open()
+        .await
+        .unwrap();
+    let writer = TxId::with_priority(1, b"writer");
+    let first = (1..)
+        .map(|len| LeafEntry::new(vec![b'a'; len]).with_current(CurrentState::External { writer }))
+        .find(|entry| Node::leaf_entry_content_encoded_len(entry) > policy.create_limit())
+        .unwrap();
+    assert!(first.key.len() <= largest_accepted_key(policy, b'a').await.len());
+    create_next_to_one_entry(&db, &first).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn delete() {
     let db = init_db(mem()).await;

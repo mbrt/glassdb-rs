@@ -898,8 +898,7 @@ impl CasWorker {
         let create_full = (proposed.admission == StageAdmission::AddsEntries || direct_adds_key)
             && (candidate_node.content_encoded_len()
                 > self.core.config.node_size_policy.content_limit()
-                || self.content_len(edit, staged)?
-                    > self.core.config.node_size_policy.create_limit());
+                || self.over_create_limit(edit, staged)?);
         let inline_entry_full = inline_publication
             && proposed.entries.iter().any(|(_, entry)| {
                 !self
@@ -936,12 +935,18 @@ impl CasWorker {
         Ok(CapacityDecision::Rejected(outcome))
     }
 
-    /// Returns the content size of the leaf of `edit` with the entries of
-    /// `staged`.
-    fn content_len(&self, edit: &LeafEdit, staged: &StagedLeaf) -> Result<usize, TransError> {
+    /// Reports whether the leaf of `edit` with the entries of `staged` must
+    /// split before it admits new entries (ADR-124). A leaf with fewer than two
+    /// entries is never over the create limit, because a split cannot make it
+    /// smaller.
+    fn over_create_limit(&self, edit: &LeafEdit, staged: &StagedLeaf) -> Result<bool, TransError> {
+        let leaf = staged.leaf();
+        if leaf.len() < 2 {
+            return Ok(false);
+        }
         let mut node = edit.node().clone();
-        node.set_leaf(staged.leaf())?;
-        Ok(node.content_encoded_len())
+        node.set_leaf(leaf)?;
+        Ok(node.content_encoded_len() > self.core.config.node_size_policy.create_limit())
     }
 
     /// Reports whether `proposed` stays over the content limit in every leaf
@@ -2723,16 +2728,19 @@ mod tests {
             .collect()
     }
 
-    /// Stages one lock on `key` in a leaf that holds `committed` entries, with
-    /// a policy whose create limit is below its content limit. Returns whether
-    /// the leaf admitted the stage.
-    async fn stage_in_leaf_with(committed: usize, key: &[u8], admission: StageAdmission) -> bool {
+    /// Stages one lock on `key` in a leaf that holds `entries`, with a policy
+    /// whose create limit is below its content limit. Returns whether the leaf
+    /// admitted the stage.
+    async fn stage_in_leaf_with(
+        entries: Vec<LeafEntry>,
+        key: &[u8],
+        admission: StageAdmission,
+    ) -> bool {
         let policy = create_limit_policy();
         assert!(policy.create_limit() < policy.content_limit());
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
         let (coord, nodes, _timeline, _bg) =
             coord_over_with(backend, policy, Arc::new(NoStructuralHints)).await;
-        let entries = committed_entries(committed);
         let content = Node::leaf(LeafBody::from_entries(entries.clone())).content_encoded_len();
         store_leaf_entries(&nodes, &leaf(), entries).await;
         // The stage of one small key fits under the content limit in every case,
@@ -2770,9 +2778,38 @@ mod tests {
             .rev()
             .find(|&count| content(count) + entry_len <= create_limit)
             .unwrap();
-        assert!(stage_in_leaf_with(under, b"new", StageAdmission::AddsEntries).await);
-        assert!(!stage_in_leaf_with(over, b"new", StageAdmission::AddsEntries).await);
-        assert!(stage_in_leaf_with(over, b"k000", StageAdmission::ExistingKeys).await);
+        assert!(
+            stage_in_leaf_with(
+                committed_entries(under),
+                b"new",
+                StageAdmission::AddsEntries
+            )
+            .await
+        );
+        assert!(
+            !stage_in_leaf_with(committed_entries(over), b"new", StageAdmission::AddsEntries).await
+        );
+        assert!(
+            stage_in_leaf_with(
+                committed_entries(over),
+                b"k000",
+                StageAdmission::ExistingKeys
+            )
+            .await
+        );
+    }
+
+    // A split cannot divide a leaf with one entry. So that leaf admits new
+    // entries over the create limit, while they fit under the content limit.
+    #[tokio::test]
+    async fn a_leaf_with_one_entry_over_the_create_limit_admits_new_entries() {
+        let create_limit = create_limit_policy().create_limit();
+        let writer = TxId::with_priority(1, b"writer");
+        let large = (1..)
+            .map(|len| entry(&vec![b'k'; len], LockType::None, None, Some(&writer)))
+            .find(|entry| Node::leaf_entry_content_encoded_len(entry) > create_limit)
+            .unwrap();
+        assert!(stage_in_leaf_with(vec![large], b"new", StageAdmission::AddsEntries).await);
     }
 
     // A round stages no member that adds holders for a transaction that this

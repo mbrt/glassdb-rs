@@ -418,6 +418,9 @@ stage of its local transaction limits. The default hard cap has room for that
 stage. So one transaction can take a leaf over the create limit, and the leaf
 then admits no new entries until its splits make it smaller. The check after the
 stage uses only shared settings, so these stages never use the split headroom.
+A split cannot divide a leaf with fewer than two entries, so the create limit
+does not apply to such a leaf
+([ADR-124](adr/124-a-leaf-with-one-entry-has-no-create-limit.md)).
 
 A rejected stage gets `LeafFull`. The transaction keeps the holds that landed on
 other leaves and retries, so the restructurer can make room. It retries when its
