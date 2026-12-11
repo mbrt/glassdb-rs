@@ -1514,6 +1514,90 @@ async fn recovery_rolls_forward_a_landed_nonroot_split() {
     );
 }
 
+// A recovery pass reconciles the parent of a landed split under a worker that
+// gates the parent. If shutdown cancelled the pass, the worker record would
+// stay pending, and the parent would keep its gate.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_a_started_recovery_worker() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    s.store_node(COLL, "P0", &leaf_node(&[b"a"], Some(b"m"), Some("L")), None)
+        .await
+        .unwrap();
+    s.store_node(COLL, "L", &leaf_node(&[b"m"], Some(b"t"), Some("R")), None)
+        .await
+        .unwrap();
+    s.store_node(COLL, "R", &leaf_node(&[b"t"], None, None), None)
+        .await
+        .unwrap();
+    let root = Node::index(IndexNode::from_children([
+        (Vec::new(), test_node_id("P0")),
+        (b"m".to_vec(), test_node_id("L")),
+    ]));
+    s.create_root(COLL, &root).await.unwrap();
+    let intent = StructuralIntent {
+        collection: collection(),
+        source_node_id: Some(test_node_id("L")),
+        source_revision: superseded_source_revision(),
+        change: StructuralChange::Split {
+            created_node_ids: vec![test_node_id("R")],
+            split_key: b"t".to_vec(),
+        },
+        participant_id: tx_id(b"structural-participant"),
+        phase: StructuralIntentPhase::Ready,
+    };
+    s.write_structural_intent("R", &intent).await.unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, NodeSizePolicy::default());
+    // The first gate CAS of the root stalls until the test releases it.
+    let worker = Arc::new(std::sync::Mutex::new(None));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    hook.set_before({
+        let path = root_path().to_string();
+        let (worker, started, release) = (worker.clone(), started.clone(), release.clone());
+        move |op| {
+            let stall = gated_holder(op, &path).filter(|id| {
+                let mut known = worker.lock().unwrap();
+                let first = known.is_none();
+                if first {
+                    *known = Some(*id);
+                }
+                first
+            });
+            let (started, release) = (started.clone(), release.clone());
+            Box::pin(async move {
+                if stall.is_some() {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+    });
+    sp.start();
+    started.notified().await;
+
+    let shutdown = tokio::spawn({
+        let bg = bg.clone();
+        async move { bg.shutdown().await }
+    });
+    rt::sleep(Duration::from_secs(1)).await;
+    assert!(!shutdown.is_finished(), "shutdown waits for the worker");
+    release.notify_one();
+    shutdown.await.unwrap();
+
+    hook.clear_before();
+    let worker = worker.lock().unwrap().unwrap();
+    assert_eq!(stored_status(&s, &worker).await, TxCommitStatus::Committed);
+    let (root, _) = s
+        .load_root_node(COLL, Requirement::after(s.timeline.currentness_barrier()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(root.locks().structural_gate().holders().is_empty());
+}
+
 // L split at "t" into R. Later R merged into R2, and the parent names R2 for
 // "t". R is no longer reachable, but the drain proves that the split linked it.
 #[tokio::test]

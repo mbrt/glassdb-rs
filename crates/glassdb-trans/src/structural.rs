@@ -257,11 +257,15 @@ impl Restructurer {
                 restructurer.run_once().await;
             }
         });
+        // A recovery pass starts workers that gate nodes. If shutdown
+        // cancelled a pass, a worker record would stay pending and its gate
+        // would stay. Thus the loop is clean-shutdown work: shutdown stops it
+        // between passes, and waits for the pass that started.
         let recovery = self.clone();
-        bg.spawn(async move {
+        bg.spawn_waited(|stop| async move {
             let minimum = recovery.mon.protocol_timing().pending_timeout();
             let mut cadence = ScanCadence::new(minimum, STRUCTURAL_RECOVERY_IDLE_INTERVAL);
-            loop {
+            while !stop.is_raised() {
                 let delay = match recovery.recover_structural_intents().await {
                     Ok(progress) => {
                         cadence.observe(f64::from(progress));
@@ -276,6 +280,7 @@ impl Restructurer {
                 tokio::select! {
                     _ = rt::sleep(delay) => {}
                     _ = recovery.recovery_wake.notified() => {}
+                    _ = stop.raised() => {}
                 }
             }
         });

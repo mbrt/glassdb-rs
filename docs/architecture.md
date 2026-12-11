@@ -736,6 +736,13 @@ The `Monitor` handles a crash or a dropped transaction future:
    record has a final status, so a lock of the identity never stays without
    a record.
 
+   A structural worker has no retirement guard. A worker writes its record
+   before its gate, so graceful shutdown must not cancel it. Thus graceful
+   shutdown waits for each background structural batch, reconciliation, and
+   recovery pass that started, and starts no new one. A collection drop or a
+   backup freeze that settles a topology participant runs workers in the
+   future of its caller, which can still cancel them.
+
 ## Collections
 
 `CollectionPath` holds raw names. Resolution walks the directory in each parent
