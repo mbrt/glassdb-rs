@@ -20,12 +20,19 @@ use crate::sim_support::{assert_slow_mutation_modes, fault_tape, tape};
 use glassdb::exec::{TapeScheduler, block_on_with};
 use glassdb::sim::{
     Covered, FaultConfig, MembOp, MembershipWorkload, MergingMembershipWorkload,
-    StructuralCoverage, run_and_assert, run_and_assert_with_faults,
+    SmallBytesMembershipWorkload, StructuralCoverage, run_and_assert, run_and_assert_with_faults,
 };
 
 const SPLITS: StructuralCoverage = StructuralCoverage {
     splits: true,
     merges: false,
+    capacity: false,
+};
+
+const SPLITS_AND_CAPACITY: StructuralCoverage = StructuralCoverage {
+    splits: true,
+    merges: false,
+    capacity: true,
 };
 
 /// Operations that give the structural changes caused by earlier operations the
@@ -60,7 +67,11 @@ fn with_settle(mut clients: Vec<Vec<MembOp>>) -> Vec<Vec<MembOp>> {
 /// Puts, deletes, full listings, and bounded pages interleave so keys created by
 /// different clients share leaves and split concurrently with scans.
 fn contended_membership() -> Covered<MembershipWorkload> {
-    let workload = MembershipWorkload {
+    Covered::new(contended_membership_workload(), SPLITS)
+}
+
+fn contended_membership_workload() -> MembershipWorkload {
+    MembershipWorkload {
         clients: with_settle(vec![
             vec![
                 MembOp::Put(0),
@@ -90,8 +101,7 @@ fn contended_membership() -> Covered<MembershipWorkload> {
                 MembOp::Put(5),
             ],
         ]),
-    };
-    Covered::new(workload, SPLITS)
+    }
 }
 
 /// A workload that fills the whole key universe: every client puts all of its
@@ -147,6 +157,7 @@ fn fill_then_shrink() -> Covered<MergingMembershipWorkload> {
         StructuralCoverage {
             splits: true,
             merges: true,
+            capacity: false,
         },
     )
 }
@@ -221,6 +232,19 @@ fn pct_seed_breadth_holds_membership() {
     // Seed-breadth sweep: many PCT schedules over the contended workload, with
     // and without faults. Any invariant violation panics inside the sweep.
     let workload = contended_membership();
+    workload.pct_sweep(FaultConfig::failures(super::FAULT_INTENSITY));
+    workload.pct_sweep(FaultConfig::none());
+}
+
+#[test]
+fn pct_seed_breadth_holds_membership_while_leaves_fill() {
+    // The contended workload with leaves of a few entries: puts into a leaf
+    // over the byte soft cap wait for its split (ADR-093) while the other
+    // clients put, delete, and scan.
+    let workload = Covered::new(
+        SmallBytesMembershipWorkload(contended_membership_workload()),
+        SPLITS_AND_CAPACITY,
+    );
     workload.pct_sweep(FaultConfig::failures(super::FAULT_INTENSITY));
     workload.pct_sweep(FaultConfig::none());
 }

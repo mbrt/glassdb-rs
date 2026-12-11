@@ -63,7 +63,11 @@ database instances, so one input exercises both concurrent coordinator rounds
 inside an instance and independent instances over one backend. Each instance
 owns its caches, backend transport, and crash/restart lifetime: a crash
 interrupts the streams of that instance, and a restart continues each stream
-after its last attempted operation. In a quarter of the runs, the seed gives
+after its last attempted operation. One sweep mode of the generated workloads
+cancels client operations, without transport failures: a client drops one in
+four of its operations after a seeded number of polls, and its instance keeps
+running. A cancelled operation
+stays in doubt, as after a crash. In a quarter of the runs, the seed gives
 the instances and the observer a small decoded cache, so that they evict
 states. The default size holds every decoded state of a workload. The optional
 cycle observer uses a separate
@@ -75,13 +79,14 @@ instances.
 
 Virtual time advances only while every task waits. Each instance transport
 therefore adds a short latency to every request and reply, also in runs without
-faults, so that the timers of background work (restructurer sweeps,
-structural recovery, GC) elapse while the clients run. The fault tape and the
-seed select each latency. A workload that exists to exercise splits or merges
-uses `Covered`, which fails a run without faults that makes no such change. A
-schedule can delay a change past the end of its run, so a PCT sweep of a
-`Covered` workload fails only when too few of its runs without faults that
-finish in time make the change. This catches a change that stops in most schedules.
+faults, so that the timers of background work (restructurer sweeps, structural
+recovery, GC) elapse while the clients run. The fault tape and the seed select
+each latency. A workload that exists to exercise splits, merges, or stages
+without room in their leaf (ADR-093) uses `Covered`, which fails a run without
+faults that makes no such change. A schedule can delay a change past the end of
+its run, so a PCT sweep of a `Covered` workload fails only when too few of its
+runs without faults that finish in time make the change. This catches a change
+that stops in most schedules.
 
 Each PCT sweep runs consecutive seeds from a random start seed, so that
 different test runs explore different schedules. A failed run names its seed,
@@ -90,17 +95,24 @@ the values of `GLASSDB_PCT_SEED_START` and `GLASSDB_PCT_SEEDS` that reproduce
 it.
 
 Each instance also bounds its foreground client work in virtual time. On expiry
-it interrupts the client tasks and leaves unfinished operations in doubt. The
-bound never applies to verification: a fresh instance still checks completed and
-in-doubt operations, so a foreground progress failure cannot hide a consistency
-failure.
+it interrupts the client tasks and leaves unfinished operations in doubt. A
+fresh instance then still checks completed and in-doubt operations, and the run
+fails after that check, also with transport failures. So a foreground progress
+failure cannot hide a consistency failure, and a client that stops making
+progress fails the run.
 
 These workloads check consistency through public state and transaction
 histories. Maintenance scenarios are in scope when they can change those
 results — deleting a transaction body still required by a current key writer
-must be detected — while leaked records and incomplete physical cleanup alone are
-not. Inline values and tombstones can have valid direct writers, so a writer
-identity without a record is not by itself a consistency failure.
+must be detected. Inline values and tombstones can have valid direct writers, so
+a writer identity without a record is not by itself a consistency failure.
+
+After the check, each run also checks the state that the protocol leaves. A
+full GC must leave no stray holder, that is a holder whose record GC deleted.
+In a run without transport failures, structural recovery must also finish
+every structural change: no structural intent and no topology participant can
+stay. Leaked records alone are not checked, because a wound stays pinned when
+its owner instance has shut down (ADR-059).
 
 The history target additionally generates collection lifecycle operations
 (creation, drop, recreation, nested children, collection values) on shared
@@ -124,6 +136,28 @@ shared view, so these orders do not cross a crash. The checker does not check
 that a program never reads an older state of a key than an earlier program of
 the instance saw. Integration tests check that. Finite bounds above zero depend
 on time and are not generated.
+
+### What makes the sweeps find bugs
+
+In December 2026, a mutation experiment measured which methods find new
+bugs. It made 100 one-line mutants at the protocol decisions of
+`glassdb-trans`. After it removed the mutants that change nothing, that change
+only cost or counters, or that change test code, 69 real faults remained:
+
+- PCT sweeps of every workload detected 48 of them with 256 seeds, and 50 with
+  4,096 seeds.
+- A bounded explorer of small scenarios, since removed, detected 17 with 3,000
+  runs per scenario, and no more with 30,000. PCT with 256 seeds detected all
+  17.
+- Of the 19 faults that no sweep detected, 9 leave a wrong state that no check
+  reads, 6 need a rare race, and 4 need a state that no workload makes.
+
+A review of 16 earlier bug fixes gave the same result. Twelve of those bugs
+escaped because no check read the wrong state or the slow progress, and four
+needed more seeds. So the checks and the workloads decide what the sweeps
+find, more than the schedule search does. To find a gap, change one protocol
+decision at a time and run the sweeps. A change that no sweep detects, and that
+changes more than cost or counters, shows a missing check or workload.
 
 ## The four approaches in one paragraph each
 

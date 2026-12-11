@@ -47,3 +47,19 @@ async fn the_size_causes_queue_only_size_splits() {
     assert!(splits.inline_pressure.candidates > 0);
     assert_eq!(splits.contention.candidates, 0);
 }
+
+// A stage that has no room in its leaf queues a capacity split, which has its
+// own counters.
+#[tokio::test]
+async fn a_capacity_rejection_counts_as_a_capacity_split_candidate() {
+    let s = store();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(NodeSizePolicy::default()));
+
+    crate::leaf_coord::StructuralHinter::capacity_rejected(&sp.hints, &root_path());
+    sp.run_once().await;
+
+    let splits = sp.stats_and_reset().splits;
+    assert_eq!(splits.capacity.candidates, 1);
+    assert_eq!(splits.inline_pressure.candidates, 0);
+}

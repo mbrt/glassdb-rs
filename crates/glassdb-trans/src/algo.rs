@@ -2952,6 +2952,46 @@ mod tests {
         tm.end(&mut handle).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_key_that_no_node_can_hold_is_rejected_before_any_write() {
+        let policy = NodeSizePolicy::builder()
+            .node_soft_max_bytes(384)
+            .node_max_bytes(512)
+            .split_headroom_bytes(128)
+            .build()
+            .unwrap();
+        let (tm, tctx) = new_algo_with_policy(policy).await;
+        let oversized = vec![b'a'; policy.content_limit()];
+        assert!(!policy.key_fits(&oversized));
+
+        let mut handle = begin_accesses(
+            &tm,
+            AccessSet::new(
+                Vec::new(),
+                vec![wa(&logical_key(&oversized), b"value")],
+                Vec::new(),
+            ),
+        );
+        let error = tm.commit(&mut handle).await.unwrap_err();
+        assert!(
+            matches!(error, TransError::InvalidInput(_)),
+            "expected InvalidInput, got {error:?}"
+        );
+        let id = *handle.id();
+        tm.end(&mut handle).await.unwrap();
+        assert!(entry(&tctx, &oversized).await.is_none());
+        // The key is rejected before the transaction writes anything.
+        let record = tctx
+            .tx_records
+            .commit_status_at(&id, Requirement::ANY)
+            .await
+            .unwrap();
+        assert!(
+            record.observation.is_absent(),
+            "the rejected transaction wrote its record"
+        );
+    }
+
     /// Controls a hook that makes a bounded number of leaf CASes miss.
     struct FlakyCas {
         path: String,

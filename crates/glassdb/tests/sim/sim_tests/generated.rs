@@ -2,7 +2,8 @@
 //!
 //! The other PCT sweeps run written workloads. These sweeps run workloads that
 //! the `Arbitrary` decoders generate from each seed: without faults, with
-//! transport faults, and with transport faults and a slow mutation.
+//! transport faults, with transport faults and a slow mutation, and with
+//! cancelled client operations.
 
 use arbitrary::Arbitrary;
 use glassdb::sim::{
@@ -17,6 +18,7 @@ fn sweep<W: SimWorkload + for<'a> Arbitrary<'a>>() {
     pct_generated_sweep::<W>(FaultConfig::none());
     pct_generated_sweep::<W>(FaultConfig::failures(super::FAULT_INTENSITY));
     pct_generated_sweep::<W>(FaultConfig::combined(super::FAULT_INTENSITY));
+    pct_generated_sweep::<W>(FaultConfig::cancellations());
 }
 
 #[test]

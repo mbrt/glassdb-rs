@@ -67,6 +67,7 @@ pub struct InstanceId(pub(super) u64);
 pub struct FaultConfig {
     failures: bool,
     slow_mutations: bool,
+    cancellations: bool,
     intensity: u8,
     zero_latency: bool,
 }
@@ -94,6 +95,16 @@ impl FaultConfig {
         }
     }
 
+    /// Cancels some client operations at a scheduling point, with no
+    /// transport failures. The database instance keeps running, and a
+    /// cancelled operation stays in doubt, as after a crash.
+    pub fn cancellations() -> Self {
+        FaultConfig {
+            cancellations: true,
+            ..Self::default()
+        }
+    }
+
     /// Enables transport failures, instance crashes, and one slow mutation.
     pub fn combined(intensity: u8) -> Self {
         FaultConfig {
@@ -110,6 +121,10 @@ impl FaultConfig {
 
     fn slow_mutations_enabled(self) -> bool {
         self.slow_mutations
+    }
+
+    fn cancellations_enabled(self) -> bool {
+        self.cancellations
     }
 
     /// The behavior of each instance transport while the clients run.
@@ -552,6 +567,7 @@ impl<W: SimWorkload> RunContext<W> {
             &self.caches,
             &self.state,
             self.faults,
+            self.seed,
         )
     }
 
@@ -569,7 +585,7 @@ impl<W: SimWorkload> RunContext<W> {
             .verify(
                 &verify_db,
                 &self.state,
-                self.faults.failures_enabled() || timed_out,
+                self.faults.failures_enabled() || self.faults.cancellations_enabled() || timed_out,
             )
             .await;
         // No CAS that adds a holder can land after GC deleted the record of
@@ -585,6 +601,14 @@ impl<W: SimWorkload> RunContext<W> {
                 self.faults.failures_enabled(),
             )
             .await;
+            if !self.faults.failures_enabled() {
+                holders::assert_structural_work_finished(
+                    &verify_db,
+                    self.backbone.as_ref(),
+                    DB_NAME,
+                )
+                .await;
+            }
         }
         verify_db.shutdown().await;
         drop(self.client_backbone);
@@ -627,19 +651,21 @@ async fn run_generic<W: SimWorkload>(
 
     let timed_out = clients.join().await;
     clients.progress().finish();
-    // Only transport failures can keep a client from finishing. A slow
-    // mutation delays one operation by a few lease periods, far below the
-    // foreground limit.
-    assert!(
-        !timed_out || context.faults.failures_enabled(),
-        "a run without transport failures timed out"
-    );
     if let Some(h) = observer {
         h.await.expect("observer task failed");
     }
     nemeses.join().await;
 
-    context.teardown(timed_out).await
+    // Verification runs first, so that a consistency failure shows also when
+    // a client timed out. A slow mutation delays one operation by a few lease
+    // periods, and transports heal within the foreground limit, so every
+    // client finishes in time unless it stopped making progress.
+    let log = context.teardown(timed_out).await;
+    assert!(
+        !timed_out,
+        "a client did not finish within the foreground limit"
+    );
+    log
 }
 
 // ---------------------------------------------------------------------------

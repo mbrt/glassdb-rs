@@ -17,11 +17,13 @@ const SWEEP_START: u64 = 1234;
 const SPLITS_AND_MERGES: StructuralCoverage = StructuralCoverage {
     splits: true,
     merges: true,
+    capacity: false,
 };
 
 const MERGES: StructuralCoverage = StructuralCoverage {
     splits: false,
     merges: true,
+    capacity: false,
 };
 
 /// A workload whose only operation does nothing, so that no run splits or

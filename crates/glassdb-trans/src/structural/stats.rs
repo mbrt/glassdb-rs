@@ -67,6 +67,10 @@ pub struct SplitStats {
     pub contention: SplitCauseStats,
     /// Splits for aggregate inline pressure (ADR-056).
     pub inline_pressure: SplitCauseStats,
+    /// Splits of a node that has no room for a change: a stage in a leaf
+    /// (ADR-093), or a separator in an index node. Only a stage queues a
+    /// candidate, so `completed` can be larger than `candidates`.
+    pub capacity: SplitCauseStats,
 }
 
 impl AddAssign for SplitStats {
@@ -79,6 +83,7 @@ impl AddAssign for SplitStats {
             avoided,
             contention,
             inline_pressure,
+            capacity,
         } = rhs;
         self.candidates += candidates;
         self.completed += completed;
@@ -86,6 +91,7 @@ impl AddAssign for SplitStats {
         self.avoided += avoided;
         self.contention += contention;
         self.inline_pressure += inline_pressure;
+        self.capacity += capacity;
     }
 }
 
@@ -100,6 +106,7 @@ impl Sub for SplitStats {
             avoided: self.avoided.saturating_sub(rhs.avoided),
             contention: self.contention - rhs.contention,
             inline_pressure: self.inline_pressure - rhs.inline_pressure,
+            capacity: self.capacity - rhs.capacity,
         }
     }
 }
@@ -208,6 +215,7 @@ struct SplitCounters {
     avoided: AtomicU64,
     contention: CauseCounters,
     inline_pressure: CauseCounters,
+    capacity: CauseCounters,
 }
 
 #[derive(Default)]
@@ -304,7 +312,8 @@ impl SplitCounters {
         match reason {
             SplitReason::Contention { .. } => Some(&self.contention),
             SplitReason::InlinePressure { .. } => Some(&self.inline_pressure),
-            SplitReason::SoftCap | SplitReason::Capacity => None,
+            SplitReason::Capacity => Some(&self.capacity),
+            SplitReason::SoftCap => None,
         }
     }
 
@@ -316,6 +325,7 @@ impl SplitCounters {
             avoided: take(&self.avoided),
             contention: self.contention.take(),
             inline_pressure: self.inline_pressure.take(),
+            capacity: self.capacity.take(),
         }
     }
 }

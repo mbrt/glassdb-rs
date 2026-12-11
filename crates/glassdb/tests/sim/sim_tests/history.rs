@@ -571,6 +571,7 @@ fn shrinking_history() -> Covered<HistoryWorkload> {
         StructuralCoverage {
             splits: true,
             merges: true,
+            capacity: false,
         },
     )
 }
@@ -671,6 +672,7 @@ fn contended_merge_history() -> Covered<HistoryWorkload> {
         StructuralCoverage {
             splits: true,
             merges: true,
+            capacity: false,
         },
     )
 }

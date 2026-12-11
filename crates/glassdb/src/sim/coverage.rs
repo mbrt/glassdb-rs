@@ -25,6 +25,9 @@ pub struct StructuralCoverage {
     pub splits: bool,
     /// At least one instance merges a node.
     pub merges: bool,
+    /// At least one stage has no room in its leaf, so that it asks for a
+    /// capacity split (ADR-093).
+    pub capacity: bool,
 }
 
 /// Runs `workload`, and checks that runs without faults make the required
@@ -50,6 +53,7 @@ pub struct CoveredState<S> {
     inner: Arc<S>,
     split: AtomicBool,
     merged: AtomicBool,
+    capacity_split: AtomicBool,
 }
 
 /// The checked runs of one sweep, and how many of them made each structural
@@ -59,6 +63,7 @@ struct SweepTally {
     runs: u64,
     splits: u64,
     merges: u64,
+    capacity: u64,
 }
 
 impl<W: SimWorkload> Covered<W> {
@@ -103,6 +108,13 @@ impl<W: SimWorkload> Covered<W> {
             tally.merges,
             tally.runs,
         );
+        assert!(
+            !self.requires.capacity || tally.capacity >= min_runs,
+            "only {} of {} runs had a stage without room in its leaf, and the sweep needs \
+             {min_runs}. {seeds} reproduces the sweep.",
+            tally.capacity,
+            tally.runs,
+        );
     }
 }
 
@@ -122,6 +134,7 @@ impl<W: SimWorkload> SimWorkload for Covered<W> {
             inner: Arc::new(self.workload.new_state()),
             split: AtomicBool::new(false),
             merged: AtomicBool::new(false),
+            capacity_split: AtomicBool::new(false),
         }
     }
 
@@ -151,6 +164,9 @@ impl<W: SimWorkload> SimWorkload for Covered<W> {
         if stats.merges.completed > 0 {
             state.merged.store(true, Ordering::Relaxed);
         }
+        if stats.splits.capacity.candidates > 0 {
+            state.capacity_split.store(true, Ordering::Relaxed);
+        }
         result
     }
 
@@ -161,11 +177,13 @@ impl<W: SimWorkload> SimWorkload for Covered<W> {
         }
         let split = state.split.load(Ordering::Relaxed);
         let merged = state.merged.load(Ordering::Relaxed);
+        let capacity_split = state.capacity_split.load(Ordering::Relaxed);
         if let Some(sweep) = &self.sweep {
             let mut tally = sweep.lock().unwrap();
             tally.runs += 1;
             tally.splits += u64::from(split);
             tally.merges += u64::from(merged);
+            tally.capacity += u64::from(capacity_split);
             return;
         }
         assert!(
@@ -175,6 +193,10 @@ impl<W: SimWorkload> SimWorkload for Covered<W> {
         assert!(
             !self.requires.merges || merged,
             "no instance merged a node, so the run did not exercise merges"
+        );
+        assert!(
+            !self.requires.capacity || capacity_split,
+            "no stage was without room in its leaf, so the run did not exercise capacity admission"
         );
     }
 
