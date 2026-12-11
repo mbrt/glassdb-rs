@@ -67,6 +67,7 @@ pub struct InstanceId(pub(super) u64);
 pub struct FaultConfig {
     failures: bool,
     slow_mutations: bool,
+    cancellations: bool,
     intensity: u8,
     zero_latency: bool,
 }
@@ -94,6 +95,16 @@ impl FaultConfig {
         }
     }
 
+    /// Cancels some client operations at a scheduling point, with no
+    /// transport failures. The database instance keeps running, and a
+    /// cancelled operation stays in doubt, as after a crash.
+    pub fn cancellations() -> Self {
+        FaultConfig {
+            cancellations: true,
+            ..Self::default()
+        }
+    }
+
     /// Enables transport failures, instance crashes, and one slow mutation.
     pub fn combined(intensity: u8) -> Self {
         FaultConfig {
@@ -110,6 +121,10 @@ impl FaultConfig {
 
     fn slow_mutations_enabled(self) -> bool {
         self.slow_mutations
+    }
+
+    fn cancellations_enabled(self) -> bool {
+        self.cancellations
     }
 
     /// The behavior of each instance transport while the clients run.
@@ -552,6 +567,7 @@ impl<W: SimWorkload> RunContext<W> {
             &self.caches,
             &self.state,
             self.faults,
+            self.seed,
         )
     }
 
@@ -569,7 +585,7 @@ impl<W: SimWorkload> RunContext<W> {
             .verify(
                 &verify_db,
                 &self.state,
-                self.faults.failures_enabled() || timed_out,
+                self.faults.failures_enabled() || self.faults.cancellations_enabled() || timed_out,
             )
             .await;
         // No CAS that adds a holder can land after GC deleted the record of

@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use glassdb_backend::Backend;
-use glassdb_concurr::rt;
+use glassdb_concurr::{Rng, rt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Database, Error};
@@ -21,6 +22,14 @@ use super::{
 // limit is well above the time of the slowest run of each workload, so only a
 // stuck or very slow run reaches it.
 const FOREGROUND_LIMIT: Duration = Duration::from_secs(20);
+/// Under [`FaultConfig::cancellations`], a client cancels one in this many
+/// operations.
+const CANCEL_ONE_IN: u64 = 4;
+/// A cancelled operation is dropped after at most this many polls.
+const MAX_POLLS_BEFORE_CANCEL: u64 = 64;
+/// Seed offset of the cancel decisions, so that they do not repeat the PCT
+/// stream of the same seed.
+const CANCEL_STREAM: u64 = 0xCA9C_E15E_0000_0013;
 
 /// Counts the client operations of a run that started, so that a nemesis can
 /// act at a point of the run instead of at a time. The length of a run varies
@@ -125,6 +134,7 @@ impl ClientRunner {
         caches: &RunCaches,
         state: &Arc<W::State>,
         faults: FaultConfig,
+        seed: u64,
     ) -> Self {
         assert_eq!(
             instance_backends.len(),
@@ -134,7 +144,7 @@ impl ClientRunner {
             client_ops.iter().map(Vec::len).sum(),
             instance_backends.len(),
         ));
-        let mut clients = client_ops.into_iter();
+        let mut clients = client_ops.into_iter().enumerate();
         let next_instance = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::with_capacity(instance_backends.len());
         let mut signals = Vec::with_capacity(instance_backends.len());
@@ -144,11 +154,14 @@ impl ClientRunner {
             let clients = clients
                 .by_ref()
                 .take(CLIENTS_PER_INSTANCE)
-                .map(|ops| {
+                .map(|(client, ops)| {
                     Arc::new(ClientStream {
                         ops,
                         consumed: AtomicUsize::new(0),
                         stopped: AtomicBool::new(false),
+                        cancels: faults
+                            .cancellations_enabled()
+                            .then(|| Rng::new(seed ^ CANCEL_STREAM).next_u64() ^ client as u64),
                     })
                 })
                 .collect();
@@ -200,9 +213,19 @@ struct ClientStream<O> {
     ops: Vec<O>,
     consumed: AtomicUsize,
     stopped: AtomicBool,
+    /// The seed that selects the cancelled operations, if the run cancels
+    /// operations.
+    cancels: Option<u64>,
 }
 
 impl<O> ClientStream<O> {
+    /// Returns after how many polls the client cancels `operation`, if it
+    /// cancels it. One in [`CANCEL_ONE_IN`] operations is cancelled.
+    fn cancel_after(&self, operation: usize) -> Option<u64> {
+        let mut rng = Rng::new(self.cancels? ^ (operation as u64).rotate_left(32));
+        (rng.below(CANCEL_ONE_IN) == 0).then(|| 1 + rng.below(MAX_POLLS_BEFORE_CANCEL))
+    }
+
     fn has_remaining(&self) -> bool {
         !self.stopped.load(Ordering::SeqCst)
             && self.consumed.load(Ordering::SeqCst) < self.ops.len()
@@ -316,7 +339,16 @@ impl<W: SimWorkload> InstanceTask<W> {
             // an operation that may already have changed storage.
             client.consumed.store(operation + 1, Ordering::SeqCst);
             progress.start_operation();
-            if let Err(error) = W::run_op(db, instance, op, state).await {
+            let run = W::run_op(db, instance, op, state);
+            let result = match client.cancel_after(operation) {
+                Some(polls) => match poll_at_most(run, polls).await {
+                    Some(result) => result,
+                    // The operation stays in doubt, as after a crash.
+                    None => continue,
+                },
+                None => run.await,
+            };
+            if let Err(error) = result {
                 Self::assert_admissible_error(faults, "running client operation", error);
                 if !W::CONTINUE_AFTER_ADMISSIBLE_ERROR {
                     client.stopped.store(true, Ordering::SeqCst);
@@ -333,6 +365,21 @@ impl<W: SimWorkload> InstanceTask<W> {
         }
         panic!("{context} returned unexpected error: {error} ({error:?})");
     }
+}
+
+/// Polls `future` at most `polls` times, and drops it if it is still not
+/// ready after that. Returns `None` when it dropped `future`.
+async fn poll_at_most<F: Future>(future: F, polls: u64) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    let mut left = polls;
+    std::future::poll_fn(move |cx| {
+        if left == 0 {
+            return Poll::Ready(None);
+        }
+        left -= 1;
+        future.as_mut().poll(cx).map(Some)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -940,6 +987,7 @@ mod sim_tests {
                             &caches,
                             &state,
                             FaultConfig::failures(0),
+                            0,
                         );
                         assert!(
                             !clients.join().await,

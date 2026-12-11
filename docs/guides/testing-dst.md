@@ -63,7 +63,11 @@ database instances, so one input exercises both concurrent coordinator rounds
 inside an instance and independent instances over one backend. Each instance
 owns its caches, backend transport, and crash/restart lifetime: a crash
 interrupts the streams of that instance, and a restart continues each stream
-after its last attempted operation. In a quarter of the runs, the seed gives
+after its last attempted operation. One sweep mode of the generated workloads
+cancels client operations, without transport failures: a client drops one in
+four of its operations after a seeded number of polls, and its instance keeps
+running. A cancelled operation
+stays in doubt, as after a crash. In a quarter of the runs, the seed gives
 the instances and the observer a small decoded cache, so that they evict
 states. The default size holds every decoded state of a workload. The optional
 cycle observer uses a separate
