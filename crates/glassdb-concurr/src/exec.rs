@@ -7,7 +7,6 @@
 //! for spawning, time, and other runtime services.
 
 pub(crate) mod executor;
-pub mod explore;
 mod scheduler;
 
 pub use executor::{block_on, block_on_with};

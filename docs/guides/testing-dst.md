@@ -89,8 +89,6 @@ different test runs explore different schedules. A failed run names its seed,
 and `pct_assert` with that seed reproduces it. A failed `Covered` sweep names
 the values of `GLASSDB_PCT_SEED_START` and `GLASSDB_PCT_SEEDS` that reproduce
 it.
-To find the protocol branches that no sweep reaches, see
-[How to find the protocol decisions that the simulation tests do not reach](decision-coverage.md).
 
 Each instance also bounds its foreground client work in virtual time. On expiry
 it interrupts the client tasks and leaves unfinished operations in doubt. The
@@ -137,8 +135,9 @@ only cost or counters, or that change test code, 69 real faults remained:
 
 - PCT sweeps of every workload detected 48 of them with 256 seeds, and 50 with
   4,096 seeds.
-- The bounded explorer of small scenarios detected 17 with 3,000 runs per
-  scenario, and no more with 30,000. PCT with 256 seeds detected all 17.
+- A bounded explorer of small scenarios, since removed, detected 17 with 3,000
+  runs per scenario, and no more with 30,000. PCT with 256 seeds detected all
+  17.
 - Of the 19 faults that no sweep detected, 9 leave a wrong state that no check
   reads, 6 need a rare race, and 4 need a state that no workload makes.
 
@@ -148,62 +147,6 @@ needed more seeds. So the checks and the workloads decide what the sweeps
 find, more than the schedule search does. To find a gap, change one protocol
 decision at a time and run the sweeps. A change that no sweep detects, and that
 changes more than cost or counters, shows a missing check or workload.
-
-### Bounded exploration of small scenarios
-
-PCT samples schedules of large workloads. The tests in
-[`schedules.rs`](../../crates/glassdb/tests/sim/sim_tests/schedules.rs) run
-small scenarios of two or three transactions under the combinations of choices
-with the fewest deviations from the default (`glassdb::exec::explore`). The
-choices are the task schedule and, for each backend operation, when it lands,
-if it fails before it lands, when its reply comes, and if the reply is lost.
-
-The explorer runs the plans level by level: the default, then every plan with 1
-deviation, then every plan with 2 deviations, and so on. Each scenario has a
-budget of `DEFAULT_RUNS` runs. `GLASSDB_EXPLORE_RUNS` sets a different budget,
-for example in the daily job of [`pct.yml`](../../.github/workflows/pct.yml).
-If the next level does not fit in the rest of the budget, the explorer runs a
-random sample of it. Each scenario sets the number of deviations that must fit
-completely, and fails if the budget is too small for it.
-
-A scenario can start a transaction at a backend event, for example when a leaf
-CAS or a split starts. A scenario that exists to reach a split, a merge, a stage
-without room in its leaf, or a wound fails if no explored run reaches it. A
-wound shows as a write with a wounded status that lands in the record of a
-transaction of another database instance, while the transactions run and within
-one pending timeout of their start. The owner of a record is an instance that
-tries to write the record with a status that is not wounded. It can try after a
-blind wound created the record. Recovery of an expired transaction writes the
-same status, but only after a pending timeout without a refresh, and a
-transaction can run longer than that when it waits.
-
-The scheduler can switch tasks only where a task waits. In one instance, the
-coordinator and the local locks order the transactions, and a transaction body
-that reads from the cache stages its writes without a wait. So the waits for
-backend operations decide most of the points where transactions interleave,
-and the explorer chooses their order too.
-
-A failed test prints the variables that repeat the exploration, and the plan of
-the run that failed:
-
-```text
-exploring with GLASSDB_EXPLORE_RUNS=500 GLASSDB_EXPLORE_SEED=3002378422548930898
-the run of the plan "9:2,11:2" failed
-```
-
-Each plan is a list of `decision:choice` pairs. To run only that plan, set
-`GLASSDB_EXPLORE_PLAN` and select the test that failed:
-
-```sh
-RUSTFLAGS="--cfg sim --cfg tokio_unstable" \
-GLASSDB_EXPLORE_PLAN=9:2,11:2 \
-cargo test --profile sim-test -p glassdb --test sim \
-    --features glassdb-storage/sim,glassdb/sim \
-    sim_tests::schedules::an_older_transaction_wounds_a_younger_holder
-```
-
-A failure in a level that the explorer samples shows only in some test runs.
-To repeat the same sample, set the two variables of the first line.
 
 ## The four approaches in one paragraph each
 

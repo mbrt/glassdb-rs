@@ -39,7 +39,6 @@ jobs:
       timeout-minutes: 120
       env:
         GLASSDB_PCT_SEEDS: 32768
-        GLASSDB_EXPLORE_RUNS: 100000
       run: |
         echo "Sweeping commit $(git rev-parse HEAD)"
         make test-sim
