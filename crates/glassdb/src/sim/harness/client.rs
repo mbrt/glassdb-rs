@@ -578,13 +578,50 @@ mod sim_tests {
     }
 
     #[test]
-    #[should_panic(expected = "a run without transport failures timed out")]
-    fn a_run_without_transport_failures_fails_when_it_times_out() {
+    #[should_panic(expected = "a client did not finish within the foreground limit")]
+    fn a_run_fails_when_a_client_times_out() {
         exec::block_on(async {
             let workload = RestartWorkload {
                 clients: vec![vec![Step::Write(0), Step::Wait(0), Step::Write(0)]],
                 expected_retired: 0,
                 expected_writes: vec![0],
+            };
+            crate::sim::harness::run_generic(workload, FaultConfig::none(), 1, Vec::new(), false)
+                .await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a client did not finish within the foreground limit")]
+    fn a_run_with_transport_failures_fails_when_a_client_times_out() {
+        exec::block_on(async {
+            let workload = RestartWorkload {
+                // A crash leaves the interrupted wait in doubt, so the
+                // client waits again after each restart.
+                clients: vec![vec![Step::Wait(0); 8]],
+                expected_retired: 0,
+                expected_writes: Vec::new(),
+            };
+            crate::sim::harness::run_generic(
+                workload,
+                FaultConfig::failures(1),
+                1,
+                Vec::new(),
+                false,
+            )
+            .await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn a_timed_out_run_still_reports_a_verify_failure() {
+        exec::block_on(async {
+            // The write lands, the wait never ends, and verify expects no write.
+            let workload = RestartWorkload {
+                clients: vec![vec![Step::Write(0), Step::Wait(0)]],
+                expected_retired: 0,
+                expected_writes: Vec::new(),
             };
             crate::sim::harness::run_generic(workload, FaultConfig::none(), 1, Vec::new(), false)
                 .await;

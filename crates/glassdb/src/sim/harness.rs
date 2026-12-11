@@ -585,6 +585,14 @@ impl<W: SimWorkload> RunContext<W> {
                 self.faults.failures_enabled(),
             )
             .await;
+            if !self.faults.failures_enabled() {
+                holders::assert_structural_work_finished(
+                    &verify_db,
+                    self.backbone.as_ref(),
+                    DB_NAME,
+                )
+                .await;
+            }
         }
         verify_db.shutdown().await;
         drop(self.client_backbone);
@@ -627,19 +635,21 @@ async fn run_generic<W: SimWorkload>(
 
     let timed_out = clients.join().await;
     clients.progress().finish();
-    // Only transport failures can keep a client from finishing. A slow
-    // mutation delays one operation by a few lease periods, far below the
-    // foreground limit.
-    assert!(
-        !timed_out || context.faults.failures_enabled(),
-        "a run without transport failures timed out"
-    );
     if let Some(h) = observer {
         h.await.expect("observer task failed");
     }
     nemeses.join().await;
 
-    context.teardown(timed_out).await
+    // Verification runs first, so that a consistency failure shows also when
+    // a client timed out. A slow mutation delays one operation by a few lease
+    // periods, and transports heal within the foreground limit, so every
+    // client finishes in time unless it stopped making progress.
+    let log = context.teardown(timed_out).await;
+    assert!(
+        !timed_out,
+        "a client did not finish within the foreground limit"
+    );
+    log
 }
 
 // ---------------------------------------------------------------------------

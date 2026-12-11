@@ -91,17 +91,24 @@ the values of `GLASSDB_PCT_SEED_START` and `GLASSDB_PCT_SEEDS` that reproduce
 it.
 
 Each instance also bounds its foreground client work in virtual time. On expiry
-it interrupts the client tasks and leaves unfinished operations in doubt. The
-bound never applies to verification: a fresh instance still checks completed and
-in-doubt operations, so a foreground progress failure cannot hide a consistency
-failure.
+it interrupts the client tasks and leaves unfinished operations in doubt. A
+fresh instance then still checks completed and in-doubt operations, and the run
+fails after that check, also with transport failures. So a foreground progress
+failure cannot hide a consistency failure, and a client that stops making
+progress fails the run.
 
 These workloads check consistency through public state and transaction
 histories. Maintenance scenarios are in scope when they can change those
 results — deleting a transaction body still required by a current key writer
-must be detected — while leaked records and incomplete physical cleanup alone are
-not. Inline values and tombstones can have valid direct writers, so a writer
-identity without a record is not by itself a consistency failure.
+must be detected. Inline values and tombstones can have valid direct writers, so
+a writer identity without a record is not by itself a consistency failure.
+
+After the check, each run also checks the state that the protocol leaves. A
+full GC must leave no stray holder, that is a holder whose record GC deleted.
+In a run without transport failures, structural recovery must also finish
+every structural change: no structural intent and no topology participant can
+stay. Leaked records alone are not checked, because a wound stays pinned when
+its owner instance has shut down (ADR-059).
 
 The history target additionally generates collection lifecycle operations
 (creation, drop, recreation, nested children, collection values) on shared

@@ -11,9 +11,15 @@
 //! structural gate, a drop intent, a leaf freeze, and a backup freeze always
 //! have a record first, because their holder writes its record before the CAS
 //! that adds them (ADR-117, ADR-122).
+//!
+//! Without transport failures, no instance crashes, so no structural change
+//! stops halfway for good. Structural recovery finishes each change that the
+//! run left, so a structural intent or a topology participant that stays shows
+//! work that nothing finishes.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use glassdb_backend::middleware::OpLog;
 use glassdb_backend::{Backend, BackendError, ListCursor, ListLimit};
@@ -25,6 +31,9 @@ use crate::Database;
 
 const LIST_PAGE: ListLimit = NonZeroUsize::new(1000).unwrap();
 const GC_PARALLELISM: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+/// How long structural recovery can take to finish the work of a run.
+const STRUCTURAL_WORK_LIMIT: Duration = Duration::from_secs(60);
+const STRUCTURAL_WORK_POLL: Duration = Duration::from_secs(1);
 
 /// Runs full GCs on `db` until no garbage is left, then panics if a GC check
 /// failed, or if a node in `backend` names a holder without a transaction
@@ -56,6 +65,58 @@ pub(super) async fn assert_no_stray_holders(
         "collection records name holders without a transaction record \
          (path, field, holder): {stray:?}"
     );
+}
+
+/// Waits until no structural intent and no topology participant is left in
+/// `backend`, and panics if some are still left after
+/// [`STRUCTURAL_WORK_LIMIT`]. The background recovery of `db` finishes the
+/// work meanwhile, and a full GC after each poll releases what it leaves.
+pub(super) async fn assert_structural_work_finished(
+    db: &Database,
+    backend: &dyn Backend,
+    db_name: &str,
+) {
+    let deadline = rt::Instant::now() + STRUCTURAL_WORK_LIMIT;
+    loop {
+        let left = unfinished_structural_work(backend, db_name).await;
+        if left.is_empty() {
+            return;
+        }
+        assert!(
+            rt::Instant::now() < deadline,
+            "structural work is left {STRUCTURAL_WORK_LIMIT:?} after the run: {left:?}"
+        );
+        rt::sleep(STRUCTURAL_WORK_POLL).await;
+        collect_all_garbage(db).await;
+    }
+}
+
+/// Returns the structural intents and the topology participants in `backend`.
+async fn unfinished_structural_work(backend: &dyn Backend, db_name: &str) -> Vec<String> {
+    let mut left: Vec<String> = stored_holders(backend, db_name)
+        .await
+        .records
+        .into_iter()
+        .filter(|(_, field, _)| *field == "topology_participants")
+        .map(|(path, field, holder)| format!("{path} {field} {holder}"))
+        .collect();
+    let mut cursor: Option<ListCursor> = None;
+    loop {
+        let page = backend
+            .list(&format!("{db_name}/"), cursor.as_ref(), LIST_PAGE)
+            .await
+            .expect("listing the stored objects");
+        left.extend(page.objects.into_iter().filter(|object| {
+            matches!(
+                ObjectPath::try_from(object.as_str()),
+                Ok(ObjectPath::StructuralIntent { .. })
+            )
+        }));
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return left,
+        }
+    }
 }
 
 /// Returns each `(path, field, holder)` of `holders` whose holder has no
