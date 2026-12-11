@@ -1,3 +1,4 @@
+use glassdb_backend::BackendError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
@@ -128,6 +129,45 @@ async fn a_wounded_worker_takes_no_structural_gate() {
         .unwrap();
     assert!(!root.locks().structural_gate().contains(&worker));
     retire_without_record(&mon, &worker).await;
+}
+
+// The final write of a worker record fails with a clean rejection. The
+// worker hands its identity to the owner abort, as a transaction does, so
+// that this instance does not keep the identity as owned until it ends.
+#[tokio::test(start_paused = true)]
+async fn a_failed_worker_finalize_hands_the_identity_to_the_owner_abort() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    let nodes = &sp.changes.structural_nodes;
+    let worker = tx_id(b"worker");
+    let owner = nodes
+        .begin_owned_worker(&worker, &collection(), None)
+        .await
+        .unwrap();
+    hook.set_before({
+        let record = ObjectPath::Transaction {
+            db_prefix: db_prefix("db"),
+            id: worker,
+        }
+        .to_string();
+        move |op| {
+            let reject = op.path() == record;
+            Box::pin(async move {
+                if reject {
+                    return Err(BackendError::other("rejected"));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    nodes.end_worker(owner, &Ok::<(), TransError>(())).await;
+
+    hook.clear_before();
+    // Probe: no public signal shows that this instance owns an identity.
+    assert!(!sp.mon.is_tracked_local(&worker));
 }
 
 // A worker that ends with its gate still held, for example after a failed

@@ -86,14 +86,25 @@ impl StructuralNodeAccess {
     }
 
     /// Gives the record of the worker `id` its final status, with its gate
-    /// claim, so that GC releases the gate before it deletes the record.
+    /// claim, so that GC releases the gate before it deletes the record. If
+    /// the final write fails, the worker hands `id` to the owner abort, as a
+    /// transaction does.
     async fn finalize_worker(&self, id: &TxId) {
-        if let Err(error) = self.mon.finish_persisted_tx(id).await {
+        let Err(error) = self.mon.finish_persisted_tx(id).await else {
+            return;
+        };
+        tracing::debug!(
+            target: "glassdb::restructurer",
+            identity = %id,
+            error = %error,
+            "finalizing structural worker failed"
+        );
+        if let Err(error) = self.mon.abort_owned_tx(id).await {
             tracing::debug!(
                 target: "glassdb::restructurer",
                 identity = %id,
                 error = %error,
-                "finalizing structural worker failed"
+                "aborting structural worker failed"
             );
         }
     }

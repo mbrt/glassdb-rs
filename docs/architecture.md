@@ -1220,7 +1220,12 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   that adds a holder cannot land after GC deleted the record of its identity,
   on a leaf or on a collection record, so no stray holder exists
   ([ADR-105](adr/105-a-node-state-never-repeats.md),
-  [ADR-106](adr/106-a-collection-record-state-never-repeats.md)). After the
+  [ADR-106](adr/106-a-collection-record-state-never-repeats.md)). An in-doubt
+  create of a `Pending` record can still land after GC deleted the final
+  record of its identity. The new `Pending` record has no holders, and GC
+  never deletes it.
+  [ADR-071](adr/071-gc-skips-pending-and-wounded-transactions.md) accepts
+  this storage cost, as it does for the record of a crashed owner. After the
   reference checks, GC reads the backup registry fresh. While it lists a
   pending copy identity, GC defers the delete of a committed record with
   writes. The release of the leaf freezes of a backup lists every node of
