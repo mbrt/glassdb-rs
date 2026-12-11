@@ -738,10 +738,11 @@ The `Monitor` handles a crash or a dropped transaction future:
 
    A structural worker has no retirement guard. A worker writes its record
    before its gate, so graceful shutdown must not cancel it. Thus graceful
-   shutdown waits for each background structural batch, reconciliation, and
-   recovery pass that started, and starts no new one. A collection drop or a
-   backup freeze that settles a topology participant runs workers in the
-   future of its caller, which can still cancel them.
+   shutdown waits for a structural recovery pass that started, and starts no
+   new one. A sweep stops in the same way (see
+   [Restructurer schedules, StructuralRecovery owns durability](#restructurer-schedules-structuralrecovery-owns-durability)).
+   A collection drop or a backup freeze that settles a topology participant
+   runs workers in the future of its caller, which can still cancel them.
 
 ## Collections
 

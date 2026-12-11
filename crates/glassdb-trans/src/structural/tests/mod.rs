@@ -291,11 +291,10 @@ impl TestTopology {
     }
 }
 
-/// Returns a stop signal that no shutdown raises, for a sweep that a test
-/// runs by itself.
-fn unstopped() -> StopSignal {
+/// Returns the stop signal of `bg`, for a sweep that a test runs by itself.
+fn stop_signal(bg: &Background) -> StopSignal {
     let mut signal = None;
-    Background::new().spawn_waited(|stop| {
+    bg.spawn_waited(|stop| {
         signal = Some(stop);
         async {}
     });

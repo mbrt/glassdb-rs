@@ -392,7 +392,9 @@ impl Restructurer {
 
     /// Runs one sweep: split or merge every queued candidate. Best-effort — a
     /// transient error on one candidate only defers its change to a later
-    /// cycle, so it is logged and the sweep continues.
+    /// cycle, so it is logged and the sweep continues. When `stop` is raised,
+    /// the sweep ends after the batch or the reconciliation that runs, and
+    /// drops the candidates that are left.
     async fn run_once(&self, stop: &StopSignal) {
         let candidates = self.candidates.drain();
         for candidate in &candidates {

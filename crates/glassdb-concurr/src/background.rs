@@ -211,8 +211,9 @@ impl Background {
     }
 
     /// Closes task admission, raises the [`StopSignal`], aborts and joins
-    /// best-effort tasks, and waits for all clean-shutdown work. Concurrent calls are idempotent, and a later
-    /// call resumes the drain if an earlier shutdown future was cancelled.
+    /// best-effort tasks, and waits for all clean-shutdown work. Concurrent
+    /// calls are idempotent, and a later call resumes the drain if an earlier
+    /// shutdown future was cancelled.
     pub async fn shutdown(&self) {
         let (best_effort, waited) = {
             let mut inner = self.inner.lock().unwrap();
