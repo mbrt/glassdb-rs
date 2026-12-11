@@ -55,7 +55,7 @@ async fn root_reclamation_can_avoid_an_actionable_split() {
     );
     sp.hints.observe_leaf(&root_path(), root.as_leaf().unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let (root, _) = s
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
@@ -353,7 +353,7 @@ async fn failed_compaction_does_not_publish_reclamation_outcomes() {
     );
     sp.hints.observe_leaf(&root_path(), root.as_leaf().unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
@@ -408,7 +408,7 @@ async fn nonroot_split_partitions_the_compacted_leaf() {
     sp.hints
         .observe_leaf(&node_path("L"), source.as_leaf().unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let leaves = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
         .leaves(
@@ -1146,7 +1146,7 @@ async fn feed_drives_run_once() {
         &root_path(),
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let leaves = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
         .leaves(
@@ -1192,7 +1192,7 @@ async fn one_hint_cascades_until_every_leaf_is_under_cap() {
 
     // 9 -> 4+5 -> 2+2+2+3 -> 2+2+2+1+2.
     for _ in 0..3 {
-        sp.run_once().await;
+        sp.run_once(&unstopped()).await;
     }
 
     let router = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN);
@@ -1240,7 +1240,7 @@ async fn repeated_inline_pressure_performs_one_rerouted_median_split_each() {
     let root_path = root_path();
 
     sp.hints.observe_inline_pressure(&root_path, b"h", 8);
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let router = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN);
     assert_eq!(
@@ -1297,7 +1297,7 @@ async fn repeated_inline_pressure_performs_one_rerouted_median_split_each() {
     // The old root path is deliberately stale now. Key-directed
     // revalidation must find and split the currently routed child.
     sp.hints.observe_inline_pressure(&root_path, b"h", 8);
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     assert_eq!(
         router
@@ -1354,7 +1354,7 @@ async fn inline_pressure_is_discarded_after_authoritative_revalidation() {
     let root_path = root_path();
 
     sp.hints.observe_inline_pressure(&root_path, b"b", 8);
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1373,7 +1373,7 @@ async fn inline_pressure_is_discarded_after_authoritative_revalidation() {
     );
 
     sp.hints.observe_inline_pressure(&root_path, b"missing", 8);
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1418,7 +1418,7 @@ async fn contended_candidate_is_requeued() {
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1449,7 +1449,7 @@ async fn contended_candidate_is_requeued() {
     root.locks_mut().remove_membership_holder(&holder);
     assert!(s.store_root(COLL, &root, &observation).await.unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1710,7 +1710,7 @@ async fn split_defers_to_an_older_membership_reader_then_lands() {
         &node_path("L"),
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     assert_eq!(
         TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
             .leaves(
@@ -1724,7 +1724,7 @@ async fn split_defers_to_an_older_membership_reader_then_lands() {
     );
 
     mon.abort_owned_tx(&older).await.unwrap();
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     assert_eq!(
         TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
             .leaves(
@@ -1764,7 +1764,7 @@ async fn byte_cap_enqueues_and_splits_below_entry_cap() {
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     // The only cap crossed is the byte cap, so a split here proves the byte
     // cap now has a producer.
@@ -1932,7 +1932,7 @@ async fn lost_parent_cas_is_reconciled_by_a_later_sweep() {
 
     // Heal and sweep: the re-queued separator is published.
     blocker.block(false);
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     let (healed_root, _) = s
         .load_root_node(COLL, Requirement::after(s.timeline.currentness_barrier()))
         .await
@@ -2040,7 +2040,7 @@ async fn one_sweep_of_splits_writes_the_collection_record_twice() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(policy));
     push_soft_cap_splits(&sp.candidates, LEAVES);
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     backend.clear_before();
 
     assert_eq!(sp.stats_and_reset().splits.completed, LEAVES as u64);
@@ -2108,7 +2108,7 @@ async fn sibling_splits_of_one_batch_reconcile_their_parent_together() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(policy));
     push_soft_cap_splits(&sp.candidates, LEAVES);
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     backend.clear_before();
 
     let stats = sp.stats_and_reset();
@@ -2162,7 +2162,7 @@ async fn a_batch_that_cannot_join_the_topology_leaves_nothing_behind() {
     assert!(s.records.store_record(&record, &observed).await.unwrap());
     push_soft_cap_splits(&sp.candidates, 3);
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     assert_eq!(
         sp.stats_and_reset(),
@@ -2234,7 +2234,7 @@ async fn a_participant_whose_join_stays_in_doubt_is_pinned() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(tiny()));
     push_soft_cap_splits(&sp.candidates, 2);
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
     backend.clear_before();
 
     let joined: std::collections::BTreeSet<TxId> = joined.lock().unwrap().iter().copied().collect();
@@ -2289,7 +2289,7 @@ async fn two_causes_split_one_node_one_after_the_other() {
         sp.candidates.push_cause(&node_path("L"), cause);
     }
 
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let stats = sp.stats_and_reset();
     assert_eq!((stats.splits.completed, stats.splits.deferred), (2, 0));
@@ -2542,7 +2542,7 @@ async fn contended_key_splits_away_from_the_keys_of_other_database_instances() {
     for _ in 0..40 {
         sp.hints.lost_leaf_cas(&node_path("L"), &round);
     }
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let (left, _) = s
         .load_node(
@@ -2601,7 +2601,7 @@ async fn contended_key_of_a_root_leaf_splits_in_place() {
     for _ in 0..40 {
         sp.hints.lost_leaf_cas(&root_path(), &round);
     }
-    sp.run_once().await;
+    sp.run_once(&unstopped()).await;
 
     let (root, _) = s
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))

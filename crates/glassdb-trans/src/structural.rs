@@ -31,7 +31,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use glassdb_concurr::{Background, ScanCadence, join_all_bounded, rt};
+use glassdb_concurr::{Background, ScanCadence, StopSignal, join_all_bounded, rt};
 use glassdb_data::{CollectionAddress, DbPrefix, NodeId, ObjectPath, TxId};
 use glassdb_storage::{
     InlinePolicy, NodeSizePolicy, NodeStore, StructuralIntentStore, Timeline, TreeRouter,
@@ -250,17 +250,26 @@ impl Restructurer {
         let Some(bg) = self.bg.upgrade() else {
             return;
         };
+        // A batch or a reconciliation of a sweep makes holders that other
+        // instances wait for: topology participants, structural gates, and
+        // merge reservations. If shutdown cancelled it, these would stay until
+        // the pending timeout. Thus the loop is clean-shutdown work: shutdown
+        // stops it between batches and reconciliations, and waits for the one
+        // that started.
         let restructurer = self.clone();
-        bg.spawn(async move {
-            loop {
-                restructurer.candidates.next_sweep().await;
-                restructurer.run_once().await;
+        bg.spawn_waited(|stop| async move {
+            while !stop.is_raised() {
+                tokio::select! {
+                    _ = restructurer.candidates.next_sweep() => {}
+                    _ = stop.raised() => return,
+                }
+                restructurer.run_once(&stop).await;
             }
         });
         // A recovery pass starts workers that gate nodes. If shutdown
         // cancelled a pass, a worker record would stay pending and its gate
-        // would stay. Thus the loop is clean-shutdown work: shutdown stops it
-        // between passes, and waits for the pass that started.
+        // would stay. Thus the loop is clean-shutdown work, as the sweep loop
+        // is.
         let recovery = self.clone();
         bg.spawn_waited(|stop| async move {
             let minimum = recovery.mon.protocol_timing().pending_timeout();
@@ -384,12 +393,12 @@ impl Restructurer {
     /// Runs one sweep: split or merge every queued candidate. Best-effort — a
     /// transient error on one candidate only defers its change to a later
     /// cycle, so it is logged and the sweep continues.
-    async fn run_once(&self) {
+    async fn run_once(&self, stop: &StopSignal) {
         let candidates = self.candidates.drain();
         for candidate in &candidates {
             self.stats.count_candidate(&candidate.cause);
         }
-        self.change_all(candidates).await;
+        self.change_all(candidates, stop).await;
         // Re-drive reconciliations a previous cycle could not land, so parents
         // eventually agree with their children and descent stops relying on
         // right-links.
@@ -401,32 +410,27 @@ impl Restructurer {
                 .push((route.key, route.target));
         }
         for (collection, routes) in pending {
-            // A reconciliation gates the parent, so it runs to its end as a
-            // batch does (see `change_all`).
-            let changes = self.changes.clone();
-            let reconciling = self.bg.upgrade().and_then(|bg| {
-                bg.spawn_waited(|_| async move {
-                    if let Err(failed) = changes.reconcile_parents(&collection, routes, None).await
-                    {
-                        tracing::debug!(
-                            target: "glassdb::restructurer",
-                            error = %failed.error,
-                            "parent reconciliation deferred"
-                        );
-                    }
-                })
-            });
-            let Some(reconciling) = reconciling else {
+            if stop.is_raised() {
                 return;
-            };
-            reconciling.wait().await;
+            }
+            if let Err(failed) = self
+                .changes
+                .reconcile_parents(&collection, routes, None)
+                .await
+            {
+                tracing::debug!(
+                    target: "glassdb::restructurer",
+                    error = %failed.error,
+                    "parent reconciliation deferred"
+                );
+            }
         }
     }
 
     /// Makes the changes of `candidates` that are still necessary, many at a
     /// time, in the order of the candidates. The changes of the same node run
     /// one after the other, and a merge of a node runs after its splits.
-    async fn change_all(&self, candidates: Vec<MaintenanceCandidate>) {
+    async fn change_all(&self, candidates: Vec<MaintenanceCandidate>, stop: &StopSignal) {
         let changes = self.locate_all(candidates).await;
         // A split gates its node, and a merge gates its source and reserves
         // its target (ADR-073). The gate or the reservation of one change
@@ -437,6 +441,9 @@ impl Restructurer {
         // stale while it waits.
         for (index, round) in rounds_of_changes(changes).into_iter().enumerate() {
             for batch in self.batches(round) {
+                if stop.is_raised() {
+                    return;
+                }
                 // The changes of an earlier round changed the nodes of this
                 // one. A merge of a drained or split source then stops, or
                 // checks the new leaves again, before it writes.
@@ -445,22 +452,7 @@ impl Restructurer {
                 } else {
                     self.locate_again(batch).await
                 };
-                // A batch makes holders that other instances wait for: topology
-                // participants, structural gates, and merge reservations. If
-                // shutdown cancelled the batch, these would stay until the
-                // pending timeout. Thus the batch is clean-shutdown work:
-                // shutdown stops the sweep between batches, and waits for the
-                // batch that started. The strong reference is not kept across
-                // the wait, because it would stop the drop of `Background`,
-                // which aborts the tasks.
-                let this = self.clone();
-                let changing = self.bg.upgrade().and_then(|bg| {
-                    bg.spawn_waited(|_| async move { this.change_batch(batch).await })
-                });
-                let Some(changing) = changing else {
-                    return;
-                };
-                changing.wait().await;
+                self.change_batch(batch).await;
             }
         }
     }

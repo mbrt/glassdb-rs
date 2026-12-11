@@ -291,6 +291,17 @@ impl TestTopology {
     }
 }
 
+/// Returns a stop signal that no shutdown raises, for a sweep that a test
+/// runs by itself.
+fn unstopped() -> StopSignal {
+    let mut signal = None;
+    Background::new().spawn_waited(|stop| {
+        signal = Some(stop);
+        async {}
+    });
+    signal.expect("admitted before shutdown")
+}
+
 fn restructurer(store: &TestStore, bg: &Arc<Background>, policy: NodeSizePolicy) -> Restructurer {
     restructurer_with_topology(store, bg, TestTopology::writers(policy))
 }
