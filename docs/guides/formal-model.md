@@ -191,14 +191,20 @@ reached, and it expects a violation:
 - A bounded check is not a proof. A bug that needs more than `MaxMsgs`
   mutations is out of reach.
 
-## Change the model
+## Keep the model in sync
 
-When a change touches a step in the table above, update the action in the
-model, run `make test-formal`, and update the commit below.
+`spec/tla/coverage.txt` lists the files and the functions that the model
+follows, and the sync commit: the last commit where the model was checked
+against that code. `hack/tla/drift.sh` lists the changes to those functions
+since the sync commit, or between two commits:
 
-If a mutant stops failing, the model no longer reaches the bug. Find the
-action that changed before you change the mutant. If the base config fails,
-read the counterexample in `target/tla/<config>.out`. Then map each
-state to the code before you decide whether the code or the model is wrong.
+```sh
+hack/tla/drift.sh                                   # sync commit to working tree
+hack/tla/drift.sh "$(git merge-base main HEAD)" HEAD # a branch
+```
 
-The model matches the code at commit `c630c7ada`.
+It exits with status 1 when a listed function changed, or when a listed file
+or function is gone, and with status 2 on an error. The `glassdb-formal`
+skill gives the steps to check such a change, to update the model, to read a
+counterexample, and to move the sync commit. A review of a `protocol` change
+runs the drift check too.

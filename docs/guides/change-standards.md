@@ -165,6 +165,10 @@ These rules add the problems that reviews of GlassDB found most often.
 - For changes to code, run `make test`. It runs format checks,
   linting, ordinary tests, and simulation tests.
 - For changes to benchmarks or CI comparison tools, also run `make test-bench`.
+- For changes to code that the [formal model](formal-model.md) follows, run
+  `hack/tla/drift.sh` on the change. For each item that it reports, the change
+  updates the model and runs `make test-formal`, or it states why each
+  modelled step stays the same. The `glassdb-formal` skill gives the steps.
 - For each new or rewritten test, break the behavior that it covers, and check
   that the test fails. Name the change that you made in the PR description.
 - Check that CI has every dependency of a new check. A check that passes only
