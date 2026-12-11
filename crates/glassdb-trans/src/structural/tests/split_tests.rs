@@ -687,16 +687,20 @@ async fn parent_reconciliation_cascades_after_the_parent_insert() {
     s.store_node(
         COLL,
         "L1",
-        &leaf_node(&[b"m", b"n", b"o"], None, None),
+        &leaf_node(&[b"m", b"n", b"o"], Some(b"z"), Some("L2")),
         None,
     )
     .await
     .unwrap();
+    s.store_node(COLL, "L2", &leaf_node(&[b"z"], None, None), None)
+        .await
+        .unwrap();
     s.create_root(
         COLL,
         &Node::index(IndexNode::from_children([
             (Vec::new(), test_node_id("L0")),
             (b"m".to_vec(), test_node_id("L1")),
+            (b"z".to_vec(), test_node_id("L2")),
         ])),
     )
     .await
@@ -746,10 +750,10 @@ async fn parent_reconciliation_cascades_after_the_parent_insert() {
             .await
             .unwrap()
             .len(),
-        3,
+        4,
         "the published sibling remains reachable after the parent split"
     );
-    for key in [b"a".as_slice(), b"m", b"n", b"o"] {
+    for key in [b"a".as_slice(), b"m", b"n", b"o", b"z"] {
         let leaf = router
             .route_key(
                 &collection(),
@@ -768,7 +772,7 @@ async fn parent_reconciliation_cascades_after_the_parent_insert() {
 #[tokio::test]
 async fn root_index_splits_in_place_growing_height() {
     let s = store();
-    // Three leaves under a three-child index root (over a two-child cap).
+    // Four leaves under a four-child index root (over a two-child cap).
     for (tok, keys, high, right) in [
         (
             "L0",
@@ -782,7 +786,13 @@ async fn root_index_splits_in_place_growing_height() {
             Some(b"t".as_slice()),
             Some("L2"),
         ),
-        ("L2", vec![b"t".as_slice()], None, None),
+        (
+            "L2",
+            vec![b"t".as_slice()],
+            Some(b"x".as_slice()),
+            Some("L3"),
+        ),
+        ("L3", vec![b"x".as_slice()], None, None),
     ] {
         s.store_node(COLL, tok, &leaf_node(&keys, high, right), None)
             .await
@@ -792,6 +802,7 @@ async fn root_index_splits_in_place_growing_height() {
         (Vec::new(), test_node_id("L0")),
         (b"m".to_vec(), test_node_id("L1")),
         (b"t".to_vec(), test_node_id("L2")),
+        (b"x".to_vec(), test_node_id("L3")),
     ]));
     s.create_root(COLL, &root).await.unwrap();
     let bg = Arc::new(Background::new());
@@ -816,7 +827,7 @@ async fn root_index_splits_in_place_growing_height() {
     );
     // Every original leaf is still reached in order (now via one more hop).
     let router = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN);
-    for k in [b"a".as_slice(), b"m", b"t"] {
+    for k in [b"a".as_slice(), b"m", b"t", b"x"] {
         let loc = router
             .route_key(
                 &collection(),
@@ -850,13 +861,24 @@ async fn nonroot_index_split_reconciles_the_index_above_it() {
             Some(b"t".as_slice()),
             Some("L2"),
         ),
-        ("L2", vec![b"t".as_slice()], None, None),
+        (
+            "L2",
+            vec![b"t".as_slice()],
+            Some(b"x".as_slice()),
+            Some("L3"),
+        ),
+        ("L3", vec![b"x".as_slice()], None, None),
     ] {
         s.store_node(COLL, tok, &leaf_node(&keys, high, right), None)
             .await
             .unwrap();
     }
-    let index = Node::index(test_index(&[(b"", "L0"), (b"m", "L1"), (b"t", "L2")]));
+    let index = Node::index(test_index(&[
+        (b"", "L0"),
+        (b"m", "L1"),
+        (b"t", "L2"),
+        (b"x", "L3"),
+    ]));
     s.store_node(COLL, "I0", &index, None).await.unwrap();
     s.create_root(COLL, &Node::index(test_index(&[(b"", "I0")])))
         .await
@@ -878,13 +900,13 @@ async fn nonroot_index_split_reconciles_the_index_above_it() {
     let root = root.as_index().unwrap();
     assert_eq!(
         root.children().map(|(key, _)| key).collect::<Vec<_>>(),
-        [b"".as_slice(), b"m"]
+        [b"".as_slice(), b"t"]
     );
     let (sibling, _) = s
         .nodes
         .load_node(
             &collection_at(COLL),
-            &root.child_for(b"m").unwrap(),
+            &root.child_for(b"t").unwrap(),
             Requirement::after(s.timeline.currentness_barrier()),
         )
         .await

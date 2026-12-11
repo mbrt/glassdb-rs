@@ -37,6 +37,12 @@ const INDEX_CHILD_TAG: u32 = 2;
 const NODE_LEAF_TAG: u32 = 3;
 const NODE_INDEX_TAG: u32 = 4;
 
+/// The fewest children of an index that is a soft cap split candidate. Each
+/// half of its split keeps at least two children, so each index level has at
+/// most half the nodes of the level below it, and the tree height stays
+/// bounded also when long keys keep every index over the soft cap.
+const INDEX_MIN_SOFT_SPLIT_CHILDREN: usize = 4;
+
 /// An index node body: the separator keys of an index node, each mapping the
 /// inclusive lower bound of a key range to its routed child node.
 ///
@@ -198,7 +204,9 @@ pub struct NodeSizePolicy {
     /// Maximum encoded content bytes before either a leaf or index node is a
     /// split candidate.
     node_soft_max_bytes: usize,
-    /// Maximum index children (fan-out) before it is a split candidate.
+    /// Maximum index children (fan-out) before it is a split candidate. An
+    /// index with fewer than [`INDEX_MIN_SOFT_SPLIT_CHILDREN`] children is
+    /// never one.
     index_max_children: usize,
     /// Minimum live leaf entries below which a leaf is a merge candidate.
     leaf_min_entries: usize,
@@ -251,7 +259,8 @@ impl NodeSizePolicy {
         self.node_soft_max_bytes
     }
 
-    /// Maximum index children before an index is a split candidate.
+    /// Maximum index children before an index is a split candidate. An index
+    /// with fewer than four children is never one.
     pub fn index_max_children(&self) -> usize {
         self.index_max_children
     }
@@ -347,7 +356,8 @@ impl NodeSizePolicyBuilder {
         self
     }
 
-    /// Sets the maximum index fan-out before a split is requested.
+    /// Sets the maximum index fan-out before a split is requested. An index
+    /// with fewer than four children never asks for a split.
     pub fn index_max_children(mut self, value: usize) -> Self {
         self.index_max_children = value;
         self
@@ -954,9 +964,11 @@ impl Node {
     }
 
     /// Reports whether the node is over any of `policy`'s soft caps, making it a
-    /// background split candidate (ADR-031). A node with fewer than two
-    /// entries/children can never be split, so it is never a candidate however
-    /// large a single entry is (single-hot-key relief is out of scope).
+    /// background split candidate (ADR-031). A leaf with fewer than two
+    /// entries can never be split, so it is never a candidate however large a
+    /// single entry is (single-hot-key relief is out of scope). An index with
+    /// fewer than [`INDEX_MIN_SOFT_SPLIT_CHILDREN`] children is never a
+    /// candidate, so that its split cannot repeat without end.
     pub fn over_soft_cap(&self, policy: &NodeSizePolicy) -> bool {
         match &self.body {
             NodeBody::Leaf(leaf) => {
@@ -965,7 +977,7 @@ impl Node {
                         || self.content_encoded_len() > policy.node_soft_max_bytes())
             }
             NodeBody::Index(index) => {
-                index.len() >= 2
+                index.len() >= INDEX_MIN_SOFT_SPLIT_CHILDREN
                     && (index.len() > policy.index_max_children()
                         || self.content_encoded_len() > policy.node_soft_max_bytes())
             }
@@ -1802,20 +1814,26 @@ mod tests {
             entry(b"c", 3),
         ]));
         assert!(three.over_soft_cap(&tiny));
-        let two_index = Node::index(IndexNode::from_children([
-            (b"".to_vec(), id("L0")),
-            (b"m".to_vec(), id("L1")),
-        ]));
+        let index_of = |len: usize| {
+            Node::index(IndexNode::from_children(
+                (0..len).map(|i| (vec![b'a' + i as u8], id(&format!("L{i}")))),
+            ))
+        };
+        let at_cap = NodeSizePolicy::builder()
+            .index_max_children(4)
+            .build()
+            .unwrap();
         assert!(
-            !two_index.over_soft_cap(&tiny),
+            !index_of(4).over_soft_cap(&at_cap),
             "index at the child cap is not over it"
         );
-        let three_index = Node::index(IndexNode::from_children([
-            (b"".to_vec(), id("L0")),
-            (b"m".to_vec(), id("L1")),
-            (b"t".to_vec(), id("L2")),
-        ]));
-        assert!(three_index.over_soft_cap(&tiny));
+        assert!(index_of(5).over_soft_cap(&at_cap));
+        // Each half of a soft cap split keeps two children.
+        assert!(
+            !index_of(3).over_soft_cap(&tiny),
+            "an index with three children is never a candidate"
+        );
+        assert!(index_of(4).over_soft_cap(&tiny));
 
         // A single oversized entry is never a candidate: it cannot be split.
         let byte_policy = NodeSizePolicy::builder()
@@ -1827,7 +1845,7 @@ mod tests {
         assert!(
             !Node::leaf(LeafBody::from_entries([entry(b"solo", 1)])).over_soft_cap(&byte_policy)
         );
-        for (kind, node) in [("leaf", two), ("index", two_index)] {
+        for (kind, node) in [("leaf", two), ("index", index_of(4))] {
             let at_limit = NodeSizePolicy::builder()
                 .leaf_max_entries(usize::MAX)
                 .node_soft_max_bytes(node.content_encoded_len())

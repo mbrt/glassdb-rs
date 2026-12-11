@@ -999,3 +999,55 @@ async fn membership_change_before_the_lock_invalidates_an_absent_read() {
     assert_eq!(passes, 2);
     assert_eq!(replays, 1);
 }
+
+// An index with two long separators and long bound keys is over a small soft
+// cap. Its split must not repeat without end, which grows the tree height until
+// the descent overflows the stack.
+#[tokio::test(start_paused = true)]
+async fn index_splits_stop_next_to_long_keys() {
+    let policy = NodeSizePolicy::builder()
+        .node_max_bytes(4096)
+        .split_headroom_bytes(128)
+        .node_soft_max_bytes(256)
+        .build()
+        .unwrap();
+    let longest = largest_accepted_key(policy, b'x').await.len();
+    // One separator of a long key puts every index over the soft cap.
+    assert!(longest > policy.node_soft_max_bytes());
+    let db = Database::builder("example", mem())
+        .node_size_policy(policy)
+        .inline_policy(InlinePolicy::none())
+        .open()
+        .await
+        .unwrap();
+    let coll = create_top(&db, b"large").await;
+    let long = |fill: u8, last: u8| {
+        let mut key = vec![fill; longest - 1];
+        key.push(last);
+        key
+    };
+    let stages: [Vec<Vec<u8>>; 3] = [
+        vec![b"a".to_vec(), b"b".to_vec()],
+        b"012".map(|last| long(b'z', last)).into(),
+        b"012".map(|last| long(b'x', last)).into(),
+    ];
+    for keys in &stages {
+        let (coll, keys) = (&coll, keys);
+        bounded(db.tx(|tx| async move {
+            for key in keys {
+                tx.write(coll, key, b"v")?;
+            }
+            Ok(())
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    let splits = db.stats().topology.splits.completed;
+    assert!(splits > 0, "the stages must split nodes");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        db.stats().topology.splits.completed,
+        splits,
+        "the splits must stop"
+    );
+}

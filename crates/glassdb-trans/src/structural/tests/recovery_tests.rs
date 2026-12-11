@@ -1892,7 +1892,15 @@ async fn recovery_that_needs_a_parent_split(
     )
     .await
     .unwrap();
-    s.store_node(COLL, "R", &leaf_node(&[b"t", b"u"], None, None), None)
+    s.store_node(
+        COLL,
+        "R",
+        &leaf_node(&[b"t", b"u"], Some(b"x"), Some("S")),
+        None,
+    )
+    .await
+    .unwrap();
+    s.store_node(COLL, "S", &leaf_node(&[b"x", b"y"], None, None), None)
         .await
         .unwrap();
     s.create_root(
@@ -1900,6 +1908,7 @@ async fn recovery_that_needs_a_parent_split(
         &Node::index(IndexNode::from_children([
             (Vec::new(), test_node_id("P0")),
             (b"m".to_vec(), test_node_id("L")),
+            (b"x".to_vec(), test_node_id("S")),
         ])),
     )
     .await

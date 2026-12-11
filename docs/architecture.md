@@ -824,6 +824,11 @@ node over leaves with contiguous key ranges. Each level has right-sibling links,
 so a traversal from stale cached index nodes can move right after a split and
 still be correct.
 
+An index needs at least four children for a soft cap split, so each half keeps
+two. With long keys, an index with two children can be over the soft cap. Its
+split would make the parent over the soft cap too, and the root split would
+repeat without end.
+
 ```mermaid
 flowchart LR
   Root["_r index"] --> Left["leaf · low range"]
