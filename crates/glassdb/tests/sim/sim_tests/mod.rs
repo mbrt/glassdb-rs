@@ -11,6 +11,7 @@ mod generated;
 mod history;
 mod membership;
 mod pct;
+mod schedules;
 
 /// The fault intensity of the tests that check an invariant under failures.
 /// It gives transport faults, one crash, and one outage
