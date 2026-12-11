@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-sim test-bench lint format build clean bench bench-all flamegraph
+.PHONY: test test-unit test-sim test-bench lint format build clean bench bench-all flamegraph interface-diff
 
 # Flags for every build under the in-repo deterministic simulation executor:
 # `--cfg sim` routes spawn/time/randomness through it, and `--cfg tokio_unstable`
@@ -40,6 +40,29 @@ lint:
 
 format:
 	cargo fmt --all
+
+# The interface tool, at a fixed revision. It installs into the target
+# directory, so that it does not replace a version on the PATH, and each
+# revision has its own directory.
+OVERARCHER_REV = c48fb9b5de7be5945b00a12f0d55fbb9b6cebdad
+OVERARCHER_ROOT = target/tools/overarcher-$(OVERARCHER_REV)
+OVERARCHER = $(OVERARCHER_ROOT)/bin/overarcher
+
+$(OVERARCHER):
+	cargo install --quiet --locked --root $(OVERARCHER_ROOT) \
+		--git https://github.com/mbrt/overarcher --rev $(OVERARCHER_REV) overarcher
+
+# Show the interface changes since BASE, by default the merge-base with main:
+# the user interface of `glassdb`, the interfaces of the other crates, and the
+# internal interfaces of each crate. The tool builds the rustdoc output of both
+# revisions with its own nightly toolchain. The report shows each changed item
+# as Rust code, with one `diff` block for each module. FORMAT=json writes the
+# data instead, which FROM renders later. TIERS selects tiers, for example
+# `TIERS="user crate"`.
+interface-diff: $(OVERARCHER)
+	@$(OVERARCHER) --user-crate glassdb --all-features \
+		$(if $(FROM),--from $(FROM),--base $(or $(BASE),$(shell git merge-base HEAD main))) \
+		$(foreach tier,$(TIERS),--tier $(tier)) --format $(or $(FORMAT),markdown)
 
 EXPERIMENTS_DIR = hack/perf/experiments
 BENCH_ALL_OUT = $(or $(OUT),target/performance/bench-all-$(or $(TIME),real).json)
