@@ -1,0 +1,131 @@
+name: Interface changes
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: interfaces-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: Compare to main
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REPORT: ${{ github.workspace }}/target/interfaces
+    steps:
+    # Compare the PR head to its fork point, not to the moving tip of main or
+    # to the synthetic merge commit, so that unrelated changes on main do not
+    # count as changes of the PR.
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        fetch-depth: 0
+
+    # The tool reads the rustdoc output of one nightly toolchain: the
+    # `TOOLCHAIN` of Overarcher at OVERARCHER_REV in the Makefile. Change the
+    # two together. The stable toolchain, installed last, builds the tool.
+    - name: Install nightly toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: nightly-2026-10-15
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          . -> target/overarcher/head
+          . -> target/overarcher/base
+        cache-directories: target/tools
+        # A new revision of the tool must go into the cache.
+        key: ${{ hashFiles('Makefile') }}
+
+    - name: Compare interfaces
+      env:
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        mkdir -p "$REPORT"
+        make -s interface-diff BASE="$(git merge-base "$HEAD_SHA" "$BASE_SHA")" \
+          FORMAT=json > "$REPORT/diff.json"
+        make -s interface-diff FROM="$REPORT/diff.json" FORMAT=markdown >> "$GITHUB_STEP_SUMMARY"
+        # The PR comment shows only the exported tiers. The job summary has
+        # all of them.
+        exported=$(jq '[.groups[] | select(.tier != "internal")] | length' "$REPORT/diff.json")
+        echo "EXPORTED_CHANGES=$exported" >> "$GITHUB_ENV"
+        summary="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        if [ "$exported" -gt 0 ]; then
+          make -s interface-diff FROM="$REPORT/diff.json" FORMAT=markdown \
+            TIERS="user crate" > "$REPORT/comment.md"
+          # GitHub rejects a comment of more than 65536 characters. A large
+          # report becomes a count of the changes of each crate.
+          if [ "$(wc -c < "$REPORT/comment.md")" -gt 60000 ]; then
+            {
+              echo '# Interface changes'
+              echo
+              echo 'The report is too large for a comment. The changes of each crate:'
+              echo
+              jq -r '.groups[] | select(.tier != "internal")
+                | "- \(.tier) `\(.crate)`: +\(.added | length) -\(.removed | length) ~\(.changed | length)"' \
+                "$REPORT/diff.json"
+            } > "$REPORT/comment.md"
+          fi
+          echo >> "$REPORT/comment.md"
+          echo "All the changes, including the internal interfaces, are in the [job summary]($summary)." >> "$REPORT/comment.md"
+        fi
+
+    # A new push can remove the exported changes, so the old comments go
+    # even when there is no new one.
+    - name: Hide old comments
+      if: >-
+        success() && github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'
+      continue-on-error: true
+      uses: actions/github-script@v9
+      with:
+        github-token: ${{ github.token }}
+        script: |
+          const response = await github.rest.issues.listComments({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+          })
+          const commentIds = response.data
+            .filter(comment =>
+              comment.user.login === 'github-actions[bot]' &&
+              comment.body.startsWith('# Interface changes')
+            )
+            .map(comment => comment.node_id)
+          for (const id of commentIds) {
+            await github.graphql(`
+              mutation {
+                minimizeComment(input: {classifier: OUTDATED, subjectId: "${id}"}) {
+                  minimizedComment { isMinimized }
+                }
+              }
+            `)
+          }
+
+    - name: Comment
+      if: >-
+        success() && env.EXPORTED_CHANGES != '0' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: >-
+        gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+        --body-file "$REPORT/comment.md"
