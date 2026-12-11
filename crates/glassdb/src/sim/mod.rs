@@ -61,7 +61,10 @@ pub use history::{
     HistoryCollectionOp, HistoryInstruction, HistoryMode, HistoryTransaction, HistoryView,
     HistoryWorkload, lease_waits,
 };
-pub use membership::{MembOp, MembershipAcct, MembershipWorkload, MergingMembershipWorkload};
+pub use membership::{
+    MembOp, MembershipAcct, MembershipWorkload, MergingMembershipWorkload,
+    SmallBytesMembershipWorkload,
+};
 pub use rmw::{RMW_KEY_COUNT, RmwAcct, RmwOp, RmwWorkload};
 
 use crate::db::DatabaseBuilder;
@@ -124,6 +127,20 @@ pub(super) fn merging_node_size_policy() -> NodeSizePolicy {
         .index_min_children(4)
         .build()
         .expect("merging simulation node size policy is valid")
+}
+
+/// Splits a leaf above 128 bytes of content, a few entries, with a hard cap of
+/// 512 bytes. The largest stage of the default transaction limits does not
+/// fit under the content limit, so the create limit is the soft cap: a stage
+/// that adds entries to a leaf over 128 bytes waits for a split (ADR-093). One
+/// entry stays under the soft cap, because a leaf with one entry cannot split.
+pub(super) fn small_bytes_node_size_policy() -> NodeSizePolicy {
+    NodeSizePolicy::builder()
+        .node_soft_max_bytes(128)
+        .node_max_bytes(512)
+        .split_headroom_bytes(128)
+        .build()
+        .expect("small-bytes simulation node size policy is valid")
 }
 
 pub(super) fn assert_valid_listing(keys: &[Vec<u8>], universe_size: usize) {

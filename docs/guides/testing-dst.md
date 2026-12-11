@@ -75,13 +75,14 @@ instances.
 
 Virtual time advances only while every task waits. Each instance transport
 therefore adds a short latency to every request and reply, also in runs without
-faults, so that the timers of background work (restructurer sweeps,
-structural recovery, GC) elapse while the clients run. The fault tape and the
-seed select each latency. A workload that exists to exercise splits or merges
-uses `Covered`, which fails a run without faults that makes no such change. A
-schedule can delay a change past the end of its run, so a PCT sweep of a
-`Covered` workload fails only when too few of its runs without faults that
-finish in time make the change. This catches a change that stops in most schedules.
+faults, so that the timers of background work (restructurer sweeps, structural
+recovery, GC) elapse while the clients run. The fault tape and the seed select
+each latency. A workload that exists to exercise splits, merges, or stages
+without room in their leaf (ADR-093) uses `Covered`, which fails a run without
+faults that makes no such change. A schedule can delay a change past the end of
+its run, so a PCT sweep of a `Covered` workload fails only when too few of its
+runs without faults that finish in time make the change. This catches a change
+that stops in most schedules.
 
 Each PCT sweep runs consecutive seeds from a random start seed, so that
 different test runs explore different schedules. A failed run names its seed,

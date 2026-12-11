@@ -12,7 +12,7 @@ use crate::{CollectionPath, Database, Error, KeyScan};
 use super::harness::{InstanceId, SimWorkload, open_det_db};
 use super::{
     CLIENT_COUNT, MAX_OPS_PER_CLIENT, SimCaches, assert_valid_listing, key_name,
-    merging_node_size_policy, tiny_node_size_policy,
+    merging_node_size_policy, small_bytes_node_size_policy, tiny_node_size_policy,
 };
 // ===========================================================================
 // Membership workload (ADR-031 dynamic range sharding).
@@ -348,6 +348,58 @@ impl SimWorkload for MergingMembershipWorkload {
         open_det_db(
             backend,
             merging_node_size_policy(),
+            glassdb_storage::InlinePolicy::default(),
+            caches,
+        )
+        .await
+    }
+
+    async fn seed(&self, db: &Database) {
+        self.0.seed(db).await;
+    }
+
+    fn open_instance(db: &Database, id: InstanceId) -> Self::Instance {
+        MembershipWorkload::open_instance(db, id)
+    }
+
+    async fn run_op(
+        db: &Database,
+        instance: &Self::Instance,
+        op: &MembOp,
+        state: &Mutex<MembershipAcct>,
+    ) -> Result<(), Error> {
+        MembershipWorkload::run_op(db, instance, op, state).await
+    }
+
+    async fn verify(&self, db: &Database, state: &Mutex<MembershipAcct>, allow_in_doubt: bool) {
+        self.0.verify(db, state, allow_in_doubt).await;
+    }
+}
+
+/// The membership workload with a node size policy that splits leaves by bytes
+/// (ADR-093): a put into a leaf over the byte soft cap waits for the split of
+/// the leaf, concurrently with other puts, deletes, and scans. The oracle is
+/// the same.
+#[derive(Debug, Clone, Default)]
+pub struct SmallBytesMembershipWorkload(pub MembershipWorkload);
+
+impl SimWorkload for SmallBytesMembershipWorkload {
+    type Op = MembOp;
+    type State = Mutex<MembershipAcct>;
+    type Instance = <MembershipWorkload as SimWorkload>::Instance;
+
+    fn clients(&self) -> &[Vec<MembOp>] {
+        self.0.clients()
+    }
+
+    fn new_state(&self) -> Mutex<MembershipAcct> {
+        self.0.new_state()
+    }
+
+    async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
+        open_det_db(
+            backend,
+            small_bytes_node_size_policy(),
             glassdb_storage::InlinePolicy::default(),
             caches,
         )
