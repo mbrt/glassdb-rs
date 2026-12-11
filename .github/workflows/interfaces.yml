@@ -77,7 +77,9 @@ jobs:
               echo 'The report is too large for a comment. The changes of each crate:'
               echo
               jq -r '.groups[] | select(.tier != "internal")
-                | "- \(.tier) `\(.crate)`: +\(.added | length) -\(.removed | length) ~\(.changed | length)"' \
+                | [.entries[].status] as $s
+                | def count(k): $s | map(select(. == k)) | length;
+                "- \(.tier) `\(.crate)`: +\(count("added")) -\(count("removed")) ~\(count("changed"))"' \
                 "$REPORT/diff.json"
             } > "$REPORT/comment.md"
           fi

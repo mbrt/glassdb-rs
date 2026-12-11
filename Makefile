@@ -44,7 +44,7 @@ format:
 # The interface tool, at a fixed revision. It installs into the target
 # directory, so that it does not replace a version on the PATH, and each
 # revision has its own directory.
-OVERARCHER_REV = a0637b0da8b3003e37ae2c157e322177da6bdcc7
+OVERARCHER_REV = c48fb9b5de7be5945b00a12f0d55fbb9b6cebdad
 OVERARCHER_ROOT = target/tools/overarcher-$(OVERARCHER_REV)
 OVERARCHER = $(OVERARCHER_ROOT)/bin/overarcher
 
@@ -54,14 +54,15 @@ $(OVERARCHER):
 
 # Show the interface changes since BASE, by default the merge-base with main:
 # the user interface of `glassdb`, the interfaces of the other crates, and the
-# internal interfaces of each crate. FORMAT is text, markdown, or json. The tool
-# builds the rustdoc output of both revisions with its own nightly toolchain.
-# FROM renders the JSON of an earlier run instead, and TIERS selects tiers, for
-# example `TIERS="user crate"`.
+# internal interfaces of each crate. The tool builds the rustdoc output of both
+# revisions with its own nightly toolchain. The report shows each changed item
+# as Rust code, with one `diff` block for each module. FORMAT=json writes the
+# data instead, which FROM renders later. TIERS selects tiers, for example
+# `TIERS="user crate"`.
 interface-diff: $(OVERARCHER)
 	@$(OVERARCHER) --user-crate glassdb --all-features \
 		$(if $(FROM),--from $(FROM),--base $(or $(BASE),$(shell git merge-base HEAD main))) \
-		$(foreach tier,$(TIERS),--tier $(tier)) --format $(or $(FORMAT),text)
+		$(foreach tier,$(TIERS),--tier $(tier)) --format $(or $(FORMAT),markdown)
 
 EXPERIMENTS_DIR = hack/perf/experiments
 BENCH_ALL_OUT = $(or $(OUT),target/performance/bench-all-$(or $(TIME),real).json)
