@@ -400,7 +400,7 @@ impl Restructurer {
             // batch does (see `change_all`).
             let changes = self.changes.clone();
             let reconciling = self.bg.upgrade().and_then(|bg| {
-                bg.spawn_waited(async move {
+                bg.spawn_waited(|_| async move {
                     if let Err(failed) = changes.reconcile_parents(&collection, routes, None).await
                     {
                         tracing::debug!(
@@ -449,10 +449,9 @@ impl Restructurer {
                 // the wait, because it would stop the drop of `Background`,
                 // which aborts the tasks.
                 let this = self.clone();
-                let changing = self
-                    .bg
-                    .upgrade()
-                    .and_then(|bg| bg.spawn_waited(async move { this.change_batch(batch).await }));
+                let changing = self.bg.upgrade().and_then(|bg| {
+                    bg.spawn_waited(|_| async move { this.change_batch(batch).await })
+                });
                 let Some(changing) = changing else {
                     return;
                 };

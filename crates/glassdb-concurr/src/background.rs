@@ -1,9 +1,10 @@
 //! Background task management.
 //!
 //! [`Background`] owns protocol producers and clean-shutdown work. Graceful
-//! shutdown closes admission, aborts and joins best-effort producers, then
-//! drains work spawned with [`Background::spawn_waited`]. Dropping `Background`
-//! aborts every spawned task regardless of lane.
+//! shutdown closes admission, raises the [`StopSignal`], aborts and joins
+//! best-effort producers, then drains work spawned with
+//! [`Background::spawn_waited`]. Dropping `Background` aborts every spawned
+//! task regardless of lane.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -114,10 +115,29 @@ impl Drop for CompletionGuard {
     }
 }
 
+/// Tells clean-shutdown work that graceful shutdown started. A loop of
+/// clean-shutdown work ends when the signal is raised, so that shutdown can
+/// wait for it. Work that already started can run to its end.
+#[derive(Clone)]
+pub struct StopSignal(CancellationToken);
+
+impl StopSignal {
+    /// Returns whether graceful shutdown started.
+    pub fn is_raised(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Waits until graceful shutdown starts.
+    pub async fn raised(&self) {
+        self.0.cancelled().await;
+    }
+}
+
 /// Manages a set of background tasks. When the `Background` is dropped, every
 /// tracked task is aborted; the abort fires at the task's next `.await`.
 pub struct Background {
     inner: Arc<Mutex<Inner>>,
+    stop: CancellationToken,
 }
 
 struct Inner {
@@ -164,6 +184,7 @@ impl Background {
                 shutting_down: false,
                 complete: false,
             })),
+            stop: CancellationToken::new(),
         }
     }
 
@@ -176,18 +197,21 @@ impl Background {
         let _ = self.spawn_tracked(TaskLane::BestEffort, f);
     }
 
-    /// Spawns `f` as clean-shutdown work. The task runs to completion and
-    /// [`Background::shutdown`] waits for it. Work submitted after shutdown
-    /// starts is discarded, and then the result is none.
-    pub fn spawn_waited<F>(&self, f: F) -> Option<Arc<TaskCompletion>>
+    /// Spawns the future that `f` makes as clean-shutdown work. The task runs
+    /// to completion and [`Background::shutdown`] waits for it. A task that
+    /// loops must end when its [`StopSignal`] is raised, or shutdown does not
+    /// end. Work submitted after shutdown starts is discarded, and then the
+    /// result is none.
+    pub fn spawn_waited<F, Fut>(&self, f: F) -> Option<Arc<TaskCompletion>>
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: FnOnce(StopSignal) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_tracked(TaskLane::Waited, f)
+        self.spawn_tracked(TaskLane::Waited, f(StopSignal(self.stop.clone())))
     }
 
-    /// Closes task admission, aborts and joins best-effort tasks, and waits for
-    /// all clean-shutdown work. Concurrent calls are idempotent, and a later
+    /// Closes task admission, raises the [`StopSignal`], aborts and joins
+    /// best-effort tasks, and waits for all clean-shutdown work. Concurrent calls are idempotent, and a later
     /// call resumes the drain if an earlier shutdown future was cancelled.
     pub async fn shutdown(&self) {
         let (best_effort, waited) = {
@@ -201,6 +225,7 @@ impl Background {
                 inner.waited.values().cloned().collect::<Vec<_>>(),
             )
         };
+        self.stop.cancel();
 
         for task in &best_effort {
             task.cancel();
@@ -325,7 +350,7 @@ mod tests {
             b.spawn(async {});
             wait_for_live_task_counts(&b, (0, 0)).await;
 
-            b.spawn_waited(async {});
+            b.spawn_waited(|_| async {});
             wait_for_live_task_counts(&b, (0, 0)).await;
         }
     }
@@ -335,7 +360,7 @@ mod tests {
         let b = Background::new();
         let ran = Arc::new(AtomicBool::new(false));
         let r = ran.clone();
-        b.spawn_waited(async move {
+        b.spawn_waited(|_| async move {
             tokio::task::yield_now().await;
             r.store(true, Ordering::SeqCst);
         });
@@ -345,13 +370,49 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
+    // A waited loop learns from its stop signal that shutdown started. The
+    // iteration that runs ends first, and shutdown waits for it.
+    #[tokio::test]
+    async fn shutdown_raises_the_stop_signal_and_waits_for_the_loop() {
+        let b = Arc::new(Background::new());
+        let (entered, started) = oneshot::channel();
+        let (saw, seen) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let f = finished.clone();
+        b.spawn_waited(|stop| async move {
+            assert!(!stop.is_raised());
+            let _ = entered.send(());
+            stop.raised().await;
+            let _ = saw.send(());
+            let _ = released.await;
+            f.store(true, Ordering::SeqCst);
+        })
+        .expect("admitted before shutdown");
+        started.await.unwrap();
+
+        let shutdown = tokio::spawn({
+            let b = b.clone();
+            async move { b.shutdown().await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), seen)
+            .await
+            .expect("shutdown raises the stop signal")
+            .unwrap();
+        assert!(!shutdown.is_finished());
+
+        release.send(()).unwrap();
+        shutdown.await.unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn a_waited_task_reports_its_end() {
         let b = Background::new();
         let ran = Arc::new(AtomicBool::new(false));
         let r = ran.clone();
         let completion = b
-            .spawn_waited(async move {
+            .spawn_waited(|_| async move {
                 tokio::task::yield_now().await;
                 r.store(true, Ordering::SeqCst);
             })
@@ -367,7 +428,7 @@ mod tests {
         let b = Background::new();
         b.shutdown().await;
 
-        assert!(b.spawn_waited(async {}).is_none());
+        assert!(b.spawn_waited(|_| async {}).is_none());
     }
 
     #[tokio::test]
@@ -421,7 +482,7 @@ mod tests {
     async fn shutdown_handles_completion_before_during_and_after_start() {
         let b = Arc::new(Background::new());
 
-        b.spawn_waited(async {})
+        b.spawn_waited(|_| async {})
             .expect("admitted before shutdown")
             .wait()
             .await;
@@ -438,7 +499,7 @@ mod tests {
         let (waited_entered, waited_started) = oneshot::channel();
         let (release_waited, waited_release) = oneshot::channel();
         let (waited_finished, waited_done) = oneshot::channel();
-        b.spawn_waited(async move {
+        b.spawn_waited(|_| async move {
             let _ = waited_entered.send(());
             let _ = waited_release.await;
             let _ = waited_finished.send(());
@@ -475,7 +536,7 @@ mod tests {
 
         let (waited_entered, waited_started) = oneshot::channel();
         let (release_waited, waited_release) = oneshot::channel();
-        b.spawn_waited(async move {
+        b.spawn_waited(|_| async move {
             let _ = waited_entered.send(());
             let _ = waited_release.await;
         });
@@ -516,7 +577,7 @@ mod tests {
             d.fetch_add(1, Ordering::SeqCst);
         });
         let d = done.clone();
-        b.spawn_waited(async move {
+        b.spawn_waited(|_| async move {
             // Long sleep, never expected to complete.
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             d.fetch_add(1, Ordering::SeqCst);

@@ -116,7 +116,7 @@ impl IdentityRetirement {
         let mon = self.mon.clone();
         let gc_hints = self.gc_hints.clone();
         let tx_id = *tx_id;
-        bg.spawn_waited(async move {
+        bg.spawn_waited(|_| async move {
             if mon.abort_owned_tx(&tx_id).await.is_ok() {
                 gc_hints.schedule(tx_id);
             }
@@ -724,11 +724,8 @@ impl Algo {
             // any owner that does not acknowledge.
             let resources = tx.collections.take_resources();
             tx.retirement.disarm();
-            bg.spawn_waited(
-                self.retirement
-                    .clone()
-                    .acknowledge_wound(retired_id, resources),
-            );
+            let retirement = self.retirement.clone();
+            bg.spawn_waited(|_| retirement.acknowledge_wound(retired_id, resources));
         } else if let Err(error) = self.end(tx).await {
             tracing::debug!(
                 transaction = %retired_id,
@@ -1142,7 +1139,7 @@ impl Algo {
                 let id = *id;
                 // Cancelling a dedup driver may need to spawn a successor for
                 // merged callers, so shutdown drains this finite pass.
-                bg.spawn_waited(async move {
+                bg.spawn_waited(|_| async move {
                     let superseded = locker.keys().write_back(&id, &locked).await;
                     gc_hints.schedule_all(superseded);
                 });
