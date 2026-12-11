@@ -3,7 +3,7 @@
 #
 # Each config names its expected result in a `\* expect:` line:
 #   - `pass`: TLC finds no error.
-#   - an invariant name: TLC finds a violation of that invariant. Mutants of
+#   - an invariant or property name: TLC finds a violation of it. Mutants of
 #     fixed bugs and reachability checks use this.
 #
 # Usage: hack/tla/check.sh [CONFIG_GLOB]
@@ -47,11 +47,17 @@ for cfg in spec/tla/$glob.cfg; do
     out="$TLA_DIR/$name.out"
     start=$SECONDS
     status=0
-    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto \
+    # When a config expects a violation and checks more than one property,
+    # one worker makes the search order fixed. Then TLC always reports the
+    # shortest counterexample, and so the same name.
+    checks=$(awk '/^(INVARIANTS|PROPERTY)/ { on = 1; next } on && /^    / { n++ } END { print n + 0 }' "$cfg")
+    workers=auto
+    [[ "$expect" != pass && $checks -gt 1 ]] && workers=1
+    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$workers" \
         -metadir "$TLA_DIR/states/$name" -config "$cfg" "$spec" >"$out" 2>&1 || status=$?
     rm -rf "$TLA_DIR/states/$name"
     elapsed=$((SECONDS - start))
-    violated=$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\.$/\1/p' "$out")
+    violated=$(sed -n 's/^Error: \(Invariant\|Action property\) \([A-Za-z0-9_]*\) is violated\.$/\2/p' "$out")
     checked=$((checked + 1))
     if [[ "$expect" == pass ]]; then
         if [[ $status -eq 0 ]] && grep -q '^Model checking completed. No error has been found.' "$out"; then
