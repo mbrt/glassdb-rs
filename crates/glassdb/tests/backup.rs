@@ -38,6 +38,33 @@ async fn contents(collection: &Collection) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[tokio::test]
 async fn restore_gives_the_state_at_the_backup() {
+    backup_and_restore().await;
+}
+
+// A current-thread runtime polls each task on the thread that runs it, and a
+// debug build polls the deepest structural sweep of this scenario there. A
+// 1.5 MiB stack shows that its frames leave room under the 2 MiB stack of a
+// test thread. A failure here can come from a compiler update that makes the
+// frames larger.
+#[test]
+fn backup_and_restore_fit_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(1536 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(backup_and_restore());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Backs up a database with nested collections and split trees, restores it,
+/// and checks that the restored state is the state at the backup.
+async fn backup_and_restore() {
     let db = open(Arc::new(MemoryBackend::new())).await;
     let root = db.root_collection();
     let users = root.create_collection(b"users").await.unwrap();
