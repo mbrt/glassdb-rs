@@ -415,10 +415,9 @@ impl Restructurer {
             if stop.is_raised() {
                 return;
             }
-            if let Err(failed) = self
-                .changes
-                .reconcile_parents(&collection, routes, None)
-                .await
+            // Boxed for the same reason as a batch (see `change_all`).
+            if let Err(failed) =
+                Box::pin(self.changes.reconcile_parents(&collection, routes, None)).await
             {
                 tracing::debug!(
                     target: "glassdb::restructurer",
@@ -454,7 +453,12 @@ impl Restructurer {
                 } else {
                     self.locate_again(batch).await
                 };
-                self.change_batch(batch).await;
+                // The box keeps the state of the batch on the heap. Without
+                // it, the futures of `change_all`, `run_once`, and the sweep
+                // loop each hold that state inline. A debug build then can
+                // overflow a 2 MiB thread stack when the batch reconciles
+                // parents.
+                Box::pin(self.change_batch(batch)).await;
             }
         }
     }
