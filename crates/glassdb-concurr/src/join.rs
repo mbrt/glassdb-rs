@@ -1,7 +1,6 @@
 //! Bounded future collection.
 
 use std::future::Future;
-use std::iter;
 use std::num::NonZeroUsize;
 
 use futures::FutureExt;
@@ -20,28 +19,22 @@ where
     I: IntoIterator,
     I::Item: Future,
 {
-    let mut inputs = futures.into_iter();
-    let Some(first) = inputs.next() else {
-        return Vec::new();
-    };
-    let Some(second) = inputs.next() else {
-        return vec![first.await];
-    };
-
+    // This function holds no future by value. Each one stays in the iterator
+    // until it moves to `join_all` or to the queue below, which keep it on the
+    // heap. With a heap-backed iterator, such as a `Vec`, this future does not
+    // grow with the futures that it runs. A future held by value would make
+    // this future, and its poll frame in a debug build, as large as the
+    // futures that it runs, which might overflow the stack.
+    let mut remaining = futures.into_iter();
     // A complete batch needs no refill queue. For small batches, join_all also
     // stores futures together instead of allocating a queue entry per input.
-    if limit.get() >= 2
-        && inputs
-            .size_hint()
-            .1
-            .is_some_and(|left| left <= limit.get() - 2)
+    if remaining
+        .size_hint()
+        .1
+        .is_some_and(|len| len <= limit.get())
     {
-        return futures::future::join_all(
-            iter::once(first).chain(iter::once(second)).chain(inputs),
-        )
-        .await;
+        return futures::future::join_all(remaining).await;
     }
-    let mut remaining = iter::once(first).chain(iter::once(second)).chain(inputs);
     let mut outputs: Vec<Option<<I::Item as Future>::Output>> = Vec::new();
     let mut running = FuturesUnordered::new();
     loop {
@@ -96,12 +89,33 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
-    async fn zero_and_one_input_return_directly() {
+    async fn zero_and_one_input_give_their_outputs() {
         let empty = join_all_bounded(Vec::<future::Ready<usize>>::new(), NonZeroUsize::MIN).await;
         assert!(empty.is_empty());
 
         let one = join_all_bounded([future::ready(7)], NonZeroUsize::new(16).unwrap()).await;
         assert_eq!(one, [7]);
+    }
+
+    // A join that holds an input future by value is as large as that future.
+    // Nested joins then add the size of each level to the poll stack.
+    #[tokio::test]
+    async fn the_join_does_not_grow_with_its_futures() {
+        async fn large(input: usize) -> usize {
+            let buffer = [input as u8; 64 * 1024];
+            tokio::task::yield_now().await;
+            usize::from(buffer[0])
+        }
+        assert!(std::mem::size_of_val(&large(0)) >= 64 * 1024);
+
+        for limit in [1, 16] {
+            let joined = join_all_bounded(
+                vec![large(1), large(2), large(3)],
+                NonZeroUsize::new(limit).unwrap(),
+            );
+            assert!(std::mem::size_of_val(&joined) < 1024);
+            assert_eq!(joined.await, [1, 2, 3]);
+        }
     }
 
     #[tokio::test]
@@ -202,7 +216,7 @@ mod tests {
                 let inputs: Box<dyn Iterator<Item = CountedFuture>> = if known_length {
                     Box::new(inputs)
                 } else {
-                    Box::new(iter::from_fn(move || inputs.next()))
+                    Box::new(std::iter::from_fn(move || inputs.next()))
                 };
                 let mut joined = Box::pin(join_all_bounded(inputs, NonZeroUsize::new(16).unwrap()));
 
