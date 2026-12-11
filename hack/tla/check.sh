@@ -4,7 +4,8 @@
 # Each config names its expected result in a `\* expect:` line:
 #   - `pass`: TLC finds no error.
 #   - an invariant or property name: TLC finds a violation of it. Mutants of
-#     fixed bugs and reachability checks use this.
+#     fixed bugs and reachability checks use this. Such a config checks only
+#     that one, so the result does not depend on the order of the search.
 #
 # Usage: hack/tla/check.sh [CONFIG_GLOB]
 #   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
@@ -47,13 +48,7 @@ for cfg in spec/tla/$glob.cfg; do
     out="$TLA_DIR/$name.out"
     start=$SECONDS
     status=0
-    # When a config expects a violation and checks more than one property,
-    # one worker makes the search order fixed. Then TLC always reports the
-    # shortest counterexample, and so the same name.
-    checks=$(awk '/^(INVARIANTS|PROPERTY)/ { on = 1; next } on && /^    / { n++ } END { print n + 0 }' "$cfg")
-    workers=auto
-    [[ "$expect" != pass && $checks -gt 1 ]] && workers=1
-    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$workers" \
+    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto \
         -metadir "$TLA_DIR/states/$name" -config "$cfg" "$spec" >"$out" 2>&1 || status=$?
     rm -rf "$TLA_DIR/states/$name"
     elapsed=$((SECONDS - start))
