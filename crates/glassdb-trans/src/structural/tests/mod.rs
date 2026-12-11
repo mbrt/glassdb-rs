@@ -291,6 +291,16 @@ impl TestTopology {
     }
 }
 
+/// Returns the stop signal of `bg`, for a sweep that a test runs by itself.
+fn stop_signal(bg: &Background) -> StopSignal {
+    let mut signal = None;
+    bg.spawn_waited(|stop| {
+        signal = Some(stop);
+        async {}
+    });
+    signal.expect("admitted before shutdown")
+}
+
 fn restructurer(store: &TestStore, bg: &Arc<Background>, policy: NodeSizePolicy) -> Restructurer {
     restructurer_with_topology(store, bg, TestTopology::writers(policy))
 }

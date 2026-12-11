@@ -1,3 +1,6 @@
+use glassdb_backend::BackendError;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 #[test]
@@ -55,7 +58,7 @@ async fn root_reclamation_can_avoid_an_actionable_split() {
     );
     sp.hints.observe_leaf(&root_path(), root.as_leaf().unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let (root, _) = s
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
@@ -126,6 +129,45 @@ async fn a_wounded_worker_takes_no_structural_gate() {
         .unwrap();
     assert!(!root.locks().structural_gate().contains(&worker));
     retire_without_record(&mon, &worker).await;
+}
+
+// The final write of a worker record fails with a clean rejection. The
+// worker hands its identity to the owner abort, as a transaction does, so
+// that this instance does not keep the identity as owned until it ends.
+#[tokio::test(start_paused = true)]
+async fn a_failed_worker_finalize_hands_the_identity_to_the_owner_abort() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    let nodes = &sp.changes.structural_nodes;
+    let worker = tx_id(b"worker");
+    let owner = nodes
+        .begin_owned_worker(&worker, &collection(), None)
+        .await
+        .unwrap();
+    hook.set_before({
+        let record = ObjectPath::Transaction {
+            db_prefix: db_prefix("db"),
+            id: worker,
+        }
+        .to_string();
+        move |op| {
+            let reject = op.path() == record;
+            Box::pin(async move {
+                if reject {
+                    return Err(BackendError::other("rejected"));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    nodes.end_worker(owner, &Ok::<(), TransError>(())).await;
+
+    hook.clear_before();
+    // Probe: no public signal shows that this instance owns an identity.
+    assert!(!sp.mon.is_tracked_local(&worker));
 }
 
 // A worker that ends with its gate still held, for example after a failed
@@ -353,7 +395,7 @@ async fn failed_compaction_does_not_publish_reclamation_outcomes() {
     );
     sp.hints.observe_leaf(&root_path(), root.as_leaf().unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
@@ -408,7 +450,7 @@ async fn nonroot_split_partitions_the_compacted_leaf() {
     sp.hints
         .observe_leaf(&node_path("L"), source.as_leaf().unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let leaves = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
         .leaves(
@@ -1146,7 +1188,7 @@ async fn feed_drives_run_once() {
         &root_path(),
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let leaves = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
         .leaves(
@@ -1171,6 +1213,94 @@ async fn feed_drives_run_once() {
     assert_eq!(sp.stats_and_reset(), TopologyStats::default());
 }
 
+// A sweep with more splits than run at the same time makes them in two
+// batches. Graceful shutdown during the first batch waits for it, but stops
+// the sweep before the second batch starts.
+#[tokio::test(start_paused = true)]
+async fn shutdown_stops_a_sweep_before_its_next_batch() {
+    const LEAVES: usize = STRUCTURAL_CHANGE_PARALLELISM.get() + 1;
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let names: Vec<String> = (0..LEAVES).map(|i| format!("L{i:02}")).collect();
+    let keys: Vec<[Vec<u8>; 4]> = (0..LEAVES)
+        .map(|i| ["a", "b", "c", "d"].map(|k| format!("{i:02}{k}").into_bytes()))
+        .collect();
+    for i in 0..LEAVES {
+        let leaf_keys: Vec<&[u8]> = keys[i].iter().map(Vec::as_slice).collect();
+        let high = keys.get(i + 1).map(|next| next[0].as_slice());
+        let right = names.get(i + 1).map(String::as_str);
+        s.store_node(COLL, &names[i], &leaf_node(&leaf_keys, high, right), None)
+            .await
+            .unwrap();
+    }
+    let root = Node::index(IndexNode::from_children((0..LEAVES).map(|i| {
+        let separator = if i == 0 {
+            Vec::new()
+        } else {
+            keys[i][0].clone()
+        };
+        (separator, test_node_id(&names[i]))
+    })));
+    s.create_root(COLL, &root).await.unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    for i in 0..LEAVES {
+        sp.hints.observe_leaf(
+            &node_path(&names[i]),
+            &LeafBody::from_entries(keys[i].iter().map(|k| live(k))),
+        );
+    }
+    // The first intent write of the first batch stalls until the test
+    // releases it.
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let armed = Arc::new(AtomicBool::new(true));
+    hook.set_before({
+        let prefix = ObjectPath::structural_intents_prefix(&db_prefix("db"));
+        let (started, release) = (started.clone(), release.clone());
+        move |op| {
+            let stall = matches!(op, BackendOp::WriteIfNotExists { .. })
+                && op.path().starts_with(&prefix)
+                && armed.swap(false, Ordering::SeqCst);
+            let (started, release) = (started.clone(), release.clone());
+            Box::pin(async move {
+                if stall {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+    });
+    let stop = stop_signal(&bg);
+    let sweep = tokio::spawn({
+        let sp = sp.clone();
+        async move { sp.run_once(&stop).await }
+    });
+    started.notified().await;
+
+    bg.shutdown().await;
+    release.notify_one();
+    sweep.await.unwrap();
+
+    hook.clear_before();
+    let mut unsplit = 0;
+    for i in 0..LEAVES {
+        let (node, _) = s
+            .load_node(
+                COLL,
+                &names[i],
+                Requirement::after(s.timeline.currentness_barrier()),
+            )
+            .await
+            .unwrap();
+        if node.as_leaf().unwrap().exists(&keys[i][3]) {
+            unsplit += 1;
+        }
+    }
+    assert_eq!(unsplit, 1, "the second batch does not start");
+}
+
 // One large mutation can overshoot the soft cap by enough that halving the
 // leaf once leaves both outputs oversized. The outputs must feed the next
 // sweep themselves; no later mutation should be needed to finish the tree.
@@ -1192,7 +1322,7 @@ async fn one_hint_cascades_until_every_leaf_is_under_cap() {
 
     // 9 -> 4+5 -> 2+2+2+3 -> 2+2+2+1+2.
     for _ in 0..3 {
-        sp.run_once().await;
+        sp.run_once(&stop_signal(&bg)).await;
     }
 
     let router = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN);
@@ -1240,7 +1370,7 @@ async fn repeated_inline_pressure_performs_one_rerouted_median_split_each() {
     let root_path = root_path();
 
     sp.hints.observe_inline_pressure(&root_path, b"h", 8);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let router = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN);
     assert_eq!(
@@ -1297,7 +1427,7 @@ async fn repeated_inline_pressure_performs_one_rerouted_median_split_each() {
     // The old root path is deliberately stale now. Key-directed
     // revalidation must find and split the currently routed child.
     sp.hints.observe_inline_pressure(&root_path, b"h", 8);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert_eq!(
         router
@@ -1354,7 +1484,7 @@ async fn inline_pressure_is_discarded_after_authoritative_revalidation() {
     let root_path = root_path();
 
     sp.hints.observe_inline_pressure(&root_path, b"b", 8);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1373,7 +1503,7 @@ async fn inline_pressure_is_discarded_after_authoritative_revalidation() {
     );
 
     sp.hints.observe_inline_pressure(&root_path, b"missing", 8);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1418,7 +1548,7 @@ async fn contended_candidate_is_requeued() {
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1449,7 +1579,7 @@ async fn contended_candidate_is_requeued() {
     root.locks_mut().remove_membership_holder(&holder);
     assert!(s.store_root(COLL, &root, &observation).await.unwrap());
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     assert_eq!(
         sp.stats_and_reset(),
         TopologyStats {
@@ -1710,7 +1840,7 @@ async fn split_defers_to_an_older_membership_reader_then_lands() {
         &node_path("L"),
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     assert_eq!(
         TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
             .leaves(
@@ -1724,7 +1854,7 @@ async fn split_defers_to_an_older_membership_reader_then_lands() {
     );
 
     mon.abort_owned_tx(&older).await.unwrap();
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     assert_eq!(
         TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
             .leaves(
@@ -1764,7 +1894,7 @@ async fn byte_cap_enqueues_and_splits_below_entry_cap() {
         &LeafBody::from_entries([live(b"a"), live(b"b"), live(b"c"), live(b"d")]),
     );
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     // The only cap crossed is the byte cap, so a split here proves the byte
     // cap now has a producer.
@@ -1932,7 +2062,7 @@ async fn lost_parent_cas_is_reconciled_by_a_later_sweep() {
 
     // Heal and sweep: the re-queued separator is published.
     blocker.block(false);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     let (healed_root, _) = s
         .load_root_node(COLL, Requirement::after(s.timeline.currentness_barrier()))
         .await
@@ -2040,7 +2170,7 @@ async fn one_sweep_of_splits_writes_the_collection_record_twice() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(policy));
     push_soft_cap_splits(&sp.candidates, LEAVES);
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     backend.clear_before();
 
     assert_eq!(sp.stats_and_reset().splits.completed, LEAVES as u64);
@@ -2108,7 +2238,7 @@ async fn sibling_splits_of_one_batch_reconcile_their_parent_together() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(policy));
     push_soft_cap_splits(&sp.candidates, LEAVES);
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     backend.clear_before();
 
     let stats = sp.stats_and_reset();
@@ -2162,7 +2292,7 @@ async fn a_batch_that_cannot_join_the_topology_leaves_nothing_behind() {
     assert!(s.records.store_record(&record, &observed).await.unwrap());
     push_soft_cap_splits(&sp.candidates, 3);
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert_eq!(
         sp.stats_and_reset(),
@@ -2234,7 +2364,7 @@ async fn a_participant_whose_join_stays_in_doubt_is_pinned() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(tiny()));
     push_soft_cap_splits(&sp.candidates, 2);
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
     backend.clear_before();
 
     let joined: std::collections::BTreeSet<TxId> = joined.lock().unwrap().iter().copied().collect();
@@ -2289,7 +2419,7 @@ async fn two_causes_split_one_node_one_after_the_other() {
         sp.candidates.push_cause(&node_path("L"), cause);
     }
 
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let stats = sp.stats_and_reset();
     assert_eq!((stats.splits.completed, stats.splits.deferred), (2, 0));
@@ -2542,7 +2672,7 @@ async fn contended_key_splits_away_from_the_keys_of_other_database_instances() {
     for _ in 0..40 {
         sp.hints.lost_leaf_cas(&node_path("L"), &round);
     }
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let (left, _) = s
         .load_node(
@@ -2601,7 +2731,7 @@ async fn contended_key_of_a_root_leaf_splits_in_place() {
     for _ in 0..40 {
         sp.hints.lost_leaf_cas(&root_path(), &round);
     }
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let (root, _) = s
         .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))

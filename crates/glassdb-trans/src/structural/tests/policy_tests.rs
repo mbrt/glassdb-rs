@@ -23,7 +23,7 @@ async fn the_writers_policy_queues_inline_pressure_and_contention_splits() {
     let sp = restructurer_with_topology(&s, &bg, topology);
 
     send_policy_signals(&sp);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let splits = sp.stats_and_reset().splits;
     assert!(splits.inline_pressure.candidates > 0);
@@ -41,7 +41,7 @@ async fn the_size_causes_queue_only_size_splits() {
     let sp = restructurer_with_topology(&s, &bg, topology);
 
     send_policy_signals(&sp);
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let splits = sp.stats_and_reset().splits;
     assert!(splits.inline_pressure.candidates > 0);
@@ -57,7 +57,7 @@ async fn a_capacity_rejection_counts_as_a_capacity_split_candidate() {
     let sp = restructurer_with_topology(&s, &bg, TestTopology::writers(NodeSizePolicy::default()));
 
     crate::leaf_coord::StructuralHinter::capacity_rejected(&sp.hints, &root_path());
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let splits = sp.stats_and_reset().splits;
     assert_eq!(splits.capacity.candidates, 1);

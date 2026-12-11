@@ -223,14 +223,25 @@ impl TopologyMembership {
 
     /// Gives a topology participant its final status, so that recovery does
     /// not treat it as in-flight work. If a peer wounded the participant, this
-    /// acknowledges the wound, so that GC can delete the record (ADR-059).
+    /// acknowledges the wound, so that GC can delete the record (ADR-059). If
+    /// the final write fails, the participant hands `id` to the owner abort,
+    /// as a transaction does.
     pub(super) async fn finalize(&self, id: &TxId) {
-        if let Err(error) = self.mon.finish_persisted_tx(id).await {
+        let Err(error) = self.mon.finish_persisted_tx(id).await else {
+            return;
+        };
+        tracing::debug!(
+            target: "glassdb::restructurer",
+            participant = %id,
+            error = %error,
+            "finalizing topology participant failed"
+        );
+        if let Err(error) = self.mon.abort_owned_tx(id).await {
             tracing::debug!(
                 target: "glassdb::restructurer",
                 participant = %id,
                 error = %error,
-                "finalizing topology participant failed"
+                "aborting topology participant failed"
             );
         }
     }

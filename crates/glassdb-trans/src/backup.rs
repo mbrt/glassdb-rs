@@ -999,7 +999,7 @@ impl Drop for Retirement {
         let backups = self.backups.clone();
         let copy = self.copy;
         let freeze = self.freeze.lock().unwrap().take();
-        background.spawn_waited(async move { backups.retire(&copy, freeze).await });
+        background.spawn_waited(|_| async move { backups.retire(&copy, freeze).await });
     }
 }
 
