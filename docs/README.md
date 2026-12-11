@@ -48,3 +48,5 @@ proposal is retired or work develops on another branch.
   cost and limits with GlassDB on S3.
 - [`guides/testing-dst.md`](guides/testing-dst.md) describes deterministic
   simulation testing and its trade-offs.
+- [`guides/formal-model.md`](guides/formal-model.md) describes the TLA+ model of
+  the record lifecycle, its bounds, and how to run it.

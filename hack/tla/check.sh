@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Check the TLA+ models in spec/tla with TLC. See docs/guides/formal-model.md.
+#
+# Each config names its expected result in a `\* expect:` line:
+#   - `pass`: TLC finds no error.
+#   - an invariant name: TLC finds a violation of that invariant. Mutants of
+#     fixed bugs and reachability checks use this.
+#
+# Usage: hack/tla/check.sh [CONFIG_GLOB]
+#   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
+#   every config.
+#
+# Requires Java 11 or later. The script downloads a pinned tla2tools.jar into
+# target/tla on its first run.
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+
+TLA_VERSION=1.7.4
+TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+TLA_DIR=target/tla
+JAR="$TLA_DIR/tla2tools-$TLA_VERSION.jar"
+
+if [[ ! -f "$JAR" ]]; then
+    mkdir -p "$TLA_DIR"
+    curl -sSfL -o "$JAR.tmp" \
+        "https://github.com/tlaplus/tlaplus/releases/download/v$TLA_VERSION/tla2tools.jar"
+    echo "$TLA_SHA256  $JAR.tmp" | sha256sum -c --quiet -
+    mv "$JAR.tmp" "$JAR"
+fi
+
+glob="${1:-*}"
+failed=0
+checked=0
+for cfg in spec/tla/$glob.cfg; do
+    [[ -f "$cfg" ]] || continue
+    name=$(basename "$cfg" .cfg)
+    expect=$(sed -n 's/^\\\* expect: *//p' "$cfg")
+    if [[ -z "$expect" ]]; then
+        echo "FAIL $name: no '\\* expect:' line"
+        failed=1
+        continue
+    fi
+    # Every config of a directory checks the module of the same directory
+    # that its SPECIFICATION names. One module for now.
+    spec=spec/tla/RecordLifecycle.tla
+    out="$TLA_DIR/$name.out"
+    start=$SECONDS
+    status=0
+    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto \
+        -metadir "$TLA_DIR/states/$name" -config "$cfg" "$spec" >"$out" 2>&1 || status=$?
+    rm -rf "$TLA_DIR/states/$name"
+    elapsed=$((SECONDS - start))
+    violated=$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\.$/\1/p' "$out")
+    checked=$((checked + 1))
+    if [[ "$expect" == pass ]]; then
+        if [[ $status -eq 0 ]] && grep -q '^Model checking completed. No error has been found.' "$out"; then
+            states=$(sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' "$out" | tail -1)
+            echo "ok   $name: no error, $states distinct states (${elapsed}s)"
+        else
+            echo "FAIL $name: expected no error, got ${violated:-an error} (see $out)"
+            failed=1
+        fi
+    elif [[ "$violated" == "$expect" ]]; then
+        echo "ok   $name: $expect is violated, as expected (${elapsed}s)"
+    else
+        echo "FAIL $name: expected a violation of $expect, got ${violated:-no violation} (see $out)"
+        failed=1
+    fi
+done
+
+if [[ $checked -eq 0 ]]; then
+    echo "no config matches spec/tla/$glob.cfg"
+    exit 1
+fi
+exit $failed

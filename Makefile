@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-sim test-bench lint format build clean bench bench-all flamegraph
+.PHONY: test test-unit test-sim test-bench test-formal lint format build clean bench bench-all flamegraph
 
 # Flags for every build under the in-repo deterministic simulation executor:
 # `--cfg sim` routes spawn/time/randomness through it, and `--cfg tokio_unstable`
@@ -27,6 +27,11 @@ test-bench:
 	done
 	cargo test -p glassdb-bench-scale
 	cargo test --workspace --bench '*'
+
+# Check the TLA+ models in spec/tla with TLC (docs/guides/formal-model.md).
+# Needs Java. It is not part of `make test` yet.
+test-formal:
+	hack/tla/check.sh
 
 lint:
 	cargo fmt --all -- --check
