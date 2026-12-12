@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Check the TLA+ models in spec/tla with TLC. See docs/guides/formal-model.md.
+# Check the TLA+ models in spec/tla and spec/apalache with TLC. See
+# docs/guides/formal-model.md.
 #
 # Each config names its expected result in a `\* expect:` line:
 #   - `pass`: TLC finds no error.
 #   - an invariant or property name: TLC finds a violation of it. Mutants of
 #     fixed bugs and reachability checks use this. Such a config checks only
 #     that one, so the result does not depend on the order of the search.
+#
+# A config checks the module with the same name in its directory, or else
+# RecordLifecycle.tla of its directory.
 #
 # Usage: hack/tla/check.sh [CONFIG_GLOB]
 #   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
@@ -33,7 +37,7 @@ fi
 glob="${1:-*}"
 failed=0
 checked=0
-for cfg in spec/tla/$glob.cfg; do
+for cfg in spec/tla/$glob.cfg spec/apalache/$glob.cfg; do
     [[ -f "$cfg" ]] || continue
     name=$(basename "$cfg" .cfg)
     expect=$(sed -n 's/^\\\* expect: *//p' "$cfg")
@@ -42,9 +46,9 @@ for cfg in spec/tla/$glob.cfg; do
         failed=1
         continue
     fi
-    # Every config of a directory checks the module of the same directory
-    # that its SPECIFICATION names. One module for now.
-    spec=spec/tla/RecordLifecycle.tla
+    dir=$(dirname "$cfg")
+    spec="$dir/$name.tla"
+    [[ -f "$spec" ]] || spec="$dir/RecordLifecycle.tla"
     out="$TLA_DIR/$name.out"
     start=$SECONDS
     status=0
@@ -71,7 +75,7 @@ for cfg in spec/tla/$glob.cfg; do
 done
 
 if [[ $checked -eq 0 ]]; then
-    echo "no config matches spec/tla/$glob.cfg"
+    echo "no config matches $glob.cfg in spec/tla or spec/apalache"
     exit 1
 fi
 exit $failed

@@ -86,6 +86,15 @@ decide:
 If a mutant stops failing, the model no longer reaches its bug. Find the
 action that changed before you touch the mutant.
 
+### The inductive proof
+
+`spec/apalache/Core.tla` is a copy of the phase 1 model, with an inductive
+proof of `NoHolderWithoutRecord`. If the change touches a rule of that slice
+(the owner, the refresher, the peer, or GC of a key identity), update the
+slice too. `make test-formal` checks its lemmas with TLC. Tell the user when
+the full proof needs a new run (`hack/tla/prove.sh`, about 4 hours), and
+follow "Repair a broken lemma" in the guide if it fails.
+
 ## 5. Move the sync commit
 
 Update the lists in `spec/tla/coverage.txt` with the change: add new modelled

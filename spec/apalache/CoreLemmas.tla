@@ -1,0 +1,261 @@
+---------------------------- MODULE CoreLemmas ----------------------------
+(***************************************************************************)
+(* The inductive invariant IndInv of NoHolderWithoutRecord on the slice    *)
+(* in Core.tla: a type invariant, the property, and the lemmas that make   *)
+(* it inductive. hack/tla/prove.sh checks with Apalache that Init implies  *)
+(* IndInv and that each action keeps it (CoreInd.tla). TLC checks that     *)
+(* IndInv holds in each reachable state of the slice (CoreLemmas.cfg).     *)
+(***************************************************************************)
+EXTENDS Core
+
+Writers == Tx \cup {NoWriter, Other}
+Statuses == {"Missing", "Pending"} \cup FinalStatuses
+
+\* @type: ($leaf) => Bool;
+LeafOK(l) ==
+    /\ DOMAIN l.lk = Keys
+    /\ DOMAIN l.wr = Keys
+    /\ \A k \in Keys : l.lk[k] \subseteq Tx /\ l.wr[k] \in Writers
+    /\ l.seq >= 0
+
+\* @type: ($leaf) => Bool;
+LeafOrNone(l) == LeafOK(l) \/ l = NoLeaf
+
+\* @type: ($rec) => Bool;
+RecOK(r) == r.st \in Statuses /\ r.locks \subseteq Keys /\ r.writes \subseteq WriteKeys
+
+Tags == {OwnTag(t) : t \in Tx} \cup {RefTag(t) : t \in Tx} \cup {GcTag, Orphan}
+
+\* @type: ($msg) => Bool;
+MsgOK(m) ==
+    /\ m.from \in Tags
+    /\ m.obj \in {"leaf"} \cup Tx
+    /\ IF m.obj = "leaf"
+       THEN LeafOK(m.lexp) /\ LeafOK(m.lnew) /\ m.rexp = Missing /\ m.rnew = Missing
+       ELSE m.lexp = NoLeaf /\ m.lnew = NoLeaf /\ RecOK(m.rexp) /\ RecOK(m.rnew)
+
+OwnPCs == {"init", "lockWait", "reload", "fenceWait", "locked", "commitWait", "commitRead",
+           "wb", "wbWait", "abort", "abortStep", "abortWait", "done"}
+Reps == {"none", "ok", "rej"}
+
+\* @type: ($own) => Bool;
+OwnOK(o) ==
+    /\ o.pc \in OwnPCs
+    /\ o.rep \in Reps
+    /\ LeafOK(o.leaf) /\ LeafOrNone(o.exp) /\ LeafOrNone(o.inDoubt)
+    /\ o.commitWrite \in {"NotStarted", "InFlight", "Finished", "Lost"}
+    /\ o.recSt \in {"Other", "Wounded", "BlindWounded"}
+    /\ o.trans \in {"none", "PreserveCommit", "WoundIfPresent", "Acknowledge", "EnsureWounded"}
+    /\ o.outcome \in {"none", "Committed", "Lost", "InDoubt"}
+
+TypeInv ==
+    /\ LeafOK(leaf)
+    /\ DOMAIN rec = Tx /\ \A t \in Tx : RecOK(rec[t])
+    /\ \A m \in msgs : MsgOK(m)
+    /\ budget >= 0
+    /\ DOMAIN own = Tx /\ \A t \in Tx : OwnOK(own[t])
+    /\ DOMAIN ref = Tx
+    /\ \A t \in Tx : /\ ref[t].pc \in {"off", "run", "wait", "observe", "done"}
+                     /\ ref[t].rep \in Reps /\ ref[t].creates >= 0
+    /\ peer.pc \in {"idle", "seen"} /\ LeafOK(peer.leaf)
+    /\ gc.pc \in {"idle", "check", "release", "relWait", "delete"}
+    /\ gc.t \in Tx /\ RecOK(gc.obs) /\ gc.rep \in Reps
+    /\ DOMAIN hist = Tx
+
+Safety == NoHolderWithoutRecord
+
+T == "t1"
+LMsgs == {m \in msgs : m.obj = "leaf"}
+RMsgs == {m \in msgs : m.obj = T}
+\* @type: ($leaf) => Set(Str);
+TLocks(l) == {k \in Keys : T \in l.lk[k]}
+\* A past leaf state: never newer than the leaf, and equal to it at the same
+\* node sequence.
+\* @type: ($leaf) => Bool;
+Past(l) == l.seq <= leaf.seq /\ (l.seq = leaf.seq => l = leaf)
+\* @type: ($msg) => Bool;
+Adding(m) == ~(TLocks(m.lnew) \subseteq TLocks(m.lexp))
+\* @type: ($msg) => Bool;
+Live(m) == m.lexp = leaf
+\* @type: ($msg) => Bool;
+PendingCreate(m) == m.rexp = Missing /\ m.rnew.st = "Pending"
+LiveAdding == \E m \in LMsgs : Live(m) /\ Adding(m)
+OW == own[T]
+Lock1 == {"lockWait", "reload", "fenceWait"}
+Waiting == {"lockWait", "fenceWait", "commitWait", "wbWait", "abortWait"}
+
+\* S1: each leaf mutation moves the node sequence by one, from a past state.
+S1 == \A m \in LMsgs : m.lnew.seq = m.lexp.seq + 1 /\ Past(m.lexp)
+\* S2: the observations of the owner and the peer are past states.
+S2 == /\ Past(OW.leaf) /\ Past(peer.leaf)
+      /\ (OW.exp # NoLeaf => Past(OW.exp))
+      /\ (OW.inDoubt # NoLeaf => Past(OW.inDoubt))
+\* S3: only a lock CAS of the owner adds locks of T.
+S3 == \A m \in LMsgs : Adding(m) => m.lnew = Bump(AddLocks(m.lexp, T))
+\* S4: the owner knows each adding CAS that can land, or it is unresolved.
+S4 == \A m \in LMsgs : (Live(m) /\ Adding(m)) =>
+        \/ OW.unresolved
+        \/ /\ OW.active /\ OW.pc \in Lock1
+           /\ \/ m.lexp = OW.inDoubt
+              \/ OW.pc = "lockWait" /\ m.lexp = OW.exp /\ OW.rep = "none"
+\* S5: an adding CAS that can land blocks every final record.
+S5 == LiveAdding =>
+       (/\ ~hist[T].committed /\ ~hist[T].aborted
+        /\ OW.commitWrite = "NotStarted"
+        /\ OW.trans # "Acknowledge"
+        /\ \A m \in RMsgs : m.rnew.st \notin {"Committed", "Aborted"})
+\* S6: the owner state machine.
+S6 == /\ (OW.pc = "lockWait" => OW.inDoubt = NoLeaf)
+      /\ (OW.pc \in Lock1 => OW.active /\ ~OW.unresolved /\ OW.commitWrite = "NotStarted" /\ OW.trans = "none")
+      /\ (OW.pc = "lockWait" /\ OW.rep # "none" => OW.exp.seq < leaf.seq)
+      /\ (OW.pc = "init" => ~OW.active /\ ~OW.unresolved /\ OW.trans = "none")
+      /\ (OW.pc \notin {"init"} \cup Lock1 => ~OW.active \/ OW.pc \in {"locked", "commitWait", "commitRead"})
+      /\ (OW.trans = "Acknowledge" => ~OW.unresolved)
+      /\ (OW.pc \in {"locked", "commitWait", "commitRead", "wb", "wbWait"} => ~OW.unresolved)
+\* S7: at most one mutation under each sender tag, and only while it waits.
+S7 == /\ \A m1, m2 \in msgs :
+           (m1.from = m2.from /\ m1.from # Orphan) => m1 = m2
+      /\ \A m \in msgs : m.from = OwnTag(T) =>
+           (/\ OW.pc \in Waiting /\ OW.rep = "none"
+            /\ (OW.pc = "lockWait" => m.obj = "leaf" /\ m.lexp = OW.exp /\ m.lnew = Bump(AddLocks(OW.exp, T)))
+            /\ (OW.pc = "fenceWait" => m.obj = "leaf" /\ m.lnew = Bump(m.lexp))
+            /\ (OW.pc \in {"commitWait", "abortWait"} => m.obj = T)
+            /\ (OW.pc = "commitWait" => m.rnew = CommittedRec)
+            /\ (OW.pc = "abortWait" => m.rnew.st \in {"Aborted", "Wounded", "BlindWounded"})
+            /\ (OW.pc = "wbWait" => m.obj = "leaf" /\ ~Adding(m)))
+      /\ \A m \in msgs : m.from = GcTag => gc.pc = "relWait" /\ gc.rep = "none" /\ m.obj = "leaf"
+      /\ \A m \in msgs : m.from = RefTag(T) =>
+           ref[T].pc = "wait" /\ ref[T].rep = "none" /\ m.obj = T /\ PendingCreate(m)
+      /\ \A m \in RMsgs : m.from = OwnTag(T) =>
+           m.rnew.st \in {"Committed", "Aborted", "Wounded", "BlindWounded"}
+\* H: a record is gone only after a final record, and GC observed one.
+H == /\ (rec[T].st = "Missing" /\ hist[T].written) => (hist[T].committed \/ hist[T].aborted)
+     /\ rec[T].st = "Committed" => hist[T].committed
+     /\ rec[T].st = "Aborted" => hist[T].aborted
+     /\ rec[T].st # "Missing" => hist[T].written
+     /\ (hist[T].committed \/ hist[T].aborted \/ hist[T].abortSide) => hist[T].written
+     /\ rec[T].st = "Wounded" => hist[T].abortSide
+     /\ (hist[T].aborted /\ OW.commitWrite # "NotStarted") =>
+          rec[T].st \in {"Aborted", "Missing", "BlindWounded"}
+     /\ gc.pc # "idle" => (/\ gc.obs.st \in {"Committed", "Aborted"}
+                           /\ (gc.obs.st = "Committed" => hist[T].committed)
+                           /\ (gc.obs.st = "Aborted" => hist[T].aborted))
+     /\ \A m \in RMsgs : m.rnew = Missing =>
+           (/\ m.rexp.st \in {"Committed", "Aborted"}
+            /\ (m.rexp.st = "Committed" => hist[T].committed)
+            /\ (m.rexp.st = "Aborted" => hist[T].aborted))
+\* G: GC deletes a record only when T holds no lock.
+\* After a final record, no lock of T comes back (S5), so these hold also
+\* when the record changed since GC observed it.
+G == /\ (gc.pc \in {"release", "relWait", "delete"} /\ gc.obs.st = "Committed"
+         => T \notin leaf.lk[WKey])
+     /\ (gc.pc = "delete" => TLocks(leaf) = {})
+     /\ (gc.pc = "relWait" /\ gc.rep = "ok" => TLocks(leaf) = {})
+     /\ \A m \in LMsgs : m.from = GcTag => TLocks(m.lnew) = {}
+     /\ \A m \in RMsgs : m.rnew = Missing => TLocks(leaf) = {}
+\* N: with a final record, no adding CAS can land.
+N == rec[T].st \in {"Committed", "Aborted"} => ~LiveAdding
+
+RecShapes == {Missing, PendingRec, CommittedRec, AbortedRec, WoundRec("Wounded"), WoundRec("BlindWounded")}
+\* @type: ($leaf) => Bool;
+LeafShape(l) == /\ l.wr[LKey] # T
+                /\ (l.wr[WKey] = T => hist[T].committed)
+\* R: records and leaves take only the shapes that the protocol writes.
+R == /\ rec[T] \in RecShapes /\ gc.obs \in RecShapes
+     /\ \A m \in RMsgs : m.rexp \in RecShapes /\ m.rnew \in RecShapes
+     /\ LeafShape(leaf) /\ LeafShape(OW.leaf) /\ LeafShape(peer.leaf)
+     /\ \A m \in LMsgs : LeafShape(m.lexp) /\ LeafShape(m.lnew)
+\* I: the owner and the refresher before the commit pass starts.
+I == /\ OW.pc = "init" => /\ OW = [InitOwner EXCEPT !.leaf = OW.leaf]
+                          /\ ref[T] = InitRef
+                          /\ TLocks(leaf) = {} /\ TLocks(OW.leaf) = {} /\ TLocks(peer.leaf) = {}
+                          /\ \A m \in LMsgs : TLocks(m.lexp) = {} /\ TLocks(m.lnew) = {}
+     /\ ref[T].pc = "wait" => ref[T].creates >= 1
+
+PostCommit == {"commitWait", "commitRead", "wb", "wbWait", "abort", "abortStep", "abortWait", "done"}
+AbortPCs == {"abortStep", "abortWait", "done"}
+\* O: the progress of the owner, and who writes a final record.
+O == /\ (OW.pc \in Lock1 \cup {"init", "locked"} =>
+            /\ OW.commitWrite = "NotStarted" /\ OW.outcome = "none" /\ OW.trans = "none"
+            /\ ~OW.commitCreate /\ ~OW.sawPending /\ ~OW.createMayLand
+            /\ ~OW.writeMayLand /\ ~OW.commitCreateMayLand)
+     /\ (OW.pc \in {"commitWait", "commitRead"} =>
+            OW.commitWrite = "InFlight" /\ OW.outcome = "none" /\ OW.trans = "none")
+     /\ (OW.pc \in {"wb", "wbWait"} =>
+            OW.outcome = "Committed" /\ hist[T].committed /\ OW.trans = "none")
+     /\ (OW.pc = "abort" => OW.trans = "none" /\ OW.commitWrite \in {"NotStarted", "Lost"})
+     /\ (OW.pc \in {"commitWait", "commitRead"} => OW.commitCreate \/ OW.sawPending)
+     /\ (OW.trans # "none" => OW.pc \in AbortPCs)
+     /\ (OW.trans = "PreserveCommit" => OW.pc = "done")
+     /\ (OW.trans # "none" => OW.commitWrite \in {"NotStarted", "Lost"})
+     /\ (OW.pc \in {"abortStep", "abortWait"} => OW.trans \notin {"none", "PreserveCommit"})
+     /\ (OW.commitWrite = "InFlight" => OW.pc \in {"commitWait", "commitRead"})
+     /\ (OW.outcome = "Lost" => OW.commitWrite = "Lost")
+     /\ (OW.outcome = "none" => OW.commitWrite \in {"NotStarted", "InFlight"})
+     /\ (hist[T].committed => OW.commitWrite # "NotStarted" /\ OW.pc \in PostCommit)
+     /\ (\A m \in RMsgs : m.rnew.st = "Committed" =>
+            OW.commitWrite # "NotStarted" /\ OW.pc \in PostCommit)
+     /\ (hist[T].aborted => OW.trans = "Acknowledge")
+     /\ (\A m \in RMsgs : m.rnew.st = "Aborted" => OW.trans = "Acknowledge")
+
+\* P: ADR-111. Once the commit write starts, no pending create can land.
+P == /\ ref[T].creates >= Cardinality({m \in RMsgs : PendingCreate(m)})
+                           + (IF ref[T].pc = "wait" /\ ref[T].rep # "none" THEN 1 ELSE 0)
+     /\ OW.commitWrite # "NotStarted" =>
+          /\ ref[T].pc \notin {"run", "wait"}
+          /\ \A m \in RMsgs : ~PendingCreate(m)
+     /\ hist[T].committed => rec[T].st \in {"Committed", "Missing", "BlindWounded"}
+     /\ (OW.pc = "commitWait" /\ OW.rep = "ok") => hist[T].committed
+
+\* M: the record transitions that a mutation can apply (relation_to).
+M == \A m \in RMsgs :
+       /\ (m.rnew.st = "Wounded" => m.rexp = PendingRec)
+       /\ (m.rnew.st = "BlindWounded" => m.rexp = Missing)
+       /\ (m.rnew.st = "Pending" => m.rexp = Missing)
+       /\ (m.rnew.st = "Committed" => m.rexp \in {Missing, PendingRec})
+       /\ (m.rnew.st = "Aborted" => m.rexp.st \in {"Missing", "Pending", "Wounded", "BlindWounded"})
+       /\ (m.rnew = Missing => m.rexp.st \in {"Committed", "Aborted"})
+
+\* Q: the read-back of the commit (classify_commit_observation). After a
+\* commit, the owner never takes its commit as lost.
+Q == /\ (OW.commitWrite = "Finished" => OW.outcome \in {"Committed", "InDoubt"})
+     /\ (OW.commitWrite = "Lost" => OW.outcome = "Lost")
+     /\ (hist[T].committed =>
+            /\ OW.outcome # "Lost" /\ OW.trans # "Acknowledge" /\ ~hist[T].aborted
+            /\ \A m \in RMsgs : m.rnew.st # "Aborted")
+     /\ (hist[T].committed /\ OW.pc \in {"commitWait", "commitRead"} =>
+            \/ OW.sawPending \/ OW.createMayLand
+            \/ OW.pc = "commitWait" /\ OW.rep = "ok")
+     /\ \A m \in RMsgs : m.rnew.st = "Committed" =>
+            /\ (m.rexp = PendingRec => OW.sawPending)
+            /\ (m.rexp = Missing =>
+                   \/ OW.createMayLand
+                   \/ m.from = OwnTag(T) /\ OW.commitCreate /\ OW.pc = "commitWait")
+     \* ADR-080: an acknowledgement after a commit write needs a fenced create.
+     /\ (OW.commitWrite \in {"Finished", "Lost"} => OW.commitCreateMayLand = OW.createMayLand)
+     /\ (OW.trans = "Acknowledge" => OW.commitWrite = "NotStarted" \/ ~OW.commitCreateMayLand)
+     \* ADR-111: after the commit write starts, the record never becomes Pending
+     \* again, so a late set_if of the commit cannot land after an abort.
+     /\ (OW.commitWrite = "Lost" => rec[T].st # "Pending")
+     \* A lost commit with a create that can land reads back a wound that stays
+     \* pinned (ADR-059, ADR-080), so the create never lands.
+     /\ (OW.commitWrite = "Lost" /\ OW.createMayLand =>
+            rec[T].st = "Wounded" /\ OW.recSt = "Wounded")
+
+Strengthen == S1 /\ S2 /\ S3 /\ S4 /\ S5 /\ S6 /\ S7 /\ H /\ G /\ N /\ R /\ I /\ O /\ P /\ M /\ Q
+
+IndInv == TypeInv /\ Safety /\ Strengthen
+
+-----------------------------------------------------------------------------
+(* Vacuity probes. Each must fail on IndInit: a failure shows that IndInv  *)
+(* admits such a state, so that the proof does not hold only because      *)
+(* IndInv excludes it.                                                     *)
+
+NoState == FALSE
+NotLiveAdding == ~LiveAdding
+NotDeleted == ~(rec[T].st = "Missing" /\ hist[T].written)
+NotGcDeleting == ~(gc.pc = "delete")
+NotPinnedWound == ~(OW.unresolved /\ rec[T].st = "Wounded")
+NotCommitInFlight == ~(\E m \in RMsgs : m.rnew.st = "Committed")
+NotHolderWithLiveAdd == ~(LiveAdding /\ TLocks(leaf) # {} /\ rec[T].st = "Pending")
+=============================================================================

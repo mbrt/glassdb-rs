@@ -191,6 +191,121 @@ reached, and it expects a violation:
 - A bounded check is not a proof. A bug that needs more than `MaxMsgs`
   mutations is out of reach.
 
+## Inductive proof of NoHolderWithoutRecord
+
+TLC checks every interleaving up to `MaxMsgs` mutations. For one property, an
+inductive invariant removes that bound on the history: `NoHolderWithoutRecord`
+holds after any number of steps on the phase 1 slice.
+
+### What is proved
+
+`spec/apalache/Core.tla` is the phase 1 model (commit `2ff759b02`): one key
+identity on one leaf with two keys, its record, the refresher, a peer, and
+GC. It has no membership lock, gates, reader, or local preemption. Its header
+lists how it differs from that commit. Two of the differences are reductions
+of the model:
+
+- The mutations in flight are a set, not a bag. Two equal leaf mutations can
+  never both land, because the node sequence changes. A second copy of a
+  record mutation can only write a record again. So the set loses no
+  violation of `NoHolderWithoutRecord`.
+- The identity is the string `"t1"`, not a model value.
+
+`spec/apalache/CoreLemmas.tla` defines `IndInv`: a type invariant,
+`NoHolderWithoutRecord`, and the lemmas that make it inductive. Apalache 0.62.4
+checked:
+
+- `Init => IndInv`;
+- `IndInv /\ A => IndInv'` for each of the 32 actions `A_*` in
+  `spec/apalache/CoreInd.tla`;
+- that `IndInv` admits each probed state: an adding lock CAS that can land, a
+  deleted record, GC before its delete, a pinned wound, and a commit in
+  flight.
+
+The arbitrary state of the step check comes from `Gen(3)`. So the proof
+covers any history, but only states with at most 3 mutations in flight and
+sets of at most 3 elements.
+
+### The lemmas
+
+About half of the lemmas give the shapes of states and messages. The others
+are the arguments of the protocol:
+
+| Group | Statement | Source |
+| --- | --- | --- |
+| `S1`, `S2` | Each leaf mutation moves the node sequence by one, from a past state. Every observation is a past state. So a mutation lands only if it expects the current leaf. | ADR-105 |
+| `S3`, `S4` | Only a lock CAS of the owner adds locks of the identity. While one can land, the owner tracks it as `exp` or `inDoubt`, or its commit pass ended unresolved. | ADR-095, ADR-105 |
+| `S5`, `N` | While an adding CAS can land, no `Committed` or `Aborted` record exists, landed before, or is in flight. | ADR-059, ADR-079 |
+| `G`, `H` | GC deletes only after it released every lock of the identity, and no lock comes back after a final record. A record is gone only after a final record. | ADR-079 |
+| `P` | The count of pending creates that can land covers each create in flight. After the commit write starts, no pending create can land, and the record does not become `Pending` again. | ADR-111 |
+| `M` | Each record mutation applies one transition that `relation_to` allows. | ADR-104 |
+| `Q` | After a commit, the owner never reports `Lost` or acknowledges. An acknowledgement after a commit write needs a fenced create. A lost commit with a create that can land keeps a pinned wound. | #172, ADR-059, ADR-080 |
+| `S6`, `S7`, `I`, `O`, `R` | The state machines of the owner and the refresher, and the shapes of records, leaves, and tagged messages. | |
+
+### Run the checks
+
+- `make test-formal` runs `spec/apalache/CoreLemmas.cfg` with TLC. It checks
+  that `IndInv` holds in each reachable state of the slice, with
+  `MaxMsgs = 7`, in about 40 seconds. A change that makes a lemma false
+  fails here.
+- `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
+  and the probes, in about 30 seconds.
+- `hack/tla/prove.sh` runs the step check of every action. It takes about 4
+  hours on 22 cores, and `A_LandRec` takes most of it. To check some actions
+  only, name them: `hack/tla/prove.sh A_OwnerClose A_LandRec`. No regular
+  check runs it.
+
+After a failed step, `hack/tla/cti.sh ACTION` shows the counterexample to
+induction: the variables that the step changes, and the lemma groups that the
+state after the step breaks.
+
+### Repair a broken lemma
+
+A counterexample to induction starts from a state that satisfies `IndInv`,
+but that the protocol does not always reach. Decide which case it is:
+
+- **The state is unreachable.** A lemma is missing. Add the fact that excludes
+  the state, and state it from the code or an ADR. Most facts are shapes, for
+  example "in `commitWait` the tracked message is the commit".
+- **The state is reachable.** The step breaks a property of the protocol.
+  Check the same scenario with TLC on the main model before you change a
+  lemma.
+
+Then run the failing actions until they pass, and run every action once at
+the end, because a new lemma can break an action that passed before. Run
+`--quick` after each change too: a lemma that excludes every state makes each
+step pass for nothing, and the probes catch it.
+
+These pitfalls cost time in the first attempt:
+
+- `Gen(n)` bounds every nested set and function, not only the top level.
+  `Gen(1)` cannot make a leaf with two keys, and the step check then passes
+  for nothing.
+- If two guards of a `CASE` hold, TLA+ allows either arm. TLC takes the first
+  one, but Apalache checks both.
+- A bag of messages with `CHOOSE` and changing function domains made steps
+  time out after an hour. A set does not.
+- Apalache checks for deadlock by default. The step check needs
+  `--no-deadlock`.
+
+### Make the proof faster
+
+Possible next steps, not tried yet:
+
+- Split `A_LandRec` by the status that the mutation writes.
+- Give each variable its own `Gen` size, instead of 3 for all of them.
+- Try the array SMT encoding of Apalache (`--smt-encoding=arrays`).
+- After a change, check only the actions that read or write what the changed
+  lemmas mention, and run every action once at the end.
+
+### Keep the slice in sync
+
+The slice does not follow the main model by itself. When a change touches a
+rule of the phase 1 slice, update `Core.tla` as well as
+`spec/tla/RecordLifecycle.tla`. `make test-formal` then checks the lemmas with
+TLC. The full proof needs `hack/tla/prove.sh`, so run it when a change touches
+the commit, abort, or GC rules of the slice.
+
 ## Keep the model in sync
 
 `spec/tla/coverage.txt` lists the files and the functions that the model
