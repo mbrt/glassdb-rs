@@ -20,30 +20,51 @@
 (*     expected value when it lands. A revision depends only on the       *)
 (*     content, as on S3 (ADR-043).                                        *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets, TLC
+EXTENDS Integers, FiniteSets, TLC
 
 CONSTANTS
+    \* @type: Set(Str);
     KeyTx,                 \* The identities that lock keys of the leaf.
+    \* @type: Set(Str);
     ClaimTx,               \* The identities that take the gate of the node.
+    \* @type: Int;
     MaxMsgs,               \* The bound on the mutations that the run sends.
+    \* @type: Int;
     LockStages,            \* 1: one lock CAS. 2: the lock of LKey is a second member.
+    \* @type: Bool;
     LocalPreempt,          \* An older transaction on the owner's instance can wound the identity.
     \* Each flag turns on the fix of a bug. A mutant config turns one off.
+    \* @type: Bool;
     FixBlindReadBack,      \* #172: a blind wound after a seen pending record is a reclaimed commit.
+    \* @type: Bool;
     FixNodeSeq,            \* #172, ADR-105: a leaf state never repeats, and a round fences an in-doubt CAS.
+    \* @type: Bool;
     FixInDoubtUnresolved,  \* #172, ADR-105: a lock CAS still in doubt keeps the owner operation unresolved.
+    \* @type: Bool;
     FixPendingCreateGuard, \* ADR-111: an owner does not commit while a pending create can land.
+    \* @type: Bool;
     FixNoStageForFinal,    \* #196: a round stages no holder of an identity that the instance knows as final.
+    \* @type: Bool;
     FixOpBeforeClaim,      \* #196: a worker opens its owner operation before its claim CAS.
+    \* @type: Bool;
     FixClaimSeq,           \* #177, ADR-106/117: a node state never repeats, and a convergence fences an in-doubt CAS.
+    \* @type: Bool;
     FixGateFence,          \* #197, ADR-117: an in-doubt gate CAS can still land, and it keeps the worker pinned.
+    \* @type: Bool;
     FixGateListed,         \* #197, ADR-117: the record of a worker lists its gate.
+    \* @type: Int;
     Reads,                 \* The number of point reads of WKey by a reader on another instance.
+    \* @type: Bool;
     Helper,                \* A directory locker on another instance helps a committed claim holder.
+    \* @type: Int;
     MaxOthers,             \* The number of other identities that write WKey.
+    \* @type: Bool;
     FixNoValueRule,        \* #172, ADR-104: a blind wound or a reclaimed commit drops a holder only from a newer observation.
+    \* @type: Bool;
     FixFinalRecordReclaimed, \* #172: a known commit with a record of another status is reclaimed.
+    \* @type: Bool;
     FixResolveAgain,       \* #173: a read resolves again after each writer that it finds reclaimed.
+    \* @type: Bool;
     FixHelpReclaimed       \* #177: a blind wound of a holder known as committed is reclaimed.
 
 ASSUME LockStages \in {1, 2}
@@ -68,6 +89,7 @@ StageSlots(n) ==
 
 \* Other committed identities that write WKey, in this order. GC deletes the
 \* record of each one that no leaf names.
+\* @type: Seq(Str);
 OtherIds == IF MaxOthers = 1 THEN <<"u1">> ELSE <<"u1", "u2">>
 Others == {OtherIds[i] : i \in 1..MaxOthers}
 NoWriter == "none"
@@ -81,6 +103,7 @@ Manifest(t) ==
     ELSE IF FixGateListed THEN {Gate} ELSE {}
 Writes(t) == IF t \in KeyTx THEN WriteKeys ELSE {}
 
+\* @type: (Str, Set(Str), Set(Str)) => $rec;
 Rec(st, locks, writes) == [st |-> st, locks |-> locks, writes |-> writes]
 Missing == Rec("Missing", {}, {})
 PendingRec(t) == Rec("Pending", Manifest(t), {})
@@ -95,59 +118,100 @@ AbortSide == {"Aborted", "Wounded", "BlindWounded"}
 InitLeaf == [lk |-> [s \in Slots |-> {}], wr |-> [k \in Keys |-> NoWriter], seq |-> 0]
 InitNode == [gate |-> {}, seq |-> 0]
 \* No observation.
-NoObs == [none |-> TRUE]
+NoLeaf == [lk |-> [s \in Slots |-> {}], wr |-> [k \in Keys |-> NoWriter], seq |-> -1]
+NoNode == [gate |-> {}, seq |-> -1]
 
 \* Each replace of a leaf gives it a new node sequence (ADR-105). Without the
 \* fix, a leaf holds no sequence, and an earlier state can come back.
+\* @type: ($leaf) => $leaf;
 Bump(l) == IF FixNodeSeq THEN [l EXCEPT !.seq = @ + 1] ELSE l
 \* The same for the node of the gate (ADR-117).
+\* @type: ($node) => $node;
 ClaimBump(n) == IF FixClaimSeq THEN [n EXCEPT !.seq = @ + 1] ELSE n
 
+\* @type: ($leaf, Str, Set(Str)) => $leaf;
 AddLocks(l, t, ss) ==
     [l EXCEPT !.lk = [s \in Slots |-> IF s \in ss THEN l.lk[s] \cup {t} ELSE l.lk[s]]]
+\* @type: ($leaf, Str, Set(Str)) => $leaf;
 RemoveLocks(l, t, ss) ==
     [l EXCEPT !.lk = [s \in Slots |-> IF s \in ss THEN l.lk[s] \ {t} ELSE l.lk[s]]]
 \* A write-back replaces each lock of t on a key that it wrote with t as the
 \* writer, and releases its other locks, in one CAS.
+\* @type: ($leaf, Str, Set(Str)) => $leaf;
 WriteBack(l, t, writes) ==
     [lk |-> [s \in Slots |-> l.lk[s] \ {t}],
      wr |-> [k \in Keys |-> IF k \in writes /\ t \in l.lk[k] THEN t ELSE l.wr[k]],
      seq |-> l.seq]
 \* A help-forward resolves one key of a committed holder.
+\* @type: ($leaf, Str, Str, Set(Str)) => $leaf;
 HelpForward(l, t, k, writes) ==
     [l EXCEPT !.lk[k] = @ \ {t}, !.wr[k] = IF k \in writes THEN t ELSE @]
+\* @type: ($leaf, Str, Set(Str)) => Bool;
 Holds(l, t, ss) == \A s \in ss : t \in l.lk[s]
+\* @type: ($leaf, Str) => Bool;
 Names(l, t) == \E s \in Slots : t \in l.lk[s]
 
+\* @type: ($node, Str) => $node;
 AddGate(n, t) == [n EXCEPT !.gate = @ \cup {t}]
+\* @type: ($node, Str) => $node;
 RemoveGate(n, t) == [n EXCEPT !.gate = @ \ {t}]
 
 -----------------------------------------------------------------------------
+\* @typeAlias: leaf = { lk: Str -> Set(Str), wr: Str -> Str, seq: Int };
+\* @typeAlias: node = { gate: Set(Str), seq: Int };
+\* @typeAlias: rec = { st: Str, locks: Set(Str), writes: Set(Str) };
+\* @typeAlias: msg = { from: <<Str, Str>>, obj: Str, lexp: $leaf, lnew: $leaf, nexp: $node, nnew: $node, rexp: $rec, rnew: $rec, copy: Int };
+\* @typeAlias: own = { pc: Str, rep: Str, stage: Int, leaf: $leaf, node: $node, exp: $leaf, inDoubt: $leaf, nexp: $node, nInDoubt: $node, admission: Str, guarded: Bool, active: Bool, unresolved: Bool, mayLand: Bool, pendObs: Bool, commitWrite: Str, commitCreate: Bool, sawPending: Bool, createMayLand: Bool, writeMayLand: Bool, commitCreateMayLand: Bool, recSt: Str, knownFinal: Bool, trans: Str, outcome: Str };
+\* @typeAlias: ref = { pc: Str, rep: Str, creates: Int, stop: Bool };
+\* @typeAlias: pre = { pc: Str, rep: Str, trans: Str, new: $rec };
+\* @typeAlias: hist = { written: Bool, committed: Bool, abortSide: Bool, final: Bool, pendingAfterFinal: Bool, pendingAfterCommit: Bool };
+\* @typeAlias: rd = { pc: Str, reads: Int, req: Str, snap: $leaf, afterNva: Bool, cache: $leaf, cacheAfterNva: Bool, fst: Str, nva: Bool, misses: Int, w: Str, v: Str, lw: Str, dropped: Bool };
+RecordLifecycle_aliases == TRUE
+
 VARIABLES
+    \* @type: $leaf;
     leaf,   \* The stored leaf.
+    \* @type: $node;
     node,   \* The stored node that holds the structural gate.
+    \* @type: Str -> $rec;
     rec,    \* rec[t]: the stored record of t.
-    msgs,   \* The mutations in flight, as a bag: msgs[m] copies of m.
+    \* @type: Set($msg);
+    msgs,   \* The mutations in flight (see Copies).
+    \* @type: Int;
     budget, \* The number of mutations that the run can still send.
+    \* @type: Str -> $own;
     own,    \* own[t]: the owner state of t on its database instance.
+    \* @type: Str -> $ref;
     ref,    \* ref[t]: the lease refresher of t.
+    \* @type: Str -> $pre;
     pre,    \* pre[t]: a local preemption of t (preempt_tx).
+    \* @type: { pc: Str, leaf: $leaf, node: $node };
     peer,   \* A writer on another database instance.
+    \* @type: { pc: Str, t: Str, obs: $rec, rep: Str };
     gc,     \* The GC of any database instance.
+    \* @type: Str -> $hist;
     hist,   \* hist[t]: history variables, for the invariants only.
+    \* @type: { n: Int, live: Set(Str) };
     env,    \* The other writers of WKey, and which of their records exist.
+    \* @type: $rd;
     rd,     \* A reader on another instance, with its leaf cache and its final-status cache.
+    \* @type: { pc: Str, known: Bool, node: $node };
     hp      \* A directory locker on another instance that helps a claim holder.
 
 vars == <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, rd, hp>>
 
 \* The sender of a mutation. A sender waits for at most one mutation. When it
 \* stops waiting, its mutation becomes an orphan, which can still land.
+\* @type: (Str) => <<Str, Str>>;
 OwnTag(t) == <<"own", t>>
+\* @type: (Str) => <<Str, Str>>;
 RefTag(t) == <<"ref", t>>
+\* @type: (Str) => <<Str, Str>>;
 PreTag(t) == <<"pre", t>>
-GcTag == <<"gc">>
-Orphan == <<"orphan">>
+\* @type: <<Str, Str>>;
+GcTag == <<"gc", "">>
+\* @type: <<Str, Str>>;
+Orphan == <<"orphan", "">>
 
 InitOwner ==
     [pc |-> "init",
@@ -155,8 +219,10 @@ InitOwner ==
      stage |-> 1,               \* The lock member that the owner sends.
      leaf |-> InitLeaf,         \* The cached leaf observation.
      node |-> InitNode,         \* The cached node observation.
-     exp |-> NoObs,             \* The object that the last claim CAS expected.
-     inDoubt |-> NoObs,         \* The object that an in-doubt CAS expected.
+     exp |-> NoLeaf,            \* The leaf that the last lock CAS expected.
+     inDoubt |-> NoLeaf,        \* The leaf that an in-doubt lock CAS expected.
+     nexp |-> NoNode,           \* The node that the last gate CAS expected.
+     nInDoubt |-> NoNode,       \* The node that an in-doubt gate CAS expected.
      admission |-> "open",      \* OwnerAdmission
      guarded |-> FALSE,         \* An owner operation was opened (OwnerOperations::Guarded).
      active |-> FALSE,          \* An owner operation is active.
@@ -199,7 +265,7 @@ Init ==
     /\ leaf = InitLeaf
     /\ node = InitNode
     /\ rec = [t \in Tx |-> Missing]
-    /\ msgs = [m \in {} |-> 0]
+    /\ msgs = {}
     /\ budget = MaxMsgs
     /\ own = [t \in Tx |-> InitOwner]
     /\ ref = [t \in Tx |-> InitRef]
@@ -214,53 +280,73 @@ Init ==
     /\ rd = InitRd
     /\ hp = InitHp
 
-Cur(obj) ==
-    CASE obj = "leaf" -> leaf
-      [] obj = "node" -> node
-      [] OTHER -> rec[obj]
+\* The mutations in flight are a set of messages. A message holds the part of
+\* its object (leaf, node, or record), and dummy values in the other parts.
+\* Equal mutations in flight are copies 1..k of one content, so the set is a
+\* bag of contents: a new copy takes the next number, and only the top copy
+\* lands or drops.
+\* @type: ($msg) => $msg;
+Content(m) == [m EXCEPT !.copy = 0]
+\* @type: ($msg) => Int;
+Copies(c) == Cardinality({x \in msgs : Content(x) = c})
+\* @type: ($msg) => Bool;
+Top(m) == m.copy = Copies(Content(m))
 
-\* A bag keeps two equal mutations in flight as two copies.
-BagAdd(b, m) == IF m \in DOMAIN b THEN [b EXCEPT ![m] = @ + 1] ELSE b @@ (m :> 1)
-BagRemove(b, m) ==
-    IF b[m] = 1 THEN [x \in DOMAIN b \ {m} |-> b[x]] ELSE [b EXCEPT ![m] = @ - 1]
-
-\* The sender from sends a mutation of obj that expects exp and writes new.
-Send(from, obj, exp, new) ==
+\* @type: ($msg) => Bool;
+SendMsg(c) ==
     /\ budget > 0
-    /\ msgs' = BagAdd(msgs, [from |-> from, obj |-> obj, exp |-> exp, new |-> new])
+    /\ msgs' = msgs \cup {[c EXCEPT !.copy = Copies(c) + 1]}
     /\ budget' = budget - 1
+\* The sender from sends a mutation that expects exp and writes new.
+\* @type: (<<Str, Str>>, $leaf, $leaf) => Bool;
+SendL(from, exp, new) ==
+    SendMsg([from |-> from, obj |-> "leaf", lexp |-> exp, lnew |-> new,
+             nexp |-> NoNode, nnew |-> NoNode, rexp |-> Missing, rnew |-> Missing, copy |-> 0])
+\* @type: (<<Str, Str>>, $node, $node) => Bool;
+SendN(from, exp, new) ==
+    SendMsg([from |-> from, obj |-> "node", lexp |-> NoLeaf, lnew |-> NoLeaf,
+             nexp |-> exp, nnew |-> new, rexp |-> Missing, rnew |-> Missing, copy |-> 0])
+\* @type: (<<Str, Str>>, Str, $rec, $rec) => Bool;
+SendR(from, t, exp, new) ==
+    SendMsg([from |-> from, obj |-> t, lexp |-> NoLeaf, lnew |-> NoLeaf,
+             nexp |-> NoNode, nnew |-> NoNode, rexp |-> exp, rnew |-> new, copy |-> 0])
 
 \* The sender stops waiting. The result is in doubt. A sender has at most one
-\* mutation in flight under its own tag.
+\* mutation in flight under its own tag. It becomes the next copy of the
+\* orphan content.
+\* @type: (<<Str, Str>>) => Bool;
 StopWaiting(from) ==
-    msgs' = IF \E m \in DOMAIN msgs : m.from = from
-            THEN LET m == CHOOSE x \in DOMAIN msgs : x.from = from
-                 IN BagAdd(BagRemove(msgs, m), [m EXCEPT !.from = Orphan])
-            ELSE msgs
+    msgs' = {IF x.from = from
+             THEN LET c == [Content(x) EXCEPT !.from = Orphan]
+                  IN [c EXCEPT !.copy = Copies(c) + 1]
+             ELSE x : x \in msgs}
 
 -----------------------------------------------------------------------------
 (* Backend *)
 
 \* A mutation lands. Its sender gets the result, unless it stopped waiting.
+\* @type: ($msg) => Bool;
 Land(m) ==
-    LET ok == Cur(m.obj) = m.exp
+    LET ok == CASE m.obj = "leaf" -> leaf = m.lexp
+                [] m.obj = "node" -> node = m.nexp
+                [] OTHER -> rec[m.obj] = m.rexp
         rep == IF ok THEN "ok" ELSE "rej"
         isRec == m.obj \notin {"leaf", "node"}
     IN
-    /\ msgs' = BagRemove(msgs, m)
-    /\ leaf' = IF ok /\ m.obj = "leaf" THEN m.new ELSE leaf
-    /\ node' = IF ok /\ m.obj = "node" THEN m.new ELSE node
+    /\ msgs' = msgs \ {m}
+    /\ leaf' = IF ok /\ m.obj = "leaf" THEN m.lnew ELSE leaf
+    /\ node' = IF ok /\ m.obj = "node" THEN m.nnew ELSE node
     /\ IF ok /\ isRec
-       THEN /\ rec' = [rec EXCEPT ![m.obj] = m.new]
+       THEN /\ rec' = [rec EXCEPT ![m.obj] = m.rnew]
             /\ hist' = [hist EXCEPT ![m.obj] =
-                 [written |-> @.written \/ m.new.st # "Missing",
-                  committed |-> @.committed \/ m.new.st = "Committed",
-                  abortSide |-> @.abortSide \/ m.new.st \in {"Aborted", "Wounded"},
-                  final |-> @.final \/ m.new.st \in FinalStatuses,
+                 [written |-> @.written \/ m.rnew.st # "Missing",
+                  committed |-> @.committed \/ m.rnew.st = "Committed",
+                  abortSide |-> @.abortSide \/ m.rnew.st \in {"Aborted", "Wounded"},
+                  final |-> @.final \/ m.rnew.st \in FinalStatuses,
                   pendingAfterFinal |-> @.pendingAfterFinal \/
-                                        (m.new.st = "Pending" /\ @.final),
+                                        (m.rnew.st = "Pending" /\ @.final),
                   pendingAfterCommit |-> @.pendingAfterCommit \/
-                                         (m.new.st = "Pending" /\ @.committed)]]
+                                         (m.rnew.st = "Pending" /\ @.committed)]]
        ELSE UNCHANGED <<rec, hist>>
     /\ own' = [t \in Tx |-> IF m.from = OwnTag(t) THEN [own[t] EXCEPT !.rep = rep] ELSE own[t]]
     /\ ref' = [t \in Tx |-> IF m.from = RefTag(t) THEN [ref[t] EXCEPT !.rep = rep] ELSE ref[t]]
@@ -269,28 +355,33 @@ Land(m) ==
     /\ UNCHANGED <<budget, peer, env, rd, hp>>
 
 \* A mutation never lands.
+\* @type: ($msg) => Bool;
 Drop(m) ==
-    /\ msgs' = BagRemove(msgs, m)
+    /\ msgs' = msgs \ {m}
     /\ UNCHANGED <<leaf, node, rec, budget, own, ref, pre, peer, gc, hist, env, rd, hp>>
 
 -----------------------------------------------------------------------------
 (* The owner lifecycle: OwnerLifecycle in glassdb-trans/src/monitor.rs.    *)
 
+\* @type: (Str, $own) => Bool;
 SetOwn(t, o) == own' = [own EXCEPT ![t] = o]
 
 \* record_durable_observation: the instance keeps the abort-side status that
 \* it wrote or saw (known_final_status), and the owner keeps a wound.
+\* @type: ($own, $rec) => $own;
 KnowFinal(o, r) ==
     [o EXCEPT !.knownFinal = @ \/ r.st \in AbortSide,
               !.recSt = IF r.st \in {"Wounded", "BlindWounded"} THEN r.st ELSE @]
 
 \* OwnerRetirementProof
+\* @type: ($own) => Str;
 Retirement(o) ==
     IF ~o.guarded THEN "Internal"
     ELSE IF ~o.active /\ ~o.unresolved THEN "Guarded"
     ELSE "Unavailable"
 
 \* commit_write_fenced in OwnerLifecycle::close.
+\* @type: ($own) => Bool;
 CommitFenced(o) ==
     \/ o.commitWrite = "NotStarted"
     \/ ~o.commitCreateMayLand /\ (o.commitWrite = "Lost" \/ o.recSt = "Wounded")
@@ -299,6 +390,7 @@ CommitFenced(o) ==
 \* worker that sends its pending create again goes back to "init" for one
 \* step. The resend does not read admission, so a preemption in that step is
 \* the same as one just before or after it.
+\* @type: ($own) => Bool;
 Engaged(o) == o.pc # "init"
 
 StopRefresh(t) ==
@@ -306,9 +398,10 @@ StopRefresh(t) ==
 
 \* The end of a commit pass with an error. A CAS that is still in doubt keeps
 \* the owner operation unresolved (ADR-105).
+\* @type: ($own) => $own;
 EndPass(o) ==
     [o EXCEPT !.pc = "abort", !.active = FALSE,
-              !.unresolved = @ \/ (FixInDoubtUnresolved /\ o.inDoubt # NoObs)]
+              !.unresolved = @ \/ (FixInDoubtUnresolved /\ o.inDoubt # NoLeaf)]
 
 -----------------------------------------------------------------------------
 (* Key owner. Maps to the commit pass in glassdb-trans/src/algo.rs and the *)
@@ -318,17 +411,19 @@ EndPass(o) ==
 \* lists the locks before it sends the CAS (ADR-095), so its records name
 \* them. A round stages no member that adds holders of an identity that the
 \* instance knows as final (#196).
+\* @type: (Str, $own, $leaf) => Bool;
 SendLock(t, o, l) ==
     IF FixNoStageForFinal /\ o.knownFinal
     THEN SetOwn(t, EndPass(o)) /\ UNCHANGED <<msgs, budget>>
-    ELSE /\ Send(OwnTag(t), "leaf", l, Bump(AddLocks(l, t, StageSlots(o.stage))))
+    ELSE /\ SendL(OwnTag(t), l, Bump(AddLocks(l, t, StageSlots(o.stage))))
          /\ SetOwn(t, [o EXCEPT !.pc = "lockWait", !.rep = "none", !.leaf = l, !.exp = l])
 
 \* The lock member of the current stage holds its slots.
+\* @type: ($own, $leaf) => $own;
 Locked(o, l) ==
     IF o.stage < LockStages
-    THEN [o EXCEPT !.pc = "stage", !.stage = @ + 1, !.leaf = l, !.inDoubt = NoObs]
-    ELSE [o EXCEPT !.pc = "locked", !.leaf = l, !.inDoubt = NoObs]
+    THEN [o EXCEPT !.pc = "stage", !.stage = @ + 1, !.leaf = l, !.inDoubt = NoLeaf]
+    ELSE [o EXCEPT !.pc = "locked", !.leaf = l, !.inDoubt = NoLeaf]
 
 \* The commit pass opens its owner operation, and the refresher starts.
 OwnerStart(t) ==
@@ -357,7 +452,7 @@ OwnerStageMerged(t) ==
     /\ o.knownFinal
     /\ ~FixNoStageForFinal
     /\ t \in leaf.lk[Mem]
-    /\ Send(OwnTag(t), "leaf", leaf, Bump(AddLocks(swept, t, StageSlots(o.stage))))
+    /\ SendL(OwnTag(t), leaf, Bump(AddLocks(swept, t, StageSlots(o.stage))))
     /\ SetOwn(t, [o EXCEPT !.pc = "lockWait", !.rep = "none", !.leaf = leaf, !.exp = leaf])
     /\ UNCHANGED <<leaf, node, rec, ref, pre, peer, gc, hist, env, rd, hp>>
 
@@ -388,11 +483,11 @@ OwnerReload(t) ==
     /\ IF Holds(l, t, StageSlots(o.stage))
        THEN SetOwn(t, Locked(o, l)) /\ UNCHANGED <<msgs, budget>>
        ELSE IF FixNodeSeq /\ o.inDoubt = l
-       THEN /\ Send(OwnTag(t), "leaf", l, Bump(l))
+       THEN /\ SendL(OwnTag(t), l, Bump(l))
             /\ SetOwn(t, [o EXCEPT !.pc = "fenceWait", !.rep = "none", !.leaf = l])
        \* A changed leaf fences the CAS. Without a node sequence, the round
        \* takes this as proof, but an earlier state can come back.
-       ELSE SendLock(t, [o EXCEPT !.inDoubt = NoObs], l)
+       ELSE SendLock(t, [o EXCEPT !.inDoubt = NoLeaf], l)
     /\ UNCHANGED <<leaf, node, rec, ref, pre, peer, gc, hist, env, rd, hp>>
 
 OwnerFenceEnd(t) ==
@@ -412,7 +507,7 @@ OwnerWriteBack(t) ==
     LET o == own[t] IN
     /\ o.pc = "wb"
     /\ IF Names(leaf, t)
-       THEN /\ Send(OwnTag(t), "leaf", leaf, Bump(WriteBack(leaf, t, Writes(t))))
+       THEN /\ SendL(OwnTag(t), leaf, Bump(WriteBack(leaf, t, Writes(t))))
             /\ SetOwn(t, [o EXCEPT !.pc = "wbWait", !.rep = "none"])
        ELSE /\ SetOwn(t, [o EXCEPT !.pc = "done"])
             /\ UNCHANGED <<msgs, budget>>
@@ -435,7 +530,7 @@ OwnerWriteBackEnd(t) ==
 WorkerRecord(t) ==
     /\ t \in ClaimTx
     /\ own[t].pc = "init"
-    /\ Send(OwnTag(t), t, Missing, PendingRec(t))
+    /\ SendR(OwnTag(t), t, Missing, PendingRec(t))
     /\ SetOwn(t, [own[t] EXCEPT !.pc = "wRecWait", !.rep = "none"])
     /\ ref' = [ref EXCEPT ![t].creates = @ + 1]
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
@@ -471,9 +566,10 @@ WorkerOp(t) ==
                  ELSE [o EXCEPT !.pc = "wGate", !.active = TRUE, !.guarded = TRUE])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
+\* @type: (Str, $own, $node) => Bool;
 SendGate(t, o, n) ==
-    /\ Send(OwnTag(t), "node", n, ClaimBump(AddGate(n, t)))
-    /\ SetOwn(t, [o EXCEPT !.pc = "wGateWait", !.rep = "none", !.node = n, !.exp = n])
+    /\ SendN(OwnTag(t), n, ClaimBump(AddGate(n, t)))
+    /\ SetOwn(t, [o EXCEPT !.pc = "wGateWait", !.rep = "none", !.node = n, !.nexp = n])
 
 WorkerGate(t) ==
     /\ own[t].pc = "wGate"
@@ -485,13 +581,13 @@ WorkerGateReply(t) ==
     /\ o.pc = "wGateWait"
     /\ o.rep # "none"
     /\ SetOwn(t, IF o.rep = "ok"
-                 THEN [o EXCEPT !.pc = "wWork", !.inDoubt = NoObs]
+                 THEN [o EXCEPT !.pc = "wWork", !.nInDoubt = NoNode]
                  ELSE [o EXCEPT !.pc = "wGateReload"])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
 WorkerGateInDoubt(t) ==
     /\ own[t].pc = "wGateWait"
-    /\ SetOwn(t, [own[t] EXCEPT !.pc = "wGateReload", !.inDoubt = own[t].exp])
+    /\ SetOwn(t, [own[t] EXCEPT !.pc = "wGateReload", !.nInDoubt = own[t].nexp])
     /\ UNCHANGED <<leaf, node, rec, budget, ref, pre, peer, gc, hist, env, rd, hp>>
     /\ StopWaiting(OwnTag(t))
 
@@ -504,15 +600,15 @@ WorkerGateReload(t) ==
     IN
     /\ o.pc = "wGateReload"
     /\ IF t \in n.gate
-       THEN SetOwn(t, [o EXCEPT !.pc = "wWork", !.node = n, !.inDoubt = NoObs])
+       THEN SetOwn(t, [o EXCEPT !.pc = "wWork", !.node = n, !.nInDoubt = NoNode])
             /\ UNCHANGED <<msgs, budget>>
-       ELSE IF ~FixGateFence /\ o.inDoubt # NoObs
+       ELSE IF ~FixGateFence /\ o.nInDoubt # NoNode
        THEN SetOwn(t, [o EXCEPT !.pc = "wEnd", !.mayLand = FALSE])
             /\ UNCHANGED <<msgs, budget>>
-       ELSE IF FixClaimSeq /\ o.inDoubt = n
-       THEN /\ Send(OwnTag(t), "node", n, ClaimBump(n))
+       ELSE IF FixClaimSeq /\ o.nInDoubt = n
+       THEN /\ SendN(OwnTag(t), n, ClaimBump(n))
             /\ SetOwn(t, [o EXCEPT !.pc = "wFenceWait", !.rep = "none", !.node = n])
-       ELSE SendGate(t, [o EXCEPT !.inDoubt = NoObs], n)
+       ELSE SendGate(t, [o EXCEPT !.nInDoubt = NoNode], n)
     /\ UNCHANGED <<leaf, node, rec, ref, pre, peer, gc, hist, env, rd, hp>>
 
 WorkerFenceEnd(t) ==
@@ -525,7 +621,7 @@ WorkerFenceEnd(t) ==
 \* MutationInDoubt.
 WorkerGateGiveUp(t) ==
     /\ own[t].pc = "wGateReload"
-    /\ SetOwn(t, [own[t] EXCEPT !.pc = "wEnd", !.mayLand = own[t].inDoubt # NoObs])
+    /\ SetOwn(t, [own[t] EXCEPT !.pc = "wEnd", !.mayLand = own[t].nInDoubt # NoNode])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
 \* release_gate, from the current node.
@@ -533,7 +629,7 @@ WorkerRelease(t) ==
     LET o == own[t] IN
     /\ o.pc = "wWork"
     /\ IF t \in node.gate
-       THEN /\ Send(OwnTag(t), "node", node, ClaimBump(RemoveGate(node, t)))
+       THEN /\ SendN(OwnTag(t), node, ClaimBump(RemoveGate(node, t)))
             /\ SetOwn(t, [o EXCEPT !.pc = "wRelWait", !.rep = "none"])
        ELSE /\ SetOwn(t, [o EXCEPT !.pc = "wEnd", !.mayLand = FALSE])
             /\ UNCHANGED <<msgs, budget>>
@@ -582,7 +678,7 @@ OwnerCommit(t) ==
     /\ IF o.admission = "closed" \/ (FixPendingCreateGuard /\ ref[t].creates > 0)
        THEN /\ SetOwn(t, [o EXCEPT !.pc = "abort", !.active = FALSE])
             /\ UNCHANGED <<msgs, budget>>
-       ELSE /\ Send(OwnTag(t), t, exp, CommittedRec(t))
+       ELSE /\ SendR(OwnTag(t), t, exp, CommittedRec(t))
             /\ SetOwn(t, [o EXCEPT !.pc = "commitWait", !.rep = "none",
                                    !.commitWrite = "InFlight",
                                    !.commitCreate = ~o.pendObs,
@@ -590,6 +686,7 @@ OwnerCommit(t) ==
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
 \* The end of persist_committed_record, and of the commit pass.
+\* @type: ($own, Str, Str, Str) => $own;
 CommitEnd(o, outcome, write, next) ==
     [o EXCEPT !.pc = next, !.outcome = outcome, !.commitWrite = write,
               !.active = FALSE,
@@ -641,7 +738,7 @@ OwnerCommitRead(t) ==
          [] st = "Missing" ->
               SetOwn(t, CommitEnd(o, "InDoubt", "Finished", "done")) /\ UNCHANGED <<msgs, budget>>
          [] st = "Pending" ->
-              /\ Send(OwnTag(t), t, PendingRec(t), CommittedRec(t))
+              /\ SendR(OwnTag(t), t, PendingRec(t), CommittedRec(t))
               /\ SetOwn(t, [o EXCEPT !.pc = "commitWait", !.rep = "none",
                                      !.commitCreate = FALSE, !.sawPending = TRUE,
                                      !.pendObs = TRUE])
@@ -664,6 +761,7 @@ OwnerClose(t) ==
 
 \* classify_abort_observation: the record that a transition writes on r, or
 \* r itself when the transition is settled.
+\* @type: (Str, $rec, Str) => $rec;
 AbortTarget(trans, r, t) ==
     IF trans = "WoundIfPresent" /\ r.st = "Missing" THEN r
     ELSE IF trans = "Acknowledge"
@@ -680,7 +778,7 @@ OwnerAbortStep(t) ==
     /\ o.pc = "abortStep"
     /\ IF new = rec[t]
        THEN SetOwn(t, [o EXCEPT !.pc = "done"]) /\ UNCHANGED <<msgs, budget>>
-       ELSE /\ Send(OwnTag(t), t, rec[t], new)
+       ELSE /\ SendR(OwnTag(t), t, rec[t], new)
             /\ SetOwn(t, [o EXCEPT !.pc = "abortWait", !.rep = "none"])
     /\ UNCHANGED <<leaf, node, rec, ref, pre, peer, gc, hist, env, rd, hp>>
 
@@ -717,7 +815,7 @@ PreStep(t) ==
        THEN /\ pre' = [pre EXCEPT ![t].pc = "done"]
             /\ SetOwn(t, KnowFinal(own[t], rec[t]))
             /\ UNCHANGED <<msgs, budget>>
-       ELSE /\ Send(PreTag(t), t, rec[t], new)
+       ELSE /\ SendR(PreTag(t), t, rec[t], new)
             /\ pre' = [pre EXCEPT ![t].pc = "wait", ![t].rep = "none", ![t].new = new]
             /\ UNCHANGED own
     /\ UNCHANGED <<leaf, node, rec, ref, peer, gc, hist, env, rd, hp>>
@@ -740,7 +838,7 @@ PreEnd(t) ==
 RefCreate(t) ==
     /\ ref[t].pc = "run"
     /\ ~own[t].pendObs
-    /\ Send(RefTag(t), t, Missing, PendingRec(t))
+    /\ SendR(RefTag(t), t, Missing, PendingRec(t))
     /\ ref' = [ref EXCEPT ![t].pc = "wait", ![t].rep = "none",
                           ![t].creates = @ + 1]
     /\ UNCHANGED <<leaf, node, rec, own, pre, peer, gc, hist, env, rd, hp>>
@@ -778,9 +876,10 @@ RefInDoubt(t) ==
 
 \* The wound of a holder that has no final status: a blind wound of a
 \* missing record, or a wound of a pending one.
+\* @type: (Str, $rec) => Bool;
 PeerWound(t, r) ==
-    IF r.st = "Missing" THEN Send(Orphan, t, Missing, WoundRec("BlindWounded"))
-    ELSE Send(Orphan, t, r, WoundRec("Wounded"))
+    IF r.st = "Missing" THEN SendR(Orphan, t, Missing, WoundRec("BlindWounded"))
+    ELSE SendR(Orphan, t, r, WoundRec("Wounded"))
 
 PeerObserve ==
     /\ peer.pc = "idle"
@@ -797,10 +896,10 @@ PeerResolve(t, k) ==
     /\ peer.pc = "seen"
     /\ t \in l.lk[k]
     /\ CASE r.st \in {"Missing", "Pending"} -> PeerWound(t, r)
-         [] r.st = "Committed" -> Send(Orphan, "leaf", l, Bump(HelpForward(l, t, k, r.writes)))
+         [] r.st = "Committed" -> SendL(Orphan, l, Bump(HelpForward(l, t, k, r.writes)))
          \* Remove every lock of a holder with an abort-side status
          \* (sweep_aborted_holders).
-         [] OTHER -> Send(Orphan, "leaf", l, Bump(RemoveLocks(l, t, Slots)))
+         [] OTHER -> SendL(Orphan, l, Bump(RemoveLocks(l, t, Slots)))
     /\ peer' = [peer EXCEPT !.pc = "idle"]
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, gc, hist, env, rd, hp>>
 
@@ -814,7 +913,7 @@ PeerResolveGate(t) ==
     /\ peer.pc = "seen"
     /\ t \in n.gate
     /\ IF r.st \in {"Missing", "Pending"} THEN PeerWound(t, r)
-       ELSE Send(Orphan, "node", n, ClaimBump(RemoveGate(n, t)))
+       ELSE SendN(Orphan, n, ClaimBump(RemoveGate(n, t)))
     /\ peer' = [peer EXCEPT !.pc = "idle"]
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, gc, hist, env, rd, hp>>
 
@@ -850,6 +949,7 @@ RT == CHOOSE t \in KeyTx : TRUE
 
 \* The first no-value requirement of the entry is a fresh barrier after the
 \* observation. No load before it reaches it.
+\* @type: ($rd) => $rd;
 SetNva(r) ==
     IF r.nva THEN r
     ELSE [r EXCEPT !.nva = TRUE, !.afterNva = FALSE, !.cacheAfterNva = FALSE]
@@ -857,6 +957,7 @@ SetNva(r) ==
 \* FinalStatusCache::insert: an Aborted entry is not replaced by a wound, and a
 \* Committed entry is not replaced by a blind wound. A blind wound has a
 \* no-value requirement.
+\* @type: ($rd, Str) => $rd;
 Remember(r, st) ==
     IF \/ r.fst = "Aborted" /\ st \in {"Wounded", "BlindWounded"}
        \/ r.fst = "Committed" /\ st = "BlindWounded"
@@ -876,11 +977,13 @@ Learned(t) ==
     IF rd.fst = "none" /\ rec[t].st \in FinalStatuses THEN Remember(rd, rec[t].st) ELSE rd
 
 \* A blind wound, or a reclaimed commit, has no value after the requirement.
+\* @type: ($rd, Str) => Bool;
 NoValue(r, st) ==
     \/ st = "BlindWounded"
     \/ FixNoValueRule /\ st = "Committed" /\ r.nva
 
 \* ValidateRetry: load again at a fresh barrier.
+\* @type: ($rd) => $rd;
 Retry(r) == [r EXCEPT !.pc = "load", !.req = "fresh"]
 
 \* The instance fills its leaf cache. A stale view keeps an older leaf.
@@ -921,7 +1024,9 @@ RdHolder ==
         cur == l.wr[WKey]
         st == Status(t)
         r == Learned(t)
+        \* @type: ($rd, Str) => $rd;
         toWriter(x, w) == [x EXCEPT !.pc = "writer", !.w = w]
+        \* @type: ($rd) => $rd;
         drop(x) == [toWriter(x, cur) EXCEPT !.dropped = @ \/ hist[t].committed]
     IN
     /\ rd.pc = "holder"
@@ -950,7 +1055,9 @@ RdWriter ==
     LET t == RT
         w == rd.w
         r == Learned(t)
+        \* @type: ($rd, Str) => $rd;
         done(x, v) == [x EXCEPT !.pc = "done", !.v = v, !.lw = w]
+        \* @type: ($rd) => $rd;
         miss(x) == IF FixResolveAgain \/ x.misses = 0
                    THEN Retry([x EXCEPT !.misses = 1])
                    ELSE done(x, NoWriter)
@@ -1005,7 +1112,7 @@ HpHelp ==
     /\ hp.known
     /\ t \in n.gate
     /\ IF st = "Committed"
-       THEN Send(Orphan, "node", n, ClaimBump(RemoveGate(n, t)))
+       THEN SendN(Orphan, n, ClaimBump(RemoveGate(n, t)))
        ELSE UNCHANGED <<msgs, budget>>
     /\ hp' = [hp EXCEPT !.pc =
                 IF st \in {"Committed", "Missing"} \/ (st = "BlindWounded" /\ FixHelpReclaimed)
@@ -1044,7 +1151,7 @@ GcRelease ==
     /\ gc.pc = "release"
     /\ IF held = {}
        THEN gc' = [gc EXCEPT !.pc = "releaseGate"] /\ UNCHANGED <<msgs, budget>>
-       ELSE /\ Send(GcTag, "leaf", leaf, Bump(RemoveLocks(leaf, t, held)))
+       ELSE /\ SendL(GcTag, leaf, Bump(RemoveLocks(leaf, t, held)))
             /\ gc' = [gc EXCEPT !.pc = "relWait", !.rep = "none"]
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, peer, hist, env, rd, hp>>
 
@@ -1062,7 +1169,7 @@ GcReleaseGate ==
     LET t == gc.t IN
     /\ gc.pc = "releaseGate"
     /\ IF Gate \in gc.obs.locks /\ t \in node.gate
-       THEN /\ Send(GcTag, "node", node, ClaimBump(RemoveGate(node, t)))
+       THEN /\ SendN(GcTag, node, ClaimBump(RemoveGate(node, t)))
             /\ gc' = [gc EXCEPT !.pc = "relGateWait", !.rep = "none"]
        ELSE gc' = [gc EXCEPT !.pc = "delete"] /\ UNCHANGED <<msgs, budget>>
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, peer, hist, env, rd, hp>>
@@ -1078,13 +1185,13 @@ GcReleaseGateEnd ==
 \* Delete the exact revision that the status read saw.
 GcDelete ==
     /\ gc.pc = "delete"
-    /\ Send(Orphan, gc.t, gc.obs, Missing)
+    /\ SendR(Orphan, gc.t, gc.obs, Missing)
     /\ gc' = [gc EXCEPT !.pc = "idle"]
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, peer, hist, env, rd, hp>>
 
 -----------------------------------------------------------------------------
 Next ==
-    \/ \E m \in DOMAIN msgs : Land(m) \/ Drop(m)
+    \/ \E m \in msgs : Top(m) /\ (Land(m) \/ Drop(m))
     \/ \E t \in KeyTx :
         \/ OwnerStart(t) \/ OwnerStage(t) \/ OwnerStageMerged(t)
         \/ OwnerLockReply(t) \/ OwnerLockInDoubt(t)
@@ -1184,7 +1291,7 @@ NotPendingAfterAbort == \A t \in Tx : ~(hist[t].pendingAfterFinal /\ ~hist[t].co
 NotPinned == \A t \in Tx : ~(own[t].trans = "EnsureWounded" /\ rec[t].st \in {"Wounded", "BlindWounded"})
 \* A local preemption wounds the identity while its claim CAS is in doubt.
 NotPreemptedInDoubt ==
-    \A t \in Tx : ~(pre[t].pc = "done" /\ own[t].inDoubt # NoObs /\ rec[t].st = "Wounded")
+    \A t \in Tx : ~(pre[t].pc = "done" /\ own[t].nInDoubt # NoNode /\ rec[t].st = "Wounded")
 \* The instance knows the identity as final while the identity holds the
 \* membership lock and has a lock member to send.
 NotFinalBeforeStage ==
