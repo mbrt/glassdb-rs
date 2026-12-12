@@ -629,12 +629,14 @@ OwnerCommitRead(t) ==
          [] st \in {"Aborted", "Wounded"} ->
               SetOwn(t, KnowFinal(CommitEnd(o, "Lost", "Lost", "abort"), rec[t]))
               /\ UNCHANGED <<msgs, budget>>
-         [] st = "BlindWounded" /\ o.sawPending /\ FixBlindReadBack ->
-              SetOwn(t, CommitEnd(o, "Committed", "Finished", "done")) /\ UNCHANGED <<msgs, budget>>
-         [] st = "BlindWounded" /\ o.createMayLand /\ FixBlindReadBack ->
-              SetOwn(t, CommitEnd(o, "InDoubt", "Finished", "done")) /\ UNCHANGED <<msgs, budget>>
+         \* The guards of a CASE must exclude each other: if two hold, TLA+
+         \* leaves the choice open, and only TLC takes the first one.
          [] st = "BlindWounded" ->
-              SetOwn(t, KnowFinal(CommitEnd(o, "Lost", "Lost", "abort"), rec[t]))
+              /\ SetOwn(t, IF o.sawPending /\ FixBlindReadBack
+                           THEN CommitEnd(o, "Committed", "Finished", "done")
+                           ELSE IF o.createMayLand /\ FixBlindReadBack
+                           THEN CommitEnd(o, "InDoubt", "Finished", "done")
+                           ELSE KnowFinal(CommitEnd(o, "Lost", "Lost", "abort"), rec[t]))
               /\ UNCHANGED <<msgs, budget>>
          [] st = "Missing" ->
               SetOwn(t, CommitEnd(o, "InDoubt", "Finished", "done")) /\ UNCHANGED <<msgs, budget>>
