@@ -17,7 +17,8 @@ PCT sweeps seldom find.
 
 `make test-formal` runs `hack/tla/check.sh`. The script downloads
 `tla2tools.jar` 1.7.4 into `target/tla`, and it checks every config in
-`spec/tla`. It needs Java 11 or later. It is not part of `make test`.
+`spec/tla` and `spec/apalache`. It needs Java 11 or later. It is not part of
+`make test`.
 
 Each config states its expected result in a `\* expect:` line:
 
@@ -31,7 +32,7 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of
 each run, with the counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 23 minutes on 22 cores. The base configs
+The full suite takes about 25 minutes on 22 cores. The base configs
 take most of it.
 
 ## What the model contains
@@ -195,36 +196,36 @@ reached, and it expects a violation:
 
 TLC checks every interleaving up to `MaxMsgs` mutations. For one property, an
 inductive invariant removes that bound on the history: `NoHolderWithoutRecord`
-holds after any number of steps on the phase 1 slice.
+holds after any number of steps on a slice of the model.
 
 ### What is proved
 
-`spec/apalache/Core.tla` is the phase 1 model (commit `2ff759b02`): one key
-identity on one leaf with two keys, its record, the refresher, a peer, and
-GC. It has no membership lock, gates, reader, or local preemption. Its header
-lists how it differs from that commit. Two of the differences are reductions
-of the model:
+The proof runs on `spec/tla/RecordLifecycle.tla` itself. The constants of
+`spec/apalache/RecordLemmas.cfg` (and `SliceConstInit` in
+`spec/apalache/RecordInd.tla`) choose the slice: one key identity with one
+lock stage, two keys and the membership lock, its record, the refresher, a
+peer, one other writer, and GC. There is no claim identity, local
+preemption, reader, or directory locker.
 
-- The mutations in flight are a set, not a bag. Two equal leaf mutations can
-  never both land, because the node sequence changes. A second copy of a
-  record mutation can only write a record again. So the set loses no
-  violation of `NoHolderWithoutRecord`.
-- The identity is the string `"t1"`, not a model value.
-
-`spec/apalache/CoreLemmas.tla` defines `IndInv`: a type invariant,
+`spec/apalache/RecordLemmas.tla` defines `IndInv`: a type invariant,
 `NoHolderWithoutRecord`, and the lemmas that make it inductive. Apalache 0.62.4
-checked:
+checks:
 
 - `Init => IndInv`;
-- `IndInv /\ A => IndInv'` for each of the 32 actions `A_*` in
-  `spec/apalache/CoreInd.tla`;
+- `IndInv /\ A => IndInv'` for each step operator `A_*` in
+  `spec/apalache/RecordInd.tla`. One operator covers one action, or the
+  landing of one kind of mutation. `A_Disabled` covers the actions that the
+  constants switch off;
 - that `IndInv` admits each probed state: an adding lock CAS that can land, a
   deleted record, GC before its delete, a pinned wound, and a commit in
   flight.
 
-The arbitrary state of the step check comes from `Gen(3)`. So the proof
-covers any history, but only states with at most 3 mutations in flight and
-sets of at most 3 elements.
+The arbitrary state of the step check comes from `Gen`. So the proof covers
+any history, but only states with at most 3 mutations in flight and sets of
+at most 3 elements. The identity is the string `"t1"`.
+
+The annotated tags `formal-proof-*` mark the commits where `make test-formal`
+and `hack/tla/prove.sh` both passed.
 
 ### The lemmas
 
@@ -240,73 +241,61 @@ are the arguments of the protocol:
 | `P` | The count of pending creates that can land covers each create in flight. After the commit write starts, no pending create can land, and the record does not become `Pending` again. | ADR-111 |
 | `M` | Each record mutation applies one transition that `relation_to` allows. | ADR-104 |
 | `Q` | After a commit, the owner never reports `Lost` or acknowledges. An acknowledgement after a commit write needs a fenced create. A lost commit with a create that can land keeps a pinned wound. | #172, ADR-059, ADR-080 |
+| `D` | The parts that the slice switches off keep their initial values. | |
 | `S6`, `S7`, `I`, `O`, `R` | The state machines of the owner and the refresher, and the shapes of records, leaves, and tagged messages. | |
 
 ### Run the checks
 
-- `make test-formal` runs `spec/apalache/CoreLemmas.cfg` with TLC. It checks
+- `make test-formal` runs `spec/apalache/RecordLemmas.cfg` with TLC. It checks
   that `IndInv` holds in each reachable state of the slice, with
-  `MaxMsgs = 7`, in about 40 seconds. A change that makes a lemma false
+  `MaxMsgs = 7`, in about 70 seconds. A change that makes a lemma false
   fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
   and the probes, in about 30 seconds.
-- `hack/tla/prove.sh` runs the step check of every action. It takes about 4
-  hours on 22 cores, and `A_LandRec` takes most of it. To check some actions
-  only, name them: `hack/tla/prove.sh A_OwnerClose A_LandRec`. No regular
-  check runs it.
+- `hack/tla/prove.sh` runs the step check of every step operator. It takes 3
+  to 4 hours on 22 cores with 10 parallel runs. One step takes 20 minutes to 2
+  hours. To check some steps only, name them:
+  `hack/tla/prove.sh A_OwnerClose A_LandWound`.
 
 After a failed step, `hack/tla/cti.sh ACTION` shows the counterexample to
 induction: the variables that the step changes, and the lemma groups that the
 state after the step breaks.
 
-### Repair a broken lemma
-
-A counterexample to induction starts from a state that satisfies `IndInv`,
-but that the protocol does not always reach. Decide which case it is:
-
-- **The state is unreachable.** A lemma is missing. Add the fact that excludes
-  the state, and state it from the code or an ADR. Most facts are shapes, for
-  example "in `commitWait` the tracked message is the commit".
-- **The state is reachable.** The step breaks a property of the protocol.
-  Check the same scenario with TLC on the main model before you change a
-  lemma.
-
-Then run the failing actions until they pass, and run every action once at
-the end, because a new lemma can break an action that passed before. Run
-`--quick` after each change too: a lemma that excludes every state makes each
-step pass for nothing, and the probes catch it.
-
-These pitfalls cost time in the first attempt:
+### Pitfalls
 
 - `Gen(n)` bounds every nested set and function, not only the top level.
-  `Gen(1)` cannot make a leaf with two keys, and the step check then passes
-  for nothing.
+  `Gen(1)` cannot make a leaf with three slots, and the step check then
+  passes for nothing. The probes of `--quick` catch this.
 - If two guards of a `CASE` hold, TLA+ allows either arm. TLC takes the first
   one, but Apalache checks both.
 - A bag of messages with `CHOOSE` and changing function domains made steps
-  time out after an hour. A set does not.
+  time out. The model keeps equal messages as numbered copies in a set.
 - Apalache checks for deadlock by default. The step check needs
   `--no-deadlock`.
+- Apalache needs integer ranges with constant bounds, and an explicit value
+  for each Boolean constant in the constant initializer.
+- Two Apalache runs at the same time slow each other down. A step that is
+  close to `STEP_TIMEOUT` can then time out.
 
-### Make the proof faster
+### Speed
 
-Possible next steps, not tried yet:
+Measured on 22 cores:
 
-- Split `A_LandRec` by the status that the mutation writes.
-- Give each variable its own `Gen` size, instead of 3 for all of them.
-- Try the array SMT encoding of Apalache (`--smt-encoding=arrays`).
-- After a change, check only the actions that read or write what the changed
-  lemmas mention, and run every action once at the end.
+- Splitting the landing of record mutations by the status that they write
+  removed the single slowest step, but most steps take 20 to 60 minutes on
+  the full model.
+- The array SMT encoding (`--smt-encoding=arrays`) was much slower: four
+  steps that take 25 to 120 minutes with the default encoding did not finish
+  in 2 hours.
 
-### Keep the slice in sync
+Not tried yet:
 
-The slice does not follow the main model by itself. When a change touches a
-rule of the phase 1 slice, update `Core.tla` as well as
-`spec/tla/RecordLifecycle.tla`. `make test-formal` then checks the lemmas with
-TLC. The full proof needs `hack/tla/prove.sh`, so run it when a change touches
-the commit, abort, or GC rules of the slice.
+- Check each lemma group of `IndInv'` as its own goal, so that one slow step
+  becomes several parallel runs.
+- After a change, check only the steps that read or write what the changed
+  lemmas mention, and run every step once at the end.
 
-## Keep the model in sync
+## Drift check
 
 `spec/tla/coverage.txt` lists the files and the functions that the model
 follows, and the sync commit: the last commit where the model was checked
@@ -320,6 +309,4 @@ hack/tla/drift.sh "$(git merge-base main HEAD)" HEAD # a branch
 
 It exits with status 1 when a listed function changed, or when a listed file
 or function is gone, and with status 2 on an error. The `glassdb-formal`
-skill gives the steps to check such a change, to update the model, to read a
-counterexample, and to move the sync commit. A review of a `protocol` change
-runs the drift check too.
+skill says when and how to use it.

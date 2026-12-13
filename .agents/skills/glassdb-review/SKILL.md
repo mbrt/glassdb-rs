@@ -68,12 +68,6 @@ Docs.
 | `tests` | Tests, Verification |
 | `light` | Docs, Verification, and Code and Tests for benchmark code. Keep the review short. |
 
-For every tier, also run `hack/tla/drift.sh BASE HEAD` on the target range.
-For uncommitted changes, omit HEAD. If it reports an item, check the formal
-model rule in
-[Verification](../../../docs/guides/change-standards.md#verification): the
-change updates the model, or it states why each modelled step stays the same.
-
 Check each finding against the code before you report it.
 
 ## Report the findings

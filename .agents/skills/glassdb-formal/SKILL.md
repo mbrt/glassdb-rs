@@ -1,6 +1,6 @@
 ---
 name: glassdb-formal
-description: Keep the TLA+ model of the transaction record lifecycle in sync with the code, and check a protocol change against it. Use when a change touches code that spec/tla/coverage.txt lists (transaction records, wounds, GC, key locks, membership locks, structural gates, reads through the final-status cache), when hack/tla/drift.sh reports a change, or when the user asks to check, extend, or debug the formal model.
+description: Check a protocol change against the TLA+ model of the transaction record lifecycle, keep the model in sync with the code, and run its inductive proof. An optional tool, not a step of every change. Use when the user asks for it, for deep protocol work on transaction records, wounds, GC, key locks, membership locks, structural gates, or reads through the final-status cache, and before a release.
 ---
 
 # Check a change against the formal model
@@ -8,13 +8,29 @@ description: Keep the TLA+ model of the transaction record lifecycle in sync wit
 `spec/tla/RecordLifecycle.tla` models the commit, wound, and GC lifecycle of a
 transaction record, the claims that the record lists, and the reads that
 resolve its holders. [`docs/guides/formal-model.md`](../../../docs/guides/formal-model.md)
-has the scope, the invariants, the mutants, the limits, and the map from each
-action to the code. Read it first.
+has the scope, the invariants, the mutants, the proof, the limits, and the map
+from each action to the code. Read it first.
 
 The model is useful only while it says what the code does. A model that you
 change until it passes proves nothing.
 
-## 1. Find what the change touches
+## When to use this skill
+
+The model is an extra check. Ordinary changes do not run it. Use it:
+
+- when the user asks to check, extend, or debug the model;
+- for a deep change to a rule that the model follows, for example a new
+  wound, fence, or GC rule;
+- before a release, to bring the model in sync and to run the full proof.
+
+There are two levels of check:
+
+| Check | Command | Time | When |
+| --- | --- | --- | --- |
+| Bounded | `make test-formal` | about 25 minutes | Each time that you change the model or bring it in sync |
+| Full proof | `hack/tla/prove.sh` | 3 to 4 hours | Before a release, or when the user asks |
+
+## 1. Find what changed
 
 Run `hack/tla/drift.sh`. Without arguments, it compares the working tree with
 the sync commit in `spec/tla/coverage.txt`. For a branch, run
@@ -61,15 +77,17 @@ guide and the comments in the spec name the code. Check three things:
   line names that property.
 - A new property gets an invariant, and a `Reach*` config that shows that a
   base config reaches the state that the property is about.
+- Keep the model typed for Apalache: run `hack/tla/prove.sh --quick` after a
+  change to its variables or messages.
 - Do not weaken an invariant to get a pass. If an invariant states more than
   the code promises, show the ADR or the code that says so, and ask the user
   before you change it.
 
-## 4. Run the check
+## 4. Run the bounded check
 
 Run the configs that the change affects, for example
 `hack/tla/check.sh 'Mutant17*'`, while you work. Before you finish, run
-`make test-formal`. It takes about 23 minutes.
+`make test-formal`.
 
 If a base config fails, read the counterexample in `target/tla/<config>.out`.
 Map each state to the code, and tell the user the steps in code terms. Then
@@ -86,14 +104,10 @@ decide:
 If a mutant stops failing, the model no longer reaches its bug. Find the
 action that changed before you touch the mutant.
 
-### The inductive proof
-
-`spec/apalache/Core.tla` is a copy of the phase 1 model, with an inductive
-proof of `NoHolderWithoutRecord`. If the change touches a rule of that slice
-(the owner, the refresher, the peer, or GC of a key identity), update the
-slice too. `make test-formal` checks its lemmas with TLC. Tell the user when
-the full proof needs a new run (`hack/tla/prove.sh`, about 4 hours), and
-follow "Repair a broken lemma" in the guide if it fails.
+`make test-formal` also checks the lemmas of the proof in each reachable
+state of the proof slice (`RecordLemmas`). If a change makes a lemma false,
+the proof needs repair: tell the user, and repair it as in step 6 when they
+ask for it.
 
 ## 5. Move the sync commit
 
@@ -104,8 +118,50 @@ model, and the lists together.
 
 Then set `sync:` to that commit, in a second commit that changes only
 `coverage.txt`. A commit cannot name itself, and the second commit changes no
-listed file, so the next drift check starts clean. Move the sync commit also
-when the change does not affect the model.
+listed file, so the next drift check starts clean.
 
 If a rebase drops the sync commit, `drift.sh` exits with status 2. Set
 `sync:` to the rebased commit.
+
+## 6. Run the full proof
+
+Run the full proof before a release, or when the user asks. It needs a
+commit whose model is in sync with its code.
+
+1. Run `make test-formal`, and then `hack/tla/prove.sh`. If a step fails,
+   repair the lemmas as below.
+2. When both pass, tag the commit with an annotated tag
+   `formal-proof-YYYY-MM-DD`. The message names the property, the slice, the
+   bounds, and the time of the run, for example:
+
+   ```sh
+   git tag -a formal-proof-2026-12-13 -m "NoHolderWithoutRecord is inductive
+   on the slice of RecordLemmas.cfg: Gen(3), at most 3 mutations in flight.
+   make test-formal and hack/tla/prove.sh pass."
+   ```
+
+   Tag a commit on `main`: a rebase changes the commits of a branch. Do not
+   push the tag. Tell the user, who decides when to push it.
+
+`git describe --match 'formal-proof-*'` names the newest proved commit before
+the current one.
+
+### Repair a broken lemma
+
+`hack/tla/cti.sh ACTION` shows the counterexample to induction of a failed
+step. It starts from a state that satisfies `IndInv`, but that the protocol
+does not always reach. Decide which case it is:
+
+- **The state is unreachable.** A lemma is missing. Add the fact that excludes
+  the state to `spec/apalache/RecordLemmas.tla`, and state it from the code or
+  an ADR. Most facts are shapes, for example "in `commitWait` the tracked
+  message is the commit".
+- **The state is reachable.** The step breaks a property of the protocol.
+  Check the same scenario with TLC on the model before you change a lemma,
+  and report it as in step 4.
+
+After each change to the lemmas, run `make test-formal` (a new lemma must hold
+in each reachable state) and `hack/tla/prove.sh --quick` (a lemma that
+excludes every state makes each step pass for nothing, and the probes catch
+it). Then run the failing steps until they pass, and run every step once at
+the end, because a new lemma can break a step that passed before.
