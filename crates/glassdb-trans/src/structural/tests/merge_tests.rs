@@ -137,7 +137,7 @@ async fn underfull_leaf_merges_into_its_right_sibling() {
         &node_path("L0"),
         &LeafBody::from_entries([live(b"a"), live(b"b")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert_merged(&s).await;
     assert_eq!(
@@ -175,7 +175,7 @@ async fn underfull_leaf_does_not_merge_into_a_leaf_of_another_database_instance(
         &node_path("L0"),
         &LeafBody::from_entries([live(b"a"), live(b"b")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert_not_merged(&s, &[b"a", b"b"], &[b"m", b"n"]).await;
     let stats = sp.stats_and_reset();
@@ -205,7 +205,7 @@ async fn underfull_leaf_merges_into_a_leaf_that_its_database_instance_writes() {
         &node_path("L0"),
         &LeafBody::from_entries([live(b"a"), live(b"b")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert_merged(&s).await;
     assert_eq!(sp.stats_and_reset().merges.kept_apart, 0);
@@ -399,8 +399,8 @@ async fn merges_cascade_through_underfull_parents() {
 
     sp.hints
         .observe_leaf(&node_path("L0"), &LeafBody::from_entries([live(b"a")]));
-    sp.run_once().await;
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let parent = current_node(&s, "P0").await;
     assert!(parent.is_drained());
@@ -415,7 +415,7 @@ async fn merges_cascade_through_underfull_parents() {
         &node_path("L0b"),
         &LeafBody::from_entries([live(b"a"), live(b"f")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     let merged = current_node(&s, "L1").await;
     assert_eq!(merged.low_key(), b"");
@@ -568,7 +568,7 @@ async fn merge_defers_to_a_younger_entry_holder_then_lands() {
         &node_path("L0"),
         &LeafBody::from_entries([live(b"a"), live(b"b")]),
     );
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert_eq!(
         mon.tx_status(&younger).await.unwrap(),
@@ -577,7 +577,7 @@ async fn merge_defers_to_a_younger_entry_holder_then_lands() {
     assert!(!current_node(&s, "L0").await.is_drained());
 
     mon.abort_owned_tx(&younger).await.unwrap();
-    sp.run_once().await;
+    sp.run_once(&stop_signal(&bg)).await;
 
     assert!(current_node(&s, "L0").await.is_drained());
     assert_eq!(keys(&current_node(&s, "L1").await), [b"a", b"b", b"m"]);
@@ -1222,7 +1222,7 @@ async fn one_sweep_merges_different_pairs_together() {
     let sp = restructurer(&s, &bg, mergeable());
     push_underfull_merges(&sp, &["L0", "L2", "L4"]);
 
-    let record_writes = record_writes_of(&backend, sp.run_once()).await;
+    let record_writes = record_writes_of(&backend, sp.run_once(&stop_signal(&bg))).await;
 
     assert_eq!(sp.stats_and_reset().merges.completed, 3);
     assert_eq!(record_writes, 2, "one CAS to join and one to leave");
@@ -1255,7 +1255,7 @@ async fn merges_that_share_a_node_run_one_after_the_other_in_one_sweep() {
     let sp = restructurer(&s, &bg, mergeable());
     push_underfull_merges(&sp, &["L0", "L1"]);
 
-    let record_writes = record_writes_of(&backend, sp.run_once()).await;
+    let record_writes = record_writes_of(&backend, sp.run_once(&stop_signal(&bg))).await;
 
     let stats = sp.stats_and_reset();
     assert_eq!((stats.merges.completed, stats.merges.deferred), (2, 0));
@@ -1285,7 +1285,7 @@ async fn a_second_reason_to_merge_a_drained_leaf_stops_in_the_same_sweep() {
         CandidateCause::Merge(MergeReason::WriteSpan),
     );
 
-    let record_writes = record_writes_of(&backend, sp.run_once()).await;
+    let record_writes = record_writes_of(&backend, sp.run_once(&stop_signal(&bg))).await;
 
     let stats = sp.stats_and_reset();
     assert_eq!((stats.merges.completed, stats.merges.deferred), (1, 0));
@@ -1331,7 +1331,7 @@ async fn one_batch_splits_and_merges_under_one_parent() {
         CandidateCause::Split(SplitReason::SoftCap),
     );
 
-    let record_writes = record_writes_of(&backend, sp.run_once()).await;
+    let record_writes = record_writes_of(&backend, sp.run_once(&stop_signal(&bg))).await;
 
     let stats = sp.stats_and_reset();
     assert_eq!(

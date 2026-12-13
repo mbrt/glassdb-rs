@@ -134,6 +134,54 @@ async fn finalize_acknowledges_a_wound_of_the_participant() {
     }));
 }
 
+// The final write of a participant record fails with a clean rejection. The
+// participant hands its identity to the owner abort, as a transaction does,
+// so that this instance does not keep the identity as owned until it ends.
+#[tokio::test(start_paused = true)]
+async fn a_failed_finalize_hands_the_participant_to_the_owner_abort() {
+    let hooks = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let store = store_with_backend(hooks.clone());
+    let bg = Arc::new(Background::new());
+    let mon = store.foundation.monitor_for(
+        &bg,
+        RetrySchedule::default(),
+        crate::monitor::ProtocolTiming::default(),
+    );
+    let topology = TopologyMembership::new(
+        store.records.clone(),
+        mon.clone(),
+        store.timeline.clone(),
+        RetryTiming::default().contention,
+    );
+    let participant = tx_id(b"participant");
+    topology
+        .begin(&collection(), None, &participant)
+        .await
+        .unwrap();
+    hooks.set_before({
+        let record = ObjectPath::Transaction {
+            db_prefix: db_prefix("db"),
+            id: participant,
+        }
+        .to_string();
+        move |op| {
+            let reject = op.path() == record;
+            Box::pin(async move {
+                if reject {
+                    return Err(BackendError::other("rejected"));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    topology.finalize(&participant).await;
+
+    hooks.clear_before();
+    // Probe: no public signal shows that this instance owns an identity.
+    assert!(!mon.is_tracked_local(&participant));
+}
+
 // A participant whose join can still land is abandoned as pinned. If that
 // abort fails, a waiter of the same database instance must still see a final
 // status, through the lease of the participant.

@@ -602,12 +602,7 @@ impl<W: SimWorkload> RunContext<W> {
             )
             .await;
             if !self.faults.failures_enabled() {
-                holders::assert_structural_work_finished(
-                    &verify_db,
-                    self.backbone.as_ref(),
-                    DB_NAME,
-                )
-                .await;
+                holders::assert_work_finished(&verify_db, &self.backbone, DB_NAME).await;
             }
         }
         verify_db.shutdown().await;

@@ -2110,7 +2110,7 @@ impl Monitor {
             .inner
             .background
             .upgrade()
-            .is_some_and(|bg| bg.spawn_waited(retry()).is_some());
+            .is_some_and(|bg| bg.spawn_waited(|_| retry()).is_some());
         if !spawned {
             retry().await;
         }

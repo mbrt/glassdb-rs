@@ -111,8 +111,9 @@ After the check, each run also checks the state that the protocol leaves. A
 full GC must leave no stray holder, that is a holder whose record GC deleted.
 In a run without transport failures, structural recovery must also finish
 every structural change: no structural intent and no topology participant can
-stay. Leaked records alone are not checked, because a wound stays pinned when
-its owner instance has shut down (ADR-059).
+stay. Each owner must also give its record a final status, so no pending record
+can stay. A wounded record can stay, because a wound stays pinned when its
+owner instance has shut down (ADR-059).
 
 The history target additionally generates collection lifecycle operations
 (creation, drop, recreation, nested children, collection values) on shared

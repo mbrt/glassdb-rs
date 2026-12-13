@@ -15,25 +15,29 @@
 //! Without transport failures, no instance crashes, so no structural change
 //! stops halfway for good. Structural recovery finishes each change that the
 //! run left, so a structural intent or a topology participant that stays shows
-//! work that nothing finishes.
+//! work that nothing finishes. For the same reason, every owner gives its
+//! record a final status, so a pending record that stays shows an owner that
+//! nothing finishes.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
 use glassdb_backend::middleware::OpLog;
 use glassdb_backend::{Backend, BackendError, ListCursor, ListLimit};
 use glassdb_concurr::rt;
 use glassdb_data::{ObjectPath, TxId};
-use glassdb_storage::{CollectionRecord, Node};
+use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
+use glassdb_storage::{CachedStore, CollectionRecord, Node, Requirement, Timeline};
 
 use crate::Database;
 
 const LIST_PAGE: ListLimit = NonZeroUsize::new(1000).unwrap();
 const GC_PARALLELISM: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-/// How long structural recovery can take to finish the work of a run.
-const STRUCTURAL_WORK_LIMIT: Duration = Duration::from_secs(60);
-const STRUCTURAL_WORK_POLL: Duration = Duration::from_secs(1);
+/// How long the background work can take to finish the work of a run.
+const UNFINISHED_WORK_LIMIT: Duration = Duration::from_secs(60);
+const UNFINISHED_WORK_POLL: Duration = Duration::from_secs(1);
 
 /// Runs full GCs on `db` until no garbage is left, then panics if a GC check
 /// failed, or if a node in `backend` names a holder without a transaction
@@ -67,27 +71,67 @@ pub(super) async fn assert_no_stray_holders(
     );
 }
 
-/// Waits until no structural intent and no topology participant is left in
-/// `backend`, and panics if some are still left after
-/// [`STRUCTURAL_WORK_LIMIT`]. The background recovery of `db` finishes the
-/// work meanwhile, and a full GC after each poll releases what it leaves.
-pub(super) async fn assert_structural_work_finished(
-    db: &Database,
-    backend: &dyn Backend,
-    db_name: &str,
-) {
-    let deadline = rt::Instant::now() + STRUCTURAL_WORK_LIMIT;
+/// Waits until `backend` holds no structural intent, no topology participant,
+/// and no pending transaction record, and panics if some are still left after
+/// [`UNFINISHED_WORK_LIMIT`]. The background work of `db` finishes them
+/// meanwhile, and a full GC after each poll releases what it leaves.
+pub(super) async fn assert_work_finished(db: &Database, backend: &Arc<dyn Backend>, db_name: &str) {
+    let deadline = rt::Instant::now() + UNFINISHED_WORK_LIMIT;
     loop {
-        let left = unfinished_structural_work(backend, db_name).await;
+        let mut left = unfinished_structural_work(backend.as_ref(), db_name).await;
+        left.extend(pending_records(backend, db_name).await);
         if left.is_empty() {
             return;
         }
         assert!(
             rt::Instant::now() < deadline,
-            "structural work is left {STRUCTURAL_WORK_LIMIT:?} after the run: {left:?}"
+            "work is left {UNFINISHED_WORK_LIMIT:?} after the run: {left:?}"
         );
-        rt::sleep(STRUCTURAL_WORK_POLL).await;
+        rt::sleep(UNFINISHED_WORK_POLL).await;
         collect_all_garbage(db).await;
+    }
+}
+
+/// Returns the pending transaction records in `backend`.
+async fn pending_records(backend: &Arc<dyn Backend>, db_name: &str) -> Vec<String> {
+    let mut pending = Vec::new();
+    let mut records: Option<TxRecordStore> = None;
+    let mut cursor: Option<ListCursor> = None;
+    loop {
+        let page = backend
+            .list(&format!("{db_name}/"), cursor.as_ref(), LIST_PAGE)
+            .await
+            .expect("listing the stored objects");
+        for object in &page.objects {
+            let Ok(ObjectPath::Transaction { db_prefix, id }) =
+                ObjectPath::try_from(object.as_str())
+            else {
+                continue;
+            };
+            // Each run has one database, so all records share one prefix.
+            let records = records.get_or_insert_with(|| {
+                TxRecordStore::new(
+                    CachedStore::new(backend.clone(), 0, Timeline::new(), None),
+                    db_prefix,
+                )
+            });
+            let Some(record) = records
+                .get_at(&id, Requirement::ANY)
+                .await
+                .expect("reading a transaction record")
+                .value()
+                .cloned()
+            else {
+                continue;
+            };
+            if record.status == TxCommitStatus::Pending {
+                pending.push(format!("pending {id} {:?}", record.locks));
+            }
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return pending,
+        }
     }
 }
 
