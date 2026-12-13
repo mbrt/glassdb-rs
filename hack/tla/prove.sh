@@ -7,7 +7,7 @@
 #   hack/tla/prove.sh --quick       Type check, Init => IndInv, and the vacuity
 #                                   probes. About 2 minutes.
 #   hack/tla/prove.sh [ACTION...]   The step IndInv /\ ACTION => IndInv' for
-#                                   each A_* operator of CoreInd.tla, or for
+#                                   each A_* operator of RecordInd.tla, or for
 #                                   the ones given. All of them take about 4
 #                                   hours on 22 cores.
 #
@@ -52,20 +52,21 @@ TIMEOUT=124
 # so that parallel runs do not share their output, and prints its result.
 #   check NAME EXPECTED_STATUS APALACHE_ARGS...
 check() {
-    local name=$1 expected=$2 status=0
+    local name=$1 expected=$2 status=0 start=$SECONDS
     shift 2
     local work="$dir/runs/$name"
     rm -rf "$work"
     mkdir -p "$work"
-    cp spec/apalache/*.tla "$work/"
+    cp spec/tla/RecordLifecycle.tla spec/apalache/*.tla "$work/"
     (cd "$work" && JVM_ARGS="-Xmx${APALACHE_HEAP:-4g}" \
         timeout "${STEP_TIMEOUT:-7200}" "$bin" "$@" >out.txt 2>&1) || status=$?
+    local took="$((SECONDS - start))s"
     if [[ $status -eq $expected ]]; then
-        echo "ok   $name"
+        echo "ok   $name ($took)"
     elif [[ $status -eq $TIMEOUT ]]; then
-        echo "FAIL $name: timeout (see $work/out.txt)"
+        echo "FAIL $name: timeout after $took (see $work/out.txt)"
     elif [[ $status -eq $VIOLATION ]]; then
-        echo "FAIL $name: violation (run hack/tla/cti.sh $name)"
+        echo "FAIL $name: violation after $took (run hack/tla/cti.sh $name)"
     else
         echo "FAIL $name: exit code $status, expected $expected (see $work/out.txt)"
     fi
@@ -75,13 +76,13 @@ check() {
 if [[ "${1:-}" == --job ]]; then
     name=$2
     case $name in
-        typecheck) check typecheck $OK typecheck CoreInd.tla ;;
-        init) check init $OK check --init=Init --inv=IndInv --length=0 CoreInd.tla ;;
+        typecheck) check typecheck $OK typecheck RecordInd.tla ;;
+        init) check init $OK check --cinit=SliceConstInit --init=Init --inv=IndInv --length=0 RecordInd.tla ;;
         # Each probe must fail: IndInit admits such a state.
-        probe-*) check "$name" $VIOLATION check --no-deadlock --init=IndInit \
-            --inv="${name#probe-}" --length=0 CoreInd.tla ;;
-        A_*) check "$name" $OK check --no-deadlock --init=IndInit --next="$name" \
-            --inv=IndInv --length=1 CoreInd.tla ;;
+        probe-*) check "$name" $VIOLATION check --cinit=SliceConstInit --no-deadlock --init=IndInit \
+            --inv="${name#probe-}" --length=0 RecordInd.tla ;;
+        A_*) check "$name" $OK check --cinit=SliceConstInit --no-deadlock --init=IndInit --next="$name" \
+            --inv=IndInv --length=1 RecordInd.tla ;;
         *) echo "FAIL $name: unknown job" ;;
     esac
     exit 0
@@ -96,7 +97,7 @@ if [[ "${1:-}" == --quick ]]; then
 elif [[ $# -gt 0 ]]; then
     jobs=("$@")
 else
-    mapfile -t jobs < <(grep -o '^A_[A-Za-z]*' spec/apalache/CoreInd.tla)
+    mapfile -t jobs < <(grep -o '^A_[A-Za-z]*' spec/apalache/RecordInd.tla)
 fi
 
 mkdir -p "$dir/runs"

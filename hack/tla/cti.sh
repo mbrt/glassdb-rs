@@ -4,7 +4,7 @@
 # after the step breaks. See the proof section of docs/guides/formal-model.md.
 #
 # Usage: hack/tla/cti.sh ACTION
-#   ACTION is an A_* operator of spec/apalache/CoreInd.tla.
+#   ACTION is an A_* operator of spec/apalache/RecordInd.tla.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -44,11 +44,11 @@ EOF
 # each lemma group can be checked on the state after the step.
 violation=${trace%.itf.json}.tla
 cp "$violation" "$work/counterexample.tla"
-groups=$(sed -n 's/^Strengthen == //p' spec/apalache/CoreLemmas.tla | sed 's/[^A-Za-z0-9 ]//g')
+groups=$(sed -n 's/^Strengthen == //p' spec/apalache/RecordLemmas.tla | sed 's/[^A-Za-z0-9 ]//g')
 for lemma in TypeInv Safety $groups; do
     (
         status=0
-        (cd "$work" && "$bin" check --init=State1 --inv="$lemma" --length=0 \
+        (cd "$work" && "$bin" check --cinit=ConstInit --init=State1 --inv="$lemma" --length=0 \
             --out-dir="_cti/$lemma" counterexample.tla >/dev/null 2>&1) || status=$?
         [[ $status -eq 0 ]] || echo "broken after the step: $lemma"
     ) &

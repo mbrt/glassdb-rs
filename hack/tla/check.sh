@@ -49,6 +49,16 @@ for cfg in spec/tla/$glob.cfg spec/apalache/$glob.cfg; do
     dir=$(dirname "$cfg")
     spec="$dir/$name.tla"
     [[ -f "$spec" ]] || spec="$dir/RecordLifecycle.tla"
+    # The proof modules in spec/apalache extend the model in spec/tla. TLC
+    # looks for modules next to the spec, so they run in a work directory
+    # with copies of both.
+    if [[ "$dir" != spec/tla ]]; then
+        work="$TLA_DIR/work/$name"
+        rm -rf "$work"
+        mkdir -p "$work"
+        cp spec/tla/RecordLifecycle.tla "$dir"/*.tla "$work/"
+        spec="$work/$name.tla"
+    fi
     out="$TLA_DIR/$name.out"
     start=$SECONDS
     status=0

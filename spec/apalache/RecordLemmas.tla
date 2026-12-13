@@ -1,35 +1,41 @@
----------------------------- MODULE CoreLemmas ----------------------------
+---------------------------- MODULE RecordLemmas ----------------------------
 (***************************************************************************)
-(* The inductive invariant IndInv of NoHolderWithoutRecord on the slice    *)
-(* in Core.tla: a type invariant, the property, and the lemmas that make   *)
-(* it inductive. hack/tla/prove.sh checks with Apalache that Init implies  *)
-(* IndInv and that each action keeps it (CoreInd.tla). TLC checks that     *)
-(* IndInv holds in each reachable state of the slice (CoreLemmas.cfg).     *)
+(* The inductive invariant IndInv of NoHolderWithoutRecord on the phase 1  *)
+(* slice of spec/tla/RecordLifecycle.tla: one key identity, one lock       *)
+(* stage, and no preemption, reader, helper, or claim (RecordLemmas.cfg    *)
+(* and ConstInit in RecordInd.tla). IndInv is a type invariant, the        *)
+(* property, and the lemmas that make it inductive. hack/tla/prove.sh      *)
+(* checks with Apalache that Init implies IndInv and that each action      *)
+(* keeps it (RecordInd.tla). TLC checks that IndInv holds in each          *)
+(* reachable state of the slice (RecordLemmas.cfg).                        *)
 (***************************************************************************)
-EXTENDS Core
+EXTENDS RecordLifecycle
 
-Writers == Tx \cup {NoWriter, Other}
+Writers == Tx \cup Others \cup {NoWriter}
 Statuses == {"Missing", "Pending"} \cup FinalStatuses
 
 \* @type: ($leaf) => Bool;
 LeafOK(l) ==
-    /\ DOMAIN l.lk = Keys
+    /\ DOMAIN l.lk = Slots
     /\ DOMAIN l.wr = Keys
-    /\ \A k \in Keys : l.lk[k] \subseteq Tx /\ l.wr[k] \in Writers
+    /\ \A s \in Slots : l.lk[s] \subseteq Tx
+    /\ \A k \in Keys : l.wr[k] \in Writers
     /\ l.seq >= 0
 
 \* @type: ($leaf) => Bool;
 LeafOrNone(l) == LeafOK(l) \/ l = NoLeaf
 
 \* @type: ($rec) => Bool;
-RecOK(r) == r.st \in Statuses /\ r.locks \subseteq Keys /\ r.writes \subseteq WriteKeys
+RecOK(r) == r.st \in Statuses /\ r.locks \subseteq Slots /\ r.writes \subseteq WriteKeys
 
-Tags == {OwnTag(t) : t \in Tx} \cup {RefTag(t) : t \in Tx} \cup {GcTag, Orphan}
+Tags == {OwnTag(t) : t \in Tx} \cup {RefTag(t) : t \in Tx} \cup {PreTag(t) : t \in Tx} \cup {GcTag, Orphan}
 
 \* @type: ($msg) => Bool;
 MsgOK(m) ==
     /\ m.from \in Tags
     /\ m.obj \in {"leaf"} \cup Tx
+    /\ m.nexp = NoNode /\ m.nnew = NoNode
+    /\ m.copy >= 1
     /\ IF m.obj = "leaf"
        THEN LeafOK(m.lexp) /\ LeafOK(m.lnew) /\ m.rexp = Missing /\ m.rnew = Missing
        ELSE m.lexp = NoLeaf /\ m.lnew = NoLeaf /\ RecOK(m.rexp) /\ RecOK(m.rnew)
@@ -43,6 +49,8 @@ OwnOK(o) ==
     /\ o.pc \in OwnPCs
     /\ o.rep \in Reps
     /\ LeafOK(o.leaf) /\ LeafOrNone(o.exp) /\ LeafOrNone(o.inDoubt)
+    /\ o.stage = 1 /\ o.node = InitNode /\ o.nexp = NoNode /\ o.nInDoubt = NoNode
+    /\ o.admission \in {"open", "closed"} /\ ~o.mayLand
     /\ o.commitWrite \in {"NotStarted", "InFlight", "Finished", "Lost"}
     /\ o.recSt \in {"Other", "Wounded", "BlindWounded"}
     /\ o.trans \in {"none", "PreserveCommit", "WoundIfPresent", "Acknowledge", "EnsureWounded"}
@@ -58,9 +66,11 @@ TypeInv ==
     /\ \A t \in Tx : /\ ref[t].pc \in {"off", "run", "wait", "observe", "done"}
                      /\ ref[t].rep \in Reps /\ ref[t].creates >= 0
     /\ peer.pc \in {"idle", "seen"} /\ LeafOK(peer.leaf)
-    /\ gc.pc \in {"idle", "check", "release", "relWait", "delete"}
+    /\ gc.pc \in {"idle", "check", "release", "relWait", "releaseGate", "relGateWait", "delete"}
     /\ gc.t \in Tx /\ RecOK(gc.obs) /\ gc.rep \in Reps
     /\ DOMAIN hist = Tx
+    \* The copies of one content are numbered 1..k (Copies).
+    /\ \A m \in msgs : m.copy > 1 => [m EXCEPT !.copy = m.copy - 1] \in msgs
 
 Safety == NoHolderWithoutRecord
 
@@ -68,7 +78,7 @@ T == "t1"
 LMsgs == {m \in msgs : m.obj = "leaf"}
 RMsgs == {m \in msgs : m.obj = T}
 \* @type: ($leaf) => Set(Str);
-TLocks(l) == {k \in Keys : T \in l.lk[k]}
+TLocks(l) == {s \in Slots : T \in l.lk[s]}
 \* A past leaf state: never newer than the leaf, and equal to it at the same
 \* node sequence.
 \* @type: ($leaf) => Bool;
@@ -90,8 +100,12 @@ S1 == \A m \in LMsgs : m.lnew.seq = m.lexp.seq + 1 /\ Past(m.lexp)
 S2 == /\ Past(OW.leaf) /\ Past(peer.leaf)
       /\ (OW.exp # NoLeaf => Past(OW.exp))
       /\ (OW.inDoubt # NoLeaf => Past(OW.inDoubt))
+      \* A reply "ok" to the lock CAS means that the leaf passed through the
+      \* state that the CAS wrote.
+      /\ (OW.pc = "lockWait" /\ OW.rep = "ok" =>
+            Past(Bump(AddLocks(OW.exp, T, StageSlots(OW.stage)))))
 \* S3: only a lock CAS of the owner adds locks of T.
-S3 == \A m \in LMsgs : Adding(m) => m.lnew = Bump(AddLocks(m.lexp, T))
+S3 == \A m \in LMsgs : Adding(m) => m.lnew = Bump(AddLocks(m.lexp, T, Slots))
 \* S4: the owner knows each adding CAS that can land, or it is unresolved.
 S4 == \A m \in LMsgs : (Live(m) /\ Adding(m)) =>
         \/ OW.unresolved
@@ -117,10 +131,10 @@ S7 == /\ \A m1, m2 \in msgs :
            (m1.from = m2.from /\ m1.from # Orphan) => m1 = m2
       /\ \A m \in msgs : m.from = OwnTag(T) =>
            (/\ OW.pc \in Waiting /\ OW.rep = "none"
-            /\ (OW.pc = "lockWait" => m.obj = "leaf" /\ m.lexp = OW.exp /\ m.lnew = Bump(AddLocks(OW.exp, T)))
+            /\ (OW.pc = "lockWait" => m.obj = "leaf" /\ m.lexp = OW.exp /\ m.lnew = Bump(AddLocks(OW.exp, T, Slots)))
             /\ (OW.pc = "fenceWait" => m.obj = "leaf" /\ m.lnew = Bump(m.lexp))
             /\ (OW.pc \in {"commitWait", "abortWait"} => m.obj = T)
-            /\ (OW.pc = "commitWait" => m.rnew = CommittedRec)
+            /\ (OW.pc = "commitWait" => m.rnew = CommittedRec(T))
             /\ (OW.pc = "abortWait" => m.rnew.st \in {"Aborted", "Wounded", "BlindWounded"})
             /\ (OW.pc = "wbWait" => m.obj = "leaf" /\ ~Adding(m)))
       /\ \A m \in msgs : m.from = GcTag => gc.pc = "relWait" /\ gc.rep = "none" /\ m.obj = "leaf"
@@ -147,16 +161,16 @@ H == /\ (rec[T].st = "Missing" /\ hist[T].written) => (hist[T].committed \/ hist
 \* G: GC deletes a record only when T holds no lock.
 \* After a final record, no lock of T comes back (S5), so these hold also
 \* when the record changed since GC observed it.
-G == /\ (gc.pc \in {"release", "relWait", "delete"} /\ gc.obs.st = "Committed"
+G == /\ (gc.pc \in {"release", "relWait", "releaseGate", "delete"} /\ gc.obs.st = "Committed"
          => T \notin leaf.lk[WKey])
-     /\ (gc.pc = "delete" => TLocks(leaf) = {})
+     /\ (gc.pc \in {"releaseGate", "relGateWait", "delete"} => TLocks(leaf) = {})
      /\ (gc.pc = "relWait" /\ gc.rep = "ok" => TLocks(leaf) = {})
      /\ \A m \in LMsgs : m.from = GcTag => TLocks(m.lnew) = {}
      /\ \A m \in RMsgs : m.rnew = Missing => TLocks(leaf) = {}
 \* N: with a final record, no adding CAS can land.
 N == rec[T].st \in {"Committed", "Aborted"} => ~LiveAdding
 
-RecShapes == {Missing, PendingRec, CommittedRec, AbortedRec, WoundRec("Wounded"), WoundRec("BlindWounded")}
+RecShapes == {Missing, PendingRec(T), CommittedRec(T), AbortedRec(T), WoundRec("Wounded"), WoundRec("BlindWounded")}
 \* @type: ($leaf) => Bool;
 LeafShape(l) == /\ l.wr[LKey] # T
                 /\ (l.wr[WKey] = T => hist[T].committed)
@@ -164,6 +178,7 @@ LeafShape(l) == /\ l.wr[LKey] # T
 R == /\ rec[T] \in RecShapes /\ gc.obs \in RecShapes
      /\ \A m \in RMsgs : m.rexp \in RecShapes /\ m.rnew \in RecShapes
      /\ LeafShape(leaf) /\ LeafShape(OW.leaf) /\ LeafShape(peer.leaf)
+     /\ LeafShape(OW.exp) /\ LeafShape(OW.inDoubt)
      /\ \A m \in LMsgs : LeafShape(m.lexp) /\ LeafShape(m.lnew)
 \* I: the owner and the refresher before the commit pass starts.
 I == /\ OW.pc = "init" => /\ OW = [InitOwner EXCEPT !.leaf = OW.leaf]
@@ -209,10 +224,10 @@ P == /\ ref[T].creates >= Cardinality({m \in RMsgs : PendingCreate(m)})
 
 \* M: the record transitions that a mutation can apply (relation_to).
 M == \A m \in RMsgs :
-       /\ (m.rnew.st = "Wounded" => m.rexp = PendingRec)
+       /\ (m.rnew.st = "Wounded" => m.rexp = PendingRec(T))
        /\ (m.rnew.st = "BlindWounded" => m.rexp = Missing)
        /\ (m.rnew.st = "Pending" => m.rexp = Missing)
-       /\ (m.rnew.st = "Committed" => m.rexp \in {Missing, PendingRec})
+       /\ (m.rnew.st = "Committed" => m.rexp \in {Missing, PendingRec(T)})
        /\ (m.rnew.st = "Aborted" => m.rexp.st \in {"Missing", "Pending", "Wounded", "BlindWounded"})
        /\ (m.rnew = Missing => m.rexp.st \in {"Committed", "Aborted"})
 
@@ -227,7 +242,7 @@ Q == /\ (OW.commitWrite = "Finished" => OW.outcome \in {"Committed", "InDoubt"})
             \/ OW.sawPending \/ OW.createMayLand
             \/ OW.pc = "commitWait" /\ OW.rep = "ok")
      /\ \A m \in RMsgs : m.rnew.st = "Committed" =>
-            /\ (m.rexp = PendingRec => OW.sawPending)
+            /\ (m.rexp = PendingRec(T) => OW.sawPending)
             /\ (m.rexp = Missing =>
                    \/ OW.createMayLand
                    \/ m.from = OwnTag(T) /\ OW.commitCreate /\ OW.pc = "commitWait")
@@ -242,7 +257,21 @@ Q == /\ (OW.commitWrite = "Finished" => OW.outcome \in {"Committed", "InDoubt"})
      /\ (OW.commitWrite = "Lost" /\ OW.createMayLand =>
             rec[T].st = "Wounded" /\ OW.recSt = "Wounded")
 
-Strengthen == S1 /\ S2 /\ S3 /\ S4 /\ S5 /\ S6 /\ S7 /\ H /\ G /\ N /\ R /\ I /\ O /\ P /\ M /\ Q
+\* D: the parts of the model that the constants of the slice switch off
+\* keep their initial values, and the new fields of the owner follow its
+\* commit pass.
+D == /\ node = InitNode /\ peer.node = InitNode
+     /\ \A m \in msgs : m.from \in {OwnTag(T), RefTag(T), GcTag, Orphan}
+     /\ pre = [t \in Tx |-> InitPre] /\ rd = InitRd /\ hp = InitHp
+     /\ env.n \in 0..MaxOthers
+     /\ env.live \subseteq Others
+     /\ \A i \in 1..MaxOthers : OtherIds[i] \in env.live <=> i <= env.n
+     /\ (OW.pc # "init" => OW.guarded)
+     /\ (OW.pc = "init" => ~OW.guarded /\ OW.admission = "open")
+     /\ (OW.admission = "closed" => OW.pc \in AbortPCs)
+     /\ (OW.pc \in AbortPCs \ {"done"} => OW.admission = "closed")
+
+Strengthen == S1 /\ S2 /\ S3 /\ S4 /\ S5 /\ S6 /\ S7 /\ H /\ G /\ N /\ R /\ I /\ O /\ P /\ M /\ Q /\ D
 
 IndInv == TypeInv /\ Safety /\ Strengthen
 

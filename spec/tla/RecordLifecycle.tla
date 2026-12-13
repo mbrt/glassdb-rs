@@ -164,7 +164,7 @@ RemoveGate(n, t) == [n EXCEPT !.gate = @ \ {t}]
 \* @typeAlias: own = { pc: Str, rep: Str, stage: Int, leaf: $leaf, node: $node, exp: $leaf, inDoubt: $leaf, nexp: $node, nInDoubt: $node, admission: Str, guarded: Bool, active: Bool, unresolved: Bool, mayLand: Bool, pendObs: Bool, commitWrite: Str, commitCreate: Bool, sawPending: Bool, createMayLand: Bool, writeMayLand: Bool, commitCreateMayLand: Bool, recSt: Str, knownFinal: Bool, trans: Str, outcome: Str };
 \* @typeAlias: ref = { pc: Str, rep: Str, creates: Int, stop: Bool };
 \* @typeAlias: pre = { pc: Str, rep: Str, trans: Str, new: $rec };
-\* @typeAlias: hist = { written: Bool, committed: Bool, abortSide: Bool, final: Bool, pendingAfterFinal: Bool, pendingAfterCommit: Bool };
+\* @typeAlias: hist = { written: Bool, committed: Bool, aborted: Bool, abortSide: Bool, final: Bool, pendingAfterFinal: Bool, pendingAfterCommit: Bool };
 \* @typeAlias: rd = { pc: Str, reads: Int, req: Str, snap: $leaf, afterNva: Bool, cache: $leaf, cacheAfterNva: Bool, fst: Str, nva: Bool, misses: Int, w: Str, v: Str, lw: Str, dropped: Bool };
 RecordLifecycle_aliases == TRUE
 
@@ -272,7 +272,7 @@ Init ==
     /\ pre = [t \in Tx |-> InitPre]
     /\ peer = [pc |-> "idle", leaf |-> InitLeaf, node |-> InitNode]
     /\ gc = [pc |-> "idle", t |-> CHOOSE t \in Tx : TRUE, obs |-> Missing, rep |-> "none"]
-    /\ hist = [t \in Tx |-> [written |-> FALSE, committed |-> FALSE,
+    /\ hist = [t \in Tx |-> [written |-> FALSE, committed |-> FALSE, aborted |-> FALSE,
                              abortSide |-> FALSE, final |-> FALSE,
                              pendingAfterFinal |-> FALSE,
                              pendingAfterCommit |-> FALSE]]
@@ -341,6 +341,7 @@ Land(m) ==
             /\ hist' = [hist EXCEPT ![m.obj] =
                  [written |-> @.written \/ m.rnew.st # "Missing",
                   committed |-> @.committed \/ m.rnew.st = "Committed",
+                  aborted |-> @.aborted \/ m.rnew.st = "Aborted",
                   abortSide |-> @.abortSide \/ m.rnew.st \in {"Aborted", "Wounded"},
                   final |-> @.final \/ m.rnew.st \in FinalStatuses,
                   pendingAfterFinal |-> @.pendingAfterFinal \/
