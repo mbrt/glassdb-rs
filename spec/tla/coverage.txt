@@ -8,10 +8,11 @@ sync: d322175da
 #
 # Each line: a path, the functions of that path that the model follows, a
 # colon, and the model actions that follow them.
-crates/glassdb-trans/src/leaf_coord.rs attempt plan_mutation fence fences : SendLock OwnerReload OwnerFenceEnd OwnerGiveUp OwnerStageMerged
+crates/glassdb-trans/src/leaf_coord.rs attempt run_attempts plan_mutation fence fences : SendLock OwnerReload OwnerFenceEnd OwnerGiveUp OwnerStageMerged
 crates/glassdb-trans/src/algo.rs commit_pass validation_pass pass_has_pending_writes write_back : OwnerStart EndPass OwnerWriteBack
-crates/glassdb-trans/src/tlocker.rs resolve resolve_and_lock sweep_aborted_holders writeback_changes release_changes release release_leaf : SendLock PeerResolve OwnerWriteBack GcRelease
-crates/glassdb-trans/src/node_locking.rs acquire_gate acquire_leaf_gate acquire_index_gate release_gate gate_locks admit_non_structural reclaim reclaim_holders may_wound release : WorkerGate WorkerGateReload WorkerRelease PeerResolveGate GcReleaseGate
+crates/glassdb-trans/src/tlocker.rs resolve exhausted_outcome resolve_and_lock sweep_aborted_holders writeback_changes release_changes release release_leaf : SendLock PeerResolve OwnerWriteBack GcRelease
+crates/glassdb-trans/src/node_locking.rs exhausted_outcome acquire_gate acquire_leaf_gate acquire_index_gate release_gate gate_locks admit_non_structural reclaim reclaim_holders may_wound release : WorkerGate WorkerGateReload WorkerRelease PeerResolveGate GcReleaseGate
+crates/glassdb-trans/src/error.rs write_may_land : OwnerGiveUp WorkerGateGiveUp WorkerEnd
 crates/glassdb-trans/src/structural/nodes.rs begin_owned_worker begin_gated_worker end_worker finalize_worker : WorkerRecord WorkerOp WorkerEnd
 crates/glassdb-trans/src/monitor.rs begin_owner_operation known_final_status begin_operation finish_operation settle begin_commit_write finish_commit_write close commit_tx finish_persisted_tx persist_committed_record classify_commit_observation read_in_doubt_commit_before_reclaim abort_owned_tx close_and_abort_owned_tx advance_abort_transition classify_abort_observation build_abort_record preempt_tx preemption_plan refresh_pending pending_write_snapshot write_pending begin_persisted_tx persist_pending_tx committed_value final_record resolve_tx_status_at resolve_missing_tx resolve_pending_tx record_durable_observation remember_final no_value_after : OwnerCommit OwnerCommitRead OwnerClose OwnerAbortStep PreClose PreStep RefCreate RefReply RefObserve WorkerRecordReply RdHolder RdWriter
 crates/glassdb-trans/src/monitor/final_status.rs insert get blind_wound reclaimed note_reclaimed : Remember SetNva RdEvict

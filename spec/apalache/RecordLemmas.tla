@@ -1,15 +1,41 @@
 ---------------------------- MODULE RecordLemmas ----------------------------
 (***************************************************************************)
-(* The inductive invariant IndInv of NoHolderWithoutRecord on the phase 1  *)
-(* slice of spec/tla/RecordLifecycle.tla: one key identity, one lock       *)
-(* stage, and no preemption, reader, helper, or claim (RecordLemmas.cfg    *)
-(* and ConstInit in RecordInd.tla). IndInv is a type invariant, the        *)
-(* property, and the lemmas that make it inductive. hack/tla/prove.sh      *)
-(* checks with Apalache that Init implies IndInv and that each action      *)
-(* keeps it (RecordInd.tla). TLC checks that IndInv holds in each          *)
-(* reachable state of the slice (RecordLemmas.cfg).                        *)
+(* The inductive invariant IndInv of NoHolderWithoutRecord on a slice of  *)
+(* spec/tla/RecordLifecycle.tla (SliceConstants): one key identity, one    *)
+(* lock stage, and no preemption, reader, helper, or claim. IndInv is a    *)
+(* type invariant, the property, and the lemmas that make it inductive.    *)
+(* hack/tla/prove.sh checks with Apalache that Init implies IndInv and     *)
+(* that each step operator A_x keeps it (RecordInd.tla). TLC checks that   *)
+(* IndInv holds in each reachable state of the slice, and that the step    *)
+(* operators cover Next (RecordLemmas.cfg).                                *)
 (***************************************************************************)
 EXTENDS RecordLifecycle
+
+SliceConstants ==
+    /\ KeyTx = {"t1"}
+    /\ ClaimTx = {}
+    /\ MaxMsgs = 7
+    /\ LockStages = 1
+    /\ LocalPreempt = FALSE
+    /\ Reads = 0
+    /\ Helper = FALSE
+    /\ MaxOthers = 1
+    /\ FixBlindReadBack = TRUE
+    /\ FixNodeSeq = TRUE
+    /\ FixInDoubtUnresolved = TRUE
+    /\ FixPendingCreateGuard = TRUE
+    /\ FixNoStageForFinal = TRUE
+    /\ FixOpBeforeClaim = TRUE
+    /\ FixClaimSeq = TRUE
+    /\ FixGateFence = TRUE
+    /\ FixGateListed = TRUE
+    /\ FixNoValueRule = TRUE
+    /\ FixFinalRecordReclaimed = TRUE
+    /\ FixResolveAgain = TRUE
+    /\ FixHelpReclaimed = TRUE
+
+\* RecordLemmas.cfg must set the constants of the slice.
+ASSUME SliceConstants
 
 Writers == Tx \cup Others \cup {NoWriter}
 Statuses == {"Missing", "Pending"} \cup FinalStatuses
@@ -67,7 +93,7 @@ TypeInv ==
                      /\ ref[t].rep \in Reps /\ ref[t].creates >= 0
     /\ peer.pc \in {"idle", "seen"} /\ LeafOK(peer.leaf)
     /\ gc.pc \in {"idle", "check", "release", "relWait", "releaseGate", "relGateWait", "delete"}
-    /\ gc.t \in Tx /\ RecOK(gc.obs) /\ gc.rep \in Reps
+    /\ gc.t \in Tx /\ RecOK(gc.obs) /\ gc.rep \in Reps /\ gc.pinDone \subseteq Tx
     /\ DOMAIN hist = Tx
     \* The copies of one content are numbered 1..k (Copies).
     /\ \A m \in msgs : m.copy > 1 => [m EXCEPT !.copy = m.copy - 1] \in msgs
@@ -151,7 +177,9 @@ H == /\ (rec[T].st = "Missing" /\ hist[T].written) => (hist[T].committed \/ hist
      /\ rec[T].st = "Wounded" => hist[T].abortSide
      /\ (hist[T].aborted /\ OW.commitWrite # "NotStarted") =>
           rec[T].st \in {"Aborted", "Missing", "BlindWounded"}
-     /\ gc.pc # "idle" => (/\ gc.obs.st \in {"Committed", "Aborted"}
+     /\ (gc.pc # "idle" /\ gc.obs.st \in {"Wounded", "BlindWounded"}) =>
+          gc.pc \in {"release", "relWait", "releaseGate", "relGateWait", "delete"}
+     /\ gc.pc # "idle" => (/\ gc.obs.st \in {"Committed", "Aborted", "Wounded", "BlindWounded"}
                            /\ (gc.obs.st = "Committed" => hist[T].committed)
                            /\ (gc.obs.st = "Aborted" => hist[T].aborted))
      /\ \A m \in RMsgs : m.rnew = Missing =>
@@ -161,10 +189,13 @@ H == /\ (rec[T].st = "Missing" /\ hist[T].written) => (hist[T].committed \/ hist
 \* G: GC deletes a record only when T holds no lock.
 \* After a final record, no lock of T comes back (S5), so these hold also
 \* when the record changed since GC observed it.
+\* A release of the pinned lock set of a wound (release_pinned_locks) can be
+\* followed by a late lock CAS, so these hold for a final record only.
+GcFinal == gc.obs.st \in {"Committed", "Aborted"}
 G == /\ (gc.pc \in {"release", "relWait", "releaseGate", "delete"} /\ gc.obs.st = "Committed"
          => T \notin leaf.lk[WKey])
-     /\ (gc.pc \in {"releaseGate", "relGateWait", "delete"} => TLocks(leaf) = {})
-     /\ (gc.pc = "relWait" /\ gc.rep = "ok" => TLocks(leaf) = {})
+     /\ (gc.pc \in {"releaseGate", "relGateWait", "delete"} /\ GcFinal => TLocks(leaf) = {})
+     /\ (gc.pc = "relWait" /\ gc.rep = "ok" /\ GcFinal => TLocks(leaf) = {})
      /\ \A m \in LMsgs : m.from = GcTag => TLocks(m.lnew) = {}
      /\ \A m \in RMsgs : m.rnew = Missing => TLocks(leaf) = {}
 \* N: with a final record, no adding CAS can land.
@@ -268,7 +299,6 @@ D == /\ node = InitNode /\ peer.node = InitNode
      /\ \A i \in 1..MaxOthers : OtherIds[i] \in env.live <=> i <= env.n
      /\ (OW.pc # "init" => OW.guarded)
      /\ (OW.pc = "init" => ~OW.guarded /\ OW.admission = "open")
-     /\ (OW.admission = "closed" => OW.pc \in AbortPCs)
      /\ (OW.pc \in AbortPCs \ {"done"} => OW.admission = "closed")
 
 Strengthen == S1 /\ S2 /\ S3 /\ S4 /\ S5 /\ S6 /\ S7 /\ H /\ G /\ N /\ R /\ I /\ O /\ P /\ M /\ Q /\ D
@@ -287,4 +317,63 @@ NotGcDeleting == ~(gc.pc = "delete")
 NotPinnedWound == ~(OW.unresolved /\ rec[T].st = "Wounded")
 NotCommitInFlight == ~(\E m \in RMsgs : m.rnew.st = "Committed")
 NotHolderWithLiveAdd == ~(LiveAdding /\ TLocks(leaf) # {} /\ rec[T].st = "Pending")
+
+-----------------------------------------------------------------------------
+(* Step operators of the proof                                             *)
+
+\* The mutations: a leaf mutation, and a record mutation by the status that
+\* it writes, so that each check stays small.
+\* @type: ($msg) => Bool;
+LandOrDrop(m) == Top(m) /\ (Land(m) \/ Drop(m))
+A_LandLeaf == \E m \in msgs : m.obj = "leaf" /\ LandOrDrop(m)
+A_LandCommitted == \E m \in msgs : m.obj # "leaf" /\ m.rnew.st = "Committed" /\ LandOrDrop(m)
+A_LandAborted == \E m \in msgs : m.obj # "leaf" /\ m.rnew.st = "Aborted" /\ LandOrDrop(m)
+A_LandWound == \E m \in msgs : m.obj # "leaf" /\ m.rnew.st \in {"Wounded", "BlindWounded"} /\ LandOrDrop(m)
+A_LandPending == \E m \in msgs : m.obj # "leaf" /\ m.rnew.st = "Pending" /\ LandOrDrop(m)
+A_LandDelete == \E m \in msgs : m.obj # "leaf" /\ m.rnew.st = "Missing" /\ LandOrDrop(m)
+A_OwnerStart == OwnerStart(T)
+A_OwnerLockReply == OwnerLockReply(T)
+A_OwnerLockInDoubt == OwnerLockInDoubt(T)
+A_OwnerReload == OwnerReload(T)
+A_OwnerFenceEnd == OwnerFenceEnd(T)
+A_OwnerGiveUp == OwnerGiveUp(T)
+A_OwnerCommit == OwnerCommit(T)
+A_OwnerCommitReply == OwnerCommitReply(T)
+A_OwnerCommitInDoubt == OwnerCommitInDoubt(T)
+A_OwnerCommitDeadline == OwnerCommitDeadline(T)
+A_OwnerCommitRead == OwnerCommitRead(T)
+A_OwnerWriteBack == OwnerWriteBack(T)
+A_OwnerWriteBackEnd == OwnerWriteBackEnd(T)
+A_OwnerClose == OwnerClose(T)
+A_OwnerAbortStep == OwnerAbortStep(T)
+A_OwnerAbortEnd == OwnerAbortEnd(T)
+A_RefCreate == RefCreate(T)
+A_RefReply == RefReply(T)
+A_RefObserve == RefObserve(T)
+A_RefInDoubt == RefInDoubt(T)
+A_GcRead == GcRead(T)
+A_GcReadPinned == GcReadPinned(T)
+A_PeerResolveW == PeerResolve(T, WKey)
+A_PeerResolveL == PeerResolve(T, LKey)
+A_PeerObserve == PeerObserve
+A_OtherWrite == \E k \in Keys : OtherWrite(k)
+A_GcCheck == GcCheck
+A_GcRelease == GcRelease
+A_GcReleaseEnd == GcReleaseEnd
+A_GcReleaseGate == GcReleaseGate
+A_GcReleaseGateEnd == GcReleaseGateEnd
+A_GcDelete == GcDelete
+\* The actions that the constants of the slice switch off. The actions of a
+\* claim identity quantify over ClaimTx = {}, so Next has none of them.
+A_Disabled ==
+    \/ OwnerStage(T) \/ OwnerStageMerged(T)
+    \/ PreClose(T) \/ PreStep(T) \/ PreEnd(T)
+    \/ \E u \in Others : OtherReclaim(u)
+    \/ RdObserve \/ RdEvict \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
+    \/ HpObserve \/ HpLearn \/ HpHelp
+
+\* The step operators cover Next: TLC checks this action property on the
+\* slice, so that a new action of Next without a step operator fails.
+Steps == A_LandLeaf \/ A_LandCommitted \/ A_LandAborted \/ A_LandWound \/ A_LandPending \/ A_LandDelete \/ A_OwnerStart \/ A_OwnerLockReply \/ A_OwnerLockInDoubt \/ A_OwnerReload \/ A_OwnerFenceEnd \/ A_OwnerGiveUp \/ A_OwnerCommit \/ A_OwnerCommitReply \/ A_OwnerCommitInDoubt \/ A_OwnerCommitDeadline \/ A_OwnerCommitRead \/ A_OwnerWriteBack \/ A_OwnerWriteBackEnd \/ A_OwnerClose \/ A_OwnerAbortStep \/ A_OwnerAbortEnd \/ A_RefCreate \/ A_RefReply \/ A_RefObserve \/ A_RefInDoubt \/ A_GcRead \/ A_GcReadPinned \/ A_PeerResolveW \/ A_PeerResolveL \/ A_PeerObserve \/ A_OtherWrite \/ A_GcCheck \/ A_GcRelease \/ A_GcReleaseEnd \/ A_GcReleaseGate \/ A_GcReleaseGateEnd \/ A_GcDelete \/ A_Disabled
+StepsCoverNext == [][Steps]_vars
 =============================================================================

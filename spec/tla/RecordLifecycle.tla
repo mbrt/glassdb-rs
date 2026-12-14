@@ -82,7 +82,7 @@ Keys == {WKey, LKey}
 Slots == Keys \cup {Mem}
 WriteKeys == {WKey}
 
-\* The lock slots of each lock member of a key identity.
+\* The lock slots of each round member of a key identity.
 StageSlots(n) ==
     IF LockStages = 1 THEN Slots
     ELSE IF n = 1 THEN {WKey, Mem} ELSE {LKey}
@@ -187,7 +187,7 @@ VARIABLES
     pre,    \* pre[t]: a local preemption of t (preempt_tx).
     \* @type: { pc: Str, leaf: $leaf, node: $node };
     peer,   \* A writer on another database instance.
-    \* @type: { pc: Str, t: Str, obs: $rec, rep: Str };
+    \* @type: { pc: Str, t: Str, obs: $rec, rep: Str, pinDone: Set(Str) };
     gc,     \* The GC of any database instance.
     \* @type: Str -> $hist;
     hist,   \* hist[t]: history variables, for the invariants only.
@@ -216,7 +216,7 @@ Orphan == <<"orphan", "">>
 InitOwner ==
     [pc |-> "init",
      rep |-> "none",
-     stage |-> 1,               \* The lock member that the owner sends.
+     stage |-> 1,               \* The round member that the owner sends.
      leaf |-> InitLeaf,         \* The cached leaf observation.
      node |-> InitNode,         \* The cached node observation.
      exp |-> NoLeaf,            \* The leaf that the last lock CAS expected.
@@ -271,7 +271,8 @@ Init ==
     /\ ref = [t \in Tx |-> InitRef]
     /\ pre = [t \in Tx |-> InitPre]
     /\ peer = [pc |-> "idle", leaf |-> InitLeaf, node |-> InitNode]
-    /\ gc = [pc |-> "idle", t |-> CHOOSE t \in Tx : TRUE, obs |-> Missing, rep |-> "none"]
+    /\ gc = [pc |-> "idle", t |-> CHOOSE t \in Tx : TRUE, obs |-> Missing, rep |-> "none",
+             pinDone |-> {}]
     /\ hist = [t \in Tx |-> [written |-> FALSE, committed |-> FALSE, aborted |-> FALSE,
                              abortSide |-> FALSE, final |-> FALSE,
                              pendingAfterFinal |-> FALSE,
@@ -372,7 +373,8 @@ SetOwn(t, o) == own' = [own EXCEPT ![t] = o]
 \* @type: ($own, $rec) => $own;
 KnowFinal(o, r) ==
     [o EXCEPT !.knownFinal = @ \/ r.st \in AbortSide,
-              !.recSt = IF r.st \in {"Wounded", "BlindWounded"} THEN r.st ELSE @]
+              !.recSt = IF r.st \in {"Wounded", "BlindWounded"} THEN r.st ELSE @,
+              !.admission = IF r.st \in FinalStatuses THEN "closed" ELSE @]
 
 \* OwnerRetirementProof
 \* @type: ($own) => Str;
@@ -408,7 +410,7 @@ EndPass(o) ==
 (* Key owner. Maps to the commit pass in glassdb-trans/src/algo.rs and the *)
 (* leaf coordinator round in leaf_coord.rs.                                *)
 
-\* Sends the lock member of the current stage from the leaf l. The owner
+\* Sends the round member of the current stage from the leaf l. The owner
 \* lists the locks before it sends the CAS (ADR-095), so its records name
 \* them. A round stages no member that adds holders of an identity that the
 \* instance knows as final (#196).
@@ -419,7 +421,7 @@ SendLock(t, o, l) ==
     ELSE /\ SendL(OwnTag(t), l, Bump(AddLocks(l, t, StageSlots(o.stage))))
          /\ SetOwn(t, [o EXCEPT !.pc = "lockWait", !.rep = "none", !.leaf = l, !.exp = l])
 
-\* The lock member of the current stage holds its slots.
+\* The round member of the current stage holds its slots.
 \* @type: ($own, $leaf) => $own;
 Locked(o, l) ==
     IF o.stage < LockStages
@@ -436,7 +438,7 @@ OwnerStart(t) ==
             /\ ref' = [ref EXCEPT ![t].pc = "run"]
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
-\* The next lock member, from the leaf that the last CAS wrote.
+\* The next round member, from the leaf that the last CAS wrote.
 OwnerStage(t) ==
     /\ own[t].pc = "stage"
     /\ SendLock(t, own[t], own[t].leaf)
@@ -503,7 +505,7 @@ OwnerGiveUp(t) ==
     /\ SetOwn(t, EndPass(own[t]))
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
-\* AlgoCore::write_back, from the current leaf.
+\* Algo::write_back, from the current leaf.
 OwnerWriteBack(t) ==
     LET o == own[t] IN
     /\ o.pc = "wb"
@@ -686,6 +688,11 @@ OwnerCommit(t) ==
                                    !.sawPending = o.pendObs])
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
+\* After a commit that ends in doubt, a worker hands its identity to the owner
+\* abort (finalize_worker). A key owner ends.
+\* @type: (Str) => Str;
+InDoubtNext(t) == IF t \in ClaimTx THEN "abort" ELSE "done"
+
 \* The end of persist_committed_record, and of the commit pass.
 \* @type: ($own, Str, Str, Str) => $own;
 CommitEnd(o, outcome, write, next) ==
@@ -713,7 +720,7 @@ OwnerCommitInDoubt(t) ==
 OwnerCommitDeadline(t) ==
     /\ own[t].pc = "commitRead"
     /\ own[t].writeMayLand
-    /\ SetOwn(t, CommitEnd(own[t], "InDoubt", "Finished", "done"))
+    /\ SetOwn(t, CommitEnd(own[t], "InDoubt", "Finished", InDoubtNext(t)))
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
 \* classify_commit_observation on a fresh read of the record.
@@ -733,11 +740,11 @@ OwnerCommitRead(t) ==
               /\ SetOwn(t, IF o.sawPending /\ FixBlindReadBack
                            THEN CommitEnd(o, "Committed", "Finished", "done")
                            ELSE IF o.createMayLand /\ FixBlindReadBack
-                           THEN CommitEnd(o, "InDoubt", "Finished", "done")
+                           THEN CommitEnd(o, "InDoubt", "Finished", InDoubtNext(t))
                            ELSE KnowFinal(CommitEnd(o, "Lost", "Lost", "abort"), rec[t]))
               /\ UNCHANGED <<msgs, budget>>
          [] st = "Missing" ->
-              SetOwn(t, CommitEnd(o, "InDoubt", "Finished", "done")) /\ UNCHANGED <<msgs, budget>>
+              SetOwn(t, CommitEnd(o, "InDoubt", "Finished", InDoubtNext(t))) /\ UNCHANGED <<msgs, budget>>
          [] st = "Pending" ->
               /\ SendR(OwnTag(t), t, PendingRec(t), CommittedRec(t))
               /\ SetOwn(t, [o EXCEPT !.pc = "commitWait", !.rep = "none",
@@ -1132,6 +1139,29 @@ GcRead(t) ==
     /\ gc' = [gc EXCEPT !.pc = "check", !.t = t, !.obs = rec[t]]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, hist, env, rd, hp>>
 
+\* A pinned identity: its owner abort ended with a wound, and the owner's
+\* instance keeps its lock set for GC (finish_pinned_tx).
+\* @type: (Str) => Bool;
+Pinned(t) ==
+    /\ own[t].pc = "done"
+    /\ own[t].trans \in {"EnsureWounded", "WoundIfPresent"}
+    /\ rec[t].st \in {"Wounded", "BlindWounded"}
+
+\* release_pinned_locks: GC releases the kept lock set of a pinned identity
+\* once, and keeps the wound. A wound holds no manifest, so the lock set
+\* comes from the owner (Manifest).
+GcReadPinned(t) ==
+    /\ gc.pc = "idle"
+    /\ Pinned(t)
+    /\ t \notin gc.pinDone
+    /\ gc' = [gc EXCEPT !.pc = "release", !.t = t, !.obs = rec[t]]
+    /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, hist, env, rd, hp>>
+
+\* The locks that GC releases: the manifest of a final record, or the kept
+\* lock set of a pinned identity.
+GcListed ==
+    IF gc.obs.st \in {"Wounded", "BlindWounded"} THEN Manifest(gc.t) ELSE gc.obs.locks
+
 \* entries_referenced, at a barrier after the status read.
 GcCheck ==
     LET t == gc.t
@@ -1146,7 +1176,7 @@ GcCheck ==
 GcRelease ==
     LET t == gc.t
         r == gc.obs
-        listed == (r.locks \cap Slots) \ (IF r.st = "Committed" THEN r.writes ELSE {})
+        listed == (GcListed \cap Slots) \ (IF r.st = "Committed" THEN r.writes ELSE {})
         held == {s \in listed : t \in leaf.lk[s]}
     IN
     /\ gc.pc = "release"
@@ -1169,7 +1199,7 @@ GcReleaseEnd ==
 GcReleaseGate ==
     LET t == gc.t IN
     /\ gc.pc = "releaseGate"
-    /\ IF Gate \in gc.obs.locks /\ t \in node.gate
+    /\ IF Gate \in GcListed /\ t \in node.gate
        THEN /\ SendN(GcTag, node, ClaimBump(RemoveGate(node, t)))
             /\ gc' = [gc EXCEPT !.pc = "relGateWait", !.rep = "none"]
        ELSE gc' = [gc EXCEPT !.pc = "delete"] /\ UNCHANGED <<msgs, budget>>
@@ -1183,11 +1213,16 @@ GcReleaseGateEnd ==
     /\ UNCHANGED <<leaf, node, rec, budget, own, ref, pre, peer, hist, env, rd, hp>>
     /\ StopWaiting(GcTag)
 
-\* Delete the exact revision that the status read saw.
+\* Delete the exact revision that the status read saw. For a pinned identity,
+\* the release is complete: forget its lock set (forget_pinned_locks), and
+\* keep the wound.
 GcDelete ==
     /\ gc.pc = "delete"
-    /\ SendR(Orphan, gc.t, gc.obs, Missing)
-    /\ gc' = [gc EXCEPT !.pc = "idle"]
+    /\ IF gc.obs.st \in {"Wounded", "BlindWounded"}
+       THEN /\ gc' = [gc EXCEPT !.pc = "idle", !.pinDone = @ \cup {gc.t}]
+            /\ UNCHANGED <<msgs, budget>>
+       ELSE /\ SendR(Orphan, gc.t, gc.obs, Missing)
+            /\ gc' = [gc EXCEPT !.pc = "idle"]
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, peer, hist, env, rd, hp>>
 
 -----------------------------------------------------------------------------
@@ -1212,7 +1247,7 @@ Next ==
         \/ OwnerCommitDeadline(t) \/ OwnerCommitRead(t)
         \/ OwnerClose(t) \/ OwnerAbortStep(t) \/ OwnerAbortEnd(t)
         \/ PreClose(t) \/ PreStep(t) \/ PreEnd(t)
-        \/ GcRead(t)
+        \/ GcRead(t) \/ GcReadPinned(t)
     \/ PeerObserve
     \/ \E k \in Keys : OtherWrite(k)
     \/ \E u \in Others : OtherReclaim(u)
@@ -1294,7 +1329,7 @@ NotPinned == \A t \in Tx : ~(own[t].trans = "EnsureWounded" /\ rec[t].st \in {"W
 NotPreemptedInDoubt ==
     \A t \in Tx : ~(pre[t].pc = "done" /\ own[t].nInDoubt # NoNode /\ rec[t].st = "Wounded")
 \* The instance knows the identity as final while the identity holds the
-\* membership lock and has a lock member to send.
+\* membership lock and has a round member to send.
 NotFinalBeforeStage ==
     \A t \in KeyTx : ~(own[t].knownFinal /\ own[t].pc = "stage" /\ t \in leaf.lk[Mem])
 
