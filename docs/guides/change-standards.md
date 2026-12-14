@@ -95,6 +95,10 @@ These rules add the problems that reviews of GlassDB found most often.
   does, try to make the code clearer first.
 - Complex code needs a reason, and a comment states it.
 - Keep implementation methods in order of visibility.
+- Put a module with child modules in `foo.rs` and its children in `foo/`. Do
+  not use `mod.rs`. The exception is a shared helper of integration tests, for
+  example `tests/integration_support/mod.rs`, because Cargo builds each
+  `tests/*.rs` file as its own test crate.
 - Do not add a guard, gate, fallback, or parameter for a risk with no known
   failure. Prefer less mechanism.
 

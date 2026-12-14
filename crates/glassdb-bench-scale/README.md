@@ -27,7 +27,7 @@ Raw backend latency is measured by `backendbench`, in the same crate.
    | Axis generator | Gives the values of a coupled axis. | none |
 
 3. **Scenario parts** (`scenarios/`). A part for one scenario is one Rust type
-   in the file of its scenario, registered by name in `scenarios/mod.rs`. Its
+   in the file of its scenario, registered by name in `scenarios.rs`. Its
    parameters are a serde type, so the loader checks them like the parameters
    of a built-in part. The runner, the loop, and the result do not change. The
    scenario parts are the kind `fresh-client-read`, the end condition

@@ -27,6 +27,9 @@ repository = "https://github.com/mbrt/glassdb-rs"
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sim)'] }
 
+[workspace.lints.clippy]
+mod_module_files = "warn"
+
 [workspace.dependencies]
 glassdb-data = { path = "crates/glassdb-data", version = "0.5.0" }
 glassdb-proto = { path = "crates/glassdb-proto", version = "0.5.0" }
