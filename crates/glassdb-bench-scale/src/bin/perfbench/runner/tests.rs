@@ -561,3 +561,46 @@ fn a_failed_cell_keeps_the_cells_before_it() -> Result<(), Box<dyn Error>> {
     assert_eq!(cells[0]["labels"]["seed.quiet-period"], "0s");
     Ok(())
 }
+
+/// A shape of the kind `steps` that writes one key of each of two pools.
+const STEPS: &str = "\
+[pools.left]
+keys = 10
+
+[pools.right]
+keys = 10
+
+[shapes.both]
+kind = \"steps\"
+steps = [
+  { op = \"read-modify-write\", pool = \"left\" },
+  { op = \"read-modify-write\", pool = \"right\", source = { zipf = { theta = 1.0 } } },
+]
+
+[workloads.steps.groups.all]
+instances = 1
+shapes = { both = 2 }
+
+[cell]
+workload = \"steps\"
+collections = 1
+";
+
+#[test]
+fn a_transaction_of_steps_commits_the_writes_of_all_its_pools() -> Result<(), Box<dyn Error>> {
+    let cells = run_text(STEPS, SHORT)?;
+    let instance = &cells[0]["groups"][0]["instances"][0];
+    assert!(cells[0]["shapes"][0]["committed"].as_u64().unwrap() > 0);
+    // The pools have their own collections, so no commit is direct: a direct
+    // commit writes one leaf.
+    assert_eq!(instance["directCompleted"], 0, "{instance}");
+    Ok(())
+}
+
+#[test]
+fn a_shape_of_steps_takes_its_pools_from_its_steps() {
+    let mut set = SHORT.to_vec();
+    set.push("shapes.both.pool=\"left\"");
+    let error = run_text(STEPS, &set).unwrap_err();
+    assert!(error.to_string().contains("own pools"), "{error}");
+}

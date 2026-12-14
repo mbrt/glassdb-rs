@@ -336,6 +336,11 @@ async fn run_cell(
                     .iter()
                     .map(|access| spec.pools[&access.pool].clone())
                     .collect(),
+                remote_pcts: shape
+                    .accesses
+                    .iter()
+                    .map(|access| access.remote_pct)
+                    .collect(),
                 bench: Arc::new(Bench::new(max)),
             });
             let split = workers::split_workers(shape.workers, group.instances);

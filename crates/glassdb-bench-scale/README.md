@@ -21,7 +21,7 @@ Raw backend latency is measured by `backendbench`, in the same crate.
 
    | Part | What it does | Built-in parts |
    | --- | --- | --- |
-   | Kind (`runner/kinds.rs`) | Runs one transaction with the selected keys. | `read-modify-write`, `read`, `write`, `scan`, `create-delete`, `delete` |
+   | Kind (`runner/kinds.rs`) | Runs one transaction with the selected keys. | `read-modify-write`, `read`, `write`, `scan`, `create-delete`, `delete`, `steps` |
    | Key source (`runner/sources.rs`) | Selects the keys of one transaction. | `stripe`, `pool`, `adjacent`, `index`, `sequence`, `overlap`, `zipf` |
    | End condition (`runner/until.rs`) | Decides when a measurement ends. | `converged`, `duration`, `passes` |
    | Axis generator | Gives the values of a coupled axis. | none |
@@ -208,9 +208,40 @@ The built-in kinds:
 | `scan` | `span`, `staleness`, `view` | Scans `span` keys from the selected key. `span = "all"` scans the whole collection. `staleness` and `view` work as for `read`. |
 | `create-delete` | `value-bytes`, `locked` | Creates the selected key, and deletes it in the next transaction of the worker. With `locked = true`, the transaction first scans the whole collection, so it cannot commit direct and takes the membership lock. |
 | `delete` | none | Deletes the selected key. |
+| `steps` | `steps` | Runs its steps in order, in one transaction. Each step uses its own pool (see below). |
 
 `value-bytes` defaults to the `value-bytes` of the pool, `collections` to 1,
 `span` to `"all"`, `locked` to `false`, and `view` to `"call"`.
+
+### Steps
+
+A shape of the kind `steps` has no `pool` and no `source`, because each step
+gives its own. A workload cannot replace them either.
+
+```toml
+[shapes.order]
+kind = "steps"
+steps = [
+  { op = "read-modify-write", pool = "district" },
+  { op = "read", pool = "item", keys = 10, source = { zipf = { theta = 0.8 } } },
+  { op = "read-modify-write", pool = "stock", keys = 10, remote-pct = 10 },
+]
+```
+
+| Step parameter | Default | Meaning |
+| --- | --- | --- |
+| `op` | none | `read`, `read-modify-write`, `write` (without a read), or `scan`. |
+| `pool` | none | The pool of the step. |
+| `keys` | 1 | The keys that the step selects. A scan selects one key, its start. |
+| `source` | `pool` | The key source of the step. |
+| `remote-pct` | none | The percent of transactions in which the step uses another collection of its pool than the transaction, at random. Without it, the step uses the collection of the transaction. |
+| `span` | to the end | For a scan: the keys that it gives from its start. |
+| `values` | `false` | For a scan: also read the value of each key that it gives. |
+
+All steps of a transaction use the same collection index of their pools,
+which the cell affinity selects. With one collection of each pool for each
+instance, a collection index is a partition of the data, for example one
+warehouse with all its tables.
 
 ## Key sources and pools
 
@@ -236,9 +267,9 @@ size, so the seed writes the values that a scenario needs.
 | `overlap` | `shared` | The first `shared` keys of the pool, which all workers share, then the worker's own block of `keys - shared` keys. |
 | `zipf` | `theta` | From all keys of the pool. The popularity of the keys follows a Zipf distribution with exponent `theta`, so a few keys get most transactions. `theta = 0` is uniform. A fixed permutation spreads the popular keys over the pool, so that they do not share leaves. |
 
-A shape has `kind`, `pool`, `source`, and the parameters of its kind. A
-parameter that the kind or the source does not have is an error. The default
-source is `stripe`.
+A shape has `kind`, `pool`, `source`, and the parameters of its kind. A shape
+of `steps` has no `pool` and no `source`. A parameter that the kind or the
+source does not have is an error. The default source is `stripe`.
 
 When a pool has no `keys`, its size is what its sources need. Only `index`,
 `sequence`, and `overlap` can give a size. A pool that no source can give a size

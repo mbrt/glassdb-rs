@@ -67,6 +67,9 @@ pub(crate) struct ShapeRun {
     pub(crate) kind: Arc<dyn Kind>,
     /// The pool of each access of the shape.
     pub(crate) pools: Vec<PoolSpec>,
+    /// The percent of transactions in which each access uses another
+    /// collection than the transaction, or none for the same collection.
+    pub(crate) remote_pcts: Vec<Option<u8>>,
     pub(crate) bench: Arc<Bench>,
 }
 
@@ -249,7 +252,7 @@ impl Worker {
         let mut round = 0u64;
         let mut measured = 0u64;
         let mut pass_start: Option<(Stats, Boundary)> = None;
-        let mut collection = self.home;
+        let mut targets = vec![self.home; self.shape.pools.len()];
         let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
         while !shared.stop.load(Ordering::Relaxed) {
             shared.pause.pass(&shared.stop).await;
@@ -259,8 +262,17 @@ impl Worker {
             // Select the inputs outside the measurement, so that their work does
             // not count in the latency.
             if round.is_multiple_of(repeats) {
-                collection =
+                let collection =
                     pick_collection(&mut rng, self.home, self.collections, shared.affinity);
+                targets = self
+                    .shape
+                    .remote_pcts
+                    .iter()
+                    .map(|remote_pct| match remote_pct {
+                        Some(pct) => pick_remote(&mut rng, collection, self.collections, *pct),
+                        None => collection,
+                    })
+                    .collect();
                 keys = self
                     .keys
                     .iter()
@@ -298,7 +310,7 @@ impl Worker {
             let cpu = shared
                 .transaction_cpu
                 .charge(kind.cpu_units(&self.shape.pools), &mut cpu_rng);
-            self.once(bench, collection, &keys, round, recording, cpu)
+            self.once(bench, &targets, &keys, round, recording, cpu)
                 .await?;
             round += 1;
             let Some(pass_len) = pass_len.filter(|_| recording) else {
@@ -341,7 +353,7 @@ impl Worker {
     async fn once(
         &self,
         bench: &Bench,
-        collection: usize,
+        targets: &[usize],
         keys: &[Vec<Vec<u8>>],
         round: u64,
         recording: bool,
@@ -349,7 +361,7 @@ impl Worker {
     ) -> Result<(), GError> {
         match &self.target {
             Target::Instance { db, collections } => {
-                let selected = self.select(collections, collection);
+                let selected = self.select(collections, targets);
                 let accesses = self.accesses(&selected, keys);
                 let op = Op {
                     db,
@@ -371,7 +383,7 @@ impl Worker {
                 for pool in &opener.pools {
                     collections.push(open_collections_of(&db, pool, opener.collections).await?);
                 }
-                let selected = self.select(&collections, collection);
+                let selected = self.select(&collections, targets);
                 let accesses = self.accesses(&selected, keys);
                 // A view belongs to one instance, and this instance ends with
                 // the transaction.
@@ -403,17 +415,18 @@ impl Worker {
         }
     }
 
-    /// Returns the collections of each access, from collection `first` of its
-    /// pool on.
+    /// Returns the collections of each access, from the collection of its
+    /// pool in `targets` on.
     fn select<C: AsRef<[Collection]>>(
         &self,
         collections: &[C],
-        first: usize,
+        targets: &[usize],
     ) -> Vec<Vec<Collection>> {
         let count = self.shape.kind.collections();
         collections
             .iter()
-            .map(|collections| select_collections(collections.as_ref(), first, count))
+            .zip(targets)
+            .map(|(collections, first)| select_collections(collections.as_ref(), *first, count))
             .collect()
     }
 
@@ -508,6 +521,22 @@ fn pick_collection(rng: &mut StdRng, home: usize, collections: usize, affinity: 
     if choose_home { home } else { uniform }
 }
 
+/// Returns `collection`, or with `remote_pct` percent another collection, at
+/// random.
+fn pick_remote(rng: &mut StdRng, collection: usize, collections: usize, remote_pct: u8) -> usize {
+    // Draw both at every percentage, as `pick_collection` does.
+    let remote = rng.random_range(0..100u8) < remote_pct;
+    let other = rng.random_range(0..collections.saturating_sub(1).max(1));
+    if !remote || collections < 2 {
+        return collection;
+    }
+    if other >= collection {
+        other + 1
+    } else {
+        other
+    }
+}
+
 /// Returns `count` collections from `first` on, wrapping around.
 fn select_collections(collections: &[Collection], first: usize, count: usize) -> Vec<Collection> {
     (0..count.max(1))
@@ -518,6 +547,17 @@ fn select_collections(collections: &[Collection], first: usize, count: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_access_uses_another_collection() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let picks: Vec<usize> = (0..200).map(|_| pick_remote(&mut rng, 2, 4, 50)).collect();
+        let remote = picks.iter().filter(|&&pick| pick != 2).count();
+        assert!((50..150).contains(&remote), "{remote} remote of 200");
+        assert!(picks.iter().all(|&pick| pick < 4));
+        assert!((0..200).all(|_| pick_remote(&mut rng, 0, 1, 100) == 0));
+        assert!((0..200).all(|_| pick_remote(&mut rng, 3, 4, 0) == 3));
+    }
 
     #[test]
     fn worker_distribution_keeps_every_open_instance_active() {

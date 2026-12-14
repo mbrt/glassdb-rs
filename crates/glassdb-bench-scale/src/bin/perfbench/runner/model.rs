@@ -83,6 +83,9 @@ pub(crate) struct AccessSpec {
     pub(crate) source: SourceSpec,
     /// The keys that each transaction selects.
     pub(crate) keys: usize,
+    /// The percent of transactions in which the access uses another
+    /// collection than the transaction, or none for the same collection.
+    pub(crate) remote_pct: Option<u8>,
 }
 
 /// The parameters of the seed.
@@ -455,19 +458,34 @@ impl ShapeSpec {
             .remove("pool")
             .and_then(|value| value.as_str().map(str::to_string));
         let source = params.remove("source");
-        let pool = workload_pool
-            .map(str::to_string)
-            .or(pool)
-            .ok_or_else(|| format!("shape {name}: `pool` must be a string"))?;
-        let source = workload_source.cloned().or(source);
         let kind = kinds::build(&kind_name, params).map_err(|e| format!("shape {name}: {e}"))?;
-        let source = sources::SourceSpec::from_value(source.as_ref())
-            .map_err(|e| format!("shape {name}: {e}"))?;
-        let accesses = vec![AccessSpec {
-            pool,
-            source,
-            keys: kind.keys(),
-        }];
+        let accesses = match kind.accesses() {
+            Some(accesses) => {
+                let replaced = workload_pool.is_some() || workload_source.is_some();
+                if pool.is_some() || source.is_some() || replaced {
+                    return Err(format!(
+                        "shape {name}: kind {kind_name} gives its own pools and sources"
+                    )
+                    .into());
+                }
+                accesses
+            }
+            None => {
+                let pool = workload_pool
+                    .map(str::to_string)
+                    .or(pool)
+                    .ok_or_else(|| format!("shape {name}: `pool` must be a string"))?;
+                let source = workload_source.cloned().or(source);
+                let source = sources::SourceSpec::from_value(source.as_ref())
+                    .map_err(|e| format!("shape {name}: {e}"))?;
+                vec![AccessSpec {
+                    pool,
+                    source,
+                    keys: kind.keys(),
+                    remote_pct: None,
+                }]
+            }
+        };
         Ok(Self {
             name: name.to_string(),
             kind,

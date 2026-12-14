@@ -11,7 +11,9 @@ use serde::de::DeserializeOwned;
 use toml::Value;
 use toml::value::Table;
 
-use super::model::PoolSpec;
+use super::model::{AccessSpec, PoolSpec};
+
+mod steps;
 
 /// The units of CPU work of each key that a transaction writes, its read
 /// included. They keep a written key at 80 µs, the first-order value of its
@@ -69,6 +71,12 @@ pub(crate) trait Kind: Send + Sync {
         1
     }
 
+    /// The pools of the transactions of the kind, with their sources, when
+    /// the kind gives them. Otherwise the shape gives one pool and its source.
+    fn accesses(&self) -> Option<Vec<AccessSpec>> {
+        None
+    }
+
     /// Whether each transaction runs on a new database instance. The runner
     /// opens the instance before the transaction and shuts it down after, and
     /// neither is in the time of the transaction.
@@ -90,6 +98,7 @@ pub(crate) fn build(name: &str, params: Table) -> Result<Arc<dyn Kind>, Box<dyn 
         "scan" => Arc::new(Scan::parse(&params, name)?),
         "create-delete" => Arc::new(parse::<CreateDelete>(&params, name)?),
         "delete" => Arc::new(parse::<Delete>(&params, name)?),
+        "steps" => Arc::new(steps::Steps::parse(&params, name)?),
         other => match crate::scenarios::kind(other, &params)? {
             Some(kind) => kind,
             None => return Err(format!("unknown kind {other:?}").into()),
