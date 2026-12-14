@@ -134,6 +134,12 @@ These rules add the problems that reviews of GlassDB found most often.
   not snapshot-transparent.
 - When a change alters what a benchmark or test measures, say so. Benchmark
   cells keep their intent.
+- Put the unit tests of a module in an inline `#[cfg(test)] mod tests` at the
+  end of its file. When the test modules have more lines than the rest of the
+  file, including blank lines and comments, move each one to its own file, for
+  example `foo/tests.rs` for `foo.rs`. When one test file covers unrelated
+  topics, split it into `foo/tests/<topic>_tests.rs` and keep the shared
+  fixtures in `foo/tests/mod.rs`.
 
 ## Docs
 

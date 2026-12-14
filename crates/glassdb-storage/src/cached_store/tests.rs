@@ -1,0 +1,3613 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use glassdb_backend::Backend;
+use glassdb_backend::memory::MemoryBackend;
+use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend};
+#[cfg(sim)]
+use glassdb_concurr::exec;
+use glassdb_data::DatabaseId;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::disk_cache::PersistentCacheConfig;
+use crate::disk_cache::sim_media::{MediaFaultProfile, SimMedia};
+#[cfg(sim)]
+use crate::disk_cache::{EncodedBody, PathChanges, PersistedEvidence};
+use crate::stale_view::{FloorPoint, MonotonicFloor};
+#[cfg(sim)]
+use crate::timeline::PartStarts;
+use crate::timeline::{StalenessCutoff, TimeSource};
+
+// A trivial identity codec so the concurrency layer can be exercised in
+// isolation from any real object type.
+struct Bytes;
+
+impl Codec for Bytes {
+    type Value = Vec<u8>;
+    type Parts = NoParts;
+    fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        Ok(bytes.to_vec())
+    }
+    fn encode(_path: &ObjectPath, value: &Vec<u8>) -> Result<Vec<u8>, StorageError> {
+        Ok(value.clone())
+    }
+    fn size(value: &Vec<u8>) -> usize {
+        value.len()
+    }
+    fn accepts(_: &ObjectPath) -> bool {
+        true
+    }
+    fn name() -> &'static str {
+        "bytes"
+    }
+}
+
+// Models a provider such as S3 whose revision identifies contents rather
+// than a unique mutation. Recreating equivalent bytes deliberately reuses
+// the same token.
+#[derive(Default)]
+struct ContentRevisionBackend {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl ContentRevisionBackend {
+    fn revision(value: &[u8]) -> backend::Revision {
+        backend::Revision::new(format!("{value:?}"))
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for ContentRevisionBackend {
+    async fn read(&self, path: &str) -> Result<backend::ReadReply, BackendError> {
+        let objects = self.objects.lock().unwrap();
+        let contents = objects.get(path).cloned().ok_or(BackendError::NotFound)?;
+        Ok(backend::ReadReply {
+            revision: Self::revision(&contents),
+            contents,
+        })
+    }
+
+    async fn read_if_modified(
+        &self,
+        path: &str,
+        expected: &backend::Revision,
+    ) -> Result<backend::ReadReply, BackendError> {
+        let reply = self.read(path).await?;
+        if &reply.revision == expected {
+            Err(BackendError::Precondition)
+        } else {
+            Ok(reply)
+        }
+    }
+
+    async fn write_if(
+        &self,
+        path: &str,
+        value: Vec<u8>,
+        expected: &backend::Revision,
+    ) -> Result<backend::Revision, BackendError> {
+        let mut objects = self.objects.lock().unwrap();
+        let current = objects.get_mut(path).ok_or(BackendError::NotFound)?;
+        if &Self::revision(current) != expected {
+            return Err(BackendError::Precondition);
+        }
+        *current = value;
+        Ok(Self::revision(current))
+    }
+
+    async fn write_if_not_exists(
+        &self,
+        path: &str,
+        value: Vec<u8>,
+    ) -> Result<backend::Revision, BackendError> {
+        let mut objects = self.objects.lock().unwrap();
+        if objects.contains_key(path) {
+            return Err(BackendError::Precondition);
+        }
+        let revision = Self::revision(&value);
+        objects.insert(path.to_string(), value);
+        Ok(revision)
+    }
+
+    async fn delete_if(
+        &self,
+        path: &str,
+        expected: &backend::Revision,
+    ) -> Result<(), BackendError> {
+        let mut objects = self.objects.lock().unwrap();
+        let current = objects.get(path).ok_or(BackendError::NotFound)?;
+        if &Self::revision(current) != expected {
+            return Err(BackendError::Precondition);
+        }
+        objects.remove(path);
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        _prefix: &str,
+        _cursor: Option<&backend::ListCursor>,
+        _limit: backend::ListLimit,
+    ) -> Result<backend::ListPage, BackendError> {
+        Ok(backend::ListPage::default())
+    }
+}
+
+// A second codec over a different decoded type, to prove a path used through
+// the wrong typed store is an internal error.
+struct Ints;
+
+impl Codec for Ints {
+    type Value = u64;
+    type Parts = NoParts;
+    fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<u64, StorageError> {
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| StorageError::other("bad int"))?;
+        Ok(u64::from_le_bytes(arr))
+    }
+    fn encode(_path: &ObjectPath, value: &u64) -> Result<Vec<u8>, StorageError> {
+        Ok(value.to_le_bytes().to_vec())
+    }
+    fn size(_: &u64) -> usize {
+        8
+    }
+    fn accepts(_: &ObjectPath) -> bool {
+        true
+    }
+    fn name() -> &'static str {
+        "integers"
+    }
+}
+
+fn v(bytes: &[u8]) -> Arc<Vec<u8>> {
+    Arc::new(bytes.to_vec())
+}
+
+fn ready(result: Result<(), BackendError>) -> HookFuture {
+    Box::pin(async move { result })
+}
+
+// A store over a recording memory backend, plus the op log for counting
+// backend traffic.
+fn bytes_store(backend: Arc<dyn Backend>) -> TypedCachedStore<Bytes> {
+    CachedStore::new(backend, 1 << 20, Timeline::new(), None).typed()
+}
+
+fn store_rec() -> (TypedCachedStore<Bytes>, OpLog) {
+    let rec = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+    let log = rec.log();
+    let backend: Arc<dyn Backend> = rec;
+    (bytes_store(backend), log)
+}
+
+// ADR-108: a wrong list prefix is a GlassDB bug, so it is the store's own
+// error and never reaches the backend.
+#[tokio::test]
+async fn a_wrong_list_prefix_is_an_internal_error() {
+    let (store, log) = store_rec();
+    assert!(matches!(
+        store
+            .list("p", None, backend::ListLimit::new(1).unwrap())
+            .await,
+        Err(StorageError::Other { .. })
+    ));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+fn count(log: &OpLog, op: &str) -> usize {
+    log.lock().unwrap().iter().filter(|r| r.op == op).count()
+}
+
+fn clear(log: &OpLog) {
+    log.lock().unwrap().clear();
+}
+
+fn cache_id() -> DatabaseId {
+    DatabaseId::from_bytes([7; 16])
+}
+
+async fn persistent_store(
+    directory: &TempDir,
+    backend: Arc<dyn Backend>,
+) -> (CachedStore, Timeline) {
+    let (store, timeline, _) = persistent_store_sized(directory, backend, 1 << 20).await;
+    (store, timeline)
+}
+
+async fn persistent_store_sized(
+    directory: &TempDir,
+    backend: Arc<dyn Backend>,
+    max_size: usize,
+) -> (CachedStore, Timeline, PersistentCache) {
+    let opened = PersistentCache::open_with_test_geometry(
+        PersistentCacheConfig {
+            directory: directory.path().to_path_buf(),
+            capacity_bytes: 2 * 1024 * 1024,
+            open_timeout: PersistentCacheConfig::DEFAULT_OPEN_TIMEOUT,
+            shutdown_timeout: TEST_SHUTDOWN_TIMEOUT,
+        },
+        "db",
+        cache_id(),
+    )
+    .await;
+    let timeline = Timeline::starting_after(opened.last_sequence_point);
+    let cache = opened.cache.clone();
+    let store = CachedStore::new(backend, max_size, timeline.clone(), Some(opened.cache));
+    (store, timeline, cache)
+}
+
+async fn simulated_persistent_store(
+    directory: &TempDir,
+    backend: Arc<dyn Backend>,
+    media: SimMedia,
+) -> (CachedStore, Timeline) {
+    let opened = PersistentCache::open_with_sim_media(
+        PersistentCacheConfig {
+            directory: directory.path().to_path_buf(),
+            capacity_bytes: 2 * 1024 * 1024,
+            open_timeout: PersistentCacheConfig::DEFAULT_OPEN_TIMEOUT,
+            shutdown_timeout: TEST_SHUTDOWN_TIMEOUT,
+        },
+        "db",
+        cache_id(),
+        media,
+    )
+    .await;
+    let timeline = Timeline::starting_after(opened.last_sequence_point);
+    let store = CachedStore::new(backend, 1 << 20, timeline.clone(), Some(opened.cache));
+    (store, timeline)
+}
+
+#[cfg(sim)]
+mod sim_tests {
+    use super::*;
+
+    #[test]
+    fn persistent_cache_runs_with_cached_store() {
+        let directory = TempDir::new().unwrap();
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 0);
+        exec::block_on(async move {
+            let backend = Arc::new(MemoryBackend::new());
+            backend
+                .write_if_not_exists("p", b"one".to_vec())
+                .await
+                .unwrap();
+            let recorded = Arc::new(RecordingBackend::new(backend));
+            let log = recorded.log();
+            let erased: Arc<dyn Backend> = recorded;
+            let (first, _) =
+                simulated_persistent_store(&directory, erased.clone(), media.clone()).await;
+            let typed: TypedCachedStore<Bytes> = first.typed();
+            let loaded = typed.read("p", Requirement::ANY).await.unwrap();
+            let persisted = loaded.current_after();
+            drop(typed);
+            first.shutdown().await;
+            drop(first);
+            clear(&log);
+
+            let (reopened, timeline) = simulated_persistent_store(&directory, erased, media).await;
+            assert!(timeline.now() > persisted);
+            let typed: TypedCachedStore<Bytes> = reopened.typed();
+            let restored = typed.read("p", Requirement::ANY).await.unwrap();
+            assert_eq!(restored.value().unwrap().as_slice(), b"one");
+            assert_eq!(restored.current_after(), persisted);
+            assert!(log.lock().unwrap().is_empty());
+            drop(typed);
+            reopened.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn media_failure_remains_a_cached_store_performance_failure() {
+        let directory = TempDir::new().unwrap();
+        let media = SimMedia::new(MediaFaultProfile::Selected, vec![255], 0);
+        exec::block_on(async move {
+            let backend = Arc::new(MemoryBackend::new());
+            backend
+                .write_if_not_exists("p", b"one".to_vec())
+                .await
+                .unwrap();
+            let erased: Arc<dyn Backend> = backend;
+            let (store, _) = simulated_persistent_store(&directory, erased, media).await;
+
+            let typed: TypedCachedStore<Bytes> = store.typed();
+            let loaded = typed.read("p", Requirement::ANY).await.unwrap();
+            assert_eq!(loaded.value().unwrap().as_slice(), b"one");
+            assert!(store.cache_stats_and_reset().l2_errors >= 1);
+            drop(typed);
+            store.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn invalid_candidate_is_rejected_before_escape() {
+        let directory = TempDir::new().unwrap();
+        let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 0);
+        exec::block_on(async move {
+            let backend = Arc::new(MemoryBackend::new());
+            backend
+                .write_if_not_exists("p", b"backend".to_vec())
+                .await
+                .unwrap();
+            let recorded = Arc::new(RecordingBackend::new(backend));
+            let log = recorded.log();
+            let opened = PersistentCache::open_with_sim_media(
+                PersistentCacheConfig {
+                    directory: directory.path().to_path_buf(),
+                    capacity_bytes: 2 * 1024 * 1024,
+                    open_timeout: PersistentCacheConfig::DEFAULT_OPEN_TIMEOUT,
+                    shutdown_timeout: TEST_SHUTDOWN_TIMEOUT,
+                },
+                "db",
+                cache_id(),
+                media,
+            )
+            .await;
+            let persistent = opened.cache;
+            let change = persistent
+                .begin_change("p", Arc::new(PathChanges::default()))
+                .unwrap();
+            persistent.replace(
+                Arc::from("p"),
+                EncodedBody {
+                    revision: vec![0xff],
+                    body: b"untrusted".to_vec(),
+                    evidence: PersistedEvidence {
+                        current_after: SequencePoint::from_raw(1),
+                        start: None,
+                        parts: PartStarts::default(),
+                    },
+                },
+                change,
+            );
+
+            let erased: Arc<dyn Backend> = recorded;
+            let store = CachedStore::new(
+                erased,
+                1 << 20,
+                Timeline::starting_after(opened.last_sequence_point),
+                Some(persistent),
+            );
+            let typed: TypedCachedStore<Bytes> = store.typed();
+            let loaded = typed.read("p", Requirement::ANY).await.unwrap();
+            assert_eq!(loaded.value().unwrap().as_slice(), b"backend");
+            // A conditional read would send the revision of the candidate
+            // to the backend.
+            assert_eq!(count(&log, "read_if_modified"), 0);
+            assert!(store.cache_stats_and_reset().l2_errors >= 1);
+            drop(typed);
+            store.shutdown().await;
+        });
+    }
+}
+
+#[cfg(not(sim))]
+#[tokio::test]
+async fn slow_persistent_lookup_falls_back_to_one_backend_read() {
+    let directory = TempDir::new().unwrap();
+    let media = SimMedia::new(MediaFaultProfile::Healthy, Vec::new(), 0);
+    let backend = Arc::new(MemoryBackend::new());
+    backend
+        .write_if_not_exists("p", b"one".to_vec())
+        .await
+        .unwrap();
+    let recorded = Arc::new(RecordingBackend::new(backend));
+    let log = recorded.log();
+    let erased: Arc<dyn Backend> = recorded;
+    erased
+        .write_if_not_exists("q", b"two".to_vec())
+        .await
+        .unwrap();
+
+    let (first, _) = simulated_persistent_store(&directory, erased.clone(), media.clone()).await;
+    let first_typed: TypedCachedStore<Bytes> = first.typed();
+    first_typed.read("p", Requirement::ANY).await.unwrap();
+    first_typed.read("q", Requirement::ANY).await.unwrap();
+    drop(first_typed);
+    first.shutdown().await;
+    drop(first);
+    clear(&log);
+
+    let (reopened, _) = simulated_persistent_store(&directory, erased, media.clone()).await;
+    let typed: TypedCachedStore<Bytes> = reopened.typed();
+    let mut pause = media.pause_next_operation();
+    let mut read = tokio::spawn({
+        let typed = typed.clone();
+        async move { typed.read("p", Requirement::ANY).await }
+    });
+    tokio::select! {
+        () = pause.wait_until_entered() => {}
+        result = &mut read => panic!("read completed before media pause: {result:?}"),
+    }
+    // The paused clock advances to the lookup timeout while every task
+    // waits.
+    tokio::time::pause();
+
+    let loaded = read.await.unwrap().unwrap();
+    assert_eq!(loaded.value().unwrap().as_slice(), b"one");
+    assert_eq!(count(&log, "read"), 1);
+    assert_eq!(count(&log, "read_if_modified"), 0);
+    let stats = reopened.cache_stats_and_reset();
+    assert_eq!(stats.l2_errors, 1, "cache stats: {stats:?}");
+
+    // A slow lookup does not turn the persistent cache off: after the
+    // media call returns, another path comes from it without a backend
+    // read.
+    pause.resume();
+    // The paused clock lets the worker end the media call first.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let other = typed.read("q", Requirement::ANY).await.unwrap();
+    assert_eq!(other.value().unwrap().as_slice(), b"two");
+    assert_eq!(count(&log, "read"), 1);
+    drop(typed);
+    reopened.shutdown().await;
+}
+
+async fn create_value(
+    store: &TypedCachedStore<Bytes>,
+    path: &str,
+    value: Arc<Vec<u8>>,
+) -> Observation<Vec<u8>> {
+    store
+        .create(path, None, value)
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed()
+}
+
+async fn replace_value(
+    store: &TypedCachedStore<Bytes>,
+    expected: &Observation<Vec<u8>>,
+    value: Arc<Vec<u8>>,
+) -> Observation<Vec<u8>> {
+    store
+        .replace(expected, value)
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed()
+}
+
+// Tests that reopen the directory must not depend on disk speed: a timed-out
+// shutdown drops the clean-shutdown record and keeps the lock until the
+// blocked I/O returns.
+const TEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3600);
+const OLD_VALUE: &[u8] = b"old";
+const PROPOSED_VALUE: &[u8] = b"proposed";
+const WINNER_VALUE: &[u8] = b"winner";
+
+struct ProtocolBackend {
+    memory: Arc<MemoryBackend>,
+    hook: Arc<HookBackend>,
+    operations: OpLog,
+    backend: Arc<dyn Backend>,
+}
+
+impl ProtocolBackend {
+    fn new() -> Self {
+        let memory = Arc::new(MemoryBackend::new());
+        let inner: Arc<dyn Backend> = memory.clone();
+        let hook = HookBackend::new(inner);
+        // Record outside the hook so an injected error or a cancelled hook
+        // still counts as one call across the CachedStore boundary.
+        let hooked: Arc<dyn Backend> = hook.clone();
+        let recording = Arc::new(RecordingBackend::new(hooked));
+        let operations = recording.log();
+        let backend: Arc<dyn Backend> = recording;
+        Self {
+            memory,
+            hook,
+            operations,
+            backend,
+        }
+    }
+
+    fn store(&self) -> TypedCachedStore<Bytes> {
+        bytes_store(self.backend.clone())
+    }
+
+    fn clear_operations(&self) {
+        clear(&self.operations);
+    }
+
+    fn assert_operations(&self, expected: &[&str], context: &str) {
+        let operations = self.operations.lock().unwrap();
+        let actual: Vec<_> = operations.iter().map(|operation| operation.op).collect();
+        assert_eq!(actual, expected, "{context}: operations: {operations:?}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedValue {
+    Absent,
+    Old,
+    Proposed,
+    Winner,
+}
+
+impl ExpectedValue {
+    fn bytes(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Absent => None,
+            Self::Old => Some(OLD_VALUE),
+            Self::Proposed => Some(PROPOSED_VALUE),
+            Self::Winner => Some(WINNER_VALUE),
+        }
+    }
+}
+
+fn assert_observation(observed: &Observation<Vec<u8>>, expected: ExpectedValue, context: &str) {
+    assert_eq!(
+        observed.value().map(|value| value.as_slice()),
+        expected.bytes(),
+        "{context}: value"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MutationKind {
+    Create,
+    Replace,
+    Delete,
+}
+
+impl MutationKind {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Create => "write_if_not_exists",
+            Self::Replace => "write_if",
+            Self::Delete => "delete_if",
+        }
+    }
+
+    fn matches(self, operation: &BackendOp<'_>) -> bool {
+        matches!(
+            (self, operation),
+            (Self::Create, BackendOp::WriteIfNotExists { .. })
+                | (Self::Replace, BackendOp::WriteIf { .. })
+                | (Self::Delete, BackendOp::DeleteIf { .. })
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum KnowledgeCase {
+    Absent,
+    Matching,
+    Stale,
+    Missing,
+    KnownWinner,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CompletionCase {
+    Natural,
+    UnavailableAfterApply,
+    DefinitiveBeforeApply,
+    CancelledAfterApply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedMutationResult {
+    Applied,
+    Rejected,
+    Deleted,
+    Precondition,
+    Unavailable,
+    Definitive,
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct MutationResult {
+    kind: ExpectedMutationResult,
+    observation: Option<Observation<Vec<u8>>>,
+}
+
+async fn invoke_mutation(
+    store: TypedCachedStore<Bytes>,
+    kind: MutationKind,
+    expected: Option<Observation<Vec<u8>>>,
+) -> MutationResult {
+    match kind {
+        MutationKind::Create => match store
+            .create("p", expected.as_ref(), v(PROPOSED_VALUE))
+            .await
+        {
+            Ok(CasResult::Applied(receipt)) => MutationResult {
+                kind: ExpectedMutationResult::Applied,
+                observation: Some(receipt.into_installed()),
+            },
+            Ok(CasResult::Rejected) => MutationResult {
+                kind: ExpectedMutationResult::Rejected,
+                observation: None,
+            },
+            Err(StorageError::Unavailable(_)) => MutationResult {
+                kind: ExpectedMutationResult::Unavailable,
+                observation: None,
+            },
+            Err(StorageError::Backend { .. }) => MutationResult {
+                kind: ExpectedMutationResult::Definitive,
+                observation: None,
+            },
+            Err(error) => panic!("unexpected create result: {error:?}"),
+        },
+        MutationKind::Replace => match store
+            .replace(
+                expected.as_ref().expect("CAS case needs an observation"),
+                v(PROPOSED_VALUE),
+            )
+            .await
+        {
+            Ok(CasResult::Applied(receipt)) => MutationResult {
+                kind: ExpectedMutationResult::Applied,
+                observation: Some(receipt.into_installed()),
+            },
+            Ok(CasResult::Rejected) => MutationResult {
+                kind: ExpectedMutationResult::Rejected,
+                observation: None,
+            },
+            Err(StorageError::Unavailable(_)) => MutationResult {
+                kind: ExpectedMutationResult::Unavailable,
+                observation: None,
+            },
+            Err(StorageError::Backend { .. }) => MutationResult {
+                kind: ExpectedMutationResult::Definitive,
+                observation: None,
+            },
+            Err(error) => panic!("unexpected CAS result: {error:?}"),
+        },
+        MutationKind::Delete => match store
+            .delete(expected.as_ref().expect("delete case needs an observation"))
+            .await
+        {
+            Ok(observation) => MutationResult {
+                kind: ExpectedMutationResult::Deleted,
+                observation: Some(observation),
+            },
+            Err(StorageError::Precondition) => MutationResult {
+                kind: ExpectedMutationResult::Precondition,
+                observation: None,
+            },
+            Err(StorageError::Unavailable(_)) => MutationResult {
+                kind: ExpectedMutationResult::Unavailable,
+                observation: None,
+            },
+            Err(StorageError::Backend { .. }) => MutationResult {
+                kind: ExpectedMutationResult::Definitive,
+                observation: None,
+            },
+            Err(error) => panic!("unexpected delete result: {error:?}"),
+        },
+    }
+}
+
+struct PreparedMutation {
+    expected: Observation<Vec<u8>>,
+    known_winner: Option<Observation<Vec<u8>>>,
+}
+
+async fn prepare_mutation(
+    protocol: &ProtocolBackend,
+    store: &TypedCachedStore<Bytes>,
+    kind: MutationKind,
+    knowledge: KnowledgeCase,
+) -> PreparedMutation {
+    let expected = match (kind, knowledge) {
+        (MutationKind::Create, KnowledgeCase::Absent | KnowledgeCase::Stale) => {
+            store.read("p", Requirement::ANY).await.unwrap()
+        }
+        (_, KnowledgeCase::Matching)
+        | (_, KnowledgeCase::Stale)
+        | (_, KnowledgeCase::Missing)
+        | (_, KnowledgeCase::KnownWinner) => create_value(store, "p", v(OLD_VALUE)).await,
+        (_, KnowledgeCase::Absent) => {
+            panic!("only create cases use known absence")
+        }
+    };
+
+    match (kind, knowledge) {
+        (MutationKind::Create, KnowledgeCase::Stale) => {
+            protocol
+                .memory
+                .write_if_not_exists("p", WINNER_VALUE.to_vec())
+                .await
+                .unwrap();
+        }
+        (_, KnowledgeCase::Stale | KnowledgeCase::KnownWinner) => {
+            protocol
+                .memory
+                .write_if(
+                    "p",
+                    WINNER_VALUE.to_vec(),
+                    expected.revision().unwrap().backend(),
+                )
+                .await
+                .unwrap();
+        }
+        (_, KnowledgeCase::Missing) => {
+            protocol
+                .memory
+                .delete_if("p", expected.revision().unwrap().backend())
+                .await
+                .unwrap();
+        }
+        (_, KnowledgeCase::Absent | KnowledgeCase::Matching) => {}
+    }
+
+    let known_winner = if matches!(knowledge, KnowledgeCase::KnownWinner) {
+        let bound = store.currentness_barrier();
+        Some(store.read("p", Requirement::after(bound)).await.unwrap())
+    } else {
+        None
+    };
+
+    assert_eq!(
+        expected.is_absent(),
+        matches!(kind, MutationKind::Create),
+        "the matrix uses absence only as create's predicate"
+    );
+    protocol.clear_operations();
+    PreparedMutation {
+        expected,
+        known_winner,
+    }
+}
+
+struct MutationCase {
+    name: &'static str,
+    kind: MutationKind,
+    knowledge: KnowledgeCase,
+    completion: CompletionCase,
+    result: ExpectedMutationResult,
+    advance_expected: bool,
+    next_value: ExpectedValue,
+    next_read_operations: &'static [&'static str],
+}
+
+const MUTATION_CASES: &[MutationCase] = &[
+    MutationCase {
+        name: "create applies from known absence",
+        kind: MutationKind::Create,
+        knowledge: KnowledgeCase::Absent,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Applied,
+        advance_expected: true,
+        next_value: ExpectedValue::Proposed,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "create rejects stale absence",
+        kind: MutationKind::Create,
+        knowledge: KnowledgeCase::Stale,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "create lost acknowledgement is in doubt",
+        kind: MutationKind::Create,
+        knowledge: KnowledgeCase::Absent,
+        completion: CompletionCase::UnavailableAfterApply,
+        result: ExpectedMutationResult::Unavailable,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "create definitive failure preserves absence",
+        kind: MutationKind::Create,
+        knowledge: KnowledgeCase::Absent,
+        completion: CompletionCase::DefinitiveBeforeApply,
+        result: ExpectedMutationResult::Definitive,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "cancelled invoked create is in doubt",
+        kind: MutationKind::Create,
+        knowledge: KnowledgeCase::Absent,
+        completion: CompletionCase::CancelledAfterApply,
+        result: ExpectedMutationResult::Cancelled,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "CAS applies from matching revision",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Applied,
+        advance_expected: true,
+        next_value: ExpectedValue::Proposed,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "CAS rejection invalidates stale revision",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::Stale,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "CAS rejection preserves known winner",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::KnownWinner,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "CAS missing installs absence",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::Missing,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "CAS lost acknowledgement is in doubt",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::UnavailableAfterApply,
+        result: ExpectedMutationResult::Unavailable,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "CAS definitive failure preserves expected revision",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::DefinitiveBeforeApply,
+        result: ExpectedMutationResult::Definitive,
+        advance_expected: false,
+        next_value: ExpectedValue::Old,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "cancelled invoked CAS is in doubt",
+        kind: MutationKind::Replace,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::CancelledAfterApply,
+        result: ExpectedMutationResult::Cancelled,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "delete applies from matching revision",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Deleted,
+        advance_expected: true,
+        next_value: ExpectedValue::Absent,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "delete rejection invalidates stale revision",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::Stale,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Precondition,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "delete rejection preserves known winner",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::KnownWinner,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Precondition,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "delete missing converges on absence",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::Missing,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Deleted,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "delete lost acknowledgement is in doubt",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::UnavailableAfterApply,
+        result: ExpectedMutationResult::Unavailable,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+        next_read_operations: &["read"],
+    },
+    MutationCase {
+        name: "delete definitive failure preserves expected revision",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::DefinitiveBeforeApply,
+        result: ExpectedMutationResult::Definitive,
+        advance_expected: false,
+        next_value: ExpectedValue::Old,
+        next_read_operations: &[],
+    },
+    MutationCase {
+        name: "cancelled invoked delete is in doubt",
+        kind: MutationKind::Delete,
+        knowledge: KnowledgeCase::Matching,
+        completion: CompletionCase::CancelledAfterApply,
+        result: ExpectedMutationResult::Cancelled,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+        next_read_operations: &["read"],
+    },
+];
+
+#[tokio::test]
+async fn mutation_protocol_matrix() {
+    for case in MUTATION_CASES {
+        let protocol = ProtocolBackend::new();
+        let store = protocol.store();
+        let prepared = prepare_mutation(&protocol, &store, case.kind, case.knowledge).await;
+        let original_evidence = prepared.expected.current_after();
+        let known_winner_evidence = prepared
+            .known_winner
+            .as_ref()
+            .map(Observation::current_after);
+        let barrier = store.currentness_barrier();
+
+        let result = match case.completion {
+            CompletionCase::Natural => {
+                invoke_mutation(store.clone(), case.kind, Some(prepared.expected.clone())).await
+            }
+            CompletionCase::UnavailableAfterApply => {
+                protocol.hook.set_after({
+                    let kind = case.kind;
+                    move |operation, outcome| {
+                        ready(if kind.matches(operation) && outcome.is_success() {
+                            Err(BackendError::Unavailable("lost acknowledgement".into()))
+                        } else {
+                            Ok(())
+                        })
+                    }
+                });
+                invoke_mutation(store.clone(), case.kind, Some(prepared.expected.clone())).await
+            }
+            CompletionCase::DefinitiveBeforeApply => {
+                protocol.hook.set_before({
+                    let kind = case.kind;
+                    move |operation| {
+                        ready(if kind.matches(operation) {
+                            Err(BackendError::other("rejected before apply"))
+                        } else {
+                            Ok(())
+                        })
+                    }
+                });
+                invoke_mutation(store.clone(), case.kind, Some(prepared.expected.clone())).await
+            }
+            CompletionCase::CancelledAfterApply => {
+                let entered = Arc::new(Notify::new());
+                protocol.hook.set_after({
+                    let kind = case.kind;
+                    let entered = entered.clone();
+                    move |operation, outcome| {
+                        let should_cancel = kind.matches(operation) && outcome.is_success();
+                        let entered = entered.clone();
+                        Box::pin(async move {
+                            if should_cancel {
+                                entered.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(())
+                        })
+                    }
+                });
+                let mutation = tokio::spawn(invoke_mutation(
+                    store.clone(),
+                    case.kind,
+                    Some(prepared.expected.clone()),
+                ));
+                entered.notified().await;
+                mutation.abort();
+                assert!(mutation.await.unwrap_err().is_cancelled(), "{}", case.name);
+                MutationResult {
+                    kind: ExpectedMutationResult::Cancelled,
+                    observation: None,
+                }
+            }
+        };
+
+        protocol.hook.clear_before();
+        protocol.hook.clear_after();
+        assert_eq!(result.kind, case.result, "{}: result", case.name);
+        assert_eq!(
+            prepared.expected.is_current_after(barrier),
+            case.advance_expected,
+            "{}: expected evidence",
+            case.name
+        );
+        if !case.advance_expected {
+            assert_eq!(
+                prepared.expected.current_after(),
+                original_evidence,
+                "{}: unchanged expected evidence",
+                case.name
+            );
+        }
+        if let Some(known_winner) = &prepared.known_winner {
+            assert_eq!(
+                known_winner.current_after(),
+                known_winner_evidence.unwrap(),
+                "{}: known winner evidence",
+                case.name
+            );
+        }
+        if let Some(observation) = &result.observation {
+            let value = if matches!(case.kind, MutationKind::Delete) {
+                ExpectedValue::Absent
+            } else {
+                ExpectedValue::Proposed
+            };
+            assert_observation(observation, value, case.name);
+            assert!(
+                observation.is_current_after(barrier),
+                "{}: returned evidence",
+                case.name
+            );
+        }
+        protocol.assert_operations(&[case.kind.operation()], case.name);
+
+        protocol.clear_operations();
+        let next = store.read("p", Requirement::ANY).await.unwrap();
+        assert_observation(&next, case.next_value, case.name);
+        protocol.assert_operations(case.next_read_operations, case.name);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReadCompletionCase {
+    Present,
+    Absent,
+    Unavailable,
+    Definitive,
+}
+
+#[tokio::test]
+async fn read_coalescing_protocol_matrix() {
+    for completion in [
+        ReadCompletionCase::Present,
+        ReadCompletionCase::Absent,
+        ReadCompletionCase::Unavailable,
+        ReadCompletionCase::Definitive,
+    ] {
+        let context = format!("coalesced {completion:?} read");
+        let protocol = ProtocolBackend::new();
+        if matches!(completion, ReadCompletionCase::Present) {
+            protocol
+                .memory
+                .write_if_not_exists("p", OLD_VALUE.to_vec())
+                .await
+                .unwrap();
+        }
+        let store = protocol.store();
+        let barrier = store.currentness_barrier();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let first = Arc::new(AtomicBool::new(true));
+        protocol.hook.set_before({
+            let entered = entered.clone();
+            let release = release.clone();
+            let first = first.clone();
+            move |operation| {
+                let gate = matches!(operation, BackendOp::Read { path } if *path == "p")
+                    && first.swap(false, Ordering::SeqCst);
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    if gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    match completion {
+                        ReadCompletionCase::Present | ReadCompletionCase::Absent => Ok(()),
+                        ReadCompletionCase::Unavailable => {
+                            Err(BackendError::Unavailable("read unavailable".into()))
+                        }
+                        ReadCompletionCase::Definitive => Err(BackendError::other("read rejected")),
+                    }
+                })
+            }
+        });
+
+        let leader = tokio::spawn({
+            let store = store.clone();
+            async move { store.read("p", Requirement::ANY).await }
+        });
+        entered.notified().await;
+        let waiter = tokio::spawn({
+            let store = store.clone();
+            async move { store.read("p", Requirement::ANY).await }
+        });
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+
+        let leader = leader.await.unwrap();
+        let waiter = waiter.await.unwrap();
+        match completion {
+            ReadCompletionCase::Present | ReadCompletionCase::Absent => {
+                let leader = leader.unwrap();
+                let waiter = waiter.unwrap();
+                let value = if matches!(completion, ReadCompletionCase::Present) {
+                    ExpectedValue::Old
+                } else {
+                    ExpectedValue::Absent
+                };
+                assert_observation(&leader, value, &context);
+                assert_observation(&waiter, value, &context);
+                assert!(leader.same_state(&waiter), "{context}: shared state");
+                assert_eq!(
+                    leader.current_after(),
+                    waiter.current_after(),
+                    "{context}: shared watermark"
+                );
+                assert!(leader.is_current_after(barrier), "{context}: evidence");
+            }
+            ReadCompletionCase::Unavailable => {
+                assert!(
+                    matches!(leader, Err(StorageError::Unavailable(_))),
+                    "{context}"
+                );
+                assert!(
+                    matches!(waiter, Err(StorageError::Unavailable(_))),
+                    "{context}"
+                );
+            }
+            ReadCompletionCase::Definitive => {
+                assert!(
+                    matches!(leader, Err(StorageError::Backend { .. })),
+                    "{context}"
+                );
+                assert!(
+                    matches!(waiter, Err(StorageError::Backend { .. })),
+                    "{context}"
+                );
+            }
+        }
+        protocol.assert_operations(&["read"], &context);
+
+        protocol.hook.clear_before();
+        protocol.clear_operations();
+        let next = store.read("p", Requirement::ANY).await.unwrap();
+        let (next_value, expected_operations): (_, &[&str]) = match completion {
+            ReadCompletionCase::Present => (ExpectedValue::Old, &[]),
+            ReadCompletionCase::Absent => (ExpectedValue::Absent, &[]),
+            ReadCompletionCase::Unavailable | ReadCompletionCase::Definitive => {
+                (ExpectedValue::Absent, &["read"])
+            }
+        };
+        assert_observation(&next, next_value, &context);
+        protocol.assert_operations(expected_operations, &context);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CancelledReader {
+    Leader,
+    Waiter,
+}
+
+#[tokio::test]
+async fn read_cancellation_protocol_matrix() {
+    for cancelled in [CancelledReader::Leader, CancelledReader::Waiter] {
+        let context = format!("cancelled read {cancelled:?}");
+        let protocol = ProtocolBackend::new();
+        protocol
+            .memory
+            .write_if_not_exists("p", OLD_VALUE.to_vec())
+            .await
+            .unwrap();
+        let store = protocol.store();
+        let barrier = store.currentness_barrier();
+        let entered = Arc::new(Notify::new());
+        let first = Arc::new(AtomicBool::new(true));
+
+        match cancelled {
+            CancelledReader::Leader => {
+                protocol.hook.set_before({
+                    let entered = entered.clone();
+                    let first = first.clone();
+                    move |operation| {
+                        let gate = matches!(operation, BackendOp::Read { path } if *path == "p")
+                            && first.swap(false, Ordering::SeqCst);
+                        let entered = entered.clone();
+                        Box::pin(async move {
+                            if gate {
+                                entered.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(())
+                        })
+                    }
+                });
+                let leader = tokio::spawn({
+                    let store = store.clone();
+                    async move { store.read("p", Requirement::ANY).await }
+                });
+                entered.notified().await;
+                let waiter = tokio::spawn({
+                    let store = store.clone();
+                    async move { store.read("p", Requirement::ANY).await }
+                });
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+                leader.abort();
+                assert!(leader.await.unwrap_err().is_cancelled(), "{context}");
+                let observed = tokio::time::timeout(Duration::from_secs(1), waiter)
+                    .await
+                    .expect("waiter remained stuck behind its cancelled leader")
+                    .unwrap()
+                    .unwrap();
+                assert_observation(&observed, ExpectedValue::Old, &context);
+                assert!(observed.is_current_after(barrier), "{context}: evidence");
+                protocol.assert_operations(&["read", "read"], &context);
+            }
+            CancelledReader::Waiter => {
+                let release = Arc::new(Notify::new());
+                protocol.hook.set_before({
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    let first = first.clone();
+                    move |operation| {
+                        let gate = matches!(operation, BackendOp::Read { path } if *path == "p")
+                            && first.swap(false, Ordering::SeqCst);
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        Box::pin(async move {
+                            if gate {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            Ok(())
+                        })
+                    }
+                });
+                let leader = tokio::spawn({
+                    let store = store.clone();
+                    async move { store.read("p", Requirement::ANY).await }
+                });
+                entered.notified().await;
+                let waiter = tokio::spawn({
+                    let store = store.clone();
+                    async move { store.read("p", Requirement::ANY).await }
+                });
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+                waiter.abort();
+                assert!(waiter.await.unwrap_err().is_cancelled(), "{context}");
+                release.notify_one();
+                let observed = leader.await.unwrap().unwrap();
+                assert_observation(&observed, ExpectedValue::Old, &context);
+                assert!(observed.is_current_after(barrier), "{context}: evidence");
+                protocol.assert_operations(&["read"], &context);
+            }
+        }
+
+        protocol.hook.clear_before();
+        protocol.clear_operations();
+        let next = store.read("p", Requirement::ANY).await.unwrap();
+        assert_observation(&next, ExpectedValue::Old, &context);
+        protocol.assert_operations(&[], &context);
+    }
+}
+
+#[tokio::test]
+async fn queued_mutation_cancellation_protocol_matrix() {
+    for kind in [
+        MutationKind::Create,
+        MutationKind::Replace,
+        MutationKind::Delete,
+    ] {
+        let context = format!("queued {kind:?} cancellation");
+        let protocol = ProtocolBackend::new();
+        let store = protocol.store();
+        let latest = if matches!(kind, MutationKind::Create) {
+            KnowledgeCase::Absent
+        } else {
+            KnowledgeCase::Matching
+        };
+        let prepared = prepare_mutation(&protocol, &store, kind, latest).await;
+        let expected_value = if matches!(kind, MutationKind::Create) {
+            ExpectedValue::Absent
+        } else {
+            ExpectedValue::Old
+        };
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        protocol.hook.set_after({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |operation, _| {
+                let gate = match kind {
+                    MutationKind::Create => {
+                        matches!(operation, BackendOp::Read { path } if *path == "p")
+                    }
+                    MutationKind::Replace | MutationKind::Delete => matches!(
+                        operation,
+                        BackendOp::ReadIfModified { path, .. } if *path == "p"
+                    ),
+                };
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    if gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(())
+                })
+            }
+        });
+
+        let bound = store.currentness_barrier();
+        let validating = tokio::spawn({
+            let store = store.clone();
+            async move { store.read("p", Requirement::after(bound)).await }
+        });
+        entered.notified().await;
+        protocol.clear_operations();
+        let mutation = tokio::spawn(invoke_mutation(
+            store.clone(),
+            kind,
+            Some(prepared.expected.clone()),
+        ));
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        mutation.abort();
+        assert!(mutation.await.unwrap_err().is_cancelled(), "{context}");
+        release.notify_one();
+        let validated = validating.await.unwrap().unwrap();
+        assert_observation(&validated, expected_value, &context);
+        protocol.hook.clear_after();
+        protocol.assert_operations(&[], &context);
+
+        protocol.clear_operations();
+        let next = store.read("p", Requirement::ANY).await.unwrap();
+        assert_observation(&next, expected_value, &context);
+        protocol.assert_operations(&[], &context);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum L2RemoteCase {
+    Matching,
+    Stale,
+    Missing,
+}
+
+struct L2MutationCase {
+    name: &'static str,
+    kind: MutationKind,
+    remote: L2RemoteCase,
+    completion: CompletionCase,
+    result: ExpectedMutationResult,
+    advance_expected: bool,
+    next_value: ExpectedValue,
+}
+
+const L2_MUTATION_CASES: &[L2MutationCase] = &[
+    L2MutationCase {
+        name: "L2 create applies after persisted state became missing",
+        kind: MutationKind::Create,
+        remote: L2RemoteCase::Missing,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Applied,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+    },
+    L2MutationCase {
+        name: "L2 create rejection invalidates persisted state",
+        kind: MutationKind::Create,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Old,
+    },
+    L2MutationCase {
+        name: "L2 create lost acknowledgement invalidates persisted state",
+        kind: MutationKind::Create,
+        remote: L2RemoteCase::Missing,
+        completion: CompletionCase::UnavailableAfterApply,
+        result: ExpectedMutationResult::Unavailable,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+    },
+    L2MutationCase {
+        name: "L2 create definitive failure preserves persisted state",
+        kind: MutationKind::Create,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::DefinitiveBeforeApply,
+        result: ExpectedMutationResult::Definitive,
+        advance_expected: false,
+        next_value: ExpectedValue::Old,
+    },
+    L2MutationCase {
+        name: "L2 cancelled create invalidates persisted state",
+        kind: MutationKind::Create,
+        remote: L2RemoteCase::Missing,
+        completion: CompletionCase::CancelledAfterApply,
+        result: ExpectedMutationResult::Cancelled,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+    },
+    L2MutationCase {
+        name: "L2 CAS applies from persisted revision",
+        kind: MutationKind::Replace,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Applied,
+        advance_expected: true,
+        next_value: ExpectedValue::Proposed,
+    },
+    L2MutationCase {
+        name: "L2 CAS rejection invalidates persisted stale revision",
+        kind: MutationKind::Replace,
+        remote: L2RemoteCase::Stale,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+    },
+    L2MutationCase {
+        name: "L2 CAS missing invalidates persisted revision",
+        kind: MutationKind::Replace,
+        remote: L2RemoteCase::Missing,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Rejected,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+    },
+    L2MutationCase {
+        name: "L2 CAS lost acknowledgement invalidates persisted revision",
+        kind: MutationKind::Replace,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::UnavailableAfterApply,
+        result: ExpectedMutationResult::Unavailable,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+    },
+    L2MutationCase {
+        name: "L2 CAS definitive failure preserves persisted revision",
+        kind: MutationKind::Replace,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::DefinitiveBeforeApply,
+        result: ExpectedMutationResult::Definitive,
+        advance_expected: false,
+        next_value: ExpectedValue::Old,
+    },
+    L2MutationCase {
+        name: "L2 cancelled CAS invalidates persisted revision",
+        kind: MutationKind::Replace,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::CancelledAfterApply,
+        result: ExpectedMutationResult::Cancelled,
+        advance_expected: false,
+        next_value: ExpectedValue::Proposed,
+    },
+    L2MutationCase {
+        name: "L2 delete applies from persisted revision",
+        kind: MutationKind::Delete,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Deleted,
+        advance_expected: true,
+        next_value: ExpectedValue::Absent,
+    },
+    L2MutationCase {
+        name: "L2 delete rejection invalidates persisted stale revision",
+        kind: MutationKind::Delete,
+        remote: L2RemoteCase::Stale,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Precondition,
+        advance_expected: false,
+        next_value: ExpectedValue::Winner,
+    },
+    L2MutationCase {
+        name: "L2 delete missing invalidates persisted revision",
+        kind: MutationKind::Delete,
+        remote: L2RemoteCase::Missing,
+        completion: CompletionCase::Natural,
+        result: ExpectedMutationResult::Deleted,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+    },
+    L2MutationCase {
+        name: "L2 delete lost acknowledgement invalidates persisted revision",
+        kind: MutationKind::Delete,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::UnavailableAfterApply,
+        result: ExpectedMutationResult::Unavailable,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+    },
+    L2MutationCase {
+        name: "L2 delete definitive failure preserves persisted revision",
+        kind: MutationKind::Delete,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::DefinitiveBeforeApply,
+        result: ExpectedMutationResult::Definitive,
+        advance_expected: false,
+        next_value: ExpectedValue::Old,
+    },
+    L2MutationCase {
+        name: "L2 cancelled delete invalidates persisted revision",
+        kind: MutationKind::Delete,
+        remote: L2RemoteCase::Matching,
+        completion: CompletionCase::CancelledAfterApply,
+        result: ExpectedMutationResult::Cancelled,
+        advance_expected: false,
+        next_value: ExpectedValue::Absent,
+    },
+];
+
+#[tokio::test]
+async fn persistent_mutation_protocol_matrix() {
+    for case in L2_MUTATION_CASES {
+        let directory = TempDir::new().unwrap();
+        let protocol = ProtocolBackend::new();
+        let old_revision = protocol
+            .memory
+            .write_if_not_exists("p", OLD_VALUE.to_vec())
+            .await
+            .unwrap();
+
+        let (first, _) = persistent_store(&directory, protocol.backend.clone()).await;
+        let first_typed: TypedCachedStore<Bytes> = first.typed();
+        let persisted = first_typed.read("p", Requirement::ANY).await.unwrap();
+        assert_observation(&persisted, ExpectedValue::Old, case.name);
+        drop(first_typed);
+        first.shutdown().await;
+        drop(first);
+
+        protocol.clear_operations();
+        let (second, timeline) = persistent_store(&directory, protocol.backend.clone()).await;
+        let second_typed: TypedCachedStore<Bytes> = second.typed();
+        let expected = if matches!(case.kind, MutationKind::Create) {
+            None
+        } else {
+            let restored = second_typed.read("p", Requirement::ANY).await.unwrap();
+            assert_observation(&restored, ExpectedValue::Old, case.name);
+            protocol.assert_operations(&[], case.name);
+            Some(restored)
+        };
+
+        match case.remote {
+            L2RemoteCase::Matching => {}
+            L2RemoteCase::Stale => {
+                protocol
+                    .memory
+                    .write_if("p", WINNER_VALUE.to_vec(), &old_revision)
+                    .await
+                    .unwrap();
+            }
+            L2RemoteCase::Missing => {
+                protocol.memory.delete_if("p", &old_revision).await.unwrap();
+            }
+        }
+        protocol.clear_operations();
+        let original_evidence = expected.as_ref().map(Observation::current_after);
+        let barrier = timeline.now();
+
+        let result = match case.completion {
+            CompletionCase::Natural => {
+                invoke_mutation(second_typed.clone(), case.kind, expected.clone()).await
+            }
+            CompletionCase::UnavailableAfterApply => {
+                protocol.hook.set_after({
+                    let kind = case.kind;
+                    move |operation, outcome| {
+                        ready(if kind.matches(operation) && outcome.is_success() {
+                            Err(BackendError::Unavailable("lost acknowledgement".into()))
+                        } else {
+                            Ok(())
+                        })
+                    }
+                });
+                invoke_mutation(second_typed.clone(), case.kind, expected.clone()).await
+            }
+            CompletionCase::DefinitiveBeforeApply => {
+                protocol.hook.set_before({
+                    let kind = case.kind;
+                    move |operation| {
+                        ready(if kind.matches(operation) {
+                            Err(BackendError::other("rejected before apply"))
+                        } else {
+                            Ok(())
+                        })
+                    }
+                });
+                invoke_mutation(second_typed.clone(), case.kind, expected.clone()).await
+            }
+            CompletionCase::CancelledAfterApply => {
+                let entered = Arc::new(Notify::new());
+                protocol.hook.set_after({
+                    let entered = entered.clone();
+                    let kind = case.kind;
+                    move |operation, outcome| {
+                        let should_cancel = kind.matches(operation) && outcome.is_success();
+                        let entered = entered.clone();
+                        Box::pin(async move {
+                            if should_cancel {
+                                entered.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(())
+                        })
+                    }
+                });
+                let mutation = tokio::spawn(invoke_mutation(
+                    second_typed.clone(),
+                    case.kind,
+                    expected.clone(),
+                ));
+                entered.notified().await;
+                mutation.abort();
+                assert!(mutation.await.unwrap_err().is_cancelled(), "{}", case.name);
+                MutationResult {
+                    kind: ExpectedMutationResult::Cancelled,
+                    observation: None,
+                }
+            }
+        };
+
+        protocol.hook.clear_before();
+        protocol.hook.clear_after();
+        assert_eq!(result.kind, case.result, "{}: result", case.name);
+        if let (Some(expected), Some(original_evidence)) = (&expected, original_evidence) {
+            assert_eq!(
+                expected.current_after() >= barrier,
+                case.advance_expected,
+                "{}: expected evidence",
+                case.name
+            );
+            if !case.advance_expected {
+                assert_eq!(
+                    expected.current_after(),
+                    original_evidence,
+                    "{}: unchanged expected evidence",
+                    case.name
+                );
+            }
+        }
+        if let Some(observation) = &result.observation {
+            let value = if matches!(case.kind, MutationKind::Delete) {
+                ExpectedValue::Absent
+            } else {
+                ExpectedValue::Proposed
+            };
+            assert_observation(observation, value, case.name);
+            assert!(
+                observation.current_after() >= barrier,
+                "{}: returned evidence",
+                case.name
+            );
+        }
+        protocol.assert_operations(&[case.kind.operation()], case.name);
+
+        drop(second_typed);
+        second.shutdown().await;
+        drop(second);
+
+        protocol.clear_operations();
+        let (third, _) = persistent_store(&directory, protocol.backend.clone()).await;
+        let third_typed: TypedCachedStore<Bytes> = third.typed();
+        let next = third_typed.read("p", Requirement::ANY).await.unwrap();
+        let preserved = matches!(case.completion, CompletionCase::DefinitiveBeforeApply);
+        assert_observation(&next, case.next_value, case.name);
+        let expected_operations: &[&str] = if preserved { &[] } else { &["read"] };
+        protocol.assert_operations(expected_operations, case.name);
+        drop(third_typed);
+        third.shutdown().await;
+    }
+}
+
+// Model invariant: an `Any` hit is served from cache with no backend op,
+// while `after(barrier)` on an older entry checks and advances (never
+// regresses) its watermark.
+#[tokio::test]
+async fn any_hit_is_local_and_barrier_checks_current_and_advances() {
+    let (s, log) = store_rec();
+    create_value(&s, "p", v(b"a")).await;
+
+    let o1 = s.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(o1.value().unwrap().as_slice(), b"a");
+    assert_eq!(count(&log, "read"), 0);
+    assert_eq!(count(&log, "read_if_modified"), 0);
+
+    let t = s.currentness_barrier();
+    let o2 = s.read("p", Requirement::after(t)).await.unwrap();
+    assert_eq!(count(&log, "read_if_modified"), 1, "stale entry is checked");
+    assert!(o2.is_current_after(t), "watermark advanced to the bound");
+    assert!(o2.current_after() >= o1.current_after(), "never regresses");
+    let stats = s.store.clone().cache_stats_and_reset();
+    assert_eq!((stats.l1_hits, stats.l1_misses), (1, 1));
+    assert!(s.peek("p").unwrap().is_some());
+    assert_eq!(s.store.cache_stats_and_reset(), CacheStats::default());
+}
+
+// Model invariant: `after(barrier)` accepts an entry whose watermark already
+// reaches the barrier with no backend op.
+#[tokio::test]
+async fn barrier_served_locally_when_evidence_sufficient() {
+    let (s, log) = store_rec();
+    create_value(&s, "p", v(b"a")).await;
+    let barrier = s.currentness_barrier();
+    let o = s.read("p", Requirement::after(barrier)).await.unwrap();
+    assert!(o.is_current_after(barrier));
+    clear(&log);
+
+    let o2 = s.read("p", Requirement::after(barrier)).await.unwrap();
+    assert_eq!(count(&log, "read"), 0);
+    assert_eq!(count(&log, "read_if_modified"), 0);
+    assert!(o2.is_current_after(barrier));
+}
+
+// Model invariant: `Any` never returns an entry a rejection invalidated. A
+// stale CAS makes the exact starting entry in doubt, so the next `Any`
+// re-reads the backend and observes the winner.
+#[tokio::test]
+async fn any_rereads_after_rejection_invalidates_starting_entry() {
+    let mem = Arc::new(MemoryBackend::new());
+    let rec = Arc::new(RecordingBackend::new(mem));
+    let log = rec.log();
+    let backend: Arc<dyn Backend> = rec;
+    let s1 = bytes_store(backend.clone());
+    let s2 = bytes_store(backend);
+
+    let obs = s1
+        .create("p", None, v(b"a"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed();
+    // A peer overwrites the object; s1's cache is unaware.
+    replace_value(&s2, &obs, v(b"b")).await;
+
+    let r = s1.replace(&obs, v(b"c")).await.unwrap();
+    assert!(!r.is_applied(), "the stale CAS was rejected");
+    clear(&log);
+
+    let got = s1.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(
+        got.value().unwrap().as_slice(),
+        b"b",
+        "Any must not return the obsolete value"
+    );
+    assert_eq!(
+        count(&log, "read"),
+        1,
+        "the invalidated entry forces a read"
+    );
+    let stats = s1.store.cache_stats_and_reset();
+    assert_eq!((stats.l1_hits, stats.l1_misses), (0, 1));
+}
+
+// Regression: two observations of one committed revision are the same state
+// even when they hold distinct evidence cells. A cache eviction and reload
+// (modeled here by two independent caches over one backend) mints a fresh
+// cell for the unchanged revision; `same_state` must still hold, otherwise a
+// lock CAS fails to certify a read taken before the reload.
+#[tokio::test]
+async fn same_state_holds_across_independent_evidence_for_one_revision() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let a = bytes_store(backend.clone());
+    let b = bytes_store(backend);
+
+    create_value(&a, "p", v(b"x")).await;
+    let obs_a = a.read("p", Requirement::ANY).await.unwrap();
+    let obs_b = b.read("p", Requirement::ANY).await.unwrap();
+
+    assert_eq!(
+        obs_a.revision(),
+        obs_b.revision(),
+        "both observed the same committed revision"
+    );
+    assert!(
+        obs_a.same_state(&obs_b),
+        "same revision is the same state despite distinct evidence cells"
+    );
+}
+
+// Model invariant: an observation stays usable after its current entry is
+// invalidated. Its established watermark satisfies an older bound locally,
+// while a new read cannot rediscover the obsolete value and a stricter bound
+// checks through the backend.
+#[tokio::test]
+async fn observation_outlives_invalidation() {
+    let mem = Arc::new(MemoryBackend::new());
+    let rec = Arc::new(RecordingBackend::new(mem));
+    let log = rec.log();
+    let backend: Arc<dyn Backend> = rec;
+    let s1 = bytes_store(backend.clone());
+    let s2 = bytes_store(backend);
+
+    let barrier = s1.currentness_barrier();
+    let obs = s1
+        .create("p", None, v(b"a"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed();
+
+    replace_value(&s2, &obs, v(b"b")).await;
+    s1.replace(&obs, v(b"c")).await.unwrap(); // rejection -> in doubt
+
+    assert_eq!(obs.value().unwrap().as_slice(), b"a", "still inspectable");
+
+    clear(&log);
+    assert!(matches!(
+        s1.check_current(&obs, Requirement::after(barrier))
+            .await
+            .unwrap(),
+        ObservationCheck::Current
+    ));
+    assert_eq!(count(&log, "read"), 0, "older bound needs no backend op");
+    assert_eq!(count(&log, "read_if_modified"), 0);
+
+    // A stricter bound checks again and observes the winner.
+    let t = s1.currentness_barrier();
+    match s1.check_current(&obs, Requirement::after(t)).await.unwrap() {
+        ObservationCheck::Changed(cur) => assert_eq!(cur.value().unwrap().as_slice(), b"b"),
+        ObservationCheck::Current => panic!("a stricter bound must observe the changed state"),
+    }
+    assert_eq!(s1.store.cache_stats_and_reset(), CacheStats::default());
+
+    // A brand-new read cannot rediscover the obsolete value.
+    let got = s1.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(got.value().unwrap().as_slice(), b"b");
+}
+
+#[tokio::test]
+async fn newer_current_evidence_confirms_an_observation_without_io() {
+    let memory = Arc::new(MemoryBackend::new());
+    let recording = Arc::new(RecordingBackend::new(memory));
+    let log = recording.log();
+    let backend: Arc<dyn Backend> = recording;
+    let local = bytes_store(backend.clone());
+    let peer = bytes_store(backend);
+
+    let observed = create_value(&local, "p", v(b"a")).await;
+    replace_value(&peer, &observed, v(b"b")).await;
+    let bound = local.currentness_barrier();
+    let current = local.read("p", Requirement::after(bound)).await.unwrap();
+    assert_eq!(current.value().unwrap().as_slice(), b"b");
+
+    clear(&log);
+    match local
+        .check_current(&observed, Requirement::after(bound))
+        .await
+        .unwrap()
+    {
+        ObservationCheck::Changed(changed) => {
+            assert_eq!(changed.value().unwrap().as_slice(), b"b");
+        }
+        ObservationCheck::Current => panic!("the retained revision changed"),
+    }
+    assert!(log.lock().unwrap().is_empty());
+}
+
+// Model invariant: a successful CAS advances both the expected observation's
+// shared evidence and installs the new value from its start time.
+#[tokio::test]
+async fn successful_cas_advances_expected_and_installs() {
+    let (s, _log) = store_rec();
+    let obs = s
+        .create("p", None, v(b"a"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed();
+
+    let before = s.currentness_barrier();
+    let barrier = s.currentness_barrier();
+    let receipt = s
+        .replace(&obs, v(b"b"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap();
+    assert!(receipt.confirms_expected(&obs, barrier));
+    assert!(!receipt.confirms_expected(receipt.installed(), barrier));
+    let nb = receipt.into_installed();
+    assert!(
+        obs.is_current_after(before),
+        "expected observation advanced past the CAS start"
+    );
+    assert!(nb.is_current_after(before));
+    assert_eq!(nb.value().unwrap().as_slice(), b"b");
+
+    let got = s.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(got.value().unwrap().as_slice(), b"b");
+}
+
+#[tokio::test]
+async fn checking_installed_state_does_not_renew_a_cas_receipt() {
+    let (store, log) = store_rec();
+    let expected = create_value(&store, "p", v(b"old")).await;
+    let first_barrier = store.currentness_barrier();
+    let receipt = store
+        .replace(&expected, v(b"installed"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap();
+    assert!(receipt.confirms_expected(&expected, first_barrier));
+
+    let next_barrier = store.currentness_barrier();
+    assert!(!receipt.installed().is_current_after(next_barrier));
+    clear(&log);
+    let check = store
+        .check_current(receipt.installed(), Requirement::after(next_barrier))
+        .await
+        .unwrap();
+    assert!(matches!(check, ObservationCheck::Current));
+    assert_eq!(count(&log, "read_if_modified"), 1);
+    assert!(receipt.installed().is_current_after(next_barrier));
+    assert!(!receipt.confirms_expected(&expected, next_barrier));
+    assert!(receipt.confirms_expected(&expected, first_barrier));
+}
+
+#[tokio::test]
+async fn read_started_before_barrier_cannot_satisfy_it_by_completing_later() {
+    let memory = Arc::new(MemoryBackend::new());
+    let initial = memory
+        .write_if_not_exists("p", b"old".to_vec())
+        .await
+        .unwrap();
+    let hook = HookBackend::new(memory.clone());
+    let store = bytes_store(hook.clone());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    hook.set_after({
+        let entered = entered.clone();
+        let release = release.clone();
+        move |operation, outcome| {
+            if !matches!(operation, BackendOp::Read { path } if *path == "p")
+                || !outcome.is_success()
+            {
+                return ready(Ok(()));
+            }
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        }
+    });
+
+    let earlier = store.currentness_barrier();
+    let pending = tokio::spawn({
+        let store = store.clone();
+        async move { store.read("p", Requirement::ANY).await }
+    });
+    entered.notified().await;
+    let barrier = store.currentness_barrier();
+    memory
+        .write_if("p", b"new".to_vec(), &initial)
+        .await
+        .unwrap();
+    release.notify_one();
+
+    let old = pending.await.unwrap().unwrap();
+    assert_eq!(old.value().unwrap().as_slice(), b"old");
+    assert!(!old.is_current_after(barrier));
+    let requirement = Requirement::after(barrier).stricter(Requirement::after(earlier));
+    let check = store.check_current(&old, requirement).await.unwrap();
+    let ObservationCheck::Changed(current) = check else {
+        panic!("validation must reject the delayed old state");
+    };
+    assert_eq!(current.value().unwrap().as_slice(), b"new");
+    assert!(current.is_current_after(barrier));
+}
+
+// A reload can create independent evidence for the same revision. A
+// successful CAS proves both retained observations current at invocation.
+#[tokio::test]
+async fn successful_cas_advances_observation_and_reloaded_evidence() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let neighbor = path_in_shard_of("p");
+    backend
+        .write_if_not_exists(&neighbor, large(b'q').to_vec())
+        .await
+        .unwrap();
+    let store = CachedStore::new(backend, one_state_cache_size(), Timeline::new(), None).typed();
+    let expected = create_value(&store, "p", large(b'a')).await;
+
+    // A read of another path of its shard evicts the state, so the next
+    // read of `p` reloads it.
+    store.read(&neighbor, Requirement::ANY).await.unwrap();
+    assert!(store.peek("p").unwrap().is_none());
+    let reloaded = store.read("p", Requirement::ANY).await.unwrap();
+    assert!(expected.same_state(&reloaded));
+
+    let before = store.currentness_barrier();
+    replace_value(&store, &expected, v(b"b")).await;
+
+    assert!(expected.is_current_after(before));
+    assert!(reloaded.is_current_after(before));
+}
+
+// Model invariant: a rejected CAS neither advances the expected observation
+// nor installs the proposed value.
+#[tokio::test]
+async fn cas_rejection_advances_nothing() {
+    let mem = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn Backend> = Arc::new(mem);
+    let s1 = bytes_store(backend.clone());
+    let s2 = bytes_store(backend);
+
+    let obs = s1
+        .create("p", None, v(b"a"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed();
+    replace_value(&s2, &obs, v(b"b")).await;
+
+    let before = s1.currentness_barrier();
+    let r = s1.replace(&obs, v(b"c")).await.unwrap();
+    assert!(!r.is_applied());
+    assert!(
+        !obs.is_current_after(before),
+        "rejection must not advance the observation"
+    );
+    let got = s1.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(
+        got.value().unwrap().as_slice(),
+        b"b",
+        "proposed value not installed"
+    );
+}
+
+// Model invariant: an in-doubt CAS makes all discoverable path knowledge
+// in doubt and does not advance the observation's watermark. The
+// underlying write may still have landed, which a later `Any` read discovers.
+#[tokio::test]
+async fn cas_in_doubt_makes_path_in_doubt() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let backend: Arc<dyn Backend> = hook.clone();
+    let s = bytes_store(backend);
+
+    let obs = s
+        .create("p", None, v(b"a"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed();
+    let before = s.currentness_barrier();
+
+    // The write lands but its acknowledgement is lost.
+    hook.set_after(|op, outcome| {
+        ready(
+            if matches!(op, BackendOp::WriteIf { .. }) && outcome.is_success() {
+                Err(BackendError::Unavailable("lost ack".into()))
+            } else {
+                Ok(())
+            },
+        )
+    });
+    let err = s.replace(&obs, v(b"b")).await.unwrap_err();
+    assert!(matches!(err, StorageError::Unavailable(_)));
+    hook.clear_after();
+
+    assert!(
+        !obs.is_current_after(before),
+        "an in-doubt outcome must not advance the observation"
+    );
+    // The path became in doubt, so Any re-reads and finds the write
+    // that actually landed.
+    let got = s.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(got.value().unwrap().as_slice(), b"b");
+}
+
+// Model invariant: a failed (never-landed) mutation publishes nothing.
+#[tokio::test]
+async fn failed_mutation_is_not_published() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let backend: Arc<dyn Backend> = hook.clone();
+    let s = bytes_store(backend);
+
+    // Cache a confirmed absence first.
+    assert!(!s.read("p", Requirement::ANY).await.unwrap().exists());
+
+    hook.set_before(|op| {
+        ready(if matches!(op, BackendOp::WriteIfNotExists { .. }) {
+            Err(BackendError::other("boom"))
+        } else {
+            Ok(())
+        })
+    });
+    assert!(matches!(
+        s.create("p", None, v(b"x")).await,
+        Err(StorageError::Backend { .. })
+    ));
+    hook.clear_before();
+
+    let got = s.read("p", Requirement::ANY).await.unwrap();
+    assert!(!got.exists(), "a failed create must not publish its value");
+}
+
+// Conditional mutations are state-based: an old absence predicate is safe
+// to execute after the path existed and became absent again.
+#[tokio::test]
+async fn create_executes_after_absence_aba() {
+    let rec = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+    let log = rec.log();
+    let backend: Arc<dyn Backend> = rec;
+    let local = bytes_store(backend.clone());
+    let peer = bytes_store(backend);
+
+    let absent = local.read("p", Requirement::ANY).await.unwrap();
+    let other_absent = local.read("q", Requirement::ANY).await.unwrap();
+    let present = create_value(&peer, "p", v(b"temporary")).await;
+    peer.delete(&present).await.unwrap();
+    clear(&log);
+
+    let barrier = local.currentness_barrier();
+    let receipt = local
+        .create("p", Some(&absent), v(b"final"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap();
+    assert!(receipt.confirms_expected(&absent, barrier));
+    assert!(!receipt.confirms_expected(&other_absent, barrier));
+    assert!(!receipt.confirms_expected(&present, barrier));
+    let created = receipt.into_installed();
+    assert_eq!(created.value().unwrap().as_slice(), b"final");
+    assert_eq!(count(&log, "write_if_not_exists"), 1);
+}
+
+// Providers may derive revisions from content. Returning to the same bytes
+// therefore restores the original CAS predicate, which remains valid.
+#[tokio::test]
+async fn cas_executes_after_revision_aba() {
+    let content = Arc::new(ContentRevisionBackend::default());
+    let backend: Arc<dyn Backend> = content.clone();
+    let store = bytes_store(backend);
+    let expected = create_value(&store, "p", v(b"a")).await;
+    let other_path = create_value(&store, "q", v(b"a")).await;
+    assert_eq!(expected.revision(), other_path.revision());
+    content
+        .delete_if("p", expected.revision().unwrap().backend())
+        .await
+        .unwrap();
+    content
+        .write_if_not_exists("p", b"a".to_vec())
+        .await
+        .unwrap();
+
+    let barrier = store.currentness_barrier();
+    let receipt = store
+        .replace(&expected, v(b"b"))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap();
+    assert!(receipt.confirms_expected(&expected, barrier));
+    assert!(!receipt.confirms_expected(&other_path, barrier));
+    assert!(!receipt.confirms_expected(receipt.installed(), barrier));
+    let replacement = receipt.into_installed();
+    assert_eq!(replacement.value().unwrap().as_slice(), b"b");
+}
+
+// Model invariant: repeated conditional checks advance but never
+// regress the watermark.
+#[tokio::test]
+async fn unchanged_conditional_reads_only_advance() {
+    let (s, log) = store_rec();
+    create_value(&s, "p", v(b"a")).await;
+
+    let t1 = s.currentness_barrier();
+    let w1 = s
+        .read("p", Requirement::after(t1))
+        .await
+        .unwrap()
+        .current_after();
+    assert!(t1.is_reached_by(w1));
+    let t2 = s.currentness_barrier();
+    let w2 = s
+        .read("p", Requirement::after(t2))
+        .await
+        .unwrap()
+        .current_after();
+    assert!(w2 >= w1, "watermark never regresses");
+    assert_eq!(count(&log, "read_if_modified"), 2);
+}
+
+// Model invariant: negative caching. An absence is cached and re-served
+// without a backend read; a create replaces it; a delete installs a fresh
+// confirmed absence.
+#[tokio::test]
+async fn absence_is_cached_and_transitions() {
+    let (s, log) = store_rec();
+    assert!(!s.read("m", Requirement::ANY).await.unwrap().exists());
+    assert_eq!(count(&log, "read"), 1);
+    clear(&log);
+    assert!(!s.read("m", Requirement::ANY).await.unwrap().exists());
+    assert_eq!(count(&log, "read"), 0, "absence is cached");
+    let stats = s.store.cache_stats_and_reset();
+    assert_eq!((stats.l1_hits, stats.l1_misses), (1, 1));
+
+    let present = create_value(&s, "m", v(b"x")).await;
+    let got = s.read("m", Requirement::ANY).await.unwrap();
+    assert_eq!(got.value().unwrap().as_slice(), b"x");
+
+    let deleted = s.delete(&present).await.unwrap();
+    assert!(deleted.is_absent());
+    clear(&log);
+    assert!(!s.read("m", Requirement::ANY).await.unwrap().exists());
+    assert_eq!(count(&log, "read"), 0, "delete leaves cached absence");
+}
+
+// Model invariant: a successful conditional delete advances the exact
+// expected state's evidence and publishes absence from the operation's
+// invocation.
+#[tokio::test]
+async fn successful_delete_advances_expected_and_installs_absence() {
+    let (s, log) = store_rec();
+    let expected = create_value(&s, "p", v(b"a")).await;
+    let before = s.currentness_barrier();
+
+    let absent = s.delete(&expected).await.unwrap();
+
+    assert!(absent.is_absent());
+    assert!(absent.is_current_after(before));
+    assert!(expected.is_current_after(before));
+    assert_eq!(count(&log, "delete_if"), 1);
+    clear(&log);
+    assert!(s.read("p", Requirement::ANY).await.unwrap().is_absent());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+// Model invariant: NotFound is successful convergence on absence, but it
+// does not prove that the retained present observation survived until this
+// delete's invocation.
+#[tokio::test]
+async fn delete_not_found_converges_without_advancing_expected() {
+    let memory = Arc::new(MemoryBackend::new());
+    let recording = Arc::new(RecordingBackend::new(memory));
+    let log = recording.log();
+    let backend: Arc<dyn Backend> = recording;
+    let local = bytes_store(backend.clone());
+    let peer = bytes_store(backend);
+
+    let expected = create_value(&local, "p", v(b"a")).await;
+    let peer_observation = peer.read("p", Requirement::ANY).await.unwrap();
+    peer.delete(&peer_observation).await.unwrap();
+    let before = local.currentness_barrier();
+    clear(&log);
+
+    let absent = local.delete(&expected).await.unwrap();
+
+    assert!(absent.is_absent());
+    assert!(absent.is_current_after(before));
+    assert!(!expected.is_current_after(before));
+    assert_eq!(count(&log, "delete_if"), 1);
+    clear(&log);
+    assert!(local.read("p", Requirement::ANY).await.unwrap().is_absent());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+// A writer outside this database is not ordered by the local path lane. A
+// sufficiently fresh read still discovers a recreation that happened while
+// a local NotFound response was delayed.
+#[tokio::test]
+async fn fresh_read_discovers_external_recreation_after_delayed_not_found() {
+    let content = Arc::new(ContentRevisionBackend::default());
+    let inner: Arc<dyn Backend> = content.clone();
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let store = bytes_store(backend);
+    let expected = create_value(&store, "p", v(b"a")).await;
+    content
+        .delete_if("p", expected.revision().unwrap().backend())
+        .await
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    hook.set_after({
+        let entered = entered.clone();
+        let release = release.clone();
+        move |operation, outcome| {
+            let gate = matches!(operation, BackendOp::DeleteIf { path, .. } if *path == "p")
+                && !outcome.is_success();
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                if gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let deleting = tokio::spawn({
+        let store = store.clone();
+        async move { store.delete(&expected).await }
+    });
+    entered.notified().await;
+    content
+        .write_if_not_exists("p", b"a".to_vec())
+        .await
+        .unwrap();
+    release.notify_one();
+
+    assert!(deleting.await.unwrap().unwrap().is_absent());
+    let bound = store.currentness_barrier();
+    let current = store.read("p", Requirement::after(bound)).await.unwrap();
+    assert!(current.exists());
+    assert_eq!(current.value().unwrap().as_slice(), b"a");
+}
+
+// Model invariant: a stale conditional delete invalidates only its exact
+// cached starting revision, forcing the next unbounded read to discover the
+// winner without deleting it.
+#[tokio::test]
+async fn delete_rejection_invalidates_expected_and_preserves_winner() {
+    let memory = Arc::new(MemoryBackend::new());
+    let recording = Arc::new(RecordingBackend::new(memory));
+    let log = recording.log();
+    let backend: Arc<dyn Backend> = recording;
+    let local = bytes_store(backend.clone());
+    let peer = bytes_store(backend);
+
+    let expected = create_value(&local, "p", v(b"a")).await;
+    let peer_observation = peer.read("p", Requirement::ANY).await.unwrap();
+    replace_value(&peer, &peer_observation, v(b"b")).await;
+    let before = local.currentness_barrier();
+
+    assert!(matches!(
+        local.delete(&expected).await,
+        Err(StorageError::Precondition)
+    ));
+    assert!(!expected.is_current_after(before));
+    clear(&log);
+
+    let current = local.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(current.value().unwrap().as_slice(), b"b");
+    assert_eq!(count(&log, "read"), 1);
+}
+
+// Model invariant: a lost delete acknowledgement makes the path in doubt.
+// The expected cache entry is invalidated and its evidence is not advanced,
+// even when the underlying deletion actually landed.
+#[tokio::test]
+async fn delete_in_doubt_invalidates_expected_without_advancing_it() {
+    let memory = Arc::new(MemoryBackend::new());
+    let recording = Arc::new(RecordingBackend::new(memory));
+    let log = recording.log();
+    let inner: Arc<dyn Backend> = recording;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let store = bytes_store(backend);
+    let expected = create_value(&store, "p", v(b"a")).await;
+    let before = store.currentness_barrier();
+
+    hook.set_after(|operation, outcome| {
+        ready(
+            if matches!(operation, BackendOp::DeleteIf { .. }) && outcome.is_success() {
+                Err(BackendError::Unavailable("lost ack".into()))
+            } else {
+                Ok(())
+            },
+        )
+    });
+    assert!(matches!(
+        store.delete(&expected).await,
+        Err(StorageError::Unavailable(_))
+    ));
+    hook.clear_after();
+
+    assert!(!expected.is_current_after(before));
+    clear(&log);
+    assert!(store.read("p", Requirement::ANY).await.unwrap().is_absent());
+    assert_eq!(count(&log, "read"), 1);
+}
+
+// Model invariant: a definitive error raised before dispatch leaves the
+// retained present entry usable because the backend knows deletion did not
+// apply.
+#[tokio::test]
+async fn definitive_delete_error_keeps_expected_cached() {
+    let memory = Arc::new(MemoryBackend::new());
+    let recording = Arc::new(RecordingBackend::new(memory));
+    let log = recording.log();
+    let inner: Arc<dyn Backend> = recording;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let store = bytes_store(backend);
+    let expected = create_value(&store, "p", v(b"a")).await;
+    let before = store.currentness_barrier();
+
+    hook.set_before(|operation| {
+        ready(if matches!(operation, BackendOp::DeleteIf { .. }) {
+            Err(BackendError::other("rejected before dispatch"))
+        } else {
+            Ok(())
+        })
+    });
+    assert!(matches!(
+        store.delete(&expected).await,
+        Err(StorageError::Backend { .. })
+    ));
+    hook.clear_before();
+
+    assert!(!expected.is_current_after(before));
+    clear(&log);
+    let current = store.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(current.value().unwrap().as_slice(), b"a");
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_rejects_an_absence_observation_without_backend_io() {
+    let (store, log) = store_rec();
+    let absent = store.read("p", Requirement::ANY).await.unwrap();
+    clear(&log);
+
+    assert!(matches!(
+        store.delete(&absent).await,
+        Err(StorageError::Other { .. })
+    ));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+// A path used through a mismatched typed store is an internal error.
+#[tokio::test]
+async fn wrong_decoded_type_is_internal_error() {
+    let store = CachedStore::new(
+        Arc::new(MemoryBackend::new()),
+        1 << 20,
+        Timeline::new(),
+        None,
+    );
+    let bytes = store.typed::<Bytes>();
+    let ints = store.typed::<Ints>();
+    create_value(&bytes, "p", v(b"abcd")).await;
+    assert!(matches!(
+        ints.read("p", Requirement::ANY).await,
+        Err(StorageError::Other { .. })
+    ));
+}
+
+// Regression: a read invoked after a same-path create is admitted cannot
+// race past it and publish a false absence.
+#[tokio::test]
+async fn read_invoked_after_create_cannot_publish_false_absence() {
+    let recording = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+    let log = recording.log();
+    let inner: Arc<dyn Backend> = recording;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let s = bytes_store(backend);
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    hook.set_before({
+        let entered = entered.clone();
+        let released = released.clone();
+        move |op| {
+            if !matches!(op, BackendOp::WriteIfNotExists { path, .. } if *path == "p") {
+                return ready(Ok(()));
+            }
+            entered.store(true, Ordering::SeqCst);
+            let released = released.clone();
+            Box::pin(async move {
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let creating = tokio::spawn({
+        let s = s.clone();
+        async move { create_value(&s, "p", v(b"a")).await }
+    });
+    while !entered.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    let reading = tokio::spawn({
+        let s = s.clone();
+        async move { s.read("p", Requirement::ANY).await }
+    });
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!reading.is_finished(), "the read waits behind the create");
+    released.store(true, Ordering::SeqCst);
+
+    creating.await.unwrap();
+    let observed = reading.await.unwrap().unwrap();
+    assert_eq!(observed.value().unwrap().as_slice(), b"a");
+    assert_eq!(count(&log, "write_if_not_exists"), 1);
+    assert_eq!(count(&log, "read"), 0, "the queued read reused the write");
+}
+
+// Gated race: two concurrent `Any` reads of a cold path share one in-flight
+// backend read.
+#[tokio::test]
+async fn concurrent_any_reads_coalesce() {
+    let mem = Arc::new(MemoryBackend::new());
+    let rec = Arc::new(RecordingBackend::new(mem));
+    let log = rec.log();
+    let inner: Arc<dyn Backend> = rec;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let seeder = bytes_store(backend.clone());
+    create_value(&seeder, "p", v(b"a")).await;
+    let s = bytes_store(backend);
+    clear(&log);
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicBool::new(false));
+    hook.set_before({
+        let entered = entered.clone();
+        let released = released.clone();
+        move |op| {
+            if !matches!(op, BackendOp::Read { .. }) {
+                return ready(Ok(()));
+            }
+            entered.fetch_add(1, Ordering::SeqCst);
+            let released = released.clone();
+            Box::pin(async move {
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let r1 = tokio::spawn({
+        let s = s.clone();
+        async move { s.read("p", Requirement::ANY).await }
+    });
+    while entered.load(Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    let r2 = tokio::spawn({
+        let s = s.clone();
+        async move { s.read("p", Requirement::ANY).await }
+    });
+    // Give r2 a chance to (not) start its own read; it should join r1.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(r1.await.unwrap().unwrap().value().unwrap().as_slice(), b"a");
+    assert_eq!(r2.await.unwrap().unwrap().value().unwrap().as_slice(), b"a");
+    assert_eq!(count(&log, "read"), 1, "the two reads coalesced");
+}
+
+// A busy path must not serialize backend work for an unrelated path.
+#[tokio::test]
+async fn different_paths_run_in_parallel() {
+    let rec = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+    let log = rec.log();
+    let inner: Arc<dyn Backend> = rec;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let seeder = bytes_store(backend.clone());
+    create_value(&seeder, "p", v(b"a")).await;
+    create_value(&seeder, "q", v(b"b")).await;
+    let store = bytes_store(backend);
+    clear(&log);
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    hook.set_before({
+        let entered = entered.clone();
+        let released = released.clone();
+        move |operation| {
+            if !matches!(operation, BackendOp::Read { path } if *path == "p") {
+                return ready(Ok(()));
+            }
+            entered.store(true, Ordering::SeqCst);
+            let released = released.clone();
+            Box::pin(async move {
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let p = tokio::spawn({
+        let store = store.clone();
+        async move { store.read("p", Requirement::ANY).await }
+    });
+    while !entered.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    let q = tokio::spawn({
+        let store = store.clone();
+        async move { store.read("q", Requirement::ANY).await }
+    });
+    for _ in 0..64 {
+        if q.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(q.is_finished(), "the q read was blocked by the p lane");
+    assert_eq!(q.await.unwrap().unwrap().value().unwrap().as_slice(), b"b");
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(p.await.unwrap().unwrap().value().unwrap().as_slice(), b"a");
+    assert_eq!(count(&log, "read"), 2);
+}
+
+// `Any` deliberately bypasses the lane on a hit, so it may observe the old
+// cached state while a mutation is awaiting its acknowledgement.
+#[tokio::test]
+async fn any_cache_hit_during_mutation_returns_previous_state() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let backend: Arc<dyn Backend> = hook.clone();
+    let store = bytes_store(backend);
+    let expected = create_value(&store, "p", v(b"a")).await;
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    hook.set_after({
+        let entered = entered.clone();
+        let released = released.clone();
+        move |operation, outcome| {
+            if !matches!(operation, BackendOp::WriteIf { path, .. } if *path == "p")
+                || !outcome.is_success()
+            {
+                return ready(Ok(()));
+            }
+            entered.store(true, Ordering::SeqCst);
+            let released = released.clone();
+            Box::pin(async move {
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    });
+
+    let replacing = tokio::spawn({
+        let store = store.clone();
+        async move { replace_value(&store, &expected, v(b"b")).await }
+    });
+    while !entered.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    let old = store.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(old.value().unwrap().as_slice(), b"a");
+
+    released.store(true, Ordering::SeqCst);
+    let new = replacing.await.unwrap();
+    assert_eq!(new.value().unwrap().as_slice(), b"b");
+    assert_eq!(
+        store
+            .read("p", Requirement::ANY)
+            .await
+            .unwrap()
+            .value()
+            .unwrap()
+            .as_slice(),
+        b"b"
+    );
+}
+
+// Dropping a mutation after dispatch removes discoverable knowledge before
+// releasing the lane, even when the remote write already applied.
+#[tokio::test]
+async fn cancelling_invoked_mutation_makes_cache_in_doubt() {
+    let rec = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+    let log = rec.log();
+    let inner: Arc<dyn Backend> = rec;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let store = bytes_store(backend);
+    let expected = create_value(&store, "p", v(b"a")).await;
+    clear(&log);
+
+    let entered = Arc::new(Notify::new());
+    hook.set_after({
+        let entered = entered.clone();
+        move |operation, outcome| {
+            let gate = matches!(operation, BackendOp::WriteIf { path, .. } if *path == "p")
+                && outcome.is_success();
+            let entered = entered.clone();
+            Box::pin(async move {
+                if gate {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+    });
+    let replacing = tokio::spawn({
+        let store = store.clone();
+        async move { replace_value(&store, &expected, v(b"b")).await }
+    });
+    entered.notified().await;
+    replacing.abort();
+    let _ = replacing.await;
+    hook.clear_after();
+
+    let current = store.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(current.value().unwrap().as_slice(), b"b");
+    assert_eq!(count(&log, "write_if"), 1);
+    assert_eq!(count(&log, "read"), 1);
+}
+
+// Cancellation while queued has not invoked the mutation and therefore
+// leaves the cache knowledge established by the lane owner intact.
+#[tokio::test]
+async fn cancelling_queued_mutation_preserves_cache() {
+    let rec = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+    let log = rec.log();
+    let inner: Arc<dyn Backend> = rec;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let seeder = bytes_store(backend.clone());
+    let expected = create_value(&seeder, "p", v(b"a")).await;
+    let store = bytes_store(backend);
+    clear(&log);
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    hook.set_after({
+        let entered = entered.clone();
+        let released = released.clone();
+        move |operation, _| {
+            if !matches!(operation, BackendOp::Read { path } if *path == "p") {
+                return ready(Ok(()));
+            }
+            entered.store(true, Ordering::SeqCst);
+            let released = released.clone();
+            Box::pin(async move {
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    });
+    let reading = tokio::spawn({
+        let store = store.clone();
+        async move { store.read("p", Requirement::ANY).await }
+    });
+    while !entered.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    let queued = tokio::spawn({
+        let store = store.clone();
+        async move { replace_value(&store, &expected, v(b"b")).await }
+    });
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    queued.abort();
+    let _ = queued.await;
+    released.store(true, Ordering::SeqCst);
+    reading.await.unwrap().unwrap();
+    hook.clear_after();
+
+    assert_eq!(count(&log, "write_if"), 0);
+    clear(&log);
+    let current = store.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(current.value().unwrap().as_slice(), b"a");
+    assert!(log.lock().unwrap().is_empty());
+}
+
+// Gated race: a stricter waiter whose bound is not satisfied by the in-flight
+// check's start does not coalesce; it issues its own check.
+#[tokio::test]
+async fn stricter_waiter_does_not_coalesce() {
+    let mem = Arc::new(MemoryBackend::new());
+    let rec = Arc::new(RecordingBackend::new(mem));
+    let log = rec.log();
+    let inner: Arc<dyn Backend> = rec;
+    let hook = HookBackend::new(inner);
+    let backend: Arc<dyn Backend> = hook.clone();
+    let s = bytes_store(backend);
+    // Seed a present-but-stale entry.
+    create_value(&s, "p", v(b"a")).await;
+    clear(&log);
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicBool::new(false));
+    hook.set_before({
+        let entered = entered.clone();
+        let released = released.clone();
+        move |op| {
+            if !matches!(op, BackendOp::ReadIfModified { .. }) {
+                return ready(Ok(()));
+            }
+            entered.fetch_add(1, Ordering::SeqCst);
+            let released = released.clone();
+            Box::pin(async move {
+                while !released.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    });
+
+    // Reader A checks after a captured barrier; its op start is tA.
+    let a = tokio::spawn({
+        let s = s.clone();
+        let t = s.currentness_barrier();
+        async move { s.read("p", Requirement::after(t)).await }
+    });
+    while entered.load(Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    // A stricter bound than A's start: it cannot join A's in-flight op.
+    let strict = s.currentness_barrier();
+    let b = tokio::spawn({
+        let s = s.clone();
+        async move { s.read("p", Requirement::after(strict)).await }
+    });
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        1,
+        "the stricter check waits for the same-path lane"
+    );
+    released.store(true, Ordering::SeqCst);
+    a.await.unwrap().unwrap();
+    b.await.unwrap().unwrap();
+    assert_eq!(
+        count(&log, "read_if_modified"),
+        2,
+        "the stricter waiter issued its own check"
+    );
+}
+
+#[derive(Default)]
+struct TestClock {
+    elapsed: Mutex<Duration>,
+}
+
+impl TestClock {
+    fn set(&self, duration: Duration) {
+        *self.elapsed.lock().unwrap() = duration;
+    }
+}
+
+impl TimeSource for TestClock {
+    fn elapsed(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn response_time_does_not_overstate_freshness() {
+    let inner = Arc::new(MemoryBackend::new());
+    inner
+        .write_if_not_exists("p", b"one".to_vec())
+        .await
+        .unwrap();
+    let hooked = HookBackend::new(inner);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    hooked.set_after({
+        let entered = entered.clone();
+        let release = release.clone();
+        move |operation, _| {
+            let gate = matches!(operation, BackendOp::Read { path } if *path == "p");
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                if gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+    });
+    let clock = Arc::new(TestClock::default());
+    clock.set(Duration::from_secs(1));
+    let timeline = Timeline::with_source(clock.clone());
+    let store: TypedCachedStore<Bytes> =
+        CachedStore::new(hooked, 1 << 20, timeline.clone(), None).typed();
+    let read_store = store.clone();
+    let read = tokio::spawn(async move { read_store.read("p", Requirement::ANY).await.unwrap() });
+    entered.notified().await;
+
+    clock.set(Duration::from_secs(100));
+    let later = timeline.now();
+    release.notify_one();
+    let observed = read.await.unwrap();
+
+    assert!(observed.current_after() < later);
+}
+
+#[tokio::test]
+async fn cancelling_a_read_leader_releases_its_waiters() {
+    let inner = Arc::new(MemoryBackend::new());
+    inner
+        .write_if_not_exists("p", b"one".to_vec())
+        .await
+        .unwrap();
+    let hooked = HookBackend::new(inner);
+    let entered = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    hooked.set_before({
+        let entered = entered.clone();
+        let first = first.clone();
+        move |operation| {
+            let gate = matches!(operation, BackendOp::Read { path } if *path == "p")
+                && first.swap(false, Ordering::SeqCst);
+            let entered = entered.clone();
+            Box::pin(async move {
+                if gate {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+    });
+    let store: TypedCachedStore<Bytes> =
+        CachedStore::new(hooked, 1 << 20, Timeline::new(), None).typed();
+    let leader = tokio::spawn({
+        let store = store.clone();
+        async move { store.read("p", Requirement::ANY).await }
+    });
+    entered.notified().await;
+    let waiter = tokio::spawn(async move { store.read("p", Requirement::ANY).await });
+    tokio::task::yield_now().await;
+    leader.abort();
+
+    let observed = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter remained stuck behind a cancelled leader")
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.value().unwrap().as_slice(), b"one");
+}
+
+#[tokio::test]
+async fn persistent_evidence_precedes_the_reopened_session() {
+    let directory = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryBackend::new());
+    backend
+        .write_if_not_exists("p", b"one".to_vec())
+        .await
+        .unwrap();
+    let recorded = Arc::new(RecordingBackend::new(backend));
+    let log = recorded.log();
+    let erased: Arc<dyn Backend> = recorded;
+
+    let (first, _) = persistent_store(&directory, erased.clone()).await;
+    let first_typed: TypedCachedStore<Bytes> = first.typed();
+    let loaded = first_typed.read("p", Requirement::ANY).await.unwrap();
+    let persisted = loaded.current_after();
+    drop(first_typed);
+    first.shutdown().await;
+    drop(first);
+    clear(&log);
+
+    let (reopened, timeline) = persistent_store(&directory, erased).await;
+    let bound = timeline.currentness_barrier();
+    assert!(!bound.is_reached_by(persisted));
+
+    let typed: TypedCachedStore<Bytes> = reopened.typed();
+    let restored = typed.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(restored.value().unwrap().as_slice(), b"one");
+    assert_eq!(restored.current_after(), persisted);
+    assert!(log.lock().unwrap().is_empty());
+
+    clear(&log);
+    let verified = typed.read("p", Requirement::after(bound)).await.unwrap();
+    assert!(verified.is_current_after(bound));
+    assert!(loaded.same_state(&verified));
+    assert_eq!(
+        count(&log, "read_if_modified"),
+        1,
+        "persisted evidence should seed a conditional backend read"
+    );
+    let stats = reopened.cache_stats_and_reset();
+    assert_eq!(stats.l2_hits, 1, "cache stats: {stats:?}");
+
+    drop(typed);
+    reopened.shutdown().await;
+}
+
+/// A codec of plain byte values, for the tests of earlier states (ADR-103).
+/// Each byte is a part, in the slot of its position (ADR-115).
+struct Kept;
+
+impl Codec for Kept {
+    type Value = Vec<u8>;
+    type Parts = BytesAtPositions;
+    fn decode(_path: &ObjectPath, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        Ok(bytes.to_vec())
+    }
+    fn encode(_path: &ObjectPath, value: &Vec<u8>) -> Result<Vec<u8>, StorageError> {
+        Ok(value.clone())
+    }
+    fn size(value: &Vec<u8>) -> usize {
+        value.len()
+    }
+    fn accepts(_: &ObjectPath) -> bool {
+        true
+    }
+    fn name() -> &'static str {
+        "kept"
+    }
+}
+
+/// The parts of a [`Kept`] value: each byte, in the slot of its position.
+struct BytesAtPositions;
+
+impl ValueParts<Vec<u8>> for BytesAtPositions {
+    fn same_parts(old: &Vec<u8>, new: &Vec<u8>) -> Vec<Option<usize>> {
+        (0..new.len())
+            .map(|slot| (old.get(slot) == new.get(slot)).then_some(slot))
+            .collect()
+    }
+}
+
+/// The part of a [`Kept`] value at `slot`.
+fn byte_at(slot: usize) -> impl Fn(&Vec<u8>) -> Option<(u8, usize)> {
+    move |value| value.get(slot).map(|byte| (*byte, slot))
+}
+
+/// A store of [`Kept`] values over a backend that another client also
+/// writes.
+struct KeptStore {
+    store: CachedStore,
+    typed: TypedCachedStore<Kept>,
+    hook: Arc<HookBackend>,
+}
+
+fn kept_store() -> KeptStore {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let backend: Arc<dyn Backend> = hook.clone();
+    let store = CachedStore::new(backend, 1 << 20, Timeline::new(), None);
+    KeptStore {
+        typed: store.typed(),
+        store,
+        hook,
+    }
+}
+
+/// Writes `value` at `path` as another client does.
+async fn write_externally(backend: &dyn Backend, path: &str, value: &[u8]) {
+    match backend.read(path).await {
+        Ok(reply) => {
+            backend
+                .write_if(path, value.to_vec(), &reply.revision)
+                .await
+                .unwrap();
+        }
+        Err(BackendError::NotFound) => {
+            backend
+                .write_if_not_exists(path, value.to_vec())
+                .await
+                .unwrap();
+        }
+        Err(error) => panic!("reading {path}: {error:?}"),
+    }
+}
+
+/// Writes `value` at `path` as another client does, and reads the new
+/// state.
+async fn fetch_kept(kept: &KeptStore, path: &str, value: &[u8]) -> Observation<Vec<u8>> {
+    write_externally(kept.hook.as_ref(), path, value).await;
+    let fetched = confirm_kept(kept, path).await;
+    assert_eq!(fetched.value().unwrap().as_slice(), value);
+    fetched
+}
+
+/// Checks the state of `path` with a read invoked at a new point.
+async fn confirm_kept(kept: &KeptStore, path: &str) -> Observation<Vec<u8>> {
+    let bound = kept.typed.currentness_barrier();
+    kept.typed
+        .read(path, Requirement::after(bound))
+        .await
+        .unwrap()
+}
+
+/// Returns the latest start of the states and parts of `search`.
+fn latest_start(store: &CachedStore, search: &CutSearch) -> SequencePoint {
+    let floor = store.view_floors().new_floor();
+    search
+        .plan(StalenessCutoff::ANY, None)
+        .unwrap()
+        .raise_floor(&floor);
+    floor.get()
+}
+
+/// Returns the start of the currentness interval of `observed`.
+fn state_start<C: Codec>(
+    store: &CachedStore,
+    typed: &TypedCachedStore<C>,
+    observed: &Observation<C::Value>,
+) -> SequencePoint {
+    let mut search = typed.cut_search();
+    typed
+        .add_to_cut(&mut search, std::slice::from_ref(observed))
+        .unwrap();
+    latest_start(store, &search)
+}
+
+fn start_of(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> SequencePoint {
+    state_start(&kept.store, &kept.typed, observed)
+}
+
+/// Returns the start of the interval of the part of `observed` that
+/// `part` selects, and whether the cached state shows the part changed.
+fn part_start_of(
+    store: &CachedStore,
+    typed: &TypedCachedStore<Kept>,
+    observed: &Observation<Vec<u8>>,
+    part: impl Fn(&Vec<u8>) -> Option<(u8, usize)>,
+) -> (SequencePoint, bool) {
+    let mut search = typed.cut_search();
+    let part = typed.add_part_to_cut(&mut search, observed, part).unwrap();
+    (latest_start(store, &search), part.cached_changed())
+}
+
+/// Returns a live floor at the start of `observed`, as a cut of one stale
+/// view raises it.
+fn floor_at(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> MonotonicFloor {
+    let floor = kept.store.view_floors().new_floor();
+    floor.raise(start_of(kept, observed));
+    floor
+}
+
+/// Reads `path` at `point`. When no earlier state covers the point, it
+/// reads the latest state.
+async fn value_at_point(kept: &KeptStore, path: &str, point: FloorPoint) -> Vec<u8> {
+    kept.typed
+        .read_at(path, Requirement::ANY, point)
+        .await
+        .unwrap()
+        .value()
+        .unwrap()
+        .to_vec()
+}
+
+async fn value_at(kept: &KeptStore, path: &str, floor: &MonotonicFloor) -> Vec<u8> {
+    let point = floor.view_read(StalenessCutoff::ANY).point().unwrap();
+    value_at_point(kept, path, point).await
+}
+
+#[tokio::test]
+async fn a_replaced_state_stays_while_a_live_view_can_use_it() {
+    let kept = kept_store();
+    kept.typed.keep_earlier_states("p");
+    let first = fetch_kept(&kept, "p", b"a").await;
+    confirm_kept(&kept, "p").await;
+    let floor = floor_at(&kept, &first);
+
+    fetch_kept(&kept, "p", b"b").await;
+    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
+    // A newer replacement keeps the state that covers the floor.
+    fetch_kept(&kept, "p", b"c").await;
+    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
+
+    // With no live view, the next replacement keeps no earlier state.
+    let point = floor.view_read(StalenessCutoff::ANY).point().unwrap();
+    drop(floor);
+    fetch_kept(&kept, "p", b"d").await;
+    assert_eq!(value_at_point(&kept, "p", point).await, b"d");
+}
+
+#[tokio::test]
+async fn each_live_floor_keeps_the_newest_state_at_or_before_it_and_the_next_one() {
+    let kept = kept_store();
+    kept.typed.keep_earlier_states("p");
+    let first = fetch_kept(&kept, "p", b"a").await;
+    confirm_kept(&kept, "p").await;
+    let low = floor_at(&kept, &first);
+    let second = fetch_kept(&kept, "p", b"b").await;
+    confirm_kept(&kept, "p").await;
+    let high = floor_at(&kept, &second);
+    let third = fetch_kept(&kept, "p", b"c").await;
+    confirm_kept(&kept, "p").await;
+    let fourth = fetch_kept(&kept, "p", b"d").await;
+    confirm_kept(&kept, "p").await;
+    let fifth = fetch_kept(&kept, "p", b"e").await;
+    confirm_kept(&kept, "p").await;
+
+    fetch_kept(&kept, "p", b"f").await;
+    assert_eq!(value_at(&kept, "p", &low).await, b"a");
+    assert_eq!(value_at(&kept, "p", &high).await, b"b");
+    // The third state is the next one after the higher floor.
+    assert_eq!(value_at(&kept, "p", &floor_at(&kept, &third)).await, b"c");
+    // No live floor used the fourth state when the path changed, so a
+    // later floor at it reads the latest state.
+    assert_eq!(value_at(&kept, "p", &floor_at(&kept, &fourth)).await, b"f");
+    // The newest earlier state stays while a floor is raised, for a call
+    // that read it and has not raised its floor yet.
+    assert_eq!(value_at(&kept, "p", &floor_at(&kept, &fifth)).await, b"e");
+}
+
+#[tokio::test]
+async fn an_earlier_state_stays_when_the_latest_state_of_its_path_goes() {
+    let kept = kept_store();
+    kept.typed.keep_earlier_states("p");
+    let first = fetch_kept(&kept, "p", b"a").await;
+    confirm_kept(&kept, "p").await;
+    let floor = floor_at(&kept, &first);
+    let second = fetch_kept(&kept, "p", b"b").await;
+
+    // The write lands but its acknowledgement is lost, so the cache drops
+    // the latest state of the path.
+    kept.hook.set_after(|op, outcome| {
+        ready(
+            if matches!(op, BackendOp::WriteIf { .. }) && outcome.is_success() {
+                Err(BackendError::Unavailable("lost ack".into()))
+            } else {
+                Ok(())
+            },
+        )
+    });
+    assert!(kept.typed.replace(&second, v(b"c")).await.is_err());
+    kept.hook.clear_after();
+    assert!(kept.typed.peek("p").unwrap().is_none());
+
+    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
+}
+
+#[tokio::test]
+async fn a_state_with_no_confirmation_after_the_floor_does_not_cover_it() {
+    let kept = kept_store();
+    kept.typed.keep_earlier_states("p");
+    // One fetch gives an empty interval, so the state never covers its
+    // own start.
+    let first = fetch_kept(&kept, "p", b"a").await;
+    let floor = floor_at(&kept, &first);
+    fetch_kept(&kept, "p", b"b").await;
+    assert_eq!(value_at(&kept, "p", &floor).await, b"b");
+}
+
+#[tokio::test]
+async fn a_part_interval_spans_the_states_with_the_same_part() {
+    let kept = kept_store();
+    kept.typed.keep_earlier_states("p");
+    let first = fetch_kept(&kept, "p", b"a1").await;
+    let _floor = floor_at(&kept, &first);
+    let second = fetch_kept(&kept, "p", b"a2").await;
+    let part_start = |observed, part| part_start_of(&kept.store, &kept.typed, observed, part);
+
+    let (start, cached_changed) = part_start(&second, byte_at(0));
+    assert_eq!(start, start_of(&kept, &first));
+    assert!(!cached_changed);
+
+    // The part that changed starts with the newer state, and the cached
+    // state shows the change to the older one.
+    assert_eq!(part_start(&second, byte_at(1)).0, start_of(&kept, &second));
+    assert!(part_start(&first, byte_at(1)).1);
+}
+
+#[tokio::test]
+async fn a_replacement_carries_the_start_of_each_unchanged_part() {
+    let kept = kept_store();
+    // No stale view read the path, so the cache keeps no earlier state.
+    let first = fetch_kept(&kept, "p", b"a1").await;
+    let second = fetch_kept(&kept, "p", b"a2").await;
+    let third = fetch_kept(&kept, "p", b"a3").await;
+    let part_start = |part| part_start_of(&kept.store, &kept.typed, &third, part).0;
+
+    assert_eq!(part_start(byte_at(0)), start_of(&kept, &first));
+    // The part that changed starts with the state that changed it.
+    assert_eq!(part_start(byte_at(1)), start_of(&kept, &third));
+    assert!(start_of(&kept, &second) < start_of(&kept, &third));
+}
+
+#[tokio::test]
+async fn the_persistent_cache_restores_the_carried_starts() {
+    let directory = TempDir::new().unwrap();
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (first_store, _) = persistent_store(&directory, backend.clone()).await;
+    let kept = KeptStore {
+        typed: first_store.typed(),
+        store: first_store,
+        hook: HookBackend::new(backend.clone()),
+    };
+    let first = fetch_kept(&kept, "p", b"a1").await;
+    let first_start = start_of(&kept, &first);
+    fetch_kept(&kept, "p", b"a2").await;
+    kept.store.shutdown().await;
+    drop(kept);
+
+    // A new open loads the second state from the persistent cache.
+    let (store, _) = persistent_store(&directory, backend).await;
+    let typed: TypedCachedStore<Kept> = store.typed();
+    let loaded = typed.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(loaded.value().unwrap().as_slice(), b"a2");
+    assert_eq!(store.cache_stats_and_reset().l2_hits, 1);
+    let (start, _) = part_start_of(&store, &typed, &loaded, byte_at(0));
+    assert_eq!(start, first_start);
+    drop(typed);
+    store.shutdown().await;
+}
+
+async fn recorded_backend_with_p() -> (Arc<dyn Backend>, OpLog) {
+    let backend = Arc::new(MemoryBackend::new());
+    backend
+        .write_if_not_exists("p", b"one".to_vec())
+        .await
+        .unwrap();
+    let recorded = Arc::new(RecordingBackend::new(backend));
+    let log = recorded.log();
+    (recorded, log)
+}
+
+#[tokio::test]
+async fn an_absence_never_joins_a_cut() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    backend
+        .write_if_not_exists("present", b"v".to_vec())
+        .await
+        .unwrap();
+    let typed = bytes_store(backend);
+    let present = typed.read("present", Requirement::ANY).await.unwrap();
+    let absent = typed.read("absent", Requirement::ANY).await.unwrap();
+    assert!(absent.is_absent());
+    let mut search = typed.cut_search();
+    typed
+        .add_to_cut(&mut search, std::slice::from_ref(&present))
+        .unwrap();
+    assert!(
+        search
+            .plan(crate::timeline::StalenessCutoff::ANY, None)
+            .is_some()
+    );
+    typed.add_to_cut(&mut search, &[absent]).unwrap();
+    assert!(
+        search
+            .plan(crate::timeline::StalenessCutoff::ANY, None)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn shutdown_persists_a_newer_watermark() {
+    let directory = TempDir::new().unwrap();
+    let (erased, log) = recorded_backend_with_p().await;
+
+    let (first, timeline) = persistent_store(&directory, erased.clone()).await;
+    let typed: TypedCachedStore<Bytes> = first.typed();
+    let loaded = typed
+        .read("p", Requirement::ANY)
+        .await
+        .unwrap()
+        .current_after();
+    let bound = timeline.currentness_barrier();
+    let checked = typed.read("p", Requirement::after(bound)).await.unwrap();
+    assert!(checked.current_after() > loaded);
+    let watermark = checked.current_after();
+    drop(typed);
+    first.shutdown().await;
+    drop(first);
+    clear(&log);
+
+    let (reopened, _) = persistent_store(&directory, erased).await;
+    let typed: TypedCachedStore<Bytes> = reopened.typed();
+    let restored = typed.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(restored.current_after(), watermark);
+    assert!(log.lock().unwrap().is_empty());
+    drop(typed);
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn eviction_persists_a_newer_watermark() {
+    let directory = TempDir::new().unwrap();
+    let (erased, log) = recorded_backend_with_p().await;
+
+    // An L1 too small to keep the state.
+    let (store, timeline, cache) = persistent_store_sized(&directory, erased, 1).await;
+    let typed: TypedCachedStore<Bytes> = store.typed();
+    let loaded = typed
+        .read("p", Requirement::ANY)
+        .await
+        .unwrap()
+        .current_after();
+    // L2 serves the path after the worker publishes it.
+    assert!(cache.lookup(Arc::from("p")).await.is_some());
+    let bound = timeline.currentness_barrier();
+    let checked = typed.read("p", Requirement::after(bound)).await.unwrap();
+    assert!(checked.current_after() > loaded);
+    assert_eq!(count(&log, "read_if_modified"), 1);
+    clear(&log);
+
+    let restored = typed.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(restored.current_after(), checked.current_after());
+    assert!(log.lock().unwrap().is_empty());
+    drop(typed);
+    store.shutdown().await;
+}
+
+/// Returns a path that the decoded cache puts in the shard of `path`.
+fn path_in_shard_of(path: &str) -> String {
+    let shards = glassdb_concurr::shard::count();
+    let shard = |path: &str| crate::cache::shard_index(ObjectKey::from(path).object_path(), shards);
+    (0..)
+        .map(|index| format!("q{index}"))
+        .find(|candidate| shard(candidate) == shard(path))
+        .unwrap()
+}
+
+/// The budget of each shard of the decoded cache in the eviction tests.
+/// One [`large`] state fits in it, and two do not.
+const SHARD_BUDGET: usize = 4096;
+
+fn large(byte: u8) -> Arc<Vec<u8>> {
+    Arc::new(vec![byte; SHARD_BUDGET / 2])
+}
+
+/// The decoded cache evicts within one shard, so the eviction tests use a
+/// path in the shard of `p`, and [`SHARD_BUDGET`] for each shard.
+fn one_state_cache_size() -> usize {
+    SHARD_BUDGET * glassdb_concurr::shard::count()
+}
+
+/// Opens a store over a backend with `p` and a path in its shard, with a
+/// decoded cache that holds one [`large`] state in each shard.
+async fn one_state_store(
+    directory: &TempDir,
+) -> (
+    TypedCachedStore<Bytes>,
+    CachedStore,
+    PersistentCache,
+    String,
+    OpLog,
+) {
+    let (erased, log) = recorded_backend_with_p().await;
+    let neighbor = path_in_shard_of("p");
+    erased
+        .write_if_not_exists(&neighbor, large(b'q').to_vec())
+        .await
+        .unwrap();
+    let (store, _, cache) = persistent_store_sized(directory, erased, one_state_cache_size()).await;
+    (store.typed(), store, cache, neighbor, log)
+}
+
+// ADR-116. Only a lookup of the persistent cache shows which states it
+// stored, so these tests read it directly.
+#[tokio::test]
+async fn an_evicted_state_that_reads_use_goes_to_the_persistent_cache() {
+    let directory = TempDir::new().unwrap();
+    let (typed, store, cache, neighbor, log) = one_state_store(&directory).await;
+    let old = typed.read("p", Requirement::ANY).await.unwrap();
+    let written = typed
+        .replace(&old, large(b't'))
+        .await
+        .unwrap()
+        .into_receipt()
+        .unwrap()
+        .into_installed();
+    assert!(cache.lookup(Arc::from("p")).await.is_none());
+    // A hit in the decoded cache shows that reads use the path.
+    typed.read("p", Requirement::ANY).await.unwrap();
+
+    // A read of another path of its shard evicts the written state.
+    typed.read(&neighbor, Requirement::ANY).await.unwrap();
+    let persisted = cache.lookup(Arc::from("p")).await.unwrap();
+    assert_eq!(persisted.body, *large(b't'));
+    clear(&log);
+
+    let restored = typed.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(restored.value().unwrap(), &large(b't'));
+    assert!(restored.same_state(&written));
+    // The persistent copy keeps the start of the interval of the state.
+    assert_eq!(
+        state_start(&store, &typed, &restored),
+        state_start(&store, &typed, &written)
+    );
+    assert!(log.lock().unwrap().is_empty());
+    drop(typed);
+    store.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_evicted_state_that_no_read_used_stays_out_of_the_persistent_cache() {
+    let directory = TempDir::new().unwrap();
+    let (typed, store, cache, neighbor, _) = one_state_store(&directory).await;
+    let old = typed.read("p", Requirement::ANY).await.unwrap();
+    assert!(typed.replace(&old, large(b't')).await.unwrap().is_applied());
+
+    typed.read(&neighbor, Requirement::ANY).await.unwrap();
+    // The neighbor is the only state that the shard keeps.
+    assert!(typed.peek("p").unwrap().is_none());
+    assert!(cache.lookup(Arc::from("p")).await.is_none());
+    drop(typed);
+    store.shutdown().await;
+}
+
+#[tokio::test]
+async fn mutation_invalidates_a_persisted_body_without_admitting_the_write() {
+    let directory = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryBackend::new());
+    backend
+        .write_if_not_exists("p", b"one".to_vec())
+        .await
+        .unwrap();
+    let recorded = Arc::new(RecordingBackend::new(backend));
+    let log = recorded.log();
+    let erased: Arc<dyn Backend> = recorded;
+
+    let (first, _) = persistent_store(&directory, erased.clone()).await;
+    let first_typed: TypedCachedStore<Bytes> = first.typed();
+    let old = first_typed.read("p", Requirement::ANY).await.unwrap();
+    let changed = first_typed.replace(&old, v(b"two")).await.unwrap();
+    assert!(changed.is_applied());
+    drop(first_typed);
+    first.shutdown().await;
+    drop(first);
+    clear(&log);
+
+    let (reopened, _) = persistent_store(&directory, erased).await;
+    let typed: TypedCachedStore<Bytes> = reopened.typed();
+    let loaded = typed.read("p", Requirement::ANY).await.unwrap();
+    assert_eq!(loaded.value().unwrap().as_slice(), b"two");
+    assert!(loaded.current_after() > SequencePoint::default());
+    assert_eq!(count(&log, "read"), 1);
+    assert_eq!(count(&log, "read_if_modified"), 0);
+    let stats = reopened.cache_stats_and_reset();
+    assert_eq!(stats.l2_hits, 0, "cache stats: {stats:?}");
+    assert_eq!(stats.l2_misses, 1, "cache stats: {stats:?}");
+
+    drop(typed);
+    reopened.shutdown().await;
+}
