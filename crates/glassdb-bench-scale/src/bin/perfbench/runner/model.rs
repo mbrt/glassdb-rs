@@ -12,6 +12,7 @@ use toml::value::Table;
 
 use super::config::{duration, typed};
 use super::kinds::{self, Kind};
+use super::rows;
 use super::sources::{self, SourceSpec};
 use super::until::Until;
 
@@ -50,6 +51,18 @@ pub(crate) struct PoolSpec {
     /// so that a pool splits with fewer keys.
     #[serde(default)]
     pub(crate) key_bytes: usize,
+    /// The counter pool of a pool of rows. Each row belongs to one key of the
+    /// counter pool, and each append takes the next sequence number of that
+    /// key. A pool of rows has no `keys`.
+    #[serde(default)]
+    pub(crate) grows_from: Option<String>,
+    /// The sequence numbers of each counter key that the seed writes: the
+    /// latest ones before the start of the counter.
+    #[serde(default)]
+    pub(crate) seed_seqs: u64,
+    /// The rows of each sequence number.
+    #[serde(default = "one_row")]
+    pub(crate) rows: u16,
 }
 
 /// Database instances that run the same shapes.
@@ -81,11 +94,22 @@ pub(crate) struct ShapeSpec {
 pub(crate) struct AccessSpec {
     pub(crate) pool: String,
     pub(crate) source: SourceSpec,
-    /// The keys that each transaction selects.
+    /// The keys that each transaction selects. With none, the access gives
+    /// only the collections of its pool, and `source` selects nothing.
     pub(crate) keys: usize,
-    /// The percent of transactions in which the access uses another
-    /// collection than the transaction, or none for the same collection.
-    pub(crate) remote_pct: Option<u8>,
+    pub(crate) collection: CollectionChoice,
+}
+
+/// The collection of its pool that an access uses in one transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollectionChoice {
+    /// The collection of the transaction, which the cell affinity selects.
+    Transaction,
+    /// In this percent of the transactions another collection, at random, and
+    /// otherwise the collection of the transaction.
+    Remote(u8),
+    /// The collection of the earlier access with this index.
+    Access(usize),
 }
 
 /// The parameters of the seed.
@@ -340,6 +364,18 @@ impl CellSpec {
                 pools.insert(access.pool.clone(), pool);
             }
         }
+        let counters: Vec<String> = pools
+            .values()
+            .filter_map(|pool| pool.grows_from.clone())
+            .filter(|counter| !pools.contains_key(counter))
+            .collect();
+        for counter in counters {
+            let value = pool_tables
+                .get(&counter)
+                .ok_or_else(|| format!("unknown counter pool {counter:?}"))?;
+            let pool: PoolSpec = typed(value, &format!("pools.{counter}"))?;
+            pools.insert(counter, pool);
+        }
         let mut spec = Self {
             pools,
             groups,
@@ -384,12 +420,13 @@ impl CellSpec {
     fn resolve_pool_sizes(&mut self) -> Result<(), Box<dyn Error>> {
         let names: Vec<String> = self.pools.keys().cloned().collect();
         for name in names {
-            if self.pools[&name].keys.is_some() {
+            let pool = &self.pools[&name];
+            if pool.keys.is_some() || pool.grows_from.is_some() {
                 continue;
             }
             let mut size = None;
             for (_, access) in self.accesses() {
-                if access.pool != name {
+                if access.pool != name || access.keys == 0 {
                     continue;
                 }
                 let workers = self.source_workers(&name, access.source.family());
@@ -422,7 +459,47 @@ impl CellSpec {
         {
             return Err(format!("workload {:?} has no workers", self.params.workload).into());
         }
+        for (name, pool) in &self.pools {
+            let Some(counter) = &pool.grows_from else {
+                continue;
+            };
+            let counter = &self.pools[counter];
+            if pool.keys.is_some() {
+                return Err(format!("pool {name:?} has rows, so it has no `keys`").into());
+            }
+            if counter.grows_from.is_some() {
+                return Err(format!("the counter pool of {name:?} has rows itself").into());
+            }
+            if counter.keys.is_none() || counter.value_bytes < rows::COUNTER_BYTES {
+                return Err(format!(
+                    "the counter pool of {name:?} needs `keys` and `value-bytes` of at least {}",
+                    rows::COUNTER_BYTES
+                )
+                .into());
+            }
+        }
+        for shape in self.groups.iter().flat_map(|group| &group.shapes) {
+            let pools: Vec<&PoolSpec> = shape
+                .accesses
+                .iter()
+                .map(|access| &self.pools[&access.pool])
+                .collect();
+            shape
+                .kind
+                .check(&pools)
+                .map_err(|error| format!("shape {}: {error}", shape.name))?;
+        }
         for (shape, access) in self.accesses() {
+            if access.keys == 0 {
+                continue;
+            }
+            if self.pools[&access.pool].grows_from.is_some() {
+                return Err(format!(
+                    "shape {}: a pool of rows has no keys to select: {:?}",
+                    shape.name, access.pool
+                )
+                .into());
+            }
             let pool = self.pool_size(&access.pool);
             let workers = self.source_workers(&access.pool, access.source.family());
             access
@@ -432,6 +509,24 @@ impl CellSpec {
         }
         Until::from_value(&self.params.measure.until)?;
         Ok(())
+    }
+
+    /// Returns whether `pool` is the counter pool of a pool of rows.
+    pub(crate) fn counts(&self, pool: &str) -> bool {
+        self.pools
+            .values()
+            .any(|rows| rows.grows_from.as_deref() == Some(pool))
+    }
+
+    /// Returns the first sequence number that the appends of the counter pool
+    /// `counter` take: the seed writes the ones before it.
+    pub(crate) fn counter_start(&self, counter: &str) -> u64 {
+        self.pools
+            .values()
+            .filter(|pool| pool.seeded && pool.grows_from.as_deref() == Some(counter))
+            .map(|pool| pool.seed_seqs)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Returns the resolved size of `pool`.
@@ -482,7 +577,7 @@ impl ShapeSpec {
                     pool,
                     source,
                     keys: kind.keys(),
-                    remote_pct: None,
+                    collection: CollectionChoice::Transaction,
                 }]
             }
         };
@@ -563,6 +658,10 @@ fn quiet<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Dur
     glassdb_bench_scale::parse_duration(&text)
         .map(Some)
         .map_err(serde::de::Error::custom)
+}
+
+fn one_row() -> u16 {
+    1
 }
 
 fn yes() -> bool {

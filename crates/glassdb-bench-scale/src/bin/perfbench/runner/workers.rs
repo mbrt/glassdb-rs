@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::Window;
 use super::kinds::{Access, Kind, Op};
-use super::model::{DatabaseOptions, PoolSpec};
+use super::model::{CollectionChoice, DatabaseOptions, PoolSpec};
 use super::seed::{open_collections_of, shutdown};
 use super::sources::WorkerKeys;
 use super::until::Until;
@@ -67,9 +67,8 @@ pub(crate) struct ShapeRun {
     pub(crate) kind: Arc<dyn Kind>,
     /// The pool of each access of the shape.
     pub(crate) pools: Vec<PoolSpec>,
-    /// The percent of transactions in which each access uses another
-    /// collection than the transaction, or none for the same collection.
-    pub(crate) remote_pcts: Vec<Option<u8>>,
+    /// The collection that each access uses.
+    pub(crate) choices: Vec<CollectionChoice>,
     pub(crate) bench: Arc<Bench>,
 }
 
@@ -117,8 +116,9 @@ pub(crate) struct Worker {
     pub(crate) shared: Arc<Shared>,
     pub(crate) shape: Arc<ShapeRun>,
     pub(crate) target: Target,
-    /// The keys of the worker for each access of the shape.
-    pub(crate) keys: Vec<WorkerKeys>,
+    /// The keys of the worker for each access of the shape, or none for an
+    /// access that selects no keys.
+    pub(crate) keys: Vec<Option<WorkerKeys>>,
     pub(crate) home: usize,
     pub(crate) collections: usize,
     pub(crate) seed: u64,
@@ -247,6 +247,7 @@ impl Worker {
         let pass_len = self
             .keys
             .iter()
+            .flatten()
             .find_map(WorkerKeys::pass_len)
             .filter(|_| shared.until.by_passes() && self.shape.measured);
         let mut round = 0u64;
@@ -264,24 +265,18 @@ impl Worker {
             if round.is_multiple_of(repeats) {
                 let collection =
                     pick_collection(&mut rng, self.home, self.collections, shared.affinity);
-                targets = self
-                    .shape
-                    .remote_pcts
-                    .iter()
-                    .map(|remote_pct| match remote_pct {
-                        Some(pct) => pick_remote(&mut rng, collection, self.collections, *pct),
-                        None => collection,
-                    })
-                    .collect();
+                targets = pick_targets(&mut rng, collection, self.collections, &self.shape.choices);
                 keys = self
                     .keys
                     .iter()
                     .zip(&self.shape.pools)
-                    .map(|(keys, pool)| {
-                        keys.select(&mut rng, round)
+                    .map(|(keys, pool)| match keys {
+                        Some(keys) => keys
+                            .select(&mut rng, round)
                             .into_iter()
                             .map(|index| pool.key(index))
-                            .collect()
+                            .collect(),
+                        None => Vec::new(),
                     })
                     .collect();
             }
@@ -521,6 +516,26 @@ fn pick_collection(rng: &mut StdRng, home: usize, collections: usize, affinity: 
     if choose_home { home } else { uniform }
 }
 
+/// Returns the collection of each access with `choices`, in a transaction on
+/// `collection`.
+fn pick_targets(
+    rng: &mut StdRng,
+    collection: usize,
+    collections: usize,
+    choices: &[CollectionChoice],
+) -> Vec<usize> {
+    let mut targets = Vec::with_capacity(choices.len());
+    for choice in choices {
+        let target = match *choice {
+            CollectionChoice::Transaction => collection,
+            CollectionChoice::Remote(pct) => pick_remote(rng, collection, collections, pct),
+            CollectionChoice::Access(index) => targets[index],
+        };
+        targets.push(target);
+    }
+    targets
+}
+
 /// Returns `collection`, or with `remote_pct` percent another collection, at
 /// random.
 fn pick_remote(rng: &mut StdRng, collection: usize, collections: usize, remote_pct: u8) -> usize {
@@ -547,6 +562,20 @@ fn select_collections(collections: &[Collection], first: usize, count: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_access_uses_the_collection_of_its_choice() {
+        use CollectionChoice::{Access, Remote, Transaction};
+        let mut rng = StdRng::seed_from_u64(2);
+        let choices = [Transaction, Remote(100), Access(1), Remote(0)];
+        for _ in 0..20 {
+            let targets = pick_targets(&mut rng, 1, 3, &choices);
+            assert_eq!(targets[0], 1);
+            assert_ne!(targets[1], 1);
+            assert_eq!(targets[2], targets[1]);
+            assert_eq!(targets[3], 1);
+        }
+    }
 
     #[test]
     fn a_remote_access_uses_another_collection() {

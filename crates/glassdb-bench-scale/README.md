@@ -230,13 +230,26 @@ steps = [
 
 | Step parameter | Default | Meaning |
 | --- | --- | --- |
-| `op` | none | `read`, `read-modify-write`, `write` (without a read), or `scan`. |
+| `op` | none | `read`, `read-modify-write`, `write` (without a read), `scan`, or one of the steps on rows (see below). |
 | `pool` | none | The pool of the step. |
 | `keys` | 1 | The keys that the step selects. A scan selects one key, its start. |
 | `source` | `pool` | The key source of the step. |
 | `remote-pct` | none | The percent of transactions in which the step uses another collection of its pool than the transaction, at random. Without it, the step uses the collection of the transaction. |
 | `span` | to the end | For a scan: the keys that it gives from its start. |
 | `values` | `false` | For a scan: also read the value of each key that it gives. |
+| `into` | none | For `append`: its pools of rows. |
+| `queue`, `update` | none | For `take-first`: its pool of rows to take from, and the pools of rows to change. |
+| `from`, `seqs` | none, 1 | For `read-latest`: its pools of rows, and the latest sequence numbers to read. |
+
+The steps on rows select keys of a counter pool (see "Pools of rows"), and
+their pools of rows must grow from that pool. Their rows are in the
+collection of the selected counter key:
+
+| Step | For each selected counter key |
+| --- | --- |
+| `append` | Takes the next sequence number of the key, and writes its rows in each pool of `into`. Two appends on one key conflict, as two orders of one district do. |
+| `take-first` | Scans for the first sequence number of the key in `queue`, deletes its rows, and changes the rows of that sequence number in each pool of `update`. With no rows in `queue`, it changes nothing. |
+| `read-latest` | Reads the counter of the key, then scans the rows of the latest `seqs` sequence numbers in each pool of `from`, and reads their values. |
 
 All steps of a transaction use the same collection index of their pools,
 which the cell affinity selects. With one collection of each pool for each
@@ -270,6 +283,34 @@ size, so the seed writes the values that a scenario needs.
 A shape has `kind`, `pool`, `source`, and the parameters of its kind. A shape
 of `steps` has no `pool` and no `source`. A parameter that the kind or the
 source does not have is an error. The default source is `stripe`.
+
+### Pools of rows
+
+```toml
+[pools.district]
+keys = 10
+value-bytes = 96       # at least 8: the counter is in the last 8 bytes
+
+[pools.order-line]
+grows-from = "district"
+seed-seqs = 3000       # the seed writes the latest 3,000 of each district
+rows = 10              # the rows of each sequence number
+```
+
+A pool with `grows-from` is a pool of rows. Each row belongs to one key of
+its counter pool, and has a sequence number and a row number. Its key is the
+counter key, `/`, the sequence number in 8 big-endian bytes, and the row number
+in 2, so the rows of one counter key sort by sequence number. A pool of rows
+has no `keys`, and a step cannot select its keys. Only the steps on rows use
+it.
+
+The value of a counter key ends with the next sequence number of its rows. A
+`read-modify-write` changes only the first byte of the value, so it keeps the
+counter. The counter starts at the largest `seed-seqs` of the seeded pools of
+rows that grow from the pool. The seed writes the latest `seed-seqs` sequence
+numbers before that start, so a queue with fewer `seed-seqs` holds the latest
+rows. A counter pool that no shape uses is in the cell when one of its pools
+of rows is.
 
 When a pool has no `keys`, its size is what its sources need. Only `index`,
 `sequence`, and `overlap` can give a size. A pool that no source can give a size

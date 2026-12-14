@@ -9,6 +9,7 @@ pub(crate) mod config;
 pub(crate) mod kinds;
 pub(crate) mod model;
 pub(crate) mod result;
+mod rows;
 pub(crate) mod seed;
 pub(crate) mod sources;
 pub(crate) mod until;
@@ -336,10 +337,10 @@ async fn run_cell(
                     .iter()
                     .map(|access| spec.pools[&access.pool].clone())
                     .collect(),
-                remote_pcts: shape
+                choices: shape
                     .accesses
                     .iter()
-                    .map(|access| access.remote_pct)
+                    .map(|access| access.collection)
                     .collect(),
                 bench: Arc::new(Bench::new(max)),
             });
@@ -351,6 +352,9 @@ async fn run_cell(
                         .accesses
                         .iter()
                         .map(|access| {
+                            if access.keys == 0 {
+                                return None;
+                            }
                             let family = access.source.family();
                             let slot = slots.entry((access.pool.clone(), family)).or_default();
                             let keys = access.source.worker(
@@ -360,11 +364,11 @@ async fn run_cell(
                                 access.keys,
                             );
                             *slot += 1;
-                            keys
+                            Some(keys)
                         })
                         .collect();
                     // Only the passes of measured shapes end the measurement.
-                    if keys.iter().any(|keys| keys.pass_len().is_some())
+                    if keys.iter().flatten().any(|keys| keys.pass_len().is_some())
                         && until.by_passes()
                         && shape.measured
                     {

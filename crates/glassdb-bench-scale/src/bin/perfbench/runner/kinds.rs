@@ -77,6 +77,11 @@ pub(crate) trait Kind: Send + Sync {
         None
     }
 
+    /// Checks the kind against `pools`, the pools of its accesses.
+    fn check(&self, _pools: &[&PoolSpec]) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
+
     /// Whether each transaction runs on a new database instance. The runner
     /// opens the instance before the transaction and shuts it down after, and
     /// neither is in the time of the transaction.
