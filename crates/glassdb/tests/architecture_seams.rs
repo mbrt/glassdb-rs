@@ -211,9 +211,10 @@ const PUBLIC_STORAGE_ITEMS: &[&str] = &[
     "StorageError",
 ];
 
-/// Simulation support of the public crate. It builds and inspects physical
-/// state on purpose.
-const PUBLIC_SIMULATION_SUPPORT: &str = "crates/glassdb/src/sim";
+/// Simulation support of the public crate: the module file and its children.
+/// It builds and inspects physical state on purpose.
+const PUBLIC_SIMULATION_SUPPORT: [&str; 2] =
+    ["crates/glassdb/src/sim.rs", "crates/glassdb/src/sim"];
 
 /// Returns the items that the code at the start of `text` names after
 /// `glassdb_storage::`: one path, or each path of a `{...}` group.
@@ -236,7 +237,10 @@ fn storage_items(text: &str) -> Vec<String> {
 fn the_public_crate_uses_only_public_storage_items() {
     let mut violations = Vec::new();
     for source in production_sources(&["crates/glassdb/src"]) {
-        if source.path.starts_with(PUBLIC_SIMULATION_SUPPORT) {
+        if PUBLIC_SIMULATION_SUPPORT
+            .iter()
+            .any(|support| source.path.starts_with(support))
+        {
             continue;
         }
         let lines = code_lines(&source);

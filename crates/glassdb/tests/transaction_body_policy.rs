@@ -41,7 +41,8 @@ fn is_user_workload_source(path: &Path) -> bool {
         })
         .collect();
 
-    path.starts_with("crates/glassdb/src/sim")
+    path == Path::new("crates/glassdb/src/sim.rs")
+        || path.starts_with("crates/glassdb/src/sim")
         || path.file_name().is_some_and(|name| name == "tests.rs")
         || components
             .iter()

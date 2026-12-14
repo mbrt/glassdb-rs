@@ -95,6 +95,10 @@ These rules add the problems that reviews of GlassDB found most often.
   does, try to make the code clearer first.
 - Complex code needs a reason, and a comment states it.
 - Keep implementation methods in order of visibility.
+- Put a module with child modules in `foo.rs` and its children in `foo/`. Do
+  not use `mod.rs`. The exception is a shared helper of integration tests, for
+  example `tests/integration_support/mod.rs`, because Cargo builds each
+  `tests/*.rs` file as its own test crate.
 - Do not add a guard, gate, fallback, or parameter for a risk with no known
   failure. Prefer less mechanism.
 
@@ -134,6 +138,12 @@ These rules add the problems that reviews of GlassDB found most often.
   not snapshot-transparent.
 - When a change alters what a benchmark or test measures, say so. Benchmark
   cells keep their intent.
+- Put the unit tests of a module in an inline `#[cfg(test)] mod tests` at the
+  end of its file. When the test modules have more lines than the rest of the
+  file, including blank lines and comments, move each one to its own file, for
+  example `foo/tests.rs` for `foo.rs`. When one test file covers unrelated
+  topics, split it into `foo/tests/<topic>_tests.rs` and keep the shared
+  fixtures in `foo/tests.rs`.
 
 ## Docs
 
