@@ -83,7 +83,8 @@ async fn main() -> Result<(), BoxError> {
         instances.push((db, tables));
     }
     let before: Vec<Stats> = instances.iter().map(|(db, _)| db.stats()).collect();
-    let deadline = Instant::now() + Duration::from_secs(args.seconds);
+    let run = Instant::now();
+    let deadline = run + Duration::from_secs(args.seconds);
     let mut tasks = Vec::new();
     for (w, (db, tables)) in (1..).zip(&instances) {
         for t in 0..args.terminals {
@@ -99,11 +100,14 @@ async fn main() -> Result<(), BoxError> {
     for task in tasks {
         tally.merge(task.await?);
     }
+    // The terminals finish the transactions that they started before the
+    // deadline, so the run takes longer than `--seconds`.
+    let minutes = run.elapsed().as_secs_f64() / 60.0;
     let mut stats = Stats::default();
     for ((db, _), before) in instances.iter().zip(&before) {
         stats += db.stats() - *before;
     }
-    report(&args, &tally, &stats);
+    report(minutes, &tally, &stats);
 
     let violations = check::check(&loader, &tables, &config).await?;
     for (db, _) in &instances {
@@ -121,7 +125,7 @@ async fn main() -> Result<(), BoxError> {
     }
 }
 
-fn report(args: &Args, tally: &Tally, stats: &Stats) {
+fn report(minutes: f64, tally: &Tally, stats: &Stats) {
     let completed: u64 = tally.kinds.values().map(|kind| kind.completed).sum();
     println!(
         "{:<13} {:>8} {:>6} {:>9} {:>9} {:>9} {:>7}",
@@ -152,7 +156,6 @@ fn report(args: &Args, tally: &Tally, stats: &Stats) {
         .kinds
         .get(&Kind::NewOrder)
         .map_or(0, |entry| entry.completed - entry.rolled_back);
-    let minutes = args.seconds as f64 / 60.0;
     println!("new orders per minute: {:.0}", new_orders as f64 / minutes);
     let tx = stats.transactions.completed.max(1) as f64;
     println!(

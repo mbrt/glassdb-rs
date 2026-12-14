@@ -40,7 +40,7 @@ JSON.
 | `district-next` | warehouse, district | New-Order |
 | `district-ytd` | warehouse, district | Payment |
 | `customer` | warehouse, district, customer | Payment, Delivery |
-| `customer-name` | warehouse, district, last name, 0, first name, customer | load |
+| `customer-name` | warehouse, district, last name, 0, first name, 0, customer | load |
 | `history` | warehouse, district, sequence | Payment |
 | `order` | warehouse, district, order | New-Order, Delivery |
 | `order-by-customer` | warehouse, district, customer, inverted order | New-Order |
@@ -69,26 +69,33 @@ The model makes these choices:
   of a customer is the first key of its prefix.
 - **A queue is a table with an increasing key.** New-Order appends to
   `new-order`. Delivery takes the first key of each district with a scan of
-  limit 1, and does not conflict with the appends at the end.
+  limit 1. A scan conflicts with the creates and deletes of keys in the
+  leaves that it covers. The last keys of a district sort next to the first
+  key of the next district, so most appends share a leaf with a key that
+  Delivery scans, and conflict with it. A longer queue does not remove this
+  conflict. To remove it, the model must keep the head and the tail of the
+  queues in different leaves.
 
 ## Results
 
-These numbers come from one 60 s run of each configuration, with the default
-options.
+These numbers come from three 60 s runs of each configuration, with the
+default options. Each cell gives the lowest and the highest value of the three
+runs.
 
 | | `--ytd-shards 1` | `--ytd-shards 8` |
 |---|---|---|
-| Transactions | 237 | 338 |
-| New orders per minute | 112 | 160 |
-| New-Order latency, p50 and p99 | 2.6 s and 15.0 s | 1.3 s and 13.0 s |
-| Payment latency, p50 and p99 | 0.14 s and 1.4 s | 0.14 s and 1.3 s |
-| Delivery latency, p50 and p99 | 12.7 s and 18.6 s | 4.1 s and 12.9 s |
-| Replays for each transaction | 1.64 | 1.23 |
-| Backend reads for each transaction | 36.3 | 25.8 |
-| Backend writes for each transaction | 70.4 | 60.5 |
+| New orders per minute | 62 to 117 | 69 to 115 |
+| New-Order latency, p50 | 1.1 to 1.8 s | 0.9 to 2.1 s |
+| Payment latency, p50 | 0.14 to 0.32 s | 0.14 to 0.15 s |
+| Delivery latency, p50 | 2.1 to 16.9 s | 9.2 to 19.9 s |
+| Replays for each transaction | 1.41 to 1.77 | 1.20 to 1.69 |
+| Backend writes for each transaction | 61 to 82 | 64 to 80 |
 
-Both runs pass the consistency conditions. With 8 shards, Payments conflict
-less on the year-to-date amount of the warehouse. They replay less, and the
-other transactions get more time on the storage. New-Order and Delivery stay
-slow: each New-Order increments a counter of one of the 10 districts, and
-each Delivery writes one order of each of the 10 districts.
+All runs pass the consistency conditions. The difference between two runs of
+one configuration is larger than the difference between the configurations.
+With one warehouse and 10 terminals, the year-to-date amount of the warehouse
+is not the bottleneck: Payment takes about 0.14 s with 1 shard too. New-Order
+and Delivery are the slow transactions. The runs do not measure the cause.
+Possible causes are the counter of the district, which each New-Order
+increments, and the conflicts between the appends of New-Order and the scans
+of Delivery.

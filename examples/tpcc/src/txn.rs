@@ -1,6 +1,8 @@
 //! The five transactions. Each runs in one GlassDB transaction, and reads the
 //! rows that do not depend on each other at the same time.
 
+use std::collections::BTreeMap;
+
 use futures::future::{try_join, try_join_all, try_join5};
 use glassdb::{Database, Error, KeyScan, Transaction};
 
@@ -47,10 +49,18 @@ pub async fn new_order(
                 .lines
                 .iter()
                 .map(|line| get::<Item>(&tx, &tables.item, key::item(line.item)));
-            let stocks = input.lines.iter().map(|line| {
-                let stock = key::stock(line.supply_warehouse, line.item);
-                get::<Stock>(&tx, &tables.stock, stock)
-            });
+            // An order can have the same item twice, so each stock row is
+            // read once, and each of its lines changes that one copy.
+            let mut stock_keys: Vec<Vec<u8>> = input
+                .lines
+                .iter()
+                .map(|line| key::stock(line.supply_warehouse, line.item))
+                .collect();
+            stock_keys.sort();
+            stock_keys.dedup();
+            let stocks = stock_keys
+                .iter()
+                .map(|stock| get::<Stock>(&tx, &tables.stock, stock));
             let (items, stocks) = try_join(try_join_all(items), try_join_all(stocks)).await?;
             if items.iter().any(Option::is_none) {
                 tx.abort()?;
@@ -72,12 +82,19 @@ pub async fn new_order(
             tx.write(&tables.new_order, &key::order(w, d, o), &[])?;
             let by_customer = key::order_by_customer(w, d, c, o);
             tx.write(&tables.order_by_customer, &by_customer, &[])?;
-            for ((number, line), (item, stock)) in
-                (1..).zip(&input.lines).zip(items.into_iter().zip(stocks))
-            {
+            let mut stocks = stock_keys
+                .into_iter()
+                .zip(stocks)
+                .map(|(stock_key, stock)| {
+                    let stock = stock
+                        .ok_or_else(|| Error::internal("an item has no stock in a warehouse"))?;
+                    Ok((stock_key, stock))
+                })
+                .collect::<Result<BTreeMap<_, _>, Error>>()?;
+            for ((number, line), item) in (1..).zip(&input.lines).zip(items) {
                 let item = item.expect("checked above");
-                let mut stock =
-                    stock.ok_or_else(|| Error::internal("an item has no stock in a warehouse"))?;
+                let stock_key = key::stock(line.supply_warehouse, line.item);
+                let stock = stocks.get_mut(&stock_key).expect("read above");
                 stock.quantity = if stock.quantity >= line.quantity + 10 {
                     stock.quantity - line.quantity
                 } else {
@@ -88,8 +105,6 @@ pub async fn new_order(
                 if line.supply_warehouse != w {
                     stock.remote_count += 1;
                 }
-                let stock_key = key::stock(line.supply_warehouse, line.item);
-                put(&tx, &tables.stock, &stock_key, &stock)?;
                 let row = OrderLine {
                     item: line.item,
                     supply_warehouse: line.supply_warehouse,
@@ -104,6 +119,9 @@ pub async fn new_order(
                     &key::order_line(w, d, o, number),
                     &row,
                 )?;
+            }
+            for (stock_key, stock) in &stocks {
+                put(&tx, &tables.stock, stock_key, stock)?;
             }
             Ok(o)
         })
@@ -231,8 +249,11 @@ async fn deliver(
     d: DistrictId,
     carrier: u8,
 ) -> Result<Option<OrderId>, Error> {
-    // A scan of limit 1 covers only the keys up to the first one, so the
-    // New-Orders that append to the end of the district do not conflict.
+    // A scan of limit 1 covers only the leaves up to the first key. A
+    // New-Order that creates a key in such a leaf conflicts with this scan:
+    // an append to this district while its queue is in one leaf, or an
+    // append to the district before it, whose last keys sort next to the
+    // first key of this district.
     let prefix = key::district(w, d);
     let first = tx
         .scan_keys(&tables.new_order, KeyScan::prefix(&prefix).limit(1))

@@ -28,7 +28,10 @@
 //!   order of a customer is the first key of its prefix.
 //! - **A queue is a table with an increasing key.** New-Order appends to
 //!   `new_order`, and Delivery takes the first key of each district with a
-//!   scan of limit 1, which does not conflict with the appends at the end.
+//!   scan of limit 1. A scan conflicts with the creates and deletes of keys
+//!   in the leaves that it covers, and the last keys of a district sort next
+//!   to the first key of the next district. So most appends share a leaf
+//!   with a key that Delivery scans, and conflict with it.
 
 pub mod check;
 pub mod driver;

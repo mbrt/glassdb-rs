@@ -6,8 +6,8 @@ use std::sync::Arc;
 use futures::future::join_all;
 use glassdb::Database;
 use glassdb::memory::MemoryBackend;
-use glassdb_example_tpcc::input::{CustomerKey, NuRand, OrderStatusInput, Terminal};
-use glassdb_example_tpcc::schema::{DISTRICTS, Tables};
+use glassdb_example_tpcc::input::{CustomerKey, LineInput, NuRand, OrderStatusInput, Terminal};
+use glassdb_example_tpcc::schema::{self, DISTRICTS, Stock, Tables, key};
 use glassdb_example_tpcc::txn::{self, NewOrderOutcome};
 use glassdb_example_tpcc::{Config, check, driver, load};
 use rand::SeedableRng;
@@ -112,4 +112,31 @@ async fn delivery_takes_the_oldest_new_order_of_each_district() {
     }
     let violations = check::check(&db, &tables, &config).await.unwrap();
     assert_eq!(violations, []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_line_of_a_repeated_item_takes_from_its_stock() {
+    let config = Config::small(1);
+    let (db, tables, nurand) = loaded(&config).await;
+    let mut input = terminal(&config, nurand, 1, 0).new_order();
+    let line = |quantity| LineInput {
+        item: 1,
+        supply_warehouse: 1,
+        quantity,
+    };
+    input.lines = vec![line(2), line(3)];
+    let read_stock = || {
+        db.tx(|tx| {
+            let tables = &tables;
+            async move { schema::must_get::<Stock>(&tx, &tables.stock, key::stock(1, 1)).await }
+        })
+    };
+    let before = read_stock().await.unwrap();
+
+    let outcome = txn::new_order(&db, &tables, &input).await.unwrap();
+
+    assert!(matches!(outcome, NewOrderOutcome::Placed(_)));
+    let after = read_stock().await.unwrap();
+    assert_eq!(after.ytd, before.ytd + 5);
+    assert_eq!(after.order_count, before.order_count + 2);
 }
