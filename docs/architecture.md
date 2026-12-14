@@ -482,6 +482,9 @@ adds each lock before it sends the CAS that takes the lock, and it writes the
 the identity and the status
 ([ADR-095](adr/095-the-record-lists-every-lock-of-the-identity.md)).
 
+A TLA+ model checks this lifecycle with lost replies, late mutations, and GC
+at any step. See [formal-model.md](guides/formal-model.md).
+
 ### Locked commit
 
 1. **Lock in parallel.** The transaction locks all read and written keys, with
