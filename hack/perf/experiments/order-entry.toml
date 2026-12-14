@@ -1,0 +1,119 @@
+# An order-entry workload with the sizes and the transactions of TPC-C, but
+# not a TPC-C implementation: it has no think time, no rollbacks, and no
+# lookup of customers by name, and the transactions read and write values of
+# the sizes of the rows, not their columns.
+#
+# A collection index of the pools is one warehouse, and each database
+# instance has its own. Zipf sources stand for the non-uniform choice of
+# customers and items. The workers of each shape set the mix, and the result
+# reports the share that each shape gets.
+tags = ["extra", "area/mixed"]
+
+[pools.warehouse]
+keys = 1
+value-bytes = 96
+
+# The counter of the orders of each district.
+[pools.district]
+keys = 10
+value-bytes = 96
+
+[pools.customer]
+keys = 30000
+value-bytes = 656
+
+[pools.item]
+keys = 100000
+value-bytes = 82
+
+[pools.stock]
+keys = 100000
+value-bytes = 306
+
+[pools.order]
+grows-from = "district"
+seed-seqs = 3000
+value-bytes = 24
+
+# The orders that are not delivered: the latest 900 of each district.
+[pools.new-order]
+grows-from = "district"
+seed-seqs = 900
+value-bytes = 8
+
+[pools.order-line]
+grows-from = "district"
+seed-seqs = 3000
+rows = 10
+value-bytes = 56
+
+# The counter of the history rows of each district. It is apart from the
+# counter of the orders, so that each sequence number of the orders has an
+# order.
+[pools.history-district]
+keys = 10
+value-bytes = 16
+
+[pools.history]
+grows-from = "history-district"
+seed-seqs = 3000
+value-bytes = 48
+
+[shapes.new-order]
+kind = "steps"
+steps = [
+  { op = "read", pool = "warehouse" },
+  { op = "append", pool = "district", into = ["order", "new-order", "order-line"] },
+  { op = "read", pool = "customer", source = { zipf = { theta = 0.8 } } },
+  { op = "read", pool = "item", keys = 10, source = { zipf = { theta = 0.8 } } },
+  # About 1% of the order lines are on a remote warehouse, so about 10% of the
+  # orders.
+  { op = "read-modify-write", pool = "stock", keys = 10, remote-pct = 10 },
+]
+
+[shapes.payment]
+kind = "steps"
+steps = [
+  { op = "read-modify-write", pool = "warehouse" },
+  { op = "read-modify-write", pool = "district" },
+  { op = "read-modify-write", pool = "customer", source = { zipf = { theta = 0.8 } }, remote-pct = 15 },
+  { op = "append", pool = "history-district", into = ["history"] },
+]
+
+[shapes.order-status]
+kind = "steps"
+steps = [
+  { op = "read", pool = "customer", source = { zipf = { theta = 0.8 } } },
+  { op = "read-latest", pool = "district", from = ["order", "order-line"] },
+]
+
+# One delivery takes the oldest new order of each district of the warehouse.
+[shapes.delivery]
+kind = "steps"
+steps = [
+  { op = "take-first", pool = "district", keys = 10, queue = "new-order", update = ["order", "order-line"] },
+  { op = "read-modify-write", pool = "customer", keys = 10 },
+]
+
+[shapes.stock-level]
+kind = "steps"
+steps = [
+  { op = "read-latest", pool = "district", from = ["order-line"], seqs = 20 },
+  { op = "read", pool = "stock", keys = 200 },
+]
+
+[workloads.order-entry.groups.all]
+shapes = { new-order = 9, payment = 9, order-status = 1, delivery = 1, stock-level = 1 }
+
+# One warehouse: the seed writes its 600k keys one batch at a time, which
+# takes minutes of wall time.
+[cell]
+workload = "order-entry"
+databases = 1
+collections = 1
+
+# The shapes with one worker commit too few transactions in a window to
+# converge.
+[cell.measure]
+until = "duration"
+duration = "60s"
