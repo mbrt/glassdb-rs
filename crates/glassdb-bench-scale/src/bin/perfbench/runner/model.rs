@@ -67,12 +67,22 @@ pub(crate) struct GroupSpec {
 pub(crate) struct ShapeSpec {
     pub(crate) name: String,
     pub(crate) kind: Arc<dyn Kind>,
-    pub(crate) pool: String,
-    pub(crate) source: SourceSpec,
+    /// The pools of each transaction, in the order that the kind uses them.
+    pub(crate) accesses: Vec<AccessSpec>,
     pub(crate) workers: usize,
     /// Whether the result has the shape, and the end condition waits for it.
     /// A shape of `loads` only gives load.
     pub(crate) measured: bool,
+}
+
+/// One pool of the transactions of a shape, and how each transaction selects
+/// its keys of the pool.
+#[derive(Debug, Clone)]
+pub(crate) struct AccessSpec {
+    pub(crate) pool: String,
+    pub(crate) source: SourceSpec,
+    /// The keys that each transaction selects.
+    pub(crate) keys: usize,
 }
 
 /// The parameters of the seed.
@@ -316,14 +326,16 @@ impl CellSpec {
         let pool_tables = section("pools");
         let mut pools = IndexMap::new();
         for shape in groups.iter().flat_map(|group| &group.shapes) {
-            if pools.contains_key(&shape.pool) {
-                continue;
+            for access in &shape.accesses {
+                if pools.contains_key(&access.pool) {
+                    continue;
+                }
+                let value = pool_tables.get(&access.pool).ok_or_else(|| {
+                    format!("shape {}: unknown pool {:?}", shape.name, access.pool)
+                })?;
+                let pool: PoolSpec = typed(value, &format!("pools.{}", access.pool))?;
+                pools.insert(access.pool.clone(), pool);
             }
-            let value = pool_tables
-                .get(&shape.pool)
-                .ok_or_else(|| format!("shape {}: unknown pool {:?}", shape.name, shape.pool))?;
-            let pool: PoolSpec = typed(value, &format!("pools.{}", shape.pool))?;
-            pools.insert(shape.pool.clone(), pool);
         }
         let mut spec = Self {
             pools,
@@ -352,12 +364,18 @@ impl CellSpec {
     /// Returns the workers that select keys of `pool` with a source of
     /// `family`, in the order of the groups, shapes, and workers.
     pub(crate) fn source_workers(&self, pool: &str, family: sources::Family) -> usize {
+        self.accesses()
+            .filter(|(_, access)| access.pool == pool && access.source.family() == family)
+            .map(|(shape, _)| shape.workers)
+            .sum()
+    }
+
+    /// Returns each shape of the cell with each of its accesses.
+    fn accesses(&self) -> impl Iterator<Item = (&ShapeSpec, &AccessSpec)> {
         self.groups
             .iter()
             .flat_map(|group| &group.shapes)
-            .filter(|shape| shape.pool == pool && shape.source.family() == family)
-            .map(|shape| shape.workers)
-            .sum()
+            .flat_map(|shape| shape.accesses.iter().map(move |access| (shape, access)))
     }
 
     fn resolve_pool_sizes(&mut self) -> Result<(), Box<dyn Error>> {
@@ -367,12 +385,12 @@ impl CellSpec {
                 continue;
             }
             let mut size = None;
-            for shape in self.groups.iter().flat_map(|group| &group.shapes) {
-                if shape.pool != name {
+            for (_, access) in self.accesses() {
+                if access.pool != name {
                     continue;
                 }
-                let workers = self.source_workers(&name, shape.source.family());
-                if let Some(needed) = shape.source.pool_size(shape.kind.keys(), workers) {
+                let workers = self.source_workers(&name, access.source.family());
+                if let Some(needed) = access.source.pool_size(access.keys, workers) {
                     size = Some(size.unwrap_or(0usize).max(needed));
                 }
             }
@@ -401,12 +419,12 @@ impl CellSpec {
         {
             return Err(format!("workload {:?} has no workers", self.params.workload).into());
         }
-        for shape in self.groups.iter().flat_map(|group| &group.shapes) {
-            let pool = self.pool_size(&shape.pool);
-            let workers = self.source_workers(&shape.pool, shape.source.family());
-            shape
+        for (shape, access) in self.accesses() {
+            let pool = self.pool_size(&access.pool);
+            let workers = self.source_workers(&access.pool, access.source.family());
+            access
                 .source
-                .check(pool, shape.kind.keys(), workers)
+                .check(pool, access.keys, workers)
                 .map_err(|error| format!("shape {}: {error}", shape.name))?;
         }
         Until::from_value(&self.params.measure.until)?;
@@ -445,11 +463,15 @@ impl ShapeSpec {
         let kind = kinds::build(&kind_name, params).map_err(|e| format!("shape {name}: {e}"))?;
         let source = sources::SourceSpec::from_value(source.as_ref())
             .map_err(|e| format!("shape {name}: {e}"))?;
+        let accesses = vec![AccessSpec {
+            pool,
+            source,
+            keys: kind.keys(),
+        }];
         Ok(Self {
             name: name.to_string(),
             kind,
-            pool,
-            source,
+            accesses,
             workers,
             measured,
         })

@@ -14,7 +14,7 @@ use rand::{RngExt, SeedableRng};
 use tokio::task::JoinHandle;
 
 use super::Window;
-use super::kinds::{Kind, Op};
+use super::kinds::{Access, Kind, Op};
 use super::model::{DatabaseOptions, PoolSpec};
 use super::seed::{open_collections_of, shutdown};
 use super::sources::WorkerKeys;
@@ -65,7 +65,8 @@ pub(crate) struct ShapeRun {
     /// Whether the result has the shape, and the end condition waits for it.
     pub(crate) measured: bool,
     pub(crate) kind: Arc<dyn Kind>,
-    pub(crate) pool: PoolSpec,
+    /// The pool of each access of the shape.
+    pub(crate) pools: Vec<PoolSpec>,
     pub(crate) bench: Arc<Bench>,
 }
 
@@ -87,17 +88,19 @@ pub(crate) struct Opener {
     pub(crate) breakdown: BackendBreakdownHandle,
     pub(crate) database: String,
     pub(crate) options: DatabaseOptions,
-    pub(crate) pool: String,
+    /// The pool of each access of the shape.
+    pub(crate) pools: Vec<String>,
     pub(crate) collections: usize,
     pub(crate) drain_timeout: Duration,
 }
 
 /// Where a worker runs its transactions.
 pub(crate) enum Target {
-    /// An instance of its group, with its collections of the pool.
+    /// An instance of its group, with its collections of the pool of each
+    /// access.
     Instance {
         db: Database,
-        collections: Arc<[Collection]>,
+        collections: Vec<Arc<[Collection]>>,
     },
     /// A new instance for each transaction.
     Fresh {
@@ -111,7 +114,8 @@ pub(crate) struct Worker {
     pub(crate) shared: Arc<Shared>,
     pub(crate) shape: Arc<ShapeRun>,
     pub(crate) target: Target,
-    pub(crate) keys: WorkerKeys,
+    /// The keys of the worker for each access of the shape.
+    pub(crate) keys: Vec<WorkerKeys>,
     pub(crate) home: usize,
     pub(crate) collections: usize,
     pub(crate) seed: u64,
@@ -239,13 +243,14 @@ impl Worker {
         let repeats = kind.repeats().max(1);
         let pass_len = self
             .keys
-            .pass_len()
+            .iter()
+            .find_map(WorkerKeys::pass_len)
             .filter(|_| shared.until.by_passes() && self.shape.measured);
         let mut round = 0u64;
         let mut measured = 0u64;
         let mut pass_start: Option<(Stats, Boundary)> = None;
         let mut collection = self.home;
-        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
         while !shared.stop.load(Ordering::Relaxed) {
             shared.pause.pass(&shared.stop).await;
             if shared.stop.load(Ordering::Relaxed) {
@@ -258,9 +263,14 @@ impl Worker {
                     pick_collection(&mut rng, self.home, self.collections, shared.affinity);
                 keys = self
                     .keys
-                    .select(&mut rng, round)
-                    .into_iter()
-                    .map(|index| self.shape.pool.key(index))
+                    .iter()
+                    .zip(&self.shape.pools)
+                    .map(|(keys, pool)| {
+                        keys.select(&mut rng, round)
+                            .into_iter()
+                            .map(|index| pool.key(index))
+                            .collect()
+                    })
                     .collect();
             }
             let recording = shared.recording.load(Ordering::Relaxed);
@@ -287,7 +297,7 @@ impl Worker {
             }
             let cpu = shared
                 .transaction_cpu
-                .charge(kind.cpu_units(&self.shape.pool), &mut cpu_rng);
+                .charge(kind.cpu_units(&self.shape.pools), &mut cpu_rng);
             self.once(bench, collection, &keys, round, recording, cpu)
                 .await?;
             round += 1;
@@ -332,20 +342,18 @@ impl Worker {
         &self,
         bench: &Bench,
         collection: usize,
-        keys: &[Vec<u8>],
+        keys: &[Vec<Vec<u8>>],
         round: u64,
         recording: bool,
         cpu: Duration,
     ) -> Result<(), GError> {
         match &self.target {
             Target::Instance { db, collections } => {
-                let selected =
-                    select_collections(collections, collection, self.shape.kind.collections());
+                let selected = self.select(collections, collection);
+                let accesses = self.accesses(&selected, keys);
                 let op = Op {
                     db,
-                    collections: &selected,
-                    keys,
-                    pool: &self.shape.pool,
+                    accesses: &accesses,
                     round,
                     view: &self.view,
                 };
@@ -359,24 +367,25 @@ impl Worker {
                     .map_err(|e| GError::internal(e.to_string()))?
                     .open()
                     .await?;
-                let collections =
-                    open_collections_of(&db, &opener.pool, opener.collections).await?;
-                let selected =
-                    select_collections(&collections, collection, self.shape.kind.collections());
+                let mut collections = Vec::with_capacity(opener.pools.len());
+                for pool in &opener.pools {
+                    collections.push(open_collections_of(&db, pool, opener.collections).await?);
+                }
+                let selected = self.select(&collections, collection);
+                let accesses = self.accesses(&selected, keys);
                 // A view belongs to one instance, and this instance ends with
                 // the transaction.
                 let view = OnceLock::new();
                 let op = Op {
                     db: &db,
-                    collections: &selected,
-                    keys,
-                    pool: &self.shape.pool,
+                    accesses: &accesses,
                     round,
                     view: &view,
                 };
                 let before = Window::now(&db, &opener.breakdown);
                 let result = bench.measure(|| self.run_kind(&op, cpu)).await;
                 let after = Window::now(&db, &opener.breakdown);
+                drop(accesses);
                 drop(selected);
                 drop(collections);
                 shutdown(&db, opener.drain_timeout).await?;
@@ -392,6 +401,38 @@ impl Worker {
                 result
             }
         }
+    }
+
+    /// Returns the collections of each access, from collection `first` of its
+    /// pool on.
+    fn select<C: AsRef<[Collection]>>(
+        &self,
+        collections: &[C],
+        first: usize,
+    ) -> Vec<Vec<Collection>> {
+        let count = self.shape.kind.collections();
+        collections
+            .iter()
+            .map(|collections| select_collections(collections.as_ref(), first, count))
+            .collect()
+    }
+
+    /// Returns the accesses of one transaction.
+    fn accesses<'a>(
+        &'a self,
+        collections: &'a [Vec<Collection>],
+        keys: &'a [Vec<Vec<u8>>],
+    ) -> Vec<Access<'a>> {
+        collections
+            .iter()
+            .zip(keys)
+            .zip(&self.shape.pools)
+            .map(|((collections, keys), pool)| Access {
+                collections,
+                keys,
+                pool,
+            })
+            .collect()
     }
 
     fn instance_stats(&self) -> Option<Stats> {

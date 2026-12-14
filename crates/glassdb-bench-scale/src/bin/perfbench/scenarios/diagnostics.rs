@@ -40,8 +40,9 @@ impl Kind for FreshClientRead {
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        for key in op.keys {
-            let value = op.collections[0]
+        let access = op.first();
+        for key in access.keys {
+            let value = access.collections[0]
                 .read(key)
                 .await?
                 .ok_or_else(|| GError::internal("missing diagnostic key"))?;

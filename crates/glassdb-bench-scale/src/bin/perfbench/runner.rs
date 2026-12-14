@@ -331,25 +331,38 @@ async fn run_cell(
                 name: shape.name.clone(),
                 measured: shape.measured,
                 kind: shape.kind.clone(),
-                pool: spec.pools[&shape.pool].clone(),
+                pools: shape
+                    .accesses
+                    .iter()
+                    .map(|access| spec.pools[&access.pool].clone())
+                    .collect(),
                 bench: Arc::new(Bench::new(max)),
             });
-            let family_workers = spec.source_workers(&shape.pool, shape.source.family());
-            let pool_size = spec.pool_size(&shape.pool);
             let split = workers::split_workers(shape.workers, group.instances);
             for (offset, count) in split.into_iter().enumerate() {
                 let instance = first_instance + offset;
                 for _ in 0..count {
-                    let slot = slots
-                        .entry((shape.pool.clone(), shape.source.family()))
-                        .or_default();
-                    let keys =
-                        shape
-                            .source
-                            .worker(pool_size, *slot, family_workers, shape.kind.keys());
-                    *slot += 1;
+                    let keys: Vec<_> = shape
+                        .accesses
+                        .iter()
+                        .map(|access| {
+                            let family = access.source.family();
+                            let slot = slots.entry((access.pool.clone(), family)).or_default();
+                            let keys = access.source.worker(
+                                spec.pool_size(&access.pool),
+                                *slot,
+                                spec.source_workers(&access.pool, family),
+                                access.keys,
+                            );
+                            *slot += 1;
+                            keys
+                        })
+                        .collect();
                     // Only the passes of measured shapes end the measurement.
-                    if keys.pass_len().is_some() && until.by_passes() && shape.measured {
+                    if keys.iter().any(|keys| keys.pass_len().is_some())
+                        && until.by_passes()
+                        && shape.measured
+                    {
                         shared.passes_left.fetch_add(1, Ordering::Relaxed);
                     }
                     let fresh = shape.kind.fresh_instance();
@@ -360,7 +373,11 @@ async fn run_cell(
                                 breakdown: storage.breakdown.clone(),
                                 database: storage.database.clone(),
                                 options: spec.params.database.clone(),
-                                pool: shape.pool.clone(),
+                                pools: shape
+                                    .accesses
+                                    .iter()
+                                    .map(|access| access.pool.clone())
+                                    .collect(),
                                 collections: spec.collections,
                                 drain_timeout: execution.drain_timeout,
                             },
@@ -369,7 +386,11 @@ async fn run_cell(
                     } else {
                         Target::Instance {
                             db: instances[instance].db.clone(),
-                            collections: instances[instance].collections[&shape.pool].clone(),
+                            collections: shape
+                                .accesses
+                                .iter()
+                                .map(|access| instances[instance].collections[&access.pool].clone())
+                                .collect(),
                         }
                     };
                     handles.push(
@@ -720,10 +741,11 @@ async fn run_cell(
     for (path, value) in &point.set {
         parameters.insert(path.clone(), config::toml_to_json(value));
     }
-    for shape in spec.groups.iter().flat_map(|group| &group.shapes) {
-        match &shape.source {
+    let accesses = spec.groups.iter().flat_map(|group| &group.shapes);
+    for access in accesses.flat_map(|shape| &shape.accesses) {
+        match &access.source {
             sources::SourceSpec::Overlap { shared } => {
-                parameters.insert("keys".into(), Json::from(shape.kind.keys()));
+                parameters.insert("keys".into(), Json::from(access.keys));
                 parameters.insert("shared".into(), Json::from(*shared));
             }
             sources::SourceSpec::Stripe { shared_pct } => {

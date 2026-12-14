@@ -21,15 +21,28 @@ const WRITE_CPU_UNITS: usize = 20;
 /// The inputs of one transaction.
 pub(crate) struct Op<'a> {
     pub(crate) db: &'a Database,
-    /// The collections of the transaction, from the selected one on.
-    pub(crate) collections: &'a [Collection],
-    pub(crate) keys: &'a [Vec<u8>],
-    pub(crate) pool: &'a PoolSpec,
+    /// One access for each access of the shape, in its order.
+    pub(crate) accesses: &'a [Access<'a>],
     /// The transactions of the worker before this one in the cell.
     pub(crate) round: u64,
     /// The stale view of the worker on `db`, which a kind creates in its
     /// first transaction and uses in each later one on the same instance.
     pub(crate) view: &'a OnceLock<StaleDatabaseView>,
+}
+
+/// The selected collections and keys of one pool of a transaction.
+pub(crate) struct Access<'a> {
+    /// The collections of the pool, from the selected one on.
+    pub(crate) collections: &'a [Collection],
+    pub(crate) keys: &'a [Vec<u8>],
+    pub(crate) pool: &'a PoolSpec,
+}
+
+impl<'a> Op<'a> {
+    /// Returns the first access, the only one of a kind on one pool.
+    pub(crate) fn first(&self) -> &Access<'a> {
+        &self.accesses[0]
+    }
 }
 
 /// What one transaction of a shape does, with the parameters of the kind.
@@ -38,11 +51,11 @@ pub(crate) trait Kind: Send + Sync {
     /// The keys of one transaction.
     fn keys(&self) -> usize;
 
-    /// The units of CPU work of one transaction on `pool`, which virtual
-    /// time charges in model time (`TransactionCpu`). The default is one for
-    /// each key, as a read of a key costs. A first-order approximation is
-    /// enough.
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
+    /// The units of CPU work of one transaction on `pools`, the pools of
+    /// the accesses of its shape, which virtual time charges in model time
+    /// (`TransactionCpu`). The default is one for each key, as a read of a key
+    /// costs. A first-order approximation is enough.
+    fn cpu_units(&self, _pools: &[PoolSpec]) -> usize {
         self.keys()
     }
 
@@ -224,7 +237,7 @@ impl Scan {
     fn key_scan<'a>(&self, op: &'a Op<'_>) -> KeyScan<'a> {
         match self.span {
             None => KeyScan::all(),
-            Some(span) => KeyScan::range(&op.keys[0], &[0xff]).limit(span),
+            Some(span) => KeyScan::range(&op.first().keys[0], &[0xff]).limit(span),
         }
     }
 }
@@ -252,7 +265,7 @@ impl Kind for ReadModifyWrite {
         self.keys
     }
 
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
+    fn cpu_units(&self, _pools: &[PoolSpec]) -> usize {
         WRITE_CPU_UNITS * self.keys * self.collections
     }
 
@@ -261,15 +274,17 @@ impl Kind for ReadModifyWrite {
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let size = self.value_bytes.unwrap_or(op.pool.value_bytes);
-        let members: Vec<(&Collection, &Vec<u8>)> = op
+        let access = op.first();
+        let size = self.value_bytes.unwrap_or(access.pool.value_bytes);
+        let members: Vec<(&Collection, &Vec<u8>)> = access
             .collections
             .iter()
-            .flat_map(|collection| op.keys.iter().map(move |key| (collection, key)))
+            .flat_map(|collection| access.keys.iter().map(move |key| (collection, key)))
             .collect();
         let members = &members;
         let names: Vec<&[u8]> = if self.open_in_body {
-            op.collections
+            access
+                .collections
                 .iter()
                 .map(|collection| {
                     collection.name().ok_or_else(|| {
@@ -304,18 +319,23 @@ impl Kind for Read {
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let collection = &op.collections[0];
+        let collection = &op.first().collections[0];
         match self.staleness {
             Some(staleness) => {
                 read_stale(op, staleness, self.view, |tx| async move {
-                    consume(join_all(op.keys.iter().map(|key| tx.read(collection, key))).await)
+                    consume(
+                        join_all(op.first().keys.iter().map(|key| tx.read(collection, key))).await,
+                    )
                 })
                 .await
             }
             None => {
                 op.db
                     .tx(|tx| async move {
-                        consume(join_all(op.keys.iter().map(|key| tx.read(collection, key))).await)
+                        consume(
+                            join_all(op.first().keys.iter().map(|key| tx.read(collection, key)))
+                                .await,
+                        )
                     })
                     .await
             }
@@ -329,14 +349,14 @@ impl Kind for Write {
         1
     }
 
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
+    fn cpu_units(&self, _pools: &[PoolSpec]) -> usize {
         WRITE_CPU_UNITS
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let size = self.value_bytes.unwrap_or(op.pool.value_bytes);
-        op.collections[0]
-            .write(&op.keys[0], &round_value(op.round, size))
+        let size = self.value_bytes.unwrap_or(op.first().pool.value_bytes);
+        op.first().collections[0]
+            .write(&op.first().keys[0], &round_value(op.round, size))
             .await
     }
 }
@@ -348,7 +368,7 @@ impl Kind for Delete {
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        op.collections[0].delete(&op.keys[0]).await
+        op.first().collections[0].delete(&op.first().keys[0]).await
     }
 }
 
@@ -360,12 +380,12 @@ impl Kind for Scan {
 
     /// One unit for each key of the span, or of the pool for a scan of the
     /// whole collection.
-    fn cpu_units(&self, pool: &PoolSpec) -> usize {
-        self.span.or(pool.keys).unwrap_or(1)
+    fn cpu_units(&self, pools: &[PoolSpec]) -> usize {
+        self.span.or(pools[0].keys).unwrap_or(1)
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let collection = &op.collections[0];
+        let collection = &op.first().collections[0];
         let Some(staleness) = self.staleness else {
             std::hint::black_box(collection.scan_keys(self.key_scan(op)).await?);
             return Ok(());
@@ -384,7 +404,7 @@ impl Kind for CreateDelete {
         1
     }
 
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
+    fn cpu_units(&self, _pools: &[PoolSpec]) -> usize {
         WRITE_CPU_UNITS
     }
 
@@ -393,10 +413,13 @@ impl Kind for CreateDelete {
     }
 
     async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let collection = &op.collections[0];
-        let key = &op.keys[0];
+        let collection = &op.first().collections[0];
+        let key = &op.first().keys[0];
         let create = op.round.is_multiple_of(2);
-        let value = round_value(op.round, self.value_bytes.unwrap_or(op.pool.value_bytes));
+        let value = round_value(
+            op.round,
+            self.value_bytes.unwrap_or(op.first().pool.value_bytes),
+        );
         if !self.locked {
             return if create {
                 collection.write(key, &value).await
