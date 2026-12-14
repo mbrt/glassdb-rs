@@ -9,6 +9,164 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-14: multi-key writers of hot keys collapse under hold-and-wait
+
+Status: accepted
+([ADR-125](../../docs/adr/125-locked-commits-take-a-lock-admission.md)).
+Above about 50 workers of each load shape, the 10-key writers of
+`foreign-hot-keys` commit 2.5 times less often than at the peak, because
+hold-and-wait builds chains of waiters. The 10-key probe on the
+same keys gets about the share of one writer of the load. An admission limit in
+each database instance that adapts to the share of admitted transactions that
+wait brings back most of the throughput. A limit on every locked commit held
+back the writers of cold keys of the same instance about 30 times, so only a
+transaction that waited for a lock holder before waits for a lock admission
+within the limit. That version has no conclusive cost in the CI comparison or
+in `foreign-writers`.
+
+### Setup
+
+All runs used `da6ad358d` with temporary changes, and `--backend=memory
+--delays=s3 --prefix-depth=3 --time=virtual`. A temporary copy of
+`foreign-hot-keys` measured the load shapes `load-single` and `load-many` as
+shapes, so that their commits and latency show. Its workloads were `local-ref`
+(one instance with 200 workers of each load shape and the probes),
+`true-contention` (the load on one instance, the probes on another),
+`two-loads` (two instances, 100 workers of each load shape on each), and
+`asym` (150 and 50). The probes write the keys of the load. The tables give the
+commits in the measure window of 30 s, over 3 runs, unless they say otherwise.
+
+### The cause
+
+The 10-key probe of `local-ref` committed 2 to 65 times in 4 runs, with a mean
+of 0.46 to 17.7 s. `load-many` behaves the same way:
+
+| Workers of each load shape | `load-many` commits | `load-many` mean | 10-key probe commits |
+| --: | --: | --: | --: |
+| 20 | 1,898 | 0.32 s | 176 |
+| 50 | 1,908 | 0.80 s | 108 |
+| 100 | 769 | 4.2 s | 22 |
+| 200 | 746–785 | 9.0–9.4 s | 4–11 |
+
+At the peak, 200 writers of 10 keys share about 63 commits per second, so a
+fair share is about 3 s for each commit. The probe is not starved. All writers
+of 10 hot keys slow down together.
+
+Temporary counters on the hold-and-wait arm of `KeyLocker::lock_leaf` showed
+the chains. At 200 workers, on average 277 of about 400 transactions waited for
+a lock, and 57% of the waits were on a holder that itself waited. At 20
+workers, 13 of 44 transactions waited, and 33% of the waits were on a waiter.
+
+Logs of the commit passes of the probe put about 58% of its pass time in locked
+passes that waited 0.3 to 5 s for locks and then failed validation, and about
+35% in deadlock timeouts before serial acquisition. Direct-commit replays of
+the probe took about 40 ms each.
+
+### Variants
+
+`local-ref`, `load-many` commits:
+
+| Variant | `load-many` | `load-single` |
+| --- | --: | --: |
+| Base | 724–785 | 8,890–9,986 |
+| Release the locks, wait for the holder, renew (1 run) | 761 | 13,371 |
+| A fixed limit of 16 for the instance | 1,300–1,505 | 19,999–23,224 |
+| A fixed limit of 32 (1 run) | 1,633 | 14,133 |
+| A fixed limit of 64 (1 run) | 968 | 5,843 |
+| Admit while at most 1/2 of the admitted transactions wait | 789–867 | |
+| Admit while at most 1/3 wait | 856–919 | |
+| The adaptive limit | 1,525–1,743 | |
+
+- A waiter that releases its locks does not help a writer of 10 hot keys. It
+  meets a new holder on almost every attempt.
+- A first version of the fixed limit gated the whole locked commit and hung: a
+  transaction in a locked replay waited for a permit while it held locks, and
+  the holders of the permits waited for those locks. Only a transaction that
+  holds no locks can wait for a lock admission.
+- The rule on the share of waiters does not converge. A new lock admission
+  counts as not waiting, so each one makes the next one easier, and the gate
+  admitted 190 to 240 transactions on average, with about 60% waiting. A count
+  that dropped a waiter between two polls of its holder made no difference.
+
+### The adaptive limit
+
+The limit starts at 8. At the end of each lock admission, it drops by 0.5 when
+more than 1/3 of the admitted transactions wait, and grows while it binds: by 1
+when at most 1/6 wait, and by 1/L between the two. A first version that grew
+only by 1/L made the 10-key probes of `foreign-writers` about 2 times slower:
+with about 7% of the admitted transactions waiting, the limit stayed at the
+lock admissions in use and bound.
+
+| Workload | Base | Fixed 16 for each instance | Adaptive |
+| --- | --: | --: | --: |
+| `local-ref`, `load-many` | 724–751 | 1,300–1,505 | 1,525–1,743 |
+| `true-contention`, `load-many` | 612–688 | 681–945 | 1,011–1,089 |
+| `true-contention`, 10-key probe | 225–342 | 412–465 | 354–419 |
+| `two-loads`, `load-many` of both | 479–507 | 639–706 | 594–897 |
+| `asym`, `load-many` of both | 439–506 | 640–670 | 649–795 |
+
+The limit settled at about 8 to 21 on the hot keys. In `asym`, the smaller
+instance got about 4.2 commits of `load-many` for each worker, and the larger
+one about 3.1. One limit of 16 shared by both instances of `two-loads` gave
+630–817, not much more than a limit for each instance. With two loaded
+instances, the base commits about 490 times against 735 for one instance at the
+same total load, so the polled waits on holders of other instances are a large
+part of the remaining loss.
+
+In the CI comparison (5 runs of the counters, 32 of the timing), no metric
+regressed beyond its floor. The hot writers of `false-sharing` and
+`false-sharing-spans` were 17% to 23% faster at p90. `contention` was 4% faster
+at p90. In 8 runs of `foreign-writers` at 200 workers, the ratios of the median
+probe means to the base were 0.94 to 1.06, and 1.18 for the 1-key probe of one
+instance of `symmetric`, whose ranges overlap the base.
+
+### Transactions that do not conflict
+
+A temporary experiment on `ac90bf322` added 10 workers of `cold-many` to one
+instance with the hot load: read-modify-writes of 10 random keys of 20,000, about 300 leaves,
+so each commit is a locked commit with almost no conflict. The tables give the
+commits in 30 s, over 3 runs. "Every pass" is the limit above, "after a wait"
+limits only the transactions that waited for a lock holder before and counts
+the others in the limit, and "after a wait, uncounted" does not count them.
+
+| Workers of each hot shape | Shape | Base | Every pass | After a wait | After a wait, uncounted |
+| --: | --- | --: | --: | --: | --: |
+| 50 | `cold-many` | 2,875–2,877 | 397–419 | 2,640–2,875 | 2,846–2,885 |
+| 50 | `load-many` | 1,827–2,103 | 1,553–1,633 | 1,788–1,922 | 2,043–2,109 |
+| 50 | `load-single` | 9,124–10,258 | 13,827–14,117 | 15,207–16,006 | 10,817–11,333 |
+| 200 | `cold-many` | 2,867–2,877 | 90–99 | 2,859–2,875 | 2,865–2,886 |
+| 200 | `load-many` | 884–910 | 1,633–1,816 | 1,210–1,341 | 1,446–1,584 |
+| 200 | `load-single` | 10,203–10,543 | 17,823–20,670 | 45,088–52,537 | 28,776–29,563 |
+| 200, no `load-single` | `load-many` | 888–922 | 1,868–1,995 | 1,898–1,977 | 1,630–1,731 |
+
+- With a limit on every pass, `cold-many` waits in the queue behind the hot
+  writers: its mean latency was 3.0 to 3.6 s at 200 workers, against 105 ms.
+- When the free first passes count, the waits of the first passes on hot keys
+  keep the waiting share near 0.5. Temporary counters showed a mean limit of 3
+  to 8 at 200 workers, and the transactions that waited before waited 10 to
+  25 s for a lock admission. Uncounted, the mean limit was 11 to 16, the
+  waiting share 0.32, and the mean wait 0.3 to 7 s.
+- At 50 workers, `load-many` loses 5 to 10% with the other variants. Without
+  `load-single`, it gains with all of them (2,124–2,241 after a wait, against
+  1,900–2,160), so the loss comes from `load-single`, whose direct commits meet
+  fewer lock holders and take a larger share of the hot keys.
+
+The uncounted variant splits the latency of `load-many`. At 200 workers of
+each hot shape, its p50 was 1.0–2.4 s, against 7.5–7.9 s for the base and
+3.6–4.0 s with a limit on every pass. Its p99 was 15.8–17.7 s, against
+16.5–17.2 s for the base and 4.5–5.1 s with a limit on every pass. A
+transaction that waited once waits for a lock admission within the limit in
+each later pass, so the slow transactions stay as slow as without the limit.
+At 50 workers, the p99 was 1.7–2.1 s, against 1.6–1.9 s for the base.
+
+With the uncounted variant, the CI comparison (5 runs of the counters, 32 of
+the timing) had no conclusive change. In 8 runs of `foreign-writers` at 200
+workers, the ratios of the median probe means to the base were 0.93 to 1.05,
+and 1.18 for the 10-key probe of one instance of `symmetric`, whose range
+(818–1,614 ms) matches the base (818–1,599 ms). A first comparison of the
+counted variant gave 1.20 for the 10-key probe of `local`, but 8 more runs of
+each gave medians of 746 and 702 ms, so it was noise.
+
 ## 2026-12-03: an evicted state that reads use goes to the persistent cache
 
 Status: accepted

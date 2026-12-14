@@ -215,7 +215,7 @@ async fn a_replayed_body_does_not_wait_for_a_pending_drop() {
     );
     let drop_id = *drop.id();
     tm.mon.begin_tx(&drop_id);
-    assert!(drop.engage());
+    drop.engage(tm.locker.admit_outside_limit(drop.id()));
     tm.collection_commit
         .fence(&drop_id, &mut drop.collections)
         .await

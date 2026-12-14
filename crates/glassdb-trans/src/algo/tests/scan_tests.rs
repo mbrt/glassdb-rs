@@ -170,7 +170,7 @@ async fn scan_rechecks_pending_membership_holder_that_commits() {
         .locker
         .keys()
         .lock_at(
-            &holder,
+            &tctx.locker.admit_outside_limit(&holder),
             &holder_data,
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),

@@ -138,7 +138,12 @@ async fn reclaimed_transaction_bodies_refresh_cached_writers_and_holders() {
                 assert!(matches!(
                     locker
                         .keys()
-                        .lock_at(&writer, &accesses, false, Requirement::ANY)
+                        .lock_at(
+                            &locker.admit_outside_limit(&writer),
+                            &accesses,
+                            false,
+                            Requirement::ANY
+                        )
                         .await
                         .unwrap(),
                     LockOutcome::Locked(_)
@@ -308,9 +313,12 @@ async fn a_stray_holder_of_a_reclaimed_commit_does_not_block_its_key() {
             let locker = new_locker(&local);
             let outcome = tokio::time::timeout(
                 timeout,
-                locker
-                    .keys()
-                    .lock_at(&writer, &accesses, false, Requirement::ANY),
+                locker.keys().lock_at(
+                    &locker.admit_outside_limit(&writer),
+                    &accesses,
+                    false,
+                    Requirement::ANY,
+                ),
             )
             .await
             .expect("the lock of b did not finish")

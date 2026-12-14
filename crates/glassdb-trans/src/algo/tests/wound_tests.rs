@@ -10,7 +10,7 @@ async fn wound_renews_the_identity_before_body_replay() {
         AccessSet::new(Vec::new(), vec![wa(&keyp, &value)], Vec::new()),
     );
     let old_id = *h.id();
-    assert!(h.engage());
+    h.engage(tm.locker.admit_outside_limit(h.id()));
     tctx.tmon.begin_tx(&old_id);
     tctx.tmon.preempt_tx(&old_id).await.unwrap();
 
@@ -42,7 +42,7 @@ async fn a_wounded_transaction_replays_before_its_acknowledgement_lands() {
         AccessSet::new(Vec::new(), vec![wa(&keyp, &value)], Vec::new()),
     );
     let old_id = *h.id();
-    assert!(h.engage());
+    h.engage(tm.locker.admit_outside_limit(h.id()));
     tctx.tmon.begin_tx(&old_id);
     let (_peer, peer_ctx) = new_algo_from_backend(backend.clone()).await;
     peer_ctx.tmon.preempt_tx(&old_id).await.unwrap();
@@ -120,7 +120,7 @@ async fn a_background_wound_acknowledgement_reclaims_prepared_collections() {
         .unwrap();
     let old_id = *handle.id();
     tm.mon.begin_tx(&old_id);
-    assert!(handle.engage());
+    handle.engage(tm.locker.admit_outside_limit(handle.id()));
     tctx.tmon.preempt_tx(&old_id).await.unwrap();
     tctx.records
         .load_record(&prepared, Requirement::ANY)
@@ -249,7 +249,7 @@ async fn a_background_wound_acknowledgement_clears_drop_intents() {
     );
     let old_id = *handle.id();
     tm.mon.begin_tx(&old_id);
-    assert!(handle.engage());
+    handle.engage(tm.locker.admit_outside_limit(handle.id()));
     tm.collection_commit
         .fence(&old_id, &mut handle.collections)
         .await

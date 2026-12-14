@@ -176,8 +176,9 @@ not depend on. These limits keep a change to one policy from spreading.
 | `ReadValidator` | whether reads hold at a cut point or at a validation barrier | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
-| `Locker::keys` | key-to-leaf grouping, parallel and serial acquisition, hold-and-wait | collection directory semantics |
-| `Locker::collections` | directory locks | key routing, B-link topology |
+| `Locker` | the admission limit for key and directory locks | key routing, directory semantics |
+| `Locker::keys` | key-to-leaf grouping, parallel and serial acquisition, hold-and-wait | collection directory semantics, the admission limit |
+| `Locker::collections` | directory locks | key routing, B-link topology, the admission limit |
 | `CollectionStateResolver` | collection record loads, foreign holder reconciliation | key routing, B-link topology, catalog semantics |
 | `CollectionCatalog` | logical snapshots, read-your-writes, precondition checks | locking, CAS, wound-wait |
 | `LeafCoordinator` | batching, mutation plans, admission, one CAS per attempt, in-doubt recovery | operation-specific results, commit orchestration, GC selection |
@@ -682,6 +683,32 @@ holder, as a key read does not
 Priority comes only from the timestamp, never from the random prefix. Identity
 renewal changes the prefix. If priority used the prefix, two transactions with
 the same timestamp could change order at each renewal and livelock.
+
+### Locked commits take a lock admission
+
+When many transactions write the same hot keys, hold-and-wait builds chains of
+waiters, and the throughput of multi-key writers collapses. So an identity takes
+a lock admission of its database instance when it engages, for a locked commit
+or for locked validation, before its first lock. It keeps the lock admission
+while it is engaged, also through a locked replay, and gives it back when it
+commits or renews.
+
+Until an identity of a transaction waits for a lock holder, each identity gets
+its lock admission at once, outside the admission limit. After that, each new
+identity of the transaction waits for a lock admission within the limit. The
+oldest waiting transaction by priority goes first. So a transaction that does
+not conflict is not held back by hot keys of the same instance.
+
+The admission limit adapts to the share of the admitted transactions within
+the limit that wait for a lock holder, on a leaf or a directory, including
+holders of other instances.
+It shrinks while that share is high, and grows while the limit binds and the
+share is low. Lock admissions outside the limit do not count. Every identity
+that holds locks has a lock admission, so the wait for one cannot form a cycle
+with lock waits. The `Locker` owns the limit and gives the lock admissions. Key
+and directory locking take a lock admission and only report their waits. Each
+instance keeps its own limit
+([ADR-125](adr/125-locked-commits-take-a-lock-admission.md)).
 
 ### Crash recovery
 

@@ -21,11 +21,12 @@ use glassdb_storage::{
     Requirement, StorageError, Timeline,
 };
 
-use crate::collection_coordination::{CollectionLocker, DirectoryLocks};
+use crate::collection_coordination::DirectoryLocks;
 use crate::collections::TopologySettler;
 use crate::error::TransError;
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
 use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest};
+use crate::tlocker::Locker;
 use crate::wound_wait::{Reclaim, resolve_tx_conflict, try_reclaim};
 
 /// The freezes that a backup tries before it fails when writers wound its
@@ -84,7 +85,8 @@ pub(crate) struct Backups {
     nodes: NodeStore,
     tx_records: TxRecordStore,
     registry: BackupRegistryStore,
-    directories: CollectionLocker,
+    /// Takes the directory read locks of the freeze identity.
+    locker: Locker,
     topology: Arc<dyn TopologySettler>,
     monitor: Monitor,
     timeline: Timeline,
@@ -102,7 +104,7 @@ impl Backups {
         nodes: NodeStore,
         tx_records: TxRecordStore,
         registry: BackupRegistryStore,
-        directories: CollectionLocker,
+        locker: Locker,
         topology: Arc<dyn TopologySettler>,
         monitor: Monitor,
         timeline: Timeline,
@@ -116,7 +118,7 @@ impl Backups {
             nodes,
             tx_records,
             registry,
-            directories,
+            locker,
             topology,
             monitor,
             timeline,
@@ -515,6 +517,10 @@ impl Backups {
         )];
         let mut collections = Vec::new();
         let mut last_id = 0;
+        // The freeze identity is not a transaction of a client. Its lock
+        // admission is outside the limit, so that a backup does not queue
+        // behind the transactions that it freezes.
+        let admission = self.locker.admit_outside_limit(id);
         while !level.is_empty() {
             // A claim is durable before the object that it names changes
             // (ADR-117). One manifest write covers the whole level.
@@ -539,8 +545,9 @@ impl Backups {
                 .update_pending_tx(id, |manifest| manifest.locks.extend(claims))
                 .await?;
             let addresses: Vec<_> = level.iter().map(|(address, _)| address.clone()).collect();
-            self.directories
-                .lock(id, &DirectoryLocks::reads(addresses.clone()))
+            self.locker
+                .collections()
+                .lock(&admission, &DirectoryLocks::reads(addresses.clone()))
                 .await?;
             let children = map_all_bounded(addresses, self.parallelism, |address| async move {
                 self.freeze_record(&address, id).await?;

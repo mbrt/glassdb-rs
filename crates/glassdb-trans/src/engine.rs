@@ -678,7 +678,7 @@ impl DormantEngine {
             nodes.clone(),
             tx_records.clone(),
             BackupRegistryStore::new(objects.clone()),
-            locker.collections().clone(),
+            locker.clone(),
             Arc::new(restructurer.clone()),
             monitor.clone(),
             timeline.clone(),

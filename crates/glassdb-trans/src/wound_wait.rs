@@ -44,7 +44,20 @@ pub(crate) async fn resolve_tx_conflict(
     requester: &TxId,
     holder: &TxId,
 ) -> Result<Option<TxFinalStatus>, TransError> {
-    let monitor = wait.monitor();
+    match resolve_tx_conflict_now(wait.monitor(), requester, holder).await? {
+        Some(status) => Ok(Some(status)),
+        None => wait.final_status(holder).await,
+    }
+}
+
+/// Resolves a conflicting holder according to transaction priority without
+/// waiting. Returns `None` when the holder is pending and the requester must
+/// wait for it.
+pub(crate) async fn resolve_tx_conflict_now(
+    monitor: &Monitor,
+    requester: &TxId,
+    holder: &TxId,
+) -> Result<Option<TxFinalStatus>, TransError> {
     match monitor.tx_status(holder).await? {
         TxCommitStatus::Committed => Ok(Some(TxFinalStatus::Committed)),
         // The caller removes the holder with a CAS on the current object, so a
@@ -52,16 +65,10 @@ pub(crate) async fn resolve_tx_conflict(
         TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded => {
             Ok(Some(TxFinalStatus::Aborted))
         }
-        TxCommitStatus::Pending => {
-            if matches!(
-                try_reclaim(monitor, requester, holder).await?,
-                Reclaim::Wounded
-            ) {
-                Ok(Some(TxFinalStatus::Aborted))
-            } else {
-                wait.final_status(holder).await
-            }
-        }
+        TxCommitStatus::Pending => match try_reclaim(monitor, requester, holder).await? {
+            Reclaim::Wounded => Ok(Some(TxFinalStatus::Aborted)),
+            Reclaim::Wait => Ok(None),
+        },
     }
 }
 

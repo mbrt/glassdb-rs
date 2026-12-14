@@ -47,7 +47,7 @@ use crate::gc::GcHints;
 use crate::leaf_coord::LeafCoordinator;
 use crate::monitor::{Monitor, OwnerAbortOutcome};
 use crate::structural::{LandedSplits, StructuralHintSink};
-use crate::tlocker::{LockOutcome, LockedTx, Locker};
+use crate::tlocker::{LockAdmission, LockOutcome, LockedTx, Locker};
 
 mod direct_commit;
 mod handle_state;
@@ -247,6 +247,12 @@ pub struct Handle {
     /// the first execution at the floor, when the floor is within the bound at
     /// the start of the transaction (ADR-103).
     view_read: Option<ViewRead>,
+    /// The lock admission of an identity that can hold locks. The identity
+    /// gives it back when it commits or renews.
+    admission: Option<LockAdmission>,
+    /// An earlier identity of the transaction waited for a lock holder, so a
+    /// new identity waits for a lock admission within the admission limit.
+    waited_for_holder: bool,
 }
 
 impl Handle {
@@ -276,12 +282,16 @@ impl Handle {
         self.state.should_lock_reads()
     }
 
-    fn engage(&mut self) -> bool {
-        self.state.engage()
+    /// Engages the new identity with its lock admission. An engaged
+    /// identity keeps the lock admission until it commits or renews.
+    fn engage(&mut self, admission: LockAdmission) {
+        assert!(self.state.engage(), "the identity is new");
+        self.admission = Some(admission);
     }
 
     fn commit(&mut self) {
         self.state.commit();
+        self.admission = None;
     }
 
     fn fail_optimistic_validation(&mut self) {
@@ -313,6 +323,10 @@ impl Handle {
         self.collections.renew();
         self.state.renew();
         self.directory_locks = DirectoryLocks::default();
+        if self.admission.as_ref().is_some_and(LockAdmission::waited) {
+            self.waited_for_holder = true;
+        }
+        self.admission = None;
         self.id = id;
         self.retirement.arm(id);
     }
@@ -511,6 +525,8 @@ impl Algo {
             staleness_cutoff: self.timeline.staleness_cutoff(Duration::ZERO),
             floor: None,
             view_read: None,
+            admission: None,
+            waited_for_holder: false,
         }
     }
 
@@ -911,8 +927,8 @@ impl Algo {
     /// Locked commit for read-write transactions and read-only transactions that
     /// escalated to locked validation.
     async fn commit_locked(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
+        let is_new = self.engage(tx).await;
         let _phase = probe::time!("tx.commit_locked");
-        let is_new = tx.engage();
         // The key locks of this pass protect its covered binding reads until
         // the commit point, so they need no directory lock (ADR-092).
         let directory = tx
@@ -1040,7 +1056,7 @@ impl Algo {
     /// does not commit the handle.
     async fn validate_locked_reads(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
         self.validate_coordination_keys(&tx.accesses)?;
-        let is_new = tx.engage();
+        let is_new = self.engage(tx).await;
         // As in `commit_locked`, the key locks protect the covered binding
         // reads while the outcome is validated (ADR-092).
         let directory = tx
@@ -1096,6 +1112,30 @@ impl Algo {
         Err(TransError::Retry)
     }
 
+    /// Engages the identity of `tx`, and reports whether this is its first
+    /// engagement. A new identity first takes a lock admission. It holds no
+    /// locks yet, so no admitted transaction waits for it. An engaged identity
+    /// keeps its lock admission, also in a locked replay, because admitted
+    /// transactions can wait for its locks.
+    ///
+    /// Only a transaction that waited for a lock holder before waits for a
+    /// lock admission within the admission limit. Other transactions get one
+    /// at once, so a transaction that does not conflict is not held back by
+    /// hot keys of the same instance.
+    async fn engage(&self, tx: &mut Handle) -> bool {
+        if tx.needs_abort() {
+            return false;
+        }
+        let admission = if tx.waited_for_holder {
+            let _phase = probe::time!("tx.lock_admission");
+            self.locker.admit(&tx.id).await
+        } else {
+            self.locker.admit_outside_limit(&tx.id)
+        };
+        tx.engage(admission);
+        true
+    }
+
     /// Takes the directory locks of a pass, unless the identity already holds
     /// them.
     ///
@@ -1114,9 +1154,13 @@ impl Algo {
         }
         self.mon
             .add_tx_locks(&tx.id, directory_locks.durable_locks());
+        let admission = tx
+            .admission
+            .as_ref()
+            .expect("an engaged identity has a lock admission");
         self.locker
             .collections()
-            .lock(&tx.id, &directory_locks)
+            .lock(admission, &directory_locks)
             .await?;
         tx.directory_locks = directory_locks;
         Ok(())
@@ -1177,15 +1221,19 @@ impl Algo {
             if self.was_wounded(tx).await {
                 return Ok(Acquired::Wounded);
             }
+            let admission = tx
+                .admission
+                .as_ref()
+                .expect("an engaged identity has a lock admission");
             let outcome = if serial {
                 self.locker
                     .keys()
-                    .lock_at(&tx.id, &tx.accesses, true, requirement)
+                    .lock_at(admission, &tx.accesses, true, requirement)
                     .await
             } else {
                 let key_locker = self.locker.keys();
                 tokio::select! {
-                    res = key_locker.lock_at(&tx.id, &tx.accesses, false, requirement) => res,
+                    res = key_locker.lock_at(admission, &tx.accesses, false, requirement) => res,
                     _ = rt::sleep(MAX_DEADLOCK_TIMEOUT) => Err(TransError::LockTimeout),
                 }
             };
