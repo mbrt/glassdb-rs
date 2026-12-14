@@ -4,7 +4,7 @@
 # after the step breaks. See the proof section of docs/guides/formal-model.md.
 #
 # Usage: hack/tla/cti.sh ACTION
-#   ACTION is an A_* operator of spec/apalache/RecordInd.tla.
+#   ACTION is a step operator A_* of spec/apalache/RecordLemmas.tla.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -50,7 +50,11 @@ for lemma in TypeInv Safety $groups; do
         status=0
         (cd "$work" && "$bin" check --cinit=ConstInit --init=State1 --inv="$lemma" --length=0 \
             --out-dir="_cti/$lemma" counterexample.tla >/dev/null 2>&1) || status=$?
-        [[ $status -eq 0 ]] || echo "broken after the step: $lemma"
+        case $status in
+            0) ;;
+            12) echo "broken after the step: $lemma" ;;
+            *) echo "error while checking $lemma: exit code $status (see $work/_cti/$lemma)" ;;
+        esac
     ) &
 done
 wait

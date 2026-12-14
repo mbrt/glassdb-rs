@@ -1,6 +1,6 @@
 ---
 name: glassdb-formal
-description: Check a protocol change against the TLA+ model of the transaction record lifecycle, keep the model in sync with the code, and run its inductive proof. An optional tool, not a step of every change. Use when the user asks for it, for deep protocol work on transaction records, wounds, GC, key locks, membership locks, structural gates, or reads through the final-status cache, and before a release.
+description: Check a protocol change against the TLA+ model of the transaction record lifecycle, keep the model in sync with the code, and run its inductive proof. An optional tool, not a step of every change. Use when the user asks for it, for deep protocol work, and before a release.
 ---
 
 # Check a change against the formal model
@@ -19,8 +19,8 @@ change until it passes proves nothing.
 The model is an extra check. Ordinary changes do not run it. Use it:
 
 - when the user asks to check, extend, or debug the model;
-- for a deep change to a rule that the model follows, for example a new
-  wound, fence, or GC rule;
+- for a deep change to a rule that the model follows, for example a new wound,
+  fence, or GC rule;
 - before a release, to bring the model in sync and to run the full proof.
 
 There are two levels of check:
@@ -79,6 +79,9 @@ guide and the comments in the spec name the code. Check three things:
   base config reaches the state that the property is about.
 - Keep the model typed for Apalache: run `hack/tla/prove.sh --quick` after a
   change to its variables or messages.
+- A new action of `Next` needs a step operator `A_*` in
+  `spec/apalache/RecordLemmas.tla`, also when the slice switches it off
+  (`A_Disabled`). `make test-formal` fails otherwise.
 - Do not weaken an invariant to get a pass. If an invariant states more than
   the code promises, show the ADR or the code that says so, and ask the user
   before you change it.
@@ -136,8 +139,8 @@ commit whose model is in sync with its code.
 
    ```sh
    git tag -a formal-proof-2026-12-13 -m "NoHolderWithoutRecord is inductive
-   on the slice of RecordLemmas.cfg: Gen(3), at most 3 mutations in flight.
-   make test-formal and hack/tla/prove.sh pass."
+   on the slice of SliceConstants, for runs with at most 3 mutations in
+   flight. make test-formal and hack/tla/prove.sh pass."
    ```
 
    Tag a commit on `main`: a rebase changes the commits of a branch. Do not

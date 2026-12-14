@@ -41,8 +41,8 @@ The model has one leaf with two keys and the membership lock `mem`, and one
 node with a structural gate. Each config picks the identities that run:
 
 - A key identity (`KeyTx`) creates `kw`, so it takes the membership lock with
-  the lock of `kw` (ADR-077). It also overwrites `kl`. With `LockStages = 2`,
-  the lock of `kl` is a second lock member.
+  the lock of `kw` (ADR-077). It also locks `kl`, but it writes only `kw`.
+  With `LockStages = 2`, the lock of `kl` is a second round member.
 - A claim identity (`ClaimTx`) is a gated worker. Its record lists the gate
   before the gate CAS (ADR-117). The node store and the collection store share
   one convergence, so the gate also stands for a topology participant in a
@@ -58,18 +58,18 @@ each other writer that no leaf names.
 
 | Actor | Steps | Code |
 | --- | --- | --- |
-| Key owner | Lock the keys in one or two lock members. Reload, fence an in-doubt CAS, or end the pass. A round skips a member of an identity that the instance knows as final. | `LeafCoordinator` round, `fence`, and `fences` in `glassdb-trans/src/leaf_coord.rs` |
-| Key owner | Write back: one CAS that makes the identity the writer of `kw` and releases every lock. | `AlgoCore::write_back` in `glassdb-trans/src/algo.rs` |
+| Key owner | Lock the keys in one or two round members. Reload, fence an in-doubt CAS, or end the pass. A round skips a member of an identity that the instance knows as final. | `LeafCoordinator` round, `fence`, and `fences` in `glassdb-trans/src/leaf_coord.rs` |
+| Key owner | Write back: one CAS that makes the identity the writer of `kw` and releases every lock. | `Algo::write_back` in `glassdb-trans/src/algo.rs` |
 | Worker | Create the `Pending` record, open the owner operation, take the gate, release it, and settle the owner operation. | `begin_owned_worker`, `begin_gated_worker`, `end_worker` in `glassdb-trans/src/structural/nodes.rs`; `acquire_gate`, `release_gate` in `node_locking.rs` |
 | Both owners | Commit: create the record as `Committed`, or replace the seen `Pending` record. Classify the read-back. | `Monitor::commit_tx`, `persist_committed_record`, `classify_commit_observation` in `glassdb-trans/src/monitor.rs` |
 | Both owners | Abort: choose the transition, then write `Aborted`, `Wounded`, or `BlindWounded`. | `OwnerLifecycle::close`, `close_and_abort_owned_tx`, `advance_abort_transition`, `classify_abort_observation` in `monitor.rs` |
 | Local preemption | Close admission, choose the transition, and write it. | `preempt_tx`, `preemption_plan`, `OwnerLifecycle::close` in `monitor.rs` |
 | Refresher | Create the `Pending` record of a key owner lazily. Count the creates that can still land. | `refresh_pending`, `pending_write_snapshot`, `write_pending` in `monitor.rs` |
-| Peer | Observe the leaf and the node, and later resolve one holder from that observation: wound, blind-wound, help forward, or remove. | `resolve_and_lock`, `sweep_aborted_holders` in `glassdb-trans/src/tlocker.rs`; `gate_locks`, `admit_non_structural` in `node_locking.rs` |
+| Peer | Observe the leaf and the node, and later resolve one holder from that observation: wound, blind-wound, help-forward, or remove. | `resolve_and_lock`, `sweep_aborted_holders` in `glassdb-trans/src/tlocker.rs`; `gate_locks`, `admit_non_structural` in `node_locking.rs` |
 | Reader | Load `kw` from the leaf cache or at a fresh barrier. Resolve the holder, then the writer, through the final-status cache. Load again at a fresh barrier after `ValidateRetry`, or after a writer that GC reclaimed. The cache entry can be evicted. | `Reader::resolve_value` in `glassdb-trans/src/reader.rs`; `KeyResolver::resolve_key` in `key_resolver.rs`; `resolve_effective`, `require_no_value` in `key_state_resolver.rs`; `committed_value`, `final_record` in `monitor.rs`; `FinalStatusCache` in `monitor/final_status.rs` |
 | Directory locker | Observe the node, learn the holder as committed in a separate step, and help it: read the record, and remove the holder, or load again if the record is reclaimed. | `help_committed_write_back` in `glassdb-trans/src/collection_coordination.rs` |
 | Other writer | Write `kw` when it is free. | (environment) |
-| GC | Read the status, check the leaf after the status read, release the listed leaf locks and the listed gate, and delete the record. | `filter_candidate`, `reclaim_committed`, `reclaim_aborted`, `entries_referenced`, `release_locks` in `glassdb-trans/src/gc.rs` |
+| GC | Read the status, check the leaf after the status read, release the listed leaf locks and the listed gate, and delete the record. For a pinned identity, release its kept lock set once, and keep the wound. | `filter_candidate`, `reclaim_committed`, `reclaim_aborted`, `entries_referenced`, `release_locks` in `glassdb-trans/src/gc.rs` |
 
 Each model action is one backend call or one local decision, with one
 exception. An action can read an object and send a mutation that expects the
@@ -110,7 +110,7 @@ Every base config checks every invariant and the action property:
 
 - `RecordLifecycle`: a key identity.
 - `KeysPreempt`: a key identity with local preemption.
-- `KeysStaged`: a key identity with two lock members and local preemption.
+- `KeysStaged`: a key identity with two round members and local preemption.
 - `Claims`: a worker with local preemption and a directory locker.
 - `Reader`: a key identity, a reader with one point read, and two other
   writers.
@@ -153,7 +153,7 @@ reached, and it expects a violation:
   an acknowledged abort. ADR-080 and ADR-111 accept this case: it costs
   storage, and nothing commits with it.
 - `ReachStagedNotFinalBeforeStage`: the instance knows the identity as final
-  while it holds the membership lock and has a lock member to send.
+  while it holds the membership lock and has a round member to send.
 - `ReachClaimsNotPreemptedInDoubt`: a local wound lands while the gate CAS is
   in doubt.
 - `ReachClaimsNotReclaimedCommit` and `ReachClaimsNotReclaimedAbort`: GC
@@ -189,6 +189,28 @@ reached, and it expects a violation:
   structural intent, or a worker that changes the node.
 - Without cancellation, the owner never closes with `WoundIfPresent`. The
   model has the transition, but no run reaches it.
+- Local preemption runs at most once for each identity, and only while
+  admission is open. In the code, `preempt_tx` can run again, also during the
+  owner abort.
+- GC acknowledges a wound for an identity that retired without a record
+  (`acknowledge_retired_wound`). Every identity of the model lists locks or a
+  gate, so it never retires without a record, and the model has no such
+  path.
+- A peer has no final-status cache. When it removes the holds of an
+  abort-side holder, it always removes the membership lock too; the code
+  removes it only when its own CAS changes the key membership.
+- Each identity has one commit pass. The code can replay the body under the
+  same identity after a validation retry.
+- Stage 1 always takes the membership lock, also after another writer created
+  `kw`.
+- A lock round checks `Holds` before the known-final skip, and its give-up
+  path is less conservative than `ever_in_doubt` and the lock timeout of the
+  code.
+- GC releases the locks of a committed identity on the keys that it did not
+  write. `release_changes` in the code removes every hold of the identity on
+  the leaf.
+- The reader's cache keeps the first final status that it reads, so the keep
+  rules of `FinalStatusCache::insert` never apply.
 - A bounded check is not a proof. A bug that needs more than `MaxMsgs`
   mutations is out of reach.
 
@@ -200,9 +222,9 @@ holds after any number of steps on a slice of the model.
 
 ### What is proved
 
-The proof runs on `spec/tla/RecordLifecycle.tla` itself. The constants of
-`spec/apalache/RecordLemmas.cfg` (and `SliceConstInit` in
-`spec/apalache/RecordInd.tla`) choose the slice: one key identity with one
+The proof runs on `spec/tla/RecordLifecycle.tla` itself. `SliceConstants` in
+`spec/apalache/RecordLemmas.tla` chooses the slice. `RecordLemmas.cfg` sets
+the same constants for TLC, and an `ASSUME` fails if they differ: one key identity with one
 lock stage, two keys and the membership lock, its record, the refresher, a
 peer, one other writer, and GC. There is no claim identity, local
 preemption, reader, or directory locker.
@@ -213,16 +235,17 @@ checks:
 
 - `Init => IndInv`;
 - `IndInv /\ A => IndInv'` for each step operator `A_*` in
-  `spec/apalache/RecordInd.tla`. One operator covers one action, or the
+  `spec/apalache/RecordLemmas.tla`. One operator covers one action, or the
   landing of one kind of mutation. `A_Disabled` covers the actions that the
-  constants switch off;
-- that `IndInv` admits each probed state: an adding lock CAS that can land, a
-  deleted record, GC before its delete, a pinned wound, and a commit in
-  flight.
+  constants switch off. TLC checks the action property `StepsCoverNext`: each
+  step of `Next` on the slice is a step of one operator;
+- that `IndInv` admits each probed state (7 probes): an adding lock CAS that
+  can land, a lock of the identity while such a CAS can land, a deleted
+  record, GC before its delete, a pinned wound, and a commit in flight.
 
 The arbitrary state of the step check comes from `Gen`. So the proof covers
-any history, but only states with at most 3 mutations in flight and sets of
-at most 3 elements. The identity is the string `"t1"`.
+the runs that have at most 3 mutations in flight at any time and sets of at
+most 3 elements, with any number of steps. The identity is the string `"t1"`.
 
 The annotated tags `formal-proof-*` mark the commits where `make test-formal`
 and `hack/tla/prove.sh` both passed.
@@ -248,13 +271,16 @@ are the arguments of the protocol:
 
 - `make test-formal` runs `spec/apalache/RecordLemmas.cfg` with TLC. It checks
   that `IndInv` holds in each reachable state of the slice, with
-  `MaxMsgs = 7`, in about 70 seconds. A change that makes a lemma false
-  fails here.
+  `MaxMsgs = 7`, and that the step operators cover `Next`, in about 3
+  minutes. A change that makes a lemma false, or a new action without a step
+  operator, fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
   and the probes, in about 30 seconds.
-- `hack/tla/prove.sh` runs the step check of every step operator. It takes 3
-  to 4 hours on 22 cores with 10 parallel runs. One step takes 20 minutes to 2
-  hours. To check some steps only, name them:
+- `hack/tla/prove.sh` runs the quick checks and the step check of every step
+  operator. It takes 3 to 4 hours on 22 cores with `JOBS=10`. A step with no
+  successor state fails, except `A_Disabled`. One step takes 20 minutes to 2
+  hours alone, and more beside other runs, so `STEP_TIMEOUT` is 4 hours by
+  default. To check some steps only, name them:
   `hack/tla/prove.sh A_OwnerClose A_LandWound`.
 
 After a failed step, `hack/tla/cti.sh ACTION` shows the counterexample to

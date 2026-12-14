@@ -5,15 +5,16 @@
 #
 # Usage:
 #   hack/tla/prove.sh --quick       Type check, Init => IndInv, and the vacuity
-#                                   probes. About 2 minutes.
-#   hack/tla/prove.sh [ACTION...]   The step IndInv /\ ACTION => IndInv' for
-#                                   each A_* operator of RecordInd.tla, or for
-#                                   the ones given. All of them take about 4
-#                                   hours on 22 cores.
+#                                   probes. About 30 seconds.
+#   hack/tla/prove.sh               The quick checks, and the step
+#                                   IndInv /\ A => IndInv' for each step
+#                                   operator A_* of RecordLemmas.tla. About 3 to
+#                                   4 hours on 22 cores with JOBS=10.
+#   hack/tla/prove.sh ACTION...     The step check of the step operators given.
 #
 # Environment:
 #   JOBS            parallel Apalache runs (default 8)
-#   STEP_TIMEOUT    seconds for one run (default 7200)
+#   STEP_TIMEOUT    seconds for one run (default 14400)
 #   APALACHE_HEAP   Java heap of one run (default 4g)
 #
 # Each run writes into target/apalache/runs/<NAME>. After a failed step, run
@@ -59,9 +60,14 @@ check() {
     mkdir -p "$work"
     cp spec/tla/RecordLifecycle.tla spec/apalache/*.tla "$work/"
     (cd "$work" && JVM_ARGS="-Xmx${APALACHE_HEAP:-4g}" \
-        timeout "${STEP_TIMEOUT:-7200}" "$bin" "$@" >out.txt 2>&1) || status=$?
+        timeout "${STEP_TIMEOUT:-14400}" "$bin" "$@" >out.txt 2>&1) || status=$?
     local took="$((SECONDS - start))s"
-    if [[ $status -eq $expected ]]; then
+    # A step with no successor state passes for nothing. Only A_Disabled must
+    # have none.
+    if [[ $status -eq $expected && $name == A_* && $name != A_Disabled ]] &&
+        grep -q 'The outcome is: ExecutionsTooShort' "$work/out.txt"; then
+        echo "FAIL $name: the step has no successor state (see $work/out.txt)"
+    elif [[ $status -eq $expected ]]; then
         echo "ok   $name ($took)"
     elif [[ $status -eq $TIMEOUT ]]; then
         echo "FAIL $name: timeout after $took (see $work/out.txt)"
@@ -88,16 +94,18 @@ if [[ "${1:-}" == --job ]]; then
     exit 0
 fi
 
+quick=(typecheck init)
+for probe in NoState NotLiveAdding NotDeleted NotGcDeleting NotPinnedWound \
+    NotCommitInFlight NotHolderWithLiveAdd; do
+    quick+=("probe-$probe")
+done
 if [[ "${1:-}" == --quick ]]; then
-    jobs=(typecheck init)
-    for probe in NoState NotLiveAdding NotDeleted NotGcDeleting NotPinnedWound \
-        NotCommitInFlight NotHolderWithLiveAdd; do
-        jobs+=("probe-$probe")
-    done
+    jobs=("${quick[@]}")
 elif [[ $# -gt 0 ]]; then
     jobs=("$@")
 else
-    mapfile -t jobs < <(grep -o '^A_[A-Za-z]*' spec/apalache/RecordInd.tla)
+    mapfile -t steps < <(grep -o '^A_[A-Za-z]*' spec/apalache/RecordLemmas.tla)
+    jobs=("${quick[@]}" "${steps[@]}")
 fi
 
 mkdir -p "$dir/runs"

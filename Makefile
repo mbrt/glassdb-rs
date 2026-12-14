@@ -28,8 +28,8 @@ test-bench:
 	cargo test -p glassdb-bench-scale
 	cargo test --workspace --bench '*'
 
-# Check the TLA+ models in spec/tla with TLC (docs/guides/formal-model.md).
-# Needs Java. It is not part of `make test` yet.
+# Check the TLA+ models in spec/tla and spec/apalache with TLC
+# (docs/guides/formal-model.md). Needs Java. It is not part of `make test`.
 test-formal:
 	hack/tla/check.sh
 
