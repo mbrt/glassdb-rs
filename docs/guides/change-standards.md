@@ -139,7 +139,7 @@ These rules add the problems that reviews of GlassDB found most often.
   file, including blank lines and comments, move each one to its own file, for
   example `foo/tests.rs` for `foo.rs`. When one test file covers unrelated
   topics, split it into `foo/tests/<topic>_tests.rs` and keep the shared
-  fixtures in `foo/tests/mod.rs`.
+  fixtures in `foo/tests.rs`.
 
 ## Docs
 
