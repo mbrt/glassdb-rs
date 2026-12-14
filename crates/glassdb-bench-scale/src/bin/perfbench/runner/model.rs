@@ -470,9 +470,9 @@ impl CellSpec {
             if counter.grows_from.is_some() {
                 return Err(format!("the counter pool of {name:?} has rows itself").into());
             }
-            if counter.keys.is_none() || counter.value_bytes < rows::COUNTER_BYTES {
+            if counter.keys.is_none() || counter.value_bytes <= rows::COUNTER_BYTES {
                 return Err(format!(
-                    "the counter pool of {name:?} needs `keys` and `value-bytes` of at least {}",
+                    "the counter pool of {name:?} needs `keys` and `value-bytes` over {}",
                     rows::COUNTER_BYTES
                 )
                 .into());

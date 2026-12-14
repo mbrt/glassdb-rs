@@ -66,8 +66,10 @@ steps = [
   { op = "append", pool = "district", into = ["order", "new-order", "order-line"] },
   { op = "read", pool = "customer", source = { zipf = { theta = 0.8 } } },
   { op = "read", pool = "item", keys = 10, source = { zipf = { theta = 0.8 } } },
-  # About 1% of the order lines are on a remote warehouse, so about 10% of the
-  # orders.
+  # In TPC-C, about 1% of the order lines are on a remote warehouse, so about
+  # 10% of the orders have one. Here all lines of such an order are remote.
+  # Like `remote-pct` of the payment, it has an effect only with more than
+  # one warehouse.
   { op = "read-modify-write", pool = "stock", keys = 10, remote-pct = 10 },
 ]
 

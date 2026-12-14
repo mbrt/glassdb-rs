@@ -2,8 +2,8 @@
 //!
 //! Each row belongs to one key of the counter pool, for example an order line
 //! to its district. The value of a counter key ends with the next sequence
-//! number of its rows, so that other writes of the key can change the start of
-//! the value and keep the counter.
+//! number of its rows. A read-modify-write changes only the first byte of the
+//! value, so it keeps the counter, but a write without a read replaces it.
 
 use glassdb::Error as GError;
 

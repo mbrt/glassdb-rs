@@ -289,7 +289,7 @@ source does not have is an error. The default source is `stripe`.
 ```toml
 [pools.district]
 keys = 10
-value-bytes = 96       # at least 8: the counter is in the last 8 bytes
+value-bytes = 96       # over 8: the counter is in the last 8 bytes
 
 [pools.order-line]
 grows-from = "district"
@@ -306,7 +306,7 @@ it.
 
 The value of a counter key ends with the next sequence number of its rows. A
 `read-modify-write` changes only the first byte of the value, so it keeps the
-counter. The counter starts at the largest `seed-seqs` of the seeded pools of
+counter, but a `write` replaces it. The counter starts at the largest `seed-seqs` of the seeded pools of
 rows that grow from the pool. The seed writes the latest `seed-seqs` sequence
 numbers before that start, so a queue with fewer `seed-seqs` holds the latest
 rows. A counter pool that no shape uses is in the cell when one of its pools

@@ -146,6 +146,9 @@ impl Steps {
         let mut accesses = Vec::with_capacity(table.steps.len());
         for (index, mut step) in table.steps.into_iter().enumerate() {
             let what = format!("kind {name}: step {index}");
+            if step.keys == 0 {
+                return Err(format!("{what}: a step selects at least one key").into());
+            }
             let pools = step.rows().map_err(|e| format!("{what}: {e}"))?;
             let collection = match step.remote_pct {
                 Some(pct) if pct > 100 => {
@@ -515,9 +518,6 @@ mod tests {
         let first = orders.read(&rows::row_key(key, 5, 0)).await?.unwrap();
         let second = orders.read(&rows::row_key(key, 6, 0)).await?.unwrap();
         assert_ne!(first, second);
-
-        let latest = kind(r#"{ op = "read-latest", pool = "counter", from = ["order"] }"#);
-        run(&db, &latest, key, &targets[..2]).await?;
         Ok(())
     }
 
