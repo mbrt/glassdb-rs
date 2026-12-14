@@ -5,6 +5,7 @@ use std::error::Error;
 
 use rand::RngExt;
 use rand::rngs::StdRng;
+use rand_distr::{Distribution, Zipf};
 use serde::Deserialize;
 use toml::Value;
 
@@ -30,6 +31,9 @@ pub(crate) enum SourceSpec {
     },
     /// The first `shared` keys of the pool, then the worker's own block.
     Overlap { shared: usize },
+    /// Any keys of the pool, with Zipf-distributed popularity of exponent
+    /// `theta`. The popular keys are spread over the pool.
+    Zipf { theta: f64 },
 }
 
 /// The sources whose workers divide one pool among them. Workers of other
@@ -93,6 +97,12 @@ struct OverlapParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ZipfParams {
+    theta: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NoParams {}
 
 impl SourceSpec {
@@ -150,6 +160,15 @@ impl SourceSpec {
                     shared: params.shared,
                 }
             }
+            "zipf" => {
+                let params: ZipfParams = typed(&params, &what)?;
+                if !(params.theta.is_finite() && params.theta >= 0.0) {
+                    return Err("theta must be 0 or more".into());
+                }
+                Self::Zipf {
+                    theta: params.theta,
+                }
+            }
             other => return Err(format!("unknown key source {other:?}").into()),
         })
     }
@@ -158,7 +177,9 @@ impl SourceSpec {
         match self {
             Self::Stripe { .. } | Self::Adjacent => Family::Owned,
             Self::Overlap { .. } => Family::Overlap,
-            Self::Pool | Self::Index { .. } | Self::Sequence { .. } => Family::Free,
+            Self::Pool | Self::Index { .. } | Self::Sequence { .. } | Self::Zipf { .. } => {
+                Family::Free
+            }
         }
     }
 
@@ -169,7 +190,7 @@ impl SourceSpec {
             Self::Index { keys } => keys.iter().max().map(|max| max + 1),
             Self::Sequence { start, count, .. } => Some(start + count),
             Self::Overlap { shared } => Some(shared + workers * keys.saturating_sub(*shared)),
-            Self::Stripe { .. } | Self::Pool | Self::Adjacent => None,
+            Self::Stripe { .. } | Self::Pool | Self::Adjacent | Self::Zipf { .. } => None,
         }
     }
 
@@ -192,7 +213,7 @@ impl SourceSpec {
                     .into());
                 }
             }
-            Self::Pool => {}
+            Self::Pool | Self::Zipf { .. } => {}
             Self::Index { keys: indices } => {
                 if let Some(&max) = indices.iter().max().filter(|&&max| max >= pool) {
                     return Err(format!("index key {max} is outside a pool of {pool} keys").into());
@@ -292,6 +313,7 @@ impl WorkerKeys {
                 let block = shared + self.slot * own;
                 (0..*shared).chain(block..block + own).collect()
             }
+            SourceSpec::Zipf { theta } => pick_zipf(rng, self.pool_size, *theta, self.count),
         }
     }
 
@@ -325,6 +347,31 @@ fn pick(
         selected.insert(rng.random_range(0..members));
     }
     let mut selected: Vec<_> = selected.into_iter().map(index).collect();
+    selected.sort_unstable();
+    selected
+}
+
+/// Spreads the ranks of a Zipf distribution over a pool, so that the popular
+/// keys do not share leaves. A prime above every pool size is coprime to the
+/// size, so the map is a permutation of the pool.
+const ZIPF_SPREAD: u128 = 2_147_483_647;
+
+/// Picks `count` distinct indices of a pool of `pool_size` keys, each by a
+/// Zipf draw of its rank.
+///
+/// A pool with fewer keys than `count` gives all its keys.
+fn pick_zipf(rng: &mut StdRng, pool_size: usize, theta: f64, count: usize) -> Vec<usize> {
+    let count = count.min(pool_size).max(1);
+    if count >= pool_size {
+        return (0..pool_size).collect();
+    }
+    let zipf = Zipf::new(pool_size as f64, theta).expect("checked zipf parameters");
+    let mut selected = HashSet::with_capacity(count);
+    while selected.len() < count {
+        let rank = zipf.sample(rng) as u128 - 1;
+        selected.insert((rank * ZIPF_SPREAD % pool_size as u128) as usize);
+    }
+    let mut selected: Vec<_> = selected.into_iter().collect();
     selected.sort_unstable();
     selected
 }
@@ -403,6 +450,28 @@ mod tests {
     }
 
     #[test]
+    fn zipf_keys_are_distinct_and_skewed() {
+        let pool = 1000;
+        let worker = source("{ zipf = { theta = 1.2 } }").worker(pool, 0, 1, 10);
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut hits = vec![0u32; pool];
+        for round in 0..500 {
+            let keys = worker.select(&mut rng, round);
+            assert_eq!(keys.len(), 10);
+            assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+            for key in keys {
+                hits[key] += 1;
+            }
+        }
+        // Under a uniform choice, the 10 most popular keys of 1,000 would
+        // get about 1% of the picks.
+        hits.sort_unstable_by(|a, b| b.cmp(a));
+        let top: u32 = hits[..10].iter().sum();
+        let all: u32 = hits.iter().sum();
+        assert!(top * 5 > all, "top 10 keys got {top} of {all} picks");
+    }
+
+    #[test]
     fn invalid_sources_are_rejected() {
         assert!(source("{ stripe = {} }").check(10, 4, 5).is_err());
         assert!(
@@ -411,6 +480,9 @@ mod tests {
                 .is_err()
         );
         assert!(source("{ index = { keys = [5] } }").check(5, 1, 1).is_err());
+        let table: toml::value::Table =
+            toml::from_str("source = { zipf = { theta = -1.0 } }").unwrap();
+        assert!(SourceSpec::from_value(table.get("source")).is_err());
         let table: toml::value::Table = toml::from_str("source = { pool = { x = 1 } }").unwrap();
         assert!(SourceSpec::from_value(table.get("source")).is_err());
     }

@@ -22,7 +22,7 @@ Raw backend latency is measured by `backendbench`, in the same crate.
    | Part | What it does | Built-in parts |
    | --- | --- | --- |
    | Kind (`runner/kinds.rs`) | Runs one transaction with the selected keys. | `read-modify-write`, `read`, `write`, `scan`, `create-delete`, `delete` |
-   | Key source (`runner/sources.rs`) | Selects the keys of one transaction. | `stripe`, `pool`, `adjacent`, `index`, `sequence`, `overlap` |
+   | Key source (`runner/sources.rs`) | Selects the keys of one transaction. | `stripe`, `pool`, `adjacent`, `index`, `sequence`, `overlap`, `zipf` |
    | End condition (`runner/until.rs`) | Decides when a measurement ends. | `converged`, `duration`, `passes` |
    | Axis generator | Gives the values of a coupled axis. | none |
 
@@ -234,6 +234,7 @@ size, so the seed writes the values that a scenario needs.
 | `index` | `keys` (list of indices) | Always these keys. |
 | `sequence` | `start`, `count`, `order` | One key at a time, in a fixed order over keys `start` to `start + count - 1`. One pass is all of them. `order = "ascending"` or `"alternate-halves"`, which alternates between the lower half and the upper half. |
 | `overlap` | `shared` | The first `shared` keys of the pool, which all workers share, then the worker's own block of `keys - shared` keys. |
+| `zipf` | `theta` | From all keys of the pool. The popularity of the keys follows a Zipf distribution with exponent `theta`, so a few keys get most transactions. `theta = 0` is uniform. A fixed permutation spreads the popular keys over the pool, so that they do not share leaves. |
 
 A shape has `kind`, `pool`, `source`, and the parameters of its kind. A
 parameter that the kind or the source does not have is an error. The default
