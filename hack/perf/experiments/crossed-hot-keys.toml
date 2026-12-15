@@ -1,0 +1,57 @@
+# Transactions that write two contended keys of one database instance: the
+# hot key, and one key of a small shared pool. This is the essence of the
+# payments and the new orders of order-entry, which write a district, and read
+# or write the warehouse.
+#
+# With `writers`, 18 workers write the hot key, so at most one commits at a
+# time. With `mixed`, 9 of them only read the hot key. The axis `shared` sets
+# the keys of the shared pool. With 1 or 10 shared keys, `mixed` commits fewer
+# transactions than `writers`, although half of its transactions do not write
+# the hot key. With 100 shared keys, it commits more.
+tags = ["extra", "area/contention"]
+
+[pools.hot]
+keys = 1
+
+[pools.shared]
+keys = 10
+
+[shapes.writer]
+ops = [
+  { op = "read-modify-write", pool = "hot" },
+  { op = "read-modify-write", pool = "shared" },
+]
+
+[shapes.reader]
+ops = [
+  { op = "read", pool = "hot" },
+  { op = "read-modify-write", pool = "shared" },
+]
+
+[workloads.writers.groups.all]
+shapes = { writer = 18 }
+
+[workloads.mixed.groups.all]
+shapes = { writer = 9, reader = 9 }
+
+[cell]
+workload = "writers"
+databases = 1
+collections = 1
+
+[cell.measure]
+until = "duration"
+duration = "20s"
+
+[[axes]]
+name = "shared"
+start = "seed"
+values = [
+  { label = "1", set = { "pools.shared.keys" = 1 } },
+  { label = "10", set = { "pools.shared.keys" = 10 } },
+  { label = "100", set = { "pools.shared.keys" = 100 } },
+]
+
+[[axes]]
+path = "cell.workload"
+values = ["writers", "mixed"]

@@ -1,0 +1,58 @@
+# A queue of rows for each of 10 counter keys. A taker takes the first row of
+# each queue in one transaction, while 9 appenders add rows at the ends of the
+# queues. This is the essence of the deliveries and the new orders of
+# order-entry.
+#
+# The taker scans for the first row of each queue. A scan conflicts with the
+# creates of keys in the leaves that it covers, and the last rows of one queue
+# sort next to the first row of the next, so the appends conflict with the
+# taker. With `both`, the taker commits fewer transactions than with `take`,
+# for both lengths of the axis `queue`: a longer queue does not remove the
+# conflict.
+tags = ["extra", "area/contention"]
+
+[pools.counter]
+keys = 10
+value-bytes = 16
+
+[pools.queue]
+grows-from = "counter"
+seed-seqs = 20
+value-bytes = 8
+
+[shapes.append]
+ops = [{ op = "append", pool = "counter", into = ["queue"] }]
+
+[shapes.take]
+ops = [{ op = "take-first", pool = "counter", keys = 10, queue = "queue" }]
+
+[workloads.take.groups.all]
+shapes = { take = 1 }
+
+[workloads.both.groups.taker]
+shapes = { take = 1 }
+
+[workloads.both.groups.appenders]
+shapes = {}
+loads = { append = 9 }
+
+[cell]
+workload = "take"
+databases = 1
+collections = 1
+
+[cell.measure]
+until = "duration"
+duration = "60s"
+
+[[axes]]
+name = "queue"
+start = "seed"
+values = [
+  { label = "short", set = { "pools.queue.seed-seqs" = 200 } },
+  { label = "long", set = { "pools.queue.seed-seqs" = 2000 } },
+]
+
+[[axes]]
+path = "cell.workload"
+values = ["take", "both"]
