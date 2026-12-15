@@ -42,8 +42,6 @@ kind replaces the CPU time, so the absolute values differ from real time. The
 CPU of each database instance saturates at 32 model cores, so `workers` shows
 no CPU saturation below 32 workers of each instance (see `--time=virtual` in
 the crate README).
-In real time, a cell of `open-in-body` with one database instance can miss the
-cell completion deadline, and the run then stops.
 
 | Experiment | What it measures |
 | --- | --- |
@@ -56,6 +54,9 @@ cell completion deadline, and the run then stops.
 | `structural-rounds` | How the splits and merges of one database instance affect its coordinator rounds on the same leaves: a grower creates keys until the leaves split, then a shrinker deletes them until the leaves merge, while four writers update one key each. A round that loses its leaf CAS to a structural change shows in the coordinator CAS retries. Its splits and merges vary between runs, so it is not a `ci/counters` experiment. |
 | `membership-churn` | Creates and deletes of keys in one leaf, with direct and locked commits, while another instance scans the leaf. |
 | `mixed` | Four shapes (`rw-single`, `rw-many`, `ro-single`, `ro-multi`) at the same time, with low and high conflict, at five collection affinities. |
+| `crossed-hot-keys` | Transactions that write two contended keys: one hot key, and one key of a pool of 1 or 100 shared keys. 18 workers write the hot key, or 9 write it and 9 only read it. With 1 shared key, the mixed cell commits fewer transactions than the writers alone. With 100 shared keys, it commits more. |
+| `writes-without-growth` | Writes that add no keys to two seeded pools of 10,000 keys, with direct and locked commits, and 1 or 3 workers. After the seed has split its leaves and become quiet, the writes split about as many leaves again. The warm-up record shows these splits. With one worker, the warm-up ends before they stop, so the measurement has their tail. |
+| `queue` | A taker that takes the first row of 10 queues in one transaction, alone or while 9 appenders add rows at the ends of the queues, with a short and a long queue. The appends conflict with the scans of the taker, for both lengths. |
 | `workers` | The worker grid of the canonical plots: 1 to 200 workers per shape. Each count starts from the seed. |
 | `stale-reads` | The stale-read grid of the canonical plots, on one database instance: each transaction picks one of 5 collections of 4,100 keys at random, so that no collection goes past the S3 write limit of one prefix. `rw-single` and `rw-many` with 1, 50, 100, and 200 workers each give the load, and one worker for each read-only shape of one and of ten keys reads with `Database::tx`, with a stale view for each transaction, or with one stale view for the worker (`StaleDatabaseView::read_tx`, 5 s bound). Three more workers scan 640 keys in the same three ways; the canonical plots do not show them. |
 | `stale-reads-scaling` | Stale read-only transactions of one key with a new view for each transaction (`stale-single`), 1, 4, 16, and 64 workers on one database instance, beside the writer of `stale-reads-single`. The readers use cached leaf states only, so in real time it shows how the read path scales across the cores of the host, and in virtual time the model cores of the instance cap it. |

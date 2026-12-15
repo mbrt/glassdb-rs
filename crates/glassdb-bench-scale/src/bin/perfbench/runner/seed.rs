@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::super::attempts::AttemptCounter;
 use super::super::backend::{Factory, ForkableBackend};
 use super::model::{CellSpec, DatabaseOptions, PoolSpec, SeedSpec};
+use super::rows;
 
 /// The keys that one seed transaction writes.
 const SEED_BATCH: usize = 64;
@@ -292,7 +293,6 @@ async fn seed(
 
 async fn write_pools(db: &Database, cell: &CellSpec) -> Result<(), GError> {
     for (name, pool) in &cell.pools {
-        let keys = pool.keys.unwrap_or(0);
         for index in 0..cell.collections {
             let path = collection_path(name, index);
             let collection = db
@@ -302,13 +302,14 @@ async fn write_pools(db: &Database, cell: &CellSpec) -> Result<(), GError> {
             if !pool.seeded {
                 continue;
             }
-            let value = vec![0x5a; pool.value_bytes];
-            let mut start = 0;
-            while start < keys {
-                let end = (start + SEED_BATCH).min(keys);
-                let batch: Vec<Vec<u8>> = (start..end).map(|index| pool.key(index)).collect();
+            let keys = seed_keys(cell, pool);
+            let mut value = vec![0x5a; pool.value_bytes];
+            if cell.counts(name) {
+                value = rows::with_counter(value, cell.counter_start(name));
+            }
+            for batch in keys.chunks(SEED_BATCH) {
                 let collection = &collection;
-                let (batch, value) = (&batch, &value);
+                let value = &value;
                 db.tx(|tx| async move {
                     for key in batch {
                         tx.write(collection, key, value)?;
@@ -316,11 +317,33 @@ async fn write_pools(db: &Database, cell: &CellSpec) -> Result<(), GError> {
                     Ok(())
                 })
                 .await?;
-                start = end;
             }
         }
     }
     Ok(())
+}
+
+/// Returns the keys that the seed writes in each collection of `pool`. A pool
+/// of rows has the latest `seed-seqs` sequence numbers before the start of its
+/// counter, for each counter key.
+fn seed_keys(cell: &CellSpec, pool: &PoolSpec) -> Vec<Vec<u8>> {
+    let Some(counter) = &pool.grows_from else {
+        return (0..pool.keys.unwrap_or(0))
+            .map(|index| pool.key(index))
+            .collect();
+    };
+    let counters = &cell.pools[counter];
+    let start = cell.counter_start(counter);
+    let seqs = start.saturating_sub(pool.seed_seqs)..start;
+    (0..counters.keys.unwrap_or(0))
+        .map(|index| counters.key(index))
+        .flat_map(|key| {
+            seqs.clone().flat_map(move |seq| {
+                let key = key.clone();
+                (0..pool.rows).map(move |row| rows::row_key(&key, seq, row))
+            })
+        })
+        .collect()
 }
 
 pub(crate) async fn shutdown(db: &Database, drain_timeout: Duration) -> Result<(), GError> {

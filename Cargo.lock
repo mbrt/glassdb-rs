@@ -1625,6 +1625,7 @@ dependencies = [
  "indexmap",
  "mimalloc",
  "rand 0.10.1",
+ "rand_distr",
  "serde",
  "serde_json",
  "tokio",
@@ -1685,6 +1686,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "glassdb-example-tpcc"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "futures",
+ "glassdb",
+ "rand 0.10.1",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

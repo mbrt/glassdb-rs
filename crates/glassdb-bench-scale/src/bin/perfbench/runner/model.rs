@@ -12,6 +12,7 @@ use toml::value::Table;
 
 use super::config::{duration, typed};
 use super::kinds::{self, Kind};
+use super::rows;
 use super::sources::{self, SourceSpec};
 use super::until::Until;
 
@@ -50,6 +51,18 @@ pub(crate) struct PoolSpec {
     /// so that a pool splits with fewer keys.
     #[serde(default)]
     pub(crate) key_bytes: usize,
+    /// The counter pool of a pool of rows. Each row belongs to one key of the
+    /// counter pool, and each append takes the next sequence number of that
+    /// key. A pool of rows has no `keys`.
+    #[serde(default)]
+    pub(crate) grows_from: Option<String>,
+    /// The sequence numbers of each counter key that the seed writes: the
+    /// latest ones before the start of the counter.
+    #[serde(default)]
+    pub(crate) seed_seqs: u64,
+    /// The rows of each sequence number.
+    #[serde(default = "one_row")]
+    pub(crate) rows: u16,
 }
 
 /// Database instances that run the same shapes.
@@ -67,12 +80,39 @@ pub(crate) struct GroupSpec {
 pub(crate) struct ShapeSpec {
     pub(crate) name: String,
     pub(crate) kind: Arc<dyn Kind>,
-    pub(crate) pool: String,
-    pub(crate) source: SourceSpec,
+    /// The pools of each transaction, in the order that the kind uses them.
+    pub(crate) accesses: Vec<AccessSpec>,
     pub(crate) workers: usize,
     /// Whether the result has the shape, and the end condition waits for it.
     /// A shape of `loads` only gives load.
     pub(crate) measured: bool,
+}
+
+/// One pool of the transactions of a shape, and how each transaction selects
+/// its keys of the pool.
+#[derive(Debug, Clone)]
+pub(crate) struct AccessSpec {
+    pub(crate) pool: String,
+    pub(crate) source: SourceSpec,
+    /// The keys that each transaction selects. With none, the access gives
+    /// only the collections of its pool, and `source` selects nothing.
+    pub(crate) keys: usize,
+    pub(crate) collection: CollectionChoice,
+    /// The consecutive collections of its pool that the access uses, from the
+    /// collection of `collection` on.
+    pub(crate) collections: usize,
+}
+
+/// The collection of its pool that an access uses in one transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollectionChoice {
+    /// The collection of the transaction, which the cell affinity selects.
+    Transaction,
+    /// In this percent of the transactions another collection, at random, and
+    /// otherwise the collection of the transaction.
+    Remote(u8),
+    /// The collection of the earlier access with this index.
+    Access(usize),
 }
 
 /// The parameters of the seed.
@@ -316,14 +356,28 @@ impl CellSpec {
         let pool_tables = section("pools");
         let mut pools = IndexMap::new();
         for shape in groups.iter().flat_map(|group| &group.shapes) {
-            if pools.contains_key(&shape.pool) {
-                continue;
+            for access in &shape.accesses {
+                if pools.contains_key(&access.pool) {
+                    continue;
+                }
+                let value = pool_tables.get(&access.pool).ok_or_else(|| {
+                    format!("shape {}: unknown pool {:?}", shape.name, access.pool)
+                })?;
+                let pool: PoolSpec = typed(value, &format!("pools.{}", access.pool))?;
+                pools.insert(access.pool.clone(), pool);
             }
+        }
+        let counters: Vec<String> = pools
+            .values()
+            .filter_map(|pool| pool.grows_from.clone())
+            .filter(|counter| !pools.contains_key(counter))
+            .collect();
+        for counter in counters {
             let value = pool_tables
-                .get(&shape.pool)
-                .ok_or_else(|| format!("shape {}: unknown pool {:?}", shape.name, shape.pool))?;
-            let pool: PoolSpec = typed(value, &format!("pools.{}", shape.pool))?;
-            pools.insert(shape.pool.clone(), pool);
+                .get(&counter)
+                .ok_or_else(|| format!("unknown counter pool {counter:?}"))?;
+            let pool: PoolSpec = typed(value, &format!("pools.{counter}"))?;
+            pools.insert(counter, pool);
         }
         let mut spec = Self {
             pools,
@@ -352,27 +406,34 @@ impl CellSpec {
     /// Returns the workers that select keys of `pool` with a source of
     /// `family`, in the order of the groups, shapes, and workers.
     pub(crate) fn source_workers(&self, pool: &str, family: sources::Family) -> usize {
+        self.accesses()
+            .filter(|(_, access)| access.pool == pool && access.source.family() == family)
+            .map(|(shape, _)| shape.workers)
+            .sum()
+    }
+
+    /// Returns each shape of the cell with each of its accesses.
+    fn accesses(&self) -> impl Iterator<Item = (&ShapeSpec, &AccessSpec)> {
         self.groups
             .iter()
             .flat_map(|group| &group.shapes)
-            .filter(|shape| shape.pool == pool && shape.source.family() == family)
-            .map(|shape| shape.workers)
-            .sum()
+            .flat_map(|shape| shape.accesses.iter().map(move |access| (shape, access)))
     }
 
     fn resolve_pool_sizes(&mut self) -> Result<(), Box<dyn Error>> {
         let names: Vec<String> = self.pools.keys().cloned().collect();
         for name in names {
-            if self.pools[&name].keys.is_some() {
+            let pool = &self.pools[&name];
+            if pool.keys.is_some() || pool.grows_from.is_some() {
                 continue;
             }
             let mut size = None;
-            for shape in self.groups.iter().flat_map(|group| &group.shapes) {
-                if shape.pool != name {
+            for (_, access) in self.accesses() {
+                if access.pool != name || access.keys == 0 {
                     continue;
                 }
-                let workers = self.source_workers(&name, shape.source.family());
-                if let Some(needed) = shape.source.pool_size(shape.kind.keys(), workers) {
+                let workers = self.source_workers(&name, access.source.family());
+                if let Some(needed) = access.source.pool_size(access.keys, workers) {
                     size = Some(size.unwrap_or(0usize).max(needed));
                 }
             }
@@ -401,16 +462,74 @@ impl CellSpec {
         {
             return Err(format!("workload {:?} has no workers", self.params.workload).into());
         }
+        for (name, pool) in &self.pools {
+            let Some(counter) = &pool.grows_from else {
+                continue;
+            };
+            let counter = &self.pools[counter];
+            if pool.keys.is_some() {
+                return Err(format!("pool {name:?} has rows, so it has no `keys`").into());
+            }
+            if counter.grows_from.is_some() {
+                return Err(format!("the counter pool of {name:?} has rows itself").into());
+            }
+            if counter.keys.is_none() || counter.value_bytes <= rows::COUNTER_BYTES {
+                return Err(format!(
+                    "the counter pool of {name:?} needs `keys` and `value-bytes` over {}",
+                    rows::COUNTER_BYTES
+                )
+                .into());
+            }
+        }
         for shape in self.groups.iter().flat_map(|group| &group.shapes) {
-            let pool = self.pool_size(&shape.pool);
-            let workers = self.source_workers(&shape.pool, shape.source.family());
+            let pools: Vec<&PoolSpec> = shape
+                .accesses
+                .iter()
+                .map(|access| &self.pools[&access.pool])
+                .collect();
             shape
+                .kind
+                .check(&pools)
+                .map_err(|error| format!("shape {}: {error}", shape.name))?;
+        }
+        for (shape, access) in self.accesses() {
+            if access.keys == 0 {
+                continue;
+            }
+            if self.pools[&access.pool].grows_from.is_some() {
+                return Err(format!(
+                    "shape {}: a pool of rows has no keys to select: {:?}",
+                    shape.name, access.pool
+                )
+                .into());
+            }
+            let pool = self.pool_size(&access.pool);
+            let workers = self.source_workers(&access.pool, access.source.family());
+            access
                 .source
-                .check(pool, shape.kind.keys(), workers)
+                .check(pool, access.keys, workers)
                 .map_err(|error| format!("shape {}: {error}", shape.name))?;
         }
         Until::from_value(&self.params.measure.until)?;
         Ok(())
+    }
+
+    /// Returns whether `pool` is the counter pool of a pool of rows.
+    pub(crate) fn counts(&self, pool: &str) -> bool {
+        self.pools
+            .values()
+            .any(|rows| rows.grows_from.as_deref() == Some(pool))
+    }
+
+    /// Returns the first sequence number that the appends of the counter pool
+    /// `counter` take: the seed writes the ones before it.
+    pub(crate) fn counter_start(&self, counter: &str) -> u64 {
+        self.pools
+            .values()
+            .filter(|pool| pool.seeded && pool.grows_from.as_deref() == Some(counter))
+            .map(|pool| pool.seed_seqs)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Returns the resolved size of `pool`.
@@ -429,27 +548,40 @@ impl ShapeSpec {
         measured: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let mut params = table.clone();
-        let kind_name = params
-            .remove("kind")
-            .and_then(|value| value.as_str().map(str::to_string))
-            .ok_or_else(|| format!("shape {name}: `kind` must be a string"))?;
-        let pool = params
-            .remove("pool")
-            .and_then(|value| value.as_str().map(str::to_string));
-        let source = params.remove("source");
-        let pool = workload_pool
-            .map(str::to_string)
-            .or(pool)
-            .ok_or_else(|| format!("shape {name}: `pool` must be a string"))?;
-        let source = workload_source.cloned().or(source);
-        let kind = kinds::build(&kind_name, params).map_err(|e| format!("shape {name}: {e}"))?;
-        let source = sources::SourceSpec::from_value(source.as_ref())
-            .map_err(|e| format!("shape {name}: {e}"))?;
+        let (kind, accesses) = if params.contains_key("ops") {
+            let given = ["kind", "pool", "source"]
+                .into_iter()
+                .any(|key| params.contains_key(key));
+            if given || workload_pool.is_some() || workload_source.is_some() {
+                return Err(format!(
+                    "shape {name}: a shape with `ops` gives its own pools and sources"
+                )
+                .into());
+            }
+            kinds::build_ops("ops", params).map_err(|e| format!("shape {name}: {e}"))?
+        } else {
+            let kind_name = params
+                .remove("kind")
+                .and_then(|value| value.as_str().map(str::to_string))
+                .ok_or_else(|| format!("shape {name}: `kind` or `ops` must be given"))?;
+            let pool = params
+                .remove("pool")
+                .and_then(|value| value.as_str().map(str::to_string));
+            let source = params.remove("source");
+            let pool = workload_pool
+                .map(str::to_string)
+                .or(pool)
+                .ok_or_else(|| format!("shape {name}: `pool` must be a string"))?;
+            let source = workload_source.cloned().or(source);
+            let source = sources::SourceSpec::from_value(source.as_ref())
+                .map_err(|e| format!("shape {name}: {e}"))?;
+            kinds::build(&kind_name, params, pool, source)
+                .map_err(|e| format!("shape {name}: {e}"))?
+        };
         Ok(Self {
             name: name.to_string(),
             kind,
-            pool,
-            source,
+            accesses,
             workers,
             measured,
         })
@@ -523,6 +655,10 @@ fn quiet<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Dur
     glassdb_bench_scale::parse_duration(&text)
         .map(Some)
         .map_err(serde::de::Error::custom)
+}
+
+fn one_row() -> u16 {
+    1
 }
 
 fn yes() -> bool {

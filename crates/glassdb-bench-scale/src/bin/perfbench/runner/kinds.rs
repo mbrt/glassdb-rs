@@ -4,14 +4,18 @@ use std::error::Error;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use futures::future::join_all;
-use glassdb::{Collection, Database, Error as GError, KeyScan, StaleDatabaseView};
+use glassdb::{Collection, Database, Error as GError, StaleDatabaseView};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use toml::Value;
 use toml::value::Table;
 
-use super::model::PoolSpec;
+use super::model::{AccessSpec, CollectionChoice, PoolSpec};
+use super::sources::SourceSpec;
+
+mod ops;
+
+use ops::Ops;
 
 /// The units of CPU work of each key that a transaction writes, its read
 /// included. They keep a written key at 80 µs, the first-order value of its
@@ -19,17 +23,30 @@ use super::model::PoolSpec;
 const WRITE_CPU_UNITS: usize = 20;
 
 /// The inputs of one transaction.
-pub(crate) struct Op<'a> {
+pub(crate) struct Input<'a> {
     pub(crate) db: &'a Database,
-    /// The collections of the transaction, from the selected one on.
-    pub(crate) collections: &'a [Collection],
-    pub(crate) keys: &'a [Vec<u8>],
-    pub(crate) pool: &'a PoolSpec,
+    /// One access for each access of the shape, in its order.
+    pub(crate) accesses: &'a [Access<'a>],
     /// The transactions of the worker before this one in the cell.
     pub(crate) round: u64,
     /// The stale view of the worker on `db`, which a kind creates in its
     /// first transaction and uses in each later one on the same instance.
     pub(crate) view: &'a OnceLock<StaleDatabaseView>,
+}
+
+/// The selected collections and keys of one pool of a transaction.
+pub(crate) struct Access<'a> {
+    /// The collections of the pool, from the selected one on.
+    pub(crate) collections: &'a [Collection],
+    pub(crate) keys: &'a [Vec<u8>],
+    pub(crate) pool: &'a PoolSpec,
+}
+
+impl<'a> Input<'a> {
+    /// Returns the first access, the only one of a kind on one pool.
+    pub(crate) fn first(&self) -> &Access<'a> {
+        &self.accesses[0]
+    }
 }
 
 /// What one transaction of a shape does, with the parameters of the kind.
@@ -38,22 +55,22 @@ pub(crate) trait Kind: Send + Sync {
     /// The keys of one transaction.
     fn keys(&self) -> usize;
 
-    /// The units of CPU work of one transaction on `pool`, which virtual
-    /// time charges in model time (`TransactionCpu`). The default is one for
-    /// each key, as a read of a key costs. A first-order approximation is
-    /// enough.
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
+    /// The units of CPU work of one transaction on `pools`, the pools of
+    /// the accesses of its shape, which virtual time charges in model time
+    /// (`TransactionCpu`). The default is one for each key, as a read of a key
+    /// costs. A first-order approximation is enough.
+    fn cpu_units(&self, _pools: &[PoolSpec]) -> usize {
         self.keys()
-    }
-
-    /// The collections of one transaction.
-    fn collections(&self) -> usize {
-        1
     }
 
     /// The consecutive transactions of a worker that use the same keys.
     fn repeats(&self) -> u64 {
         1
+    }
+
+    /// Checks the kind against `pools`, the pools of its accesses.
+    fn check(&self, _pools: &[&PoolSpec]) -> Result<(), Box<dyn Error>> {
+        Ok(())
     }
 
     /// Whether each transaction runs on a new database instance. The runner
@@ -64,24 +81,45 @@ pub(crate) trait Kind: Send + Sync {
     }
 
     /// Runs one transaction.
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError>;
+    async fn run(&self, input: &Input<'_>) -> Result<(), GError>;
 }
 
-/// Returns the kind `name` with the parameters in `params`.
-pub(crate) fn build(name: &str, params: Table) -> Result<Arc<dyn Kind>, Box<dyn Error>> {
+/// A kind, and the accesses of the transactions of its shape.
+pub(crate) type Built = (Arc<dyn Kind>, Vec<AccessSpec>);
+
+/// Returns the kind `name` with the parameters in `params` on `pool`, and the
+/// accesses of its transactions: the kind `ops` gives its own, and the other
+/// kinds have one access on `pool` with `source`.
+pub(crate) fn build(
+    name: &str,
+    params: Table,
+    pool: String,
+    source: SourceSpec,
+) -> Result<Built, Box<dyn Error>> {
     let params = Value::Table(params);
-    Ok(match name {
-        "read-modify-write" => Arc::new(parse::<ReadModifyWrite>(&params, name)?),
-        "read" => Arc::new(Read::parse(&params, name)?),
-        "write" => Arc::new(parse::<Write>(&params, name)?),
-        "scan" => Arc::new(Scan::parse(&params, name)?),
-        "create-delete" => Arc::new(parse::<CreateDelete>(&params, name)?),
-        "delete" => Arc::new(parse::<Delete>(&params, name)?),
-        other => match crate::scenarios::kind(other, &params)? {
-            Some(kind) => kind,
-            None => return Err(format!("unknown kind {other:?}").into()),
-        },
-    })
+    if let Some(ops) = Ops::shorthand(name, &params, pool.clone(), source.clone())? {
+        let accesses = ops.accesses();
+        return Ok((Arc::new(ops), accesses));
+    }
+    let Some(kind) = crate::scenarios::kind(name, &params)? else {
+        return Err(format!("unknown kind {name:?}").into());
+    };
+    let access = AccessSpec {
+        pool,
+        source,
+        keys: kind.keys(),
+        collection: CollectionChoice::Transaction,
+        collections: 1,
+    };
+    Ok((kind, vec![access]))
+}
+
+/// Returns the kind of a shape with the table `ops` and the other parameters
+/// in `params`, and the accesses of its transactions.
+pub(crate) fn build_ops(name: &str, params: Table) -> Result<Built, Box<dyn Error>> {
+    let ops = Ops::parse(&Value::Table(params), name)?;
+    let accesses = ops.accesses();
+    Ok((Arc::new(ops), accesses))
 }
 
 /// Parses the parameters of a kind, and rejects unknown ones.
@@ -92,38 +130,6 @@ pub(crate) fn parse<T: DeserializeOwned>(params: &Value, name: &str) -> Result<T
         .map_err(|e| format!("kind {name}: {e}").into())
 }
 
-/// Reads `keys` keys and writes each of them.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct ReadModifyWrite {
-    keys: usize,
-    /// The size of each written value. The default is the value size of the
-    /// pool.
-    #[serde(default)]
-    value_bytes: Option<usize>,
-    #[serde(default = "one")]
-    collections: usize,
-    /// Open each collection by name in the transaction body, so that the
-    /// transaction also reads the directory of the root collection.
-    #[serde(default)]
-    open_in_body: bool,
-}
-
-/// A serializable read of `keys` keys.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-pub(crate) struct Read {
-    keys: usize,
-    /// Run a stale read-only transaction with this bound (ADR-097), in place
-    /// of `Database::tx`.
-    #[serde(default, deserialize_with = "optional_duration")]
-    staleness: Option<std::time::Duration>,
-    /// The stale view that runs each stale read-only transaction. The
-    /// default is a new view for each transaction.
-    #[serde(default)]
-    view: Option<View>,
-}
-
 /// The stale view of a stale read-only transaction.
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "kebab-case")]
@@ -132,14 +138,6 @@ enum View {
     Call,
     /// One view for all transactions of a worker.
     Worker,
-}
-
-impl Read {
-    fn parse(params: &Value, name: &str) -> Result<Self, Box<dyn Error>> {
-        let read: Self = parse(params, name)?;
-        check_view(name, read.staleness, read.view)?;
-        Ok(read)
-    }
 }
 
 /// Rejects a view without a staleness bound.
@@ -157,7 +155,7 @@ fn check_view(
 /// Runs `body` as a stale read-only transaction with the bound `staleness`,
 /// through the view that `view` selects.
 async fn read_stale<F, Fut>(
-    op: &Op<'_>,
+    input: &Input<'_>,
     staleness: std::time::Duration,
     view: Option<View>,
     body: F,
@@ -167,9 +165,9 @@ where
     Fut: std::future::Future<Output = Result<(), GError>> + Send,
 {
     match view.unwrap_or(View::Call) {
-        View::Call => op.db.stale(staleness).read_tx(body).await,
+        View::Call => input.db.stale(staleness).read_tx(body).await,
         View::Worker => {
-            let view = op.view.get_or_init(|| op.db.stale(staleness));
+            let view = input.view.get_or_init(|| input.db.stale(staleness));
             view.read_tx(body).await
         }
     }
@@ -187,235 +185,6 @@ fn optional_duration<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<std::time::Duration>, D::Error> {
     super::config::duration(deserializer).map(Some)
-}
-
-/// Writes one key without a read.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Write {
-    #[serde(default)]
-    value_bytes: Option<usize>,
-}
-
-/// Scans `span` keys from the selected key, or the whole collection without
-/// a span, in `Database::tx` or in a stale read-only transaction.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Scan {
-    #[serde(default)]
-    span: Option<usize>,
-    /// Run a stale read-only transaction with this bound (ADR-097), in place
-    /// of `Database::tx`.
-    #[serde(default, deserialize_with = "optional_duration")]
-    staleness: Option<std::time::Duration>,
-    /// The stale view that runs each stale read-only transaction. The
-    /// default is a new view for each transaction.
-    #[serde(default)]
-    view: Option<View>,
-}
-
-impl Scan {
-    fn parse(params: &Value, name: &str) -> Result<Self, Box<dyn Error>> {
-        let scan: Self = parse(params, name)?;
-        check_view(name, scan.staleness, scan.view)?;
-        Ok(scan)
-    }
-
-    fn key_scan<'a>(&self, op: &'a Op<'_>) -> KeyScan<'a> {
-        match self.span {
-            None => KeyScan::all(),
-            Some(span) => KeyScan::range(&op.keys[0], &[0xff]).limit(span),
-        }
-    }
-}
-
-/// Deletes the selected key.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Delete {}
-
-/// Creates the selected key, and deletes it in the next transaction.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct CreateDelete {
-    #[serde(default)]
-    value_bytes: Option<usize>,
-    /// Scan the whole collection first, so that the transaction cannot commit
-    /// direct and takes the membership lock of the leaf.
-    #[serde(default)]
-    locked: bool,
-}
-
-#[async_trait]
-impl Kind for ReadModifyWrite {
-    fn keys(&self) -> usize {
-        self.keys
-    }
-
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
-        WRITE_CPU_UNITS * self.keys * self.collections
-    }
-
-    fn collections(&self) -> usize {
-        self.collections
-    }
-
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let size = self.value_bytes.unwrap_or(op.pool.value_bytes);
-        let members: Vec<(&Collection, &Vec<u8>)> = op
-            .collections
-            .iter()
-            .flat_map(|collection| op.keys.iter().map(move |key| (collection, key)))
-            .collect();
-        let members = &members;
-        let names: Vec<&[u8]> = if self.open_in_body {
-            op.collections
-                .iter()
-                .map(|collection| {
-                    collection.name().ok_or_else(|| {
-                        GError::InvalidInput("open-in-body needs named collections".into())
-                    })
-                })
-                .collect::<Result<_, _>>()?
-        } else {
-            Vec::new()
-        };
-        let names = &names;
-        op.db
-            .tx(|tx| async move {
-                let root = tx.root_collection();
-                for name in names {
-                    tx.open_collection(&root, name).await?;
-                }
-                let values = join_all(members.iter().map(|(c, key)| tx.read(c, key))).await;
-                for ((collection, key), value) in members.iter().zip(values) {
-                    tx.write(collection, key, &next_value(value?, size))?;
-                }
-                Ok(())
-            })
-            .await
-    }
-}
-
-#[async_trait]
-impl Kind for Read {
-    fn keys(&self) -> usize {
-        self.keys
-    }
-
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let collection = &op.collections[0];
-        match self.staleness {
-            Some(staleness) => {
-                read_stale(op, staleness, self.view, |tx| async move {
-                    consume(join_all(op.keys.iter().map(|key| tx.read(collection, key))).await)
-                })
-                .await
-            }
-            None => {
-                op.db
-                    .tx(|tx| async move {
-                        consume(join_all(op.keys.iter().map(|key| tx.read(collection, key))).await)
-                    })
-                    .await
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl Kind for Write {
-    fn keys(&self) -> usize {
-        1
-    }
-
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
-        WRITE_CPU_UNITS
-    }
-
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let size = self.value_bytes.unwrap_or(op.pool.value_bytes);
-        op.collections[0]
-            .write(&op.keys[0], &round_value(op.round, size))
-            .await
-    }
-}
-
-#[async_trait]
-impl Kind for Delete {
-    fn keys(&self) -> usize {
-        1
-    }
-
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        op.collections[0].delete(&op.keys[0]).await
-    }
-}
-
-#[async_trait]
-impl Kind for Scan {
-    fn keys(&self) -> usize {
-        1
-    }
-
-    /// One unit for each key of the span, or of the pool for a scan of the
-    /// whole collection.
-    fn cpu_units(&self, pool: &PoolSpec) -> usize {
-        self.span.or(pool.keys).unwrap_or(1)
-    }
-
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let collection = &op.collections[0];
-        let Some(staleness) = self.staleness else {
-            std::hint::black_box(collection.scan_keys(self.key_scan(op)).await?);
-            return Ok(());
-        };
-        read_stale(op, staleness, self.view, |tx| async move {
-            std::hint::black_box(tx.scan_keys(collection, self.key_scan(op)).await?);
-            Ok(())
-        })
-        .await
-    }
-}
-
-#[async_trait]
-impl Kind for CreateDelete {
-    fn keys(&self) -> usize {
-        1
-    }
-
-    fn cpu_units(&self, _pool: &PoolSpec) -> usize {
-        WRITE_CPU_UNITS
-    }
-
-    fn repeats(&self) -> u64 {
-        2
-    }
-
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        let collection = &op.collections[0];
-        let key = &op.keys[0];
-        let create = op.round.is_multiple_of(2);
-        let value = round_value(op.round, self.value_bytes.unwrap_or(op.pool.value_bytes));
-        if !self.locked {
-            return if create {
-                collection.write(key, &value).await
-            } else {
-                collection.delete(key).await
-            };
-        }
-        let value = &value;
-        op.db
-            .tx(|tx| async move {
-                tx.scan_keys(collection, KeyScan::all()).await?;
-                if create {
-                    tx.write(collection, key, value)
-                } else {
-                    tx.delete(collection, key)
-                }
-            })
-            .await
-    }
 }
 
 /// Returns the value that a read-modify-write stores: the read value with its
@@ -446,6 +215,10 @@ fn one() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build(name: &str, params: Table) -> Result<Arc<dyn Kind>, Box<dyn Error>> {
+        super::build(name, params, "pool".into(), SourceSpec::Pool).map(|(kind, _)| kind)
+    }
 
     #[test]
     fn unknown_parameters_of_a_kind_are_rejected() {

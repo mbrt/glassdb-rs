@@ -14,8 +14,8 @@ use rand::{RngExt, SeedableRng};
 use tokio::task::JoinHandle;
 
 use super::Window;
-use super::kinds::{Kind, Op};
-use super::model::{DatabaseOptions, PoolSpec};
+use super::kinds::{Access, Input, Kind};
+use super::model::{CollectionChoice, DatabaseOptions, PoolSpec};
 use super::seed::{open_collections_of, shutdown};
 use super::sources::WorkerKeys;
 use super::until::Until;
@@ -65,7 +65,13 @@ pub(crate) struct ShapeRun {
     /// Whether the result has the shape, and the end condition waits for it.
     pub(crate) measured: bool,
     pub(crate) kind: Arc<dyn Kind>,
-    pub(crate) pool: PoolSpec,
+    /// The pool of each access of the shape.
+    pub(crate) pools: Vec<PoolSpec>,
+    /// The collection that each access uses.
+    pub(crate) choices: Vec<CollectionChoice>,
+    /// The consecutive collections that each access uses, from its chosen
+    /// one on.
+    pub(crate) collections: Vec<usize>,
     pub(crate) bench: Arc<Bench>,
 }
 
@@ -87,17 +93,19 @@ pub(crate) struct Opener {
     pub(crate) breakdown: BackendBreakdownHandle,
     pub(crate) database: String,
     pub(crate) options: DatabaseOptions,
-    pub(crate) pool: String,
+    /// The pool of each access of the shape.
+    pub(crate) pools: Vec<String>,
     pub(crate) collections: usize,
     pub(crate) drain_timeout: Duration,
 }
 
 /// Where a worker runs its transactions.
 pub(crate) enum Target {
-    /// An instance of its group, with its collections of the pool.
+    /// An instance of its group, with its collections of the pool of each
+    /// access.
     Instance {
         db: Database,
-        collections: Arc<[Collection]>,
+        collections: Vec<Arc<[Collection]>>,
     },
     /// A new instance for each transaction.
     Fresh {
@@ -111,7 +119,9 @@ pub(crate) struct Worker {
     pub(crate) shared: Arc<Shared>,
     pub(crate) shape: Arc<ShapeRun>,
     pub(crate) target: Target,
-    pub(crate) keys: WorkerKeys,
+    /// The keys of the worker for each access of the shape, or none for an
+    /// access that selects no keys.
+    pub(crate) keys: Vec<Option<WorkerKeys>>,
     pub(crate) home: usize,
     pub(crate) collections: usize,
     pub(crate) seed: u64,
@@ -239,13 +249,15 @@ impl Worker {
         let repeats = kind.repeats().max(1);
         let pass_len = self
             .keys
-            .pass_len()
+            .iter()
+            .flatten()
+            .find_map(WorkerKeys::pass_len)
             .filter(|_| shared.until.by_passes() && self.shape.measured);
         let mut round = 0u64;
         let mut measured = 0u64;
         let mut pass_start: Option<(Stats, Boundary)> = None;
-        let mut collection = self.home;
-        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut targets = vec![self.home; self.shape.pools.len()];
+        let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
         while !shared.stop.load(Ordering::Relaxed) {
             shared.pause.pass(&shared.stop).await;
             if shared.stop.load(Ordering::Relaxed) {
@@ -254,13 +266,21 @@ impl Worker {
             // Select the inputs outside the measurement, so that their work does
             // not count in the latency.
             if round.is_multiple_of(repeats) {
-                collection =
+                let collection =
                     pick_collection(&mut rng, self.home, self.collections, shared.affinity);
+                targets = pick_targets(&mut rng, collection, self.collections, &self.shape.choices);
                 keys = self
                     .keys
-                    .select(&mut rng, round)
-                    .into_iter()
-                    .map(|index| self.shape.pool.key(index))
+                    .iter()
+                    .zip(&self.shape.pools)
+                    .map(|(keys, pool)| match keys {
+                        Some(keys) => keys
+                            .select(&mut rng, round)
+                            .into_iter()
+                            .map(|index| pool.key(index))
+                            .collect(),
+                        None => Vec::new(),
+                    })
                     .collect();
             }
             let recording = shared.recording.load(Ordering::Relaxed);
@@ -287,8 +307,8 @@ impl Worker {
             }
             let cpu = shared
                 .transaction_cpu
-                .charge(kind.cpu_units(&self.shape.pool), &mut cpu_rng);
-            self.once(bench, collection, &keys, round, recording, cpu)
+                .charge(kind.cpu_units(&self.shape.pools), &mut cpu_rng);
+            self.once(bench, &targets, &keys, round, recording, cpu)
                 .await?;
             round += 1;
             let Some(pass_len) = pass_len.filter(|_| recording) else {
@@ -322,8 +342,8 @@ impl Worker {
     /// Runs one transaction of the shape, then spends `cpu`, the model time
     /// that stands for its CPU work, on a core of its instance. It is in the
     /// measured latency.
-    async fn run_kind(&self, op: &Op<'_>, cpu: Duration) -> Result<(), GError> {
-        let result = self.shape.kind.run(op).await;
+    async fn run_kind(&self, input: &Input<'_>, cpu: Duration) -> Result<(), GError> {
+        let result = self.shape.kind.run(input).await;
         self.cores.spend(cpu).await;
         result
     }
@@ -331,25 +351,23 @@ impl Worker {
     async fn once(
         &self,
         bench: &Bench,
-        collection: usize,
-        keys: &[Vec<u8>],
+        targets: &[usize],
+        keys: &[Vec<Vec<u8>>],
         round: u64,
         recording: bool,
         cpu: Duration,
     ) -> Result<(), GError> {
         match &self.target {
             Target::Instance { db, collections } => {
-                let selected =
-                    select_collections(collections, collection, self.shape.kind.collections());
-                let op = Op {
+                let selected = self.select(collections, targets);
+                let accesses = self.accesses(&selected, keys);
+                let input = Input {
                     db,
-                    collections: &selected,
-                    keys,
-                    pool: &self.shape.pool,
+                    accesses: &accesses,
                     round,
                     view: &self.view,
                 };
-                bench.measure(|| self.run_kind(&op, cpu)).await
+                bench.measure(|| self.run_kind(&input, cpu)).await
             }
             Target::Fresh { opener, own } => {
                 let start = opener.breakdown.snapshot();
@@ -359,24 +377,25 @@ impl Worker {
                     .map_err(|e| GError::internal(e.to_string()))?
                     .open()
                     .await?;
-                let collections =
-                    open_collections_of(&db, &opener.pool, opener.collections).await?;
-                let selected =
-                    select_collections(&collections, collection, self.shape.kind.collections());
+                let mut collections = Vec::with_capacity(opener.pools.len());
+                for pool in &opener.pools {
+                    collections.push(open_collections_of(&db, pool, opener.collections).await?);
+                }
+                let selected = self.select(&collections, targets);
+                let accesses = self.accesses(&selected, keys);
                 // A view belongs to one instance, and this instance ends with
                 // the transaction.
                 let view = OnceLock::new();
-                let op = Op {
+                let input = Input {
                     db: &db,
-                    collections: &selected,
-                    keys,
-                    pool: &self.shape.pool,
+                    accesses: &accesses,
                     round,
                     view: &view,
                 };
                 let before = Window::now(&db, &opener.breakdown);
-                let result = bench.measure(|| self.run_kind(&op, cpu)).await;
+                let result = bench.measure(|| self.run_kind(&input, cpu)).await;
                 let after = Window::now(&db, &opener.breakdown);
+                drop(accesses);
                 drop(selected);
                 drop(collections);
                 shutdown(&db, opener.drain_timeout).await?;
@@ -392,6 +411,41 @@ impl Worker {
                 result
             }
         }
+    }
+
+    /// Returns the collections of each access, from the collection of its
+    /// pool in `targets` on.
+    fn select<C: AsRef<[Collection]>>(
+        &self,
+        collections: &[C],
+        targets: &[usize],
+    ) -> Vec<Vec<Collection>> {
+        collections
+            .iter()
+            .zip(targets)
+            .zip(&self.shape.collections)
+            .map(|((collections, first), count)| {
+                select_collections(collections.as_ref(), *first, *count)
+            })
+            .collect()
+    }
+
+    /// Returns the accesses of one transaction.
+    fn accesses<'a>(
+        &'a self,
+        collections: &'a [Vec<Collection>],
+        keys: &'a [Vec<Vec<u8>>],
+    ) -> Vec<Access<'a>> {
+        collections
+            .iter()
+            .zip(keys)
+            .zip(&self.shape.pools)
+            .map(|((collections, keys), pool)| Access {
+                collections,
+                keys,
+                pool,
+            })
+            .collect()
     }
 
     fn instance_stats(&self) -> Option<Stats> {
@@ -467,6 +521,42 @@ fn pick_collection(rng: &mut StdRng, home: usize, collections: usize, affinity: 
     if choose_home { home } else { uniform }
 }
 
+/// Returns the collection of each access with `choices`, in a transaction on
+/// `collection`.
+fn pick_targets(
+    rng: &mut StdRng,
+    collection: usize,
+    collections: usize,
+    choices: &[CollectionChoice],
+) -> Vec<usize> {
+    let mut targets = Vec::with_capacity(choices.len());
+    for choice in choices {
+        let target = match *choice {
+            CollectionChoice::Transaction => collection,
+            CollectionChoice::Remote(pct) => pick_remote(rng, collection, collections, pct),
+            CollectionChoice::Access(index) => targets[index],
+        };
+        targets.push(target);
+    }
+    targets
+}
+
+/// Returns `collection`, or with `remote_pct` percent another collection, at
+/// random.
+fn pick_remote(rng: &mut StdRng, collection: usize, collections: usize, remote_pct: u8) -> usize {
+    // Draw both at every percentage, as `pick_collection` does.
+    let remote = rng.random_range(0..100u8) < remote_pct;
+    let other = rng.random_range(0..collections.saturating_sub(1).max(1));
+    if !remote || collections < 2 {
+        return collection;
+    }
+    if other >= collection {
+        other + 1
+    } else {
+        other
+    }
+}
+
 /// Returns `count` collections from `first` on, wrapping around.
 fn select_collections(collections: &[Collection], first: usize, count: usize) -> Vec<Collection> {
     (0..count.max(1))
@@ -477,6 +567,31 @@ fn select_collections(collections: &[Collection], first: usize, count: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_access_uses_the_collection_of_its_choice() {
+        use CollectionChoice::{Access, Remote, Transaction};
+        let mut rng = StdRng::seed_from_u64(2);
+        let choices = [Transaction, Remote(100), Access(1), Remote(0)];
+        for _ in 0..20 {
+            let targets = pick_targets(&mut rng, 1, 3, &choices);
+            assert_eq!(targets[0], 1);
+            assert_ne!(targets[1], 1);
+            assert_eq!(targets[2], targets[1]);
+            assert_eq!(targets[3], 1);
+        }
+    }
+
+    #[test]
+    fn a_remote_access_uses_another_collection() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let picks: Vec<usize> = (0..200).map(|_| pick_remote(&mut rng, 2, 4, 50)).collect();
+        let remote = picks.iter().filter(|&&pick| pick != 2).count();
+        assert!((50..150).contains(&remote), "{remote} remote of 200");
+        assert!(picks.iter().all(|&pick| pick < 4));
+        assert!((0..200).all(|_| pick_remote(&mut rng, 0, 1, 100) == 0));
+        assert!((0..200).all(|_| pick_remote(&mut rng, 3, 4, 0) == 3));
+    }
 
     #[test]
     fn worker_distribution_keeps_every_open_instance_active() {

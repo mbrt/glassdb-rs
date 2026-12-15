@@ -561,3 +561,125 @@ fn a_failed_cell_keeps_the_cells_before_it() -> Result<(), Box<dyn Error>> {
     assert_eq!(cells[0]["labels"]["seed.quiet-period"], "0s");
     Ok(())
 }
+
+/// A shape of ops that writes one key of each of two pools.
+const OPS: &str = "\
+[pools.left]
+keys = 10
+
+[pools.right]
+keys = 10
+
+[shapes.both]
+ops = [
+  { op = \"read-modify-write\", pool = \"left\" },
+  { op = \"read-modify-write\", pool = \"right\", source = { zipf = { theta = 1.0 } } },
+]
+
+[workloads.ops.groups.all]
+instances = 1
+shapes = { both = 2 }
+
+[cell]
+workload = \"ops\"
+collections = 1
+";
+
+#[test]
+fn a_transaction_of_ops_commits_the_writes_of_all_its_pools() -> Result<(), Box<dyn Error>> {
+    let cells = run_text(OPS, SHORT)?;
+    let instance = &cells[0]["groups"][0]["instances"][0];
+    assert!(cells[0]["shapes"][0]["committed"].as_u64().unwrap() > 0);
+    // The pools have their own collections, so no commit is direct: a direct
+    // commit writes one leaf.
+    assert_eq!(instance["directCompleted"], 0, "{instance}");
+    Ok(())
+}
+
+#[test]
+fn a_shape_of_ops_takes_its_pools_from_its_ops() {
+    let mut set = SHORT.to_vec();
+    set.push("shapes.both.pool=\"left\"");
+    let error = run_text(OPS, &set).unwrap_err();
+    assert!(error.to_string().contains("own pools"), "{error}");
+}
+
+/// A queue of rows of 4 counter keys: one shape appends to it, and one takes
+/// from it.
+const QUEUE: &str = "\
+[pools.district]
+keys = 4
+value-bytes = 16
+
+[pools.queue]
+grows-from = \"district\"
+seed-seqs = 20
+rows = 2
+
+[shapes.append]
+ops = [{ op = \"append\", pool = \"district\", into = [\"queue\"] }]
+
+[shapes.take]
+ops = [{ op = \"take-first\", pool = \"district\", queue = \"queue\" }]
+
+[shapes.latest]
+ops = [{ op = \"read-latest\", pool = \"district\", from = [\"queue\"], seqs = 3 }]
+
+[workloads.queue.groups.all]
+instances = 1
+shapes = { append = 2, take = 2, latest = 1 }
+
+[cell]
+workload = \"queue\"
+collections = 1
+";
+
+#[test]
+fn shapes_append_to_take_from_and_read_a_seeded_queue_of_rows() -> Result<(), Box<dyn Error>> {
+    let cells = run_text(QUEUE, SHORT)?;
+    let shapes = cells[0]["shapes"].as_array().unwrap();
+    assert_eq!(shapes.len(), 3);
+    for shape in shapes {
+        assert!(shape["committed"].as_u64().unwrap() > 0, "{shape}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pool_of_rows_has_no_keys() {
+    let mut set = SHORT.to_vec();
+    set.push("pools.queue.keys=10");
+    let error = run_text(QUEUE, &set).unwrap_err();
+    assert!(error.to_string().contains("no `keys`"), "{error}");
+}
+
+#[test]
+fn the_rows_of_a_step_grow_from_its_pool() {
+    let mut set = SHORT.to_vec();
+    set.extend([
+        "pools.other.keys=4",
+        "pools.other.value-bytes=16",
+        "pools.queue.grows-from=\"other\"",
+    ]);
+    let error = run_text(QUEUE, &set).unwrap_err();
+    assert!(error.to_string().contains("must grow from"), "{error}");
+}
+
+#[test]
+fn the_seed_writes_the_rows_of_a_pool_of_rows() -> Result<(), Box<dyn Error>> {
+    // A take from an empty queue only reads, and a transaction that only
+    // reads writes nothing to the backend.
+    let writes = |seeded: &str| -> Result<f64, Box<dyn Error>> {
+        let mut set = SHORT.to_vec();
+        let seeded = format!("pools.queue.seeded={seeded}");
+        set.extend([
+            "workloads.queue.groups.all.shapes={ take = 1 }",
+            seeded.as_str(),
+        ]);
+        let cells = run_text(QUEUE, &set)?;
+        Ok(cells[0]["costs"]["workload"]["writes"].as_f64().unwrap())
+    };
+    assert_eq!(writes("false")?, 0.0);
+    assert!(writes("true")? > 0.0);
+    Ok(())
+}

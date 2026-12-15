@@ -8,7 +8,7 @@ use glassdb::Error as GError;
 use serde::Deserialize;
 use toml::Value;
 
-use crate::runner::kinds::{Kind, Op, parse};
+use crate::runner::kinds::{Input, Kind, parse};
 
 /// Reads keys on a new database instance, which has no cache. The open of the
 /// instance and its collections is not in the time of the read.
@@ -39,9 +39,10 @@ impl Kind for FreshClientRead {
         true
     }
 
-    async fn run(&self, op: &Op<'_>) -> Result<(), GError> {
-        for key in op.keys {
-            let value = op.collections[0]
+    async fn run(&self, input: &Input<'_>) -> Result<(), GError> {
+        let access = input.first();
+        for key in access.keys {
+            let value = access.collections[0]
                 .read(key)
                 .await?
                 .ok_or_else(|| GError::internal("missing diagnostic key"))?;
