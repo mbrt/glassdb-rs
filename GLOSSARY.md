@@ -253,6 +253,13 @@ The rule that resolves a lock conflict by priority: a requester with priority ov
 **Hold-and-wait**:
 The way that a lock requester waits for a holder under wound-wait: it keeps all the locks that it already holds, and it does not renew its identity or replay its body.
 
+**Lock admission**:
+The permission of one transaction identity to engage and take locks.
+_Avoid_: Admission, permit
+
+**Admission limit**:
+The number of engaged identities of one database instance that can hold a lock admission within the limit at the same time. Lock admissions outside the limit do not count.
+
 **Key lock**:
 A lock on one logical key, recorded in the key's leaf entry. It can lock a key that has no current value.
 _Avoid_: Entry lock

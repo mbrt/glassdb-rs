@@ -44,6 +44,7 @@ use glassdb_storage::{
 use crate::access::{AccessSet, WriteOp};
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
+use crate::holder_wait::Reclaim;
 use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
@@ -51,7 +52,14 @@ use crate::leaf_coord::{
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
-use crate::wound_wait::{Reclaim, try_reclaim};
+
+mod admission;
+
+use admission::AdmissionLimit;
+// Fixture: the standalone directory locker of the tests has its own limit.
+#[cfg(test)]
+pub(crate) use admission::AdmissionLimit as StandaloneAdmissionLimit;
+pub(crate) use admission::{LockAdmission, WaitMark, WaitReporter};
 
 /// Rounds a release absorbs a contended leaf before returning it to its caller.
 const RELEASE_CONTENTION_ROUNDS: usize = 8;
@@ -921,8 +929,9 @@ async fn resolve_and_lock(
     let compatible = matches!(intent.desired, Desired::Read)
         && !matches!(e.lock_type(), LockType::Write | LockType::Create);
     if !compatible {
+        let holders = ctx.tmon.holder_wait().of(id);
         for holder in &pending {
-            match try_reclaim(ctx.tmon, id, holder).await? {
+            match holders.wound(holder).await? {
                 Reclaim::Wounded => {}
                 Reclaim::Wait => return Ok(EntryResolution::Wait(*holder)),
             }
@@ -1112,12 +1121,15 @@ enum LeafOutcome {
 /// policy layer over the shared [`LeafCoordinator`] (ADR-028). The collection
 /// view coordinates collection records independently from B-link nodes.
 /// [`Self::release`] also releases the structural gates that a record lists
-/// (ADR-117).
+/// (ADR-117). The locker owns the admission limit of the database instance:
+/// both views take locks only for an identity with a lock admission, and they
+/// report its waits (ADR-125).
 #[derive(Clone)]
 pub struct Locker {
     keys: KeyLocker,
     collections: CollectionLocker,
     gates: GateLocker,
+    admission: AdmissionLimit,
 }
 
 /// Coordinates locks and committed effects on data leaves.
@@ -1135,6 +1147,8 @@ pub(crate) struct KeyLocker {
     retry: RetryTiming,
     /// Maximum incomplete leaf operations in one transaction phase.
     parallelism: NonZeroUsize,
+    /// Reports the waits of hold-and-wait to the admission limit.
+    waits: WaitReporter,
     /// Count of lock-acquisition calls (one per `lock()` attempt). Shared across
     /// clones. The coordinator cannot
     /// compute it — it only sees per-leaf submissions — so the locker owns it.
@@ -1153,10 +1167,19 @@ impl Locker {
         retry: RetryTiming,
         parallelism: NonZeroUsize,
     ) -> Self {
+        let admission = AdmissionLimit::new();
         Locker {
-            keys: KeyLocker::new(coord, router, tmon.clone(), retry, parallelism),
-            collections: CollectionLocker::new(collection_state, parallelism),
+            keys: KeyLocker::new(
+                coord,
+                router,
+                tmon.clone(),
+                retry,
+                parallelism,
+                admission.waits(),
+            ),
+            collections: CollectionLocker::new(collection_state, parallelism, admission.waits()),
             gates,
+            admission,
         }
     }
 
@@ -1183,6 +1206,20 @@ impl Locker {
         Ok(keys_released || coll_released || gates_released)
     }
 
+    /// Waits until the transaction identity `id`, which holds no locks, can
+    /// take locks within the admission limit of this database instance. The
+    /// identity keeps the lock admission while it is engaged, until its commit
+    /// point or its renewal.
+    pub(crate) async fn admit(&self, id: &TxId) -> LockAdmission {
+        self.admission.admit(*id).await
+    }
+
+    /// Admits the transaction identity `id` at once, outside the admission
+    /// limit, for a transaction that did not wait for a lock holder yet.
+    pub(crate) fn admit_outside_limit(&self, id: &TxId) -> LockAdmission {
+        self.admission.admit_outside_limit(*id)
+    }
+
     /// Returns the data-leaf locking interface.
     pub(crate) fn keys(&self) -> &KeyLocker {
         &self.keys
@@ -1195,19 +1232,31 @@ impl Locker {
 }
 
 impl KeyLocker {
-    /// Acquires a transaction's locks while resolving predicate-lock coverage
-    /// against the supplied pre-lock requirement barrier.
+    /// Acquires the locks of the identity of `admission` while resolving
+    /// predicate-lock coverage against the supplied pre-lock requirement
+    /// barrier.
+    ///
+    /// The lock admission must come from the [`Locker`] of this instance. The
+    /// caller keeps it while the identity is engaged, until its commit point
+    /// or its renewal, so that the admission limit counts the waits of the
+    /// identity. Its locks can outlive it: write-back and release need no lock
+    /// admission.
     ///
     /// A missing route ends the acquisition only at `scan_requirement`. For a
     /// proven absence, its barrier must follow the body, which learned the
     /// collections of the keys.
     pub(crate) async fn lock_at(
         &self,
-        id: &TxId,
+        admission: &LockAdmission,
         accesses: &AccessSet,
         serial: bool,
         scan_requirement: Requirement,
     ) -> Result<LockOutcome, TransError> {
+        debug_assert!(
+            self.waits.issued(admission),
+            "the lock admission comes from the locker of this instance"
+        );
+        let id = admission.id();
         let groups = build_groups(&self.router, accesses, scan_requirement).await?;
         let proofs = match self
             .lock_leaves_at(id, &groups, serial, scan_requirement)
@@ -1385,6 +1434,7 @@ impl KeyLocker {
         tmon: Monitor,
         retry: RetryTiming,
         parallelism: NonZeroUsize,
+        waits: WaitReporter,
     ) -> Self {
         Self {
             coord,
@@ -1392,6 +1442,7 @@ impl KeyLocker {
             tmon,
             retry,
             parallelism,
+            waits,
             calls: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -1569,8 +1620,10 @@ impl KeyLocker {
         let intents = Arc::new(group.intents.clone());
         // Paces the hold-and-wait re-poll. It advances across successive blind
         // polls of a holder that will not budge, and resets whenever a holder
-        // finalizes — real progress.
-        let wait = self.tmon.holder_wait();
+        // finalizes — real progress. The leaf waits for a lock holder from the
+        // first wait until it is locked: a wait for the next holder after a
+        // poll is the same wait.
+        let wait = self.tmon.holder_wait().of(id).reporting(&self.waits);
         loop {
             let operation = AcquireOperation {
                 id: *id,
@@ -1599,7 +1652,7 @@ impl KeyLocker {
                 // cannot-deadlock serial order.
                 AcquireOutcome::Wait(holder) => {
                     let _phase = probe::time!("lock.holder_wait");
-                    let status = wait.final_status(&holder).await?;
+                    let status = wait.pending(&holder).await?;
                     tracing::debug!(
                         target: "glassdb::lock",
                         tx = %id,

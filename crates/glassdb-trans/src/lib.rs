@@ -11,6 +11,7 @@ mod collections;
 mod engine;
 mod error;
 mod gc;
+mod holder_wait;
 mod key_resolver;
 mod key_state_resolver;
 mod leaf_coord;
@@ -21,7 +22,6 @@ mod reader;
 mod retry_timing;
 mod structural;
 mod tlocker;
-mod wound_wait;
 
 pub use access::{
     AccessSet, ReadAccess, ReadEvidence, ScanAccess, ScanMutation, ScanRange, WriteAccess,

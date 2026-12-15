@@ -42,7 +42,12 @@ async fn interrupted_retirement_hands_off_local_locks_when_its_status_read_fails
     let outcome = tctx
         .locker
         .keys()
-        .lock_at(&interrupted, &accesses, false, Requirement::ANY)
+        .lock_at(
+            &tctx.locker.admit_outside_limit(&interrupted),
+            &accesses,
+            false,
+            Requirement::ANY,
+        )
         .await
         .unwrap();
     assert!(matches!(outcome, LockOutcome::Locked(_)));
@@ -83,7 +88,12 @@ async fn drop_locked_identity(
     let outcome = tctx
         .locker
         .keys()
-        .lock_at(&interrupted, &accesses, false, Requirement::ANY)
+        .lock_at(
+            &tctx.locker.admit_outside_limit(&interrupted),
+            &accesses,
+            false,
+            Requirement::ANY,
+        )
         .await
         .unwrap();
     assert!(matches!(outcome, LockOutcome::Locked(_)));

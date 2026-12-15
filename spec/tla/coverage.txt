@@ -17,7 +17,7 @@ crates/glassdb-trans/src/structural/nodes.rs begin_owned_worker begin_gated_work
 crates/glassdb-trans/src/monitor.rs begin_owner_operation known_final_status begin_operation finish_operation settle begin_commit_write finish_commit_write close commit_tx finish_persisted_tx persist_committed_record classify_commit_observation read_in_doubt_commit_before_reclaim abort_owned_tx close_and_abort_owned_tx advance_abort_transition classify_abort_observation build_abort_record preempt_tx preemption_plan refresh_pending pending_write_snapshot write_pending begin_persisted_tx persist_pending_tx committed_value final_record resolve_tx_status_at resolve_missing_tx resolve_pending_tx record_durable_observation remember_final no_value_after : OwnerCommit OwnerCommitRead OwnerClose OwnerAbortStep PreClose PreStep RefCreate RefReply RefObserve WorkerRecordReply RdHolder RdWriter
 crates/glassdb-trans/src/monitor/final_status.rs insert get blind_wound reclaimed note_reclaimed : Remember SetNva RdEvict
 crates/glassdb-trans/src/gc.rs filter_candidate try_reclaim reclaim_committed reclaim_aborted reclaim_aborted_effects entries_referenced release_locks : GcRead GcCheck GcRelease GcReleaseGate GcDelete
-crates/glassdb-trans/src/wound_wait.rs try_reclaim : PeerResolve PeerResolveGate
+crates/glassdb-trans/src/holder_wait.rs wound : PeerResolve PeerResolveGate
 crates/glassdb-trans/src/reader.rs resolve_value : RdLoad RdWriter
 crates/glassdb-trans/src/key_resolver.rs resolve_key locate_key : RdLoad
 crates/glassdb-trans/src/key_state_resolver.rs resolve_effective require_no_value committed_value : RdHolder RdWriter

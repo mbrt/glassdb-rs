@@ -1725,7 +1725,7 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
     let crate::tlocker::LockOutcome::Locked(locked) = other_locker
         .keys()
         .lock_at(
-            &holder,
+            &other_locker.admit_outside_limit(&holder),
             &accesses,
             false,
             Requirement::after(other.timeline.currentness_barrier()),

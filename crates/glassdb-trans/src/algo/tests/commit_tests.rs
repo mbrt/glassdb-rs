@@ -205,7 +205,7 @@ async fn end_preserves_prepared_collection_when_commit_won() {
         .unwrap();
     let id = *handle.id();
     tm.mon.begin_tx(&id);
-    assert!(handle.engage());
+    handle.engage(tm.locker.admit_outside_limit(handle.id()));
     tm.commit_writes(&AccessSet::default(), &handle.collections, Vec::new(), &id)
         .await
         .unwrap();
@@ -254,7 +254,7 @@ async fn a_replayed_body_clears_a_discarded_partial_drop() {
     );
     let id = *handle.id();
     tm.mon.begin_tx(&id);
-    assert!(handle.engage());
+    handle.engage(tm.locker.admit_outside_limit(handle.id()));
     tm.collection_commit
         .fence(&id, &mut handle.collections)
         .await

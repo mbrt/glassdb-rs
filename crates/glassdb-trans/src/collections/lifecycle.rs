@@ -15,9 +15,8 @@ use glassdb_storage::{
 
 use super::{CollectionChange, CollectionOp};
 use crate::error::TransError;
-use crate::monitor::HolderWait;
+use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::monitor::{Monitor, TxFinalStatus};
-use crate::wound_wait::{Reclaim, resolve_tx_conflict, try_reclaim};
 
 /// Completes the structural recovery a topology participant with a final status left
 /// behind, so a drop can freeze the topology without waiting for the background
@@ -261,7 +260,7 @@ impl CollectionLifecycle {
     ) -> Result<(), TransError> {
         // A freeze adds a holder, so its owner must know whether it can still
         // land (ADR-106).
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id);
         let wait = &wait;
         let frozen = self
             .records
@@ -273,7 +272,7 @@ impl CollectionLifecycle {
                     if record.topology_freeze() != Some(id)
                         && let Some(holder) = record.topology_freeze().cloned()
                     {
-                        match resolve_tx_conflict(wait, id, &holder).await? {
+                        match wait.resolve(&holder).await? {
                             // The holder can have left the record (ADR-024).
                             None => return Ok(Decision::Reload(self.fresh())),
                             Some(TxFinalStatus::Committed) => {
@@ -298,7 +297,7 @@ impl CollectionLifecycle {
                         // participants can only leave.
                         return Ok(Decision::Done(()));
                     };
-                    if resolve_tx_conflict(wait, id, &participant).await?.is_none() {
+                    if wait.resolve(&participant).await?.is_none() {
                         return Ok(Decision::Reload(self.fresh()));
                     }
                     self.topology
@@ -358,7 +357,7 @@ impl CollectionLifecycle {
     /// Installs the drop intent of `id` on the node at `path`. Returns `false`
     /// when the node is missing.
     async fn fence(&self, path: &ObjectPath, id: &TxId) -> Result<bool, TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id);
         let wait = &wait;
         let fenced = self
             .nodes
@@ -375,7 +374,7 @@ impl CollectionLifecycle {
                     // A holder can leave the node before its final status is
                     // known here, so a wait reads the node again (ADR-024).
                     if let Some(holder) = node.locks().drop_intent().cloned() {
-                        if !self.resolve_drop_intent_holder(&holder, id, wait).await? {
+                        if !self.resolve_drop_intent_holder(&holder, wait).await? {
                             return Ok(Decision::Reload(self.fresh()));
                         }
                         // The holder is final, so this CAS removes it.
@@ -383,7 +382,7 @@ impl CollectionLifecycle {
                     }
                     if let Some(holder) = self.pending_node_holder(&node, id).await? {
                         return Ok(Decision::Reload(
-                            if self.resolve_pending_holder(&holder, id, wait).await? {
+                            if self.resolve_pending_holder(&holder, wait).await? {
                                 Requirement::ANY
                             } else {
                                 self.fresh()
@@ -448,10 +447,9 @@ impl CollectionLifecycle {
     async fn resolve_pending_holder(
         &self,
         holder: &TxId,
-        id: &TxId,
-        wait: &HolderWait<'_>,
+        wait: &RequesterWait<'_>,
     ) -> Result<bool, TransError> {
-        Ok(match try_reclaim(&self.monitor, id, holder).await? {
+        Ok(match wait.wound(holder).await? {
             Reclaim::Wounded => true,
             Reclaim::Wait => wait.final_status(holder).await?.is_some(),
         })
@@ -462,10 +460,9 @@ impl CollectionLifecycle {
     async fn resolve_drop_intent_holder(
         &self,
         holder: &TxId,
-        id: &TxId,
-        wait: &HolderWait<'_>,
+        wait: &RequesterWait<'_>,
     ) -> Result<bool, TransError> {
-        match resolve_tx_conflict(wait, id, holder).await? {
+        match wait.resolve(holder).await? {
             None => Ok(false),
             Some(TxFinalStatus::Committed) => Err(TransError::StaleCollection),
             Some(TxFinalStatus::Aborted) => Ok(true),

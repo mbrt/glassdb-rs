@@ -16,9 +16,9 @@ use glassdb_storage::{
 
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
-use crate::monitor::HolderWait;
+use crate::holder_wait::HolderWait;
 use crate::monitor::{Monitor, TxFinalStatus};
-use crate::wound_wait::resolve_tx_conflict;
+use crate::tlocker::{LockAdmission, WaitReporter};
 
 /// The directory locks of a transaction identity, with their lock types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,17 +128,24 @@ pub(crate) struct CollectionLocker {
     monitor: Monitor,
     retry: RetrySchedule,
     parallelism: NonZeroUsize,
+    /// Reports the waits for directory-lock holders to the admission limit.
+    waits: WaitReporter,
 }
 
 impl CollectionLocker {
     /// Creates collection locking over shared collection-state resolution.
-    pub(crate) fn new(state: CollectionStateResolver, parallelism: NonZeroUsize) -> Self {
+    pub(crate) fn new(
+        state: CollectionStateResolver,
+        parallelism: NonZeroUsize,
+        waits: WaitReporter,
+    ) -> Self {
         Self {
             records: state.records.clone(),
             monitor: state.monitor.clone(),
             retry: state.retry,
             state,
             parallelism,
+            waits,
         }
     }
 
@@ -149,7 +156,19 @@ impl CollectionLocker {
     /// wound-wait, and directory locks have no deadlock timeout or serial
     /// fallback. So only an order of all directory locks before all key locks,
     /// each in address order, prevents a wait cycle.
-    pub(crate) async fn lock(&self, id: &TxId, locks: &DirectoryLocks) -> Result<(), TransError> {
+    ///
+    /// The locks are for the identity of `admission`, which must come from the
+    /// [`Locker`](crate::tlocker::Locker) of this instance, as for key locks.
+    pub(crate) async fn lock(
+        &self,
+        admission: &LockAdmission,
+        locks: &DirectoryLocks,
+    ) -> Result<(), TransError> {
+        debug_assert!(
+            self.waits.issued(admission),
+            "the lock admission comes from the locker of this instance"
+        );
+        let id = admission.id();
         for (parent, typ) in &locks.locks {
             self.lock_directory(parent, id, *typ).await?;
         }
@@ -230,7 +249,7 @@ impl CollectionLocker {
         id: &TxId,
         desired: LockType,
     ) -> Result<(), TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id).reporting(&self.waits);
         let wait = &wait;
         let decide = |record: CollectionRecord, _| async move {
             let mut record = match self
@@ -259,7 +278,7 @@ impl CollectionLocker {
             if conflicts
                 && let Some(holder) = lock.holders().iter().find(|holder| *holder != id).cloned()
             {
-                return match resolve_tx_conflict(wait, id, &holder).await? {
+                return match wait.resolve(&holder).await? {
                     // Barrier: fresh state (the holder can have left the
                     // record already, ADR-024).
                     None => Ok(Decision::Reload(Requirement::after(
@@ -684,6 +703,48 @@ impl CollectionStateResolver {
     }
 }
 
+// Fixture: a collection locker with an admission limit of its own, for unit
+// tests that lock directories without a complete locker.
+/// A collection locker with an admission limit of its own, for tests that
+/// lock directories without a [`Locker`](crate::tlocker::Locker).
+#[cfg(test)]
+pub(crate) struct StandaloneCollectionLocker {
+    locker: CollectionLocker,
+    admissions: crate::tlocker::StandaloneAdmissionLimit,
+}
+
+// Fixture: see `StandaloneCollectionLocker`.
+#[cfg(test)]
+impl StandaloneCollectionLocker {
+    pub(crate) fn new(state: CollectionStateResolver) -> Self {
+        let admissions = crate::tlocker::StandaloneAdmissionLimit::new();
+        Self {
+            locker: CollectionLocker::new(state, NonZeroUsize::MIN, admissions.waits()),
+            admissions,
+        }
+    }
+
+    /// Admits `id` outside the admission limit of this locker.
+    pub(crate) fn admit(&self, id: &TxId) -> LockAdmission {
+        self.admissions.admit_outside_limit(*id)
+    }
+
+    /// Takes `locks` for `id` with a lock admission outside the limit.
+    pub(crate) async fn lock(&self, id: &TxId, locks: &DirectoryLocks) -> Result<(), TransError> {
+        self.locker.lock(&self.admit(id), locks).await
+    }
+}
+
+// Fixture: see `StandaloneCollectionLocker`.
+#[cfg(test)]
+impl std::ops::Deref for StandaloneCollectionLocker {
+    type Target = CollectionLocker;
+
+    fn deref(&self) -> &CollectionLocker {
+        &self.locker
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -706,7 +767,7 @@ mod tests {
         TxId::with_priority(0, prefix)
     }
 
-    fn new_locker() -> (CollectionLocker, CollectionStore, Arc<Background>) {
+    fn new_locker() -> (StandaloneCollectionLocker, CollectionStore, Arc<Background>) {
         let timeline = Timeline::new();
         let objects = CachedStore::new(
             Arc::new(MemoryBackend::new()),
@@ -732,11 +793,7 @@ mod tests {
             monitor,
             RetrySchedule::default(),
         );
-        (
-            CollectionLocker::new(state, NonZeroUsize::MIN),
-            records,
-            background,
-        )
+        (StandaloneCollectionLocker::new(state), records, background)
     }
 
     #[tokio::test]
@@ -969,6 +1026,136 @@ mod tests {
         assert_eq!(holders(&records, &parent).await, vec![writer]);
     }
 
+    // ADR-125: a wait for a directory holder counts as a wait for a lock holder,
+    // as a wait on a leaf does.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_a_directory_reader_is_a_wait_for_a_lock_holder() {
+        let (locker, records, _background) = new_locker();
+        let reader = TxId::with_priority(1_000_000_000, b"older");
+        let writer = TxId::with_priority(2_000_000_000, b"younger");
+        let parent = root_with_reader(&locker, &records, &reader).await;
+        let admission = locker.admit(&writer);
+        let locks = write_lock(&parent);
+        let lock = locker.locker.lock(&admission, &locks);
+        tokio::pin!(lock);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut lock)
+                .await
+                .is_err()
+        );
+        assert!(admission.waited());
+        assert_eq!(
+            locker.monitor.abort_owned_tx(&reader).await.unwrap(),
+            OwnerAbortOutcome::Acknowledged
+        );
+        lock.await.unwrap();
+    }
+
+    // A pending writer is resolved before the requested lock is checked, so
+    // also a read request waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_a_directory_writer_is_a_wait_for_a_lock_holder() {
+        let (locker, records, _background) = new_locker();
+        let writer = TxId::with_priority(1_000_000_000, b"older");
+        let reader = TxId::with_priority(2_000_000_000, b"younger");
+        let parent = CollectionAddress::root("db");
+        let mut record = CollectionRecord::new();
+        record.set_directory_writer(writer);
+        assert!(records.create_record(&parent, &record).await.unwrap());
+        locker.monitor.begin_tx(&writer);
+        let admission = locker.admit(&reader);
+        let locks = DirectoryLocks::reads(vec![parent.clone()]);
+        let lock = locker.locker.lock(&admission, &locks);
+        tokio::pin!(lock);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut lock)
+                .await
+                .is_err()
+        );
+        assert!(admission.waited());
+        assert_eq!(
+            locker.monitor.abort_owned_tx(&writer).await.unwrap(),
+            OwnerAbortOutcome::Acknowledged
+        );
+        lock.await.unwrap();
+    }
+
+    // A pending topology freeze is resolved as a pending writer is.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_a_topology_freeze_is_a_wait_for_a_lock_holder() {
+        let (locker, records, _background) = new_locker();
+        let freeze = TxId::with_priority(1_000_000_000, b"older");
+        let reader = TxId::with_priority(2_000_000_000, b"younger");
+        let parent = CollectionAddress::root("db");
+        let mut record = CollectionRecord::new();
+        assert!(record.set_topology_freeze(freeze));
+        assert!(records.create_record(&parent, &record).await.unwrap());
+        locker.monitor.begin_tx(&freeze);
+        let admission = locker.admit(&reader);
+        let locks = DirectoryLocks::reads(vec![parent.clone()]);
+        let lock = locker.locker.lock(&admission, &locks);
+        tokio::pin!(lock);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut lock)
+                .await
+                .is_err()
+        );
+        assert!(admission.waited());
+        assert_eq!(
+            locker.monitor.abort_owned_tx(&freeze).await.unwrap(),
+            OwnerAbortOutcome::Acknowledged
+        );
+        lock.await.unwrap();
+    }
+
+    // A committed holder has a final status, so there is nothing to wait for.
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_topology_freeze_is_not_a_wait_for_a_lock_holder() {
+        let (locker, records, _background) = new_locker();
+        let freeze = TxId::with_priority(1_000_000_000, b"older");
+        let reader = TxId::with_priority(2_000_000_000, b"younger");
+        let parent = CollectionAddress::root("db");
+        let mut record = CollectionRecord::new();
+        assert!(record.set_topology_freeze(freeze));
+        assert!(records.create_record(&parent, &record).await.unwrap());
+        locker
+            .state
+            .transactions
+            .set(&TxRecord::new(freeze, TxCommitStatus::Committed))
+            .await
+            .unwrap();
+        let admission = locker.admit(&reader);
+
+        let result = locker
+            .locker
+            .lock(&admission, &DirectoryLocks::reads(vec![parent]))
+            .await;
+
+        assert!(matches!(result, Err(TransError::StaleCollection)));
+        assert!(!admission.waited());
+    }
+
+    // A requester that wounds a younger holder does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wound_of_a_directory_reader_is_not_a_wait_for_a_lock_holder() {
+        let (locker, records, _background) = new_locker();
+        let reader = TxId::with_priority(2_000_000_000, b"younger");
+        let writer = TxId::with_priority(1_000_000_000, b"older");
+        let parent = root_with_reader(&locker, &records, &reader).await;
+        let admission = locker.admit(&writer);
+
+        locker
+            .locker
+            .lock(&admission, &write_lock(&parent))
+            .await
+            .unwrap();
+
+        assert!(!admission.waited());
+    }
+
     #[tokio::test]
     async fn a_writer_removes_a_committed_reader() {
         let (locker, records, _background) = new_locker();
@@ -1061,16 +1248,13 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let locker = CollectionLocker::new(
-            CollectionStateResolver::new(
-                local.records.clone(),
-                local.tx_records.clone(),
-                local.timeline.clone(),
-                local.monitor.clone(),
-                RetrySchedule::default(),
-            ),
-            NonZeroUsize::MIN,
-        );
+        let locker = StandaloneCollectionLocker::new(CollectionStateResolver::new(
+            local.records.clone(),
+            local.tx_records.clone(),
+            local.timeline.clone(),
+            local.monitor.clone(),
+            RetrySchedule::default(),
+        ));
 
         locker.lock(&writer, &write_lock(&parent)).await.unwrap();
 
@@ -1079,7 +1263,7 @@ mod tests {
 
     /// One database instance over `backend`, with its own cache.
     struct Instance {
-        locker: CollectionLocker,
+        locker: StandaloneCollectionLocker,
         state: CollectionStateResolver,
         records: CollectionStore,
         monitor: Monitor,
@@ -1109,7 +1293,7 @@ mod tests {
             RetrySchedule::default(),
         );
         Instance {
-            locker: CollectionLocker::new(state.clone(), NonZeroUsize::MIN),
+            locker: StandaloneCollectionLocker::new(state.clone()),
             state,
             records,
             monitor,

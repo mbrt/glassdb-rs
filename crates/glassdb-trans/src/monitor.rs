@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use glassdb_concurr::{Background, Backoff, rt, shard::Sharded};
+use glassdb_concurr::{Background, Backoff, RetrySchedule, rt, shard::Sharded};
 use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, NodeId, TxId};
 use glassdb_storage::transaction::{
     TxCollectionChange, TxCommitStatus, TxLifecycleRelation, TxLock, TxRecord, TxRecordState,
@@ -25,9 +25,6 @@ use crate::gc::GcHints;
 use crate::retry_timing::RetryTiming;
 
 mod final_status;
-mod holder_wait;
-
-pub(crate) use holder_wait::HolderWait;
 
 use final_status::{FinalStatusCache, KnownFinal};
 
@@ -954,9 +951,9 @@ impl Monitor {
         self.inner.timing
     }
 
-    /// Starts a bounded wait for lock holders (ADR-024).
-    pub(crate) fn holder_wait(&self) -> HolderWait<'_> {
-        HolderWait::new(self)
+    /// The schedule of the polls of a lock holder (ADR-024).
+    pub(crate) fn holder_poll(&self) -> RetrySchedule {
+        self.inner.retry.holder_poll
     }
 
     /// Registers a new pending local transaction.

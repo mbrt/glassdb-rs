@@ -21,12 +21,13 @@ use glassdb_storage::{
     Requirement, StorageError, Timeline,
 };
 
-use crate::collection_coordination::{CollectionLocker, DirectoryLocks};
+use crate::collection_coordination::DirectoryLocks;
 use crate::collections::TopologySettler;
 use crate::error::TransError;
+use crate::holder_wait::Reclaim;
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
 use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest};
-use crate::wound_wait::{Reclaim, resolve_tx_conflict, try_reclaim};
+use crate::tlocker::Locker;
 
 /// The freezes that a backup tries before it fails when writers wound its
 /// freeze identity.
@@ -84,7 +85,8 @@ pub(crate) struct Backups {
     nodes: NodeStore,
     tx_records: TxRecordStore,
     registry: BackupRegistryStore,
-    directories: CollectionLocker,
+    /// Takes the directory read locks of the freeze identity.
+    locker: Locker,
     topology: Arc<dyn TopologySettler>,
     monitor: Monitor,
     timeline: Timeline,
@@ -102,7 +104,7 @@ impl Backups {
         nodes: NodeStore,
         tx_records: TxRecordStore,
         registry: BackupRegistryStore,
-        directories: CollectionLocker,
+        locker: Locker,
         topology: Arc<dyn TopologySettler>,
         monitor: Monitor,
         timeline: Timeline,
@@ -116,7 +118,7 @@ impl Backups {
             nodes,
             tx_records,
             registry,
-            directories,
+            locker,
             topology,
             monitor,
             timeline,
@@ -515,6 +517,10 @@ impl Backups {
         )];
         let mut collections = Vec::new();
         let mut last_id = 0;
+        // The freeze identity is not a transaction of a client. Its lock
+        // admission is outside the limit, so that a backup does not queue
+        // behind the transactions that it freezes.
+        let admission = self.locker.admit_outside_limit(id);
         while !level.is_empty() {
             // A claim is durable before the object that it names changes
             // (ADR-117). One manifest write covers the whole level.
@@ -539,8 +545,9 @@ impl Backups {
                 .update_pending_tx(id, |manifest| manifest.locks.extend(claims))
                 .await?;
             let addresses: Vec<_> = level.iter().map(|(address, _)| address.clone()).collect();
-            self.directories
-                .lock(id, &DirectoryLocks::reads(addresses.clone()))
+            self.locker
+                .collections()
+                .lock(&admission, &DirectoryLocks::reads(addresses.clone()))
                 .await?;
             let children = map_all_bounded(addresses, self.parallelism, |address| async move {
                 self.freeze_record(&address, id).await?;
@@ -583,7 +590,7 @@ impl Backups {
         collection: &CollectionAddress,
         id: &TxId,
     ) -> Result<(), TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id);
         let wait = &wait;
         let frozen = self
             .records
@@ -595,7 +602,7 @@ impl Backups {
                     if record.backup_freeze() != Some(id)
                         && let Some(holder) = record.backup_freeze().cloned()
                     {
-                        if resolve_tx_conflict(wait, id, &holder).await?.is_none() {
+                        if wait.resolve(&holder).await?.is_none() {
                             // The holder can have left the record (ADR-024).
                             return Ok(Decision::Reload(self.fresh()));
                         }
@@ -612,7 +619,7 @@ impl Backups {
                         // participants can only leave.
                         return Ok(Decision::Done(()));
                     };
-                    if resolve_tx_conflict(wait, id, &participant).await?.is_none() {
+                    if wait.resolve(&participant).await?.is_none() {
                         return Ok(Decision::Reload(self.fresh()));
                     }
                     match self
@@ -649,7 +656,7 @@ impl Backups {
         path: &ObjectPath,
         id: &TxId,
     ) -> Result<Option<Arc<Node>>, TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id);
         let wait = &wait;
         let frozen = self
             .nodes
@@ -671,7 +678,7 @@ impl Backups {
                         return Ok(Decision::Done(Arc::new(node)));
                     }
                     if let Some(holder) = node.locks().leaf_freeze().cloned() {
-                        if resolve_tx_conflict(wait, id, &holder).await?.is_none() {
+                        if wait.resolve(&holder).await?.is_none() {
                             // The holder can have left the node (ADR-024).
                             return Ok(Decision::Reload(self.fresh()));
                         }
@@ -754,11 +761,11 @@ impl Backups {
                     return Ok(true);
                 }
                 probe::count!("backup.leaf_writer");
-                Ok::<_, TransError>(match try_reclaim(&self.monitor, own, &holder).await? {
+                let wait = self.monitor.holder_wait().of(own);
+                Ok::<_, TransError>(match wait.wound(&holder).await? {
                     Reclaim::Wounded => true,
                     Reclaim::Wait => {
                         probe::count!("backup.leaf_wait");
-                        let wait = self.monitor.holder_wait();
                         wait.final_status(&holder).await?.is_some()
                     }
                 })

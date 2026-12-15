@@ -26,6 +26,7 @@ use glassdb_storage::{
 };
 use tokio::sync::Notify;
 
+mod admission_tests;
 mod commit_tests;
 mod point_read_tests;
 mod renewal_tests;

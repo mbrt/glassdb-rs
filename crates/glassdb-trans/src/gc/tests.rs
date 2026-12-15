@@ -1,5 +1,7 @@
 use super::*;
-use crate::collection_coordination::{CollectionLocker, CollectionStateResolver, DirectoryLocks};
+use crate::collection_coordination::{
+    CollectionLocker, CollectionStateResolver, DirectoryLocks, StandaloneCollectionLocker,
+};
 use crate::collections::TopologySettler;
 use crate::engine::{AssemblyFixture, EngineConfig};
 use crate::key_state_resolver::KeyStateResolver;
@@ -8,6 +10,7 @@ use crate::monitor::{Monitor, OwnerAbortOutcome};
 use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;
 use crate::retry_timing::RetryTiming;
+use crate::tlocker::LockAdmission;
 use crate::tlocker::LockOutcome;
 use async_trait::async_trait;
 use glassdb_backend as backend;
@@ -51,7 +54,7 @@ fn collection() -> glassdb_data::CollectionAddress {
 async fn lock_directory(
     locker: &CollectionLocker,
     parent: &CollectionAddress,
-    id: &TxId,
+    admission: &LockAdmission,
     typ: LockType,
 ) {
     use crate::collections::{
@@ -80,7 +83,7 @@ async fn lock_directory(
         other => panic!("collections take no {other:?} lock"),
     };
     locker
-        .lock(id, &DirectoryLocks::needed(&reads, &changes))
+        .lock(admission, &DirectoryLocks::needed(&reads, &changes))
         .await
         .unwrap();
 }
@@ -364,7 +367,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             nodes.clone(),
             tx_records.clone(),
             registry.clone(),
-            locker.collections().clone(),
+            locker.clone(),
             Arc::new(UnexpectedTopologySettler),
             mon.clone(),
             timeline.clone(),
@@ -1457,7 +1460,7 @@ async fn aborted_entry_release_refreshes_leaves_without_refreshing_indexes() {
             .locker
             .keys()
             .lock_at(
-                &id,
+                &engine.locker.admit_outside_limit(&id),
                 &accesses,
                 true,
                 Requirement::after(owner.timeline.currentness_barrier()),
@@ -1803,7 +1806,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
     let LockOutcome::Locked(locked) = locker
         .keys()
         .lock_at(
-            &id,
+            &locker.admit_outside_limit(&id),
             &accesses,
             true,
             Requirement::after(owner.timeline.currentness_barrier()),
@@ -1926,16 +1929,13 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
         DbPrefix::try_from("db").unwrap(),
         &EngineConfig::default(),
     );
-    let locker = CollectionLocker::new(
-        CollectionStateResolver::new(
-            owner.records.clone(),
-            owner.tx_records.clone(),
-            owner.timeline.clone(),
-            owner.monitor.clone(),
-            RetrySchedule::default(),
-        ),
-        std::num::NonZeroUsize::MIN,
-    );
+    let locker = StandaloneCollectionLocker::new(CollectionStateResolver::new(
+        owner.records.clone(),
+        owner.tx_records.clone(),
+        owner.timeline.clone(),
+        owner.monitor.clone(),
+        RetrySchedule::default(),
+    ));
     let id = tx(83);
     let locks = vec![TxLock::Directory {
         collection: collection(),
@@ -1953,7 +1953,7 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
         .await
         .unwrap();
     let operation = owner.monitor.begin_owner_operation(&id).unwrap();
-    lock_directory(&locker, &collection(), &id, typ).await;
+    lock_directory(&locker, &collection(), &locker.admit(&id), typ).await;
     operation.complete();
     if matches!(
         case,
@@ -2147,7 +2147,13 @@ async fn committed_directory_gc_reuses_removal_after_cache_eviction() {
         let TxLock::Directory { collection, typ } = lock else {
             unreachable!()
         };
-        lock_directory(ctx.locker.collections(), collection, &id, *typ).await;
+        lock_directory(
+            ctx.locker.collections(),
+            collection,
+            &ctx.locker.admit_outside_limit(&id),
+            *typ,
+        )
+        .await;
     }
     operation.complete();
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
@@ -2242,16 +2248,13 @@ async fn committed_directory_removal_does_not_prove_other_records_clear() {
             DbPrefix::try_from("db").unwrap(),
             &EngineConfig::default(),
         );
-        let locker = CollectionLocker::new(
-            CollectionStateResolver::new(
-                owner.records.clone(),
-                owner.tx_records.clone(),
-                owner.timeline.clone(),
-                owner.monitor.clone(),
-                RetrySchedule::default(),
-            ),
-            std::num::NonZeroUsize::MIN,
-        );
+        let locker = StandaloneCollectionLocker::new(CollectionStateResolver::new(
+            owner.records.clone(),
+            owner.tx_records.clone(),
+            owner.timeline.clone(),
+            owner.monitor.clone(),
+            RetrySchedule::default(),
+        ));
         let id = tx(84);
         let locks = vec![
             TxLock::Directory {
@@ -2276,7 +2279,7 @@ async fn committed_directory_removal_does_not_prove_other_records_clear() {
             .unwrap();
         let operation = owner.monitor.begin_owner_operation(&id).unwrap();
         for collection in [collection(), child.clone()] {
-            lock_directory(&locker, &collection, &id, LockType::Read).await;
+            lock_directory(&locker, &collection, &locker.admit(&id), LockType::Read).await;
         }
         operation.complete();
         let mut record = TxRecord::new(id, TxCommitStatus::Committed);
@@ -2375,16 +2378,13 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         DbPrefix::try_from("db").unwrap(),
         &EngineConfig::default(),
     );
-    let locker = CollectionLocker::new(
-        CollectionStateResolver::new(
-            owner.records.clone(),
-            owner.tx_records.clone(),
-            owner.timeline.clone(),
-            owner.monitor.clone(),
-            RetrySchedule::default(),
-        ),
-        std::num::NonZeroUsize::MIN,
-    );
+    let locker = StandaloneCollectionLocker::new(CollectionStateResolver::new(
+        owner.records.clone(),
+        owner.tx_records.clone(),
+        owner.timeline.clone(),
+        owner.monitor.clone(),
+        RetrySchedule::default(),
+    ));
     let lifecycle = CollectionLifecycle::new(
         owner.records.clone(),
         owner.nodes.clone(),
@@ -2944,16 +2944,13 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         RetrySchedule::default(),
         Arc::new(UnexpectedTopologySettler),
     );
-    let locker = CollectionLocker::new(
-        CollectionStateResolver::new(
-            owner.records.clone(),
-            owner.tx_records.clone(),
-            owner.timeline.clone(),
-            owner.monitor.clone(),
-            RetrySchedule::default(),
-        ),
-        std::num::NonZeroUsize::MIN,
-    );
+    let locker = StandaloneCollectionLocker::new(CollectionStateResolver::new(
+        owner.records.clone(),
+        owner.tx_records.clone(),
+        owner.timeline.clone(),
+        owner.monitor.clone(),
+        RetrySchedule::default(),
+    ));
     let target = CollectionAddress::new("db", CollectionId::from_bytes([37; 16]));
     let mut change = CollectionChange {
         parent: collection(),
@@ -3063,8 +3060,8 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
     // Without `durable_locks`, the identity takes and records only the drop.
     if durable_locks {
         owner.monitor.add_tx_locks(&id, locks.clone());
-        lock_directory(&locker, &collection(), &id, LockType::Write).await;
-        lock_directory(&locker, &target, &id, LockType::Read).await;
+        lock_directory(&locker, &collection(), &locker.admit(&id), LockType::Write).await;
+        lock_directory(&locker, &target, &locker.admit(&id), LockType::Read).await;
     }
     lifecycle
         .install_drop_intents(&id, std::slice::from_ref(&change))
@@ -3359,7 +3356,7 @@ async fn lock_acquisition_resolves_a_wound_that_gc_leaves_alone() {
         .locker
         .keys()
         .lock_at(
-            &contender,
+            &ctx.locker.admit_outside_limit(&contender),
             &accesses,
             false,
             Requirement::after(ctx.timeline.currentness_barrier()),
@@ -3497,7 +3494,12 @@ async fn gc_release_merges_into_live_acquire_round() {
     let acquire = tokio::spawn(async move {
         locker
             .keys()
-            .lock_at(&live2, &accesses, false, lock_requirement)
+            .lock_at(
+                &locker.admit_outside_limit(&live2),
+                &accesses,
+                false,
+                lock_requirement,
+            )
             .await
     });
 

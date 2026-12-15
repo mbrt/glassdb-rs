@@ -24,6 +24,10 @@ replays are therefore limited to the two cases that prove they are needed: a
 **invalidated read**, and a **genuine wound** (a higher-priority peer aborted
 us, so our id is dead and must be renewed).
 
+Refined by [ADR-125](125-locked-commits-take-a-lock-admission.md): each
+database instance limits the transactions that waited for a lock holder and
+can hold locks.
+
 It **supersedes the MVP-only deviations** of
 [ADR-020](020-commit-write-back-protocol.md) (§ "MVP realisation" and § "MVP vs.
 the v1 hold-and-wait model") and [ADR-021](021-wound-wait-leases-shard.md) (the

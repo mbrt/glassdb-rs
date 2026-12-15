@@ -42,7 +42,7 @@ async fn renewed_identity_keeps_accesses_without_old_physical_resources() {
     let mut handle = tm.begin(AccessSet::default(), accesses.clone());
     let id = *handle.id();
     tm.mon.begin_tx(&id);
-    assert!(handle.engage());
+    handle.engage(tm.locker.admit_outside_limit(handle.id()));
     tm.collection_commit
         .prepare(&mut handle.collections)
         .await
@@ -96,7 +96,7 @@ async fn renewed_identity_keeps_accesses_without_old_physical_resources() {
     // resources of the retired identity.
     let renewed = *handle.id();
     tm.mon.begin_tx(&renewed);
-    assert!(handle.engage());
+    handle.engage(tm.locker.admit_outside_limit(handle.id()));
     tm.end(&mut handle).await.unwrap();
     tctx.records
         .load_record(&created, Requirement::ANY)
@@ -120,7 +120,7 @@ async fn deadlock_timeout_renews_before_serial_acquisition() {
         .locker
         .keys()
         .lock_at(
-            &holder,
+            &tctx.locker.admit_outside_limit(&holder),
             &AccessSet::new(Vec::new(), vec![wa(&keyp, b"h")], Vec::new()),
             false,
             Requirement::after(tctx.timeline.currentness_barrier()),
