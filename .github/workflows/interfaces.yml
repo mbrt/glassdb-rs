@@ -59,35 +59,35 @@ jobs:
         mkdir -p "$REPORT"
         make -s interface-diff BASE="$(git merge-base "$HEAD_SHA" "$BASE_SHA")" \
           FORMAT=json > "$REPORT/diff.json"
-        make -s interface-diff FROM="$REPORT/diff.json" FORMAT=markdown >> "$GITHUB_STEP_SUMMARY"
-        # The PR comment shows only the exported tiers. The job summary has
-        # all of them.
-        exported=$(jq '[.groups[] | select(.tier != "internal")] | length' "$REPORT/diff.json")
-        echo "EXPORTED_CHANGES=$exported" >> "$GITHUB_ENV"
+        make -s interface-diff FROM="$REPORT/diff.json" FORMAT=markdown > "$REPORT/report.md"
+        cat "$REPORT/report.md" >> "$GITHUB_STEP_SUMMARY"
+        # The PR comment shows all the tiers, the internal tier included.
+        changes=$(jq '.groups | length' "$REPORT/diff.json")
+        echo "INTERFACE_CHANGES=$changes" >> "$GITHUB_ENV"
         summary="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-        if [ "$exported" -gt 0 ]; then
-          make -s interface-diff FROM="$REPORT/diff.json" FORMAT=markdown \
-            TIERS="user crate" > "$REPORT/comment.md"
+        if [ "$changes" -gt 0 ]; then
+          cp "$REPORT/report.md" "$REPORT/comment.md"
           # GitHub rejects a comment of more than 65536 characters. A large
-          # report becomes a count of the changes of each crate.
+          # report becomes a count of the changes of each crate, and a link
+          # to the full report in the job summary.
           if [ "$(wc -c < "$REPORT/comment.md")" -gt 60000 ]; then
             {
               echo '# Interface changes'
               echo
               echo 'The report is too large for a comment. The changes of each crate:'
               echo
-              jq -r '.groups[] | select(.tier != "internal")
+              jq -r '.groups[]
                 | [.entries[].status] as $s
                 | def count(k): $s | map(select(. == k)) | length;
                 "- \(.tier) `\(.crate)`: +\(count("added")) -\(count("removed")) ~\(count("changed"))"' \
                 "$REPORT/diff.json"
+              echo
+              echo "All the changes are in the [job summary]($summary)."
             } > "$REPORT/comment.md"
           fi
-          echo >> "$REPORT/comment.md"
-          echo "All the changes, including the internal interfaces, are in the [job summary]($summary)." >> "$REPORT/comment.md"
         fi
 
-    # A new push can remove the exported changes, so the old comments go
+    # A new push can remove the interface changes, so the old comments go
     # even when there is no new one.
     - name: Hide old comments
       if: >-
@@ -121,7 +121,7 @@ jobs:
 
     - name: Comment
       if: >-
-        success() && env.EXPORTED_CHANGES != '0' &&
+        success() && env.INTERFACE_CHANGES != '0' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.actor != 'dependabot[bot]'
       continue-on-error: true
