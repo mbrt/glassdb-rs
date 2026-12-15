@@ -52,6 +52,9 @@ struct Operation {
     /// The size of each written value. The default is the value size of the
     /// pool.
     value_bytes: Option<usize>,
+    /// Whether the operation charges CPU units. The scan of a locked
+    /// `create-delete` charges none, so that the kind costs one write.
+    charged: bool,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +232,7 @@ impl Operation {
             values: false,
             seqs: 1,
             value_bytes: None,
+            charged: true,
         }
     }
 }
@@ -294,6 +298,7 @@ impl Ops {
                 values: op.values,
                 seqs: op.seqs.unwrap_or(1),
                 value_bytes: op.value_bytes,
+                charged: true,
             });
         }
         Ok(Self {
@@ -386,7 +391,11 @@ impl Ops {
                 if write.locked {
                     // The scan uses the access of the toggle, so that the
                     // shape selects one key, as without the scan.
-                    vec![Operation::new(Verb::Scan, 0), op]
+                    let scan = Operation {
+                        charged: false,
+                        ..Operation::new(Verb::Scan, 0)
+                    };
+                    vec![scan, op]
                 } else {
                     vec![op]
                 }
@@ -416,6 +425,7 @@ impl Kind for Ops {
     fn cpu_units(&self, pools: &[PoolSpec]) -> usize {
         self.ops
             .iter()
+            .filter(|op| op.charged)
             .map(|op| {
                 let access = &self.accesses[op.access];
                 let keys = access.keys * access.collections;
@@ -906,6 +916,26 @@ mod tests {
             assert!(collection.read(key).await?.is_some());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_locked_create_delete_costs_one_write() {
+        let mut params = toml::Table::new();
+        params.insert("locked".into(), Value::Boolean(true));
+        let kind = Ops::shorthand(
+            "create-delete",
+            &Value::Table(params),
+            "a".into(),
+            SourceSpec::Pool,
+        )
+        .unwrap()
+        .unwrap();
+        let pool = PoolSpec {
+            grows_from: None,
+            keys: Some(24),
+            ..pool(1)
+        };
+        assert_eq!(kind.cpu_units(&[pool]), WRITE_CPU_UNITS);
     }
 
     #[test]
