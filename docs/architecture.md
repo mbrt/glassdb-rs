@@ -591,9 +591,9 @@ with no lock, transaction record, or write-back
 inline value and every delete a tombstone. All values must fit the inline
 limits and the result must fit the leaf. Range scans, collection changes,
 directory reads that are not covered binding reads, cross-leaf access,
-structural gates, drop intents, leaf freezes, and live or unknown holders use
-the locked commit. A direct commit never waits for or wounds a holder. A
-failed multi-key direct commit does not request a split, because a split can
+structural gates, drop intents, backup marks whose instant is not known to
+have committed, and live or unknown holders use the locked commit. A direct
+commit never waits for or wounds a holder. A failed multi-key direct commit does not request a split, because a split can
 make the transaction ineligible. A failed single-key direct commit still reports
 inline pressure.
 
@@ -771,8 +771,8 @@ The `Monitor` handles a crash or a dropped transaction future:
    shutdown waits for a structural recovery pass that started, and starts no
    new one. A sweep stops in the same way (see
    [Restructurer schedules, StructuralRecovery owns durability](#restructurer-schedules-structuralrecovery-owns-durability)).
-   A collection drop or a backup freeze that settles a topology participant
-   runs workers in the future of its caller, which can still cancel them.
+   A collection drop that settles a topology participant runs workers in the
+   future of its caller, which can still cancel them.
 
 ## Collections
 
@@ -1155,30 +1155,46 @@ A missing historical body never becomes a missing key or a missing collection.
 
 ## Backups
 
-A backup copies the whole database at one instant, the backup instant
-([ADR-122](adr/122-a-backup-freezes-every-leaf-at-one-instant.md)). It uses two
+A backup copies the whole database at one instant, the backup instant, and
+writers continue through it
+([ADR-126](adr/126-writers-continue-through-a-backup.md)). It uses two
 identities:
 
-- The freeze identity has the oldest priority. It takes a directory read lock
-  and a backup freeze on each collection record, parents first, so splits,
-  merges, creates, and drops wait. Then it installs a leaf freeze on every
-  leaf, in parallel. Writes on a frozen leaf wait. Reads do not wait.
+- The instant identity. The backup puts a backup mark on each collection
+  record, parents first, and on each leaf, in parallel. A mark names both
+  identities, and changes no key. A leaf mark goes through the leaf
+  coordinator, so it shares the CAS of the writers of the leaf. When every object has a mark, the backup
+  commits the instant identity. That commit is the backup instant.
 - The copy identity stays pending while the backup reads the values. The
   backup registry `mydb/_b` lists it, so GC keeps the committed records that
-  the frozen leaves name.
+  the marked objects name. Only one copy runs at a time.
 
-The backup instant is when the last leaf freeze lands and every writer that
-the frozen leaves list has a final status. The commit of the freeze identity
-releases every freeze: an operation that finds a freeze of a final holder
-removes it in its own CAS. After the commit, the backup reads the values,
-checks that the copy identity is still pending, writes its manifest last, and
-aborts the copy identity. If the caller drops the backup, or the database shuts
-down, a background task gives both identities a final status and removes the
-copy identity from the registry. Shutdown waits for that task.
+A writer on a marked object takes a backup side. A locked commit reads the
+status of the instant identity after it holds all its locks, and its record
+keeps the side. A direct commit on a marked leaf takes the locked commit until
+it knows that the instant identity committed. Merges and drops wait for a
+mark until the copy ends. Splits and creates continue: a new node or
+collection gets the mark of its source or parent.
 
-A backup freeze is not the topology freeze of a drop. It changes no binding,
-so directory reads and their validation ignore it. A restore writes the backup
-into a new, empty database through ordinary transactions.
+The first change of a marked object after the instant creates its instant
+body, with create-if-absent, before its CAS. The body is a separate object at
+`mydb/_v/<instant>/<collection>/...`, named by the object and the sequence
+number of the body that the writer read. The CAS puts that sequence number on
+the mark, so the copy reads the body of the CAS that landed and not the body
+of a CAS that failed.
+
+The copy walks each tree in key order. It keeps in memory at most one batch
+of nodes for each level, the entries of a fixed number of leaves, and the
+values of its reads in flight. It reads the instant body that a mark names, or
+else the current body. It resolves each holder to its side of the instant.
+Then it checks that the copy identity is still pending, writes its manifest
+last, aborts the copy identity, and deletes the instant bodies. A writer
+removes an old mark in its own CAS when it knows that the copy identity is
+final. If the caller drops the backup, or the database shuts down, a
+background task gives both identities a final status and removes the copy
+identity from the registry. Shutdown waits for that task. The next backup or
+a full GC deletes the instant bodies that a stopped backup leaves. A restore
+writes the backup into a new, empty database through ordinary transactions.
 
 ## Object layout
 
@@ -1192,6 +1208,7 @@ into a new, empty database through ordinary transactions.
 | `_t` | transaction record | `mydb/_t/<a>/<b>/<transaction-identity>` |
 | `_s` | structural intent | `mydb/_s/<participant-id>/<intent-id>` |
 | `_b` | backup registry | `mydb/_b` |
+| `_v` | instant body | `mydb/_v/<instant>/<collection-id>/i/<sequence>` (record), `.../r/<sequence>` (tree root), `.../n/<node-id>/<sequence>` (node) |
 
 Collection IDs, node IDs, transaction identities, and structural intent IDs have
 16 bytes. Paths encode them with an order-preserving base64 alphabet, so paths
@@ -1258,9 +1275,8 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   this storage cost, as it does for the record of a crashed owner. After the
   reference checks, GC reads the backup registry fresh. While it lists a
   pending copy identity, GC defers the delete of a committed record with
-  writes. The release of the leaf freezes of a backup lists every node of
-  each collection, because the record lists them by collection
-  ([ADR-122](adr/122-a-backup-freezes-every-leaf-at-one-instant.md)).
+  writes, and of the record of the instant identity
+  ([ADR-126](adr/126-writers-continue-through-a-backup.md)).
 - **Retention period.** GC still waits the pending timeout plus the allowed
   clock skew, from the last update of the record, before it checks a final
   record ([ADR-079](adr/079-gc-safety-does-not-depend-on-time.md)). The wait

@@ -19,6 +19,7 @@ fn exhausted_write_back_requires_rerouting() {
         path: root_path(),
         intents: Arc::new(vec![put_intent(b"key")]),
         writes: Arc::default(),
+        side: KnownSide::Unknown,
     };
 
     assert!(matches!(
@@ -282,6 +283,7 @@ async fn write_back_does_not_report_inline_or_tombstone_writers() {
                 &group.path,
                 Arc::new(group.intents.clone()),
                 writes_of(&group.intents),
+                KnownSide::Unknown,
             )
             .await;
         assert!(hints.is_empty());
@@ -351,7 +353,13 @@ async fn write_back_publishes_a_write_of_another_group_in_its_leaf() {
     let writes = Arc::new(BTreeMap::from([(b"written".to_vec(), Desired::Put)]));
     let superseded = locker
         .keys()
-        .write_back_routed(&tx, &group.path, Arc::new(group.intents), writes)
+        .write_back_routed(
+            &tx,
+            &group.path,
+            Arc::new(group.intents),
+            writes,
+            KnownSide::Unknown,
+        )
         .await;
 
     let entry = entry_of(&ctx, b"written").await.unwrap();
@@ -385,6 +393,7 @@ async fn replayed_write_back_preserves_its_existing_inline_value() {
             &group.path,
             Arc::new(group.intents.clone()),
             writes_of(&group.intents),
+            KnownSide::Unknown,
         )
         .await;
 

@@ -102,15 +102,29 @@ transaction that saw that writer. The model
 
 ### A changed object keeps its instant body
 
-The first change of a marked object after the instant keeps its instant body
-in the same CAS: the body before the change, with its holders. Later changes
-keep the instant body as it is. A change of the locks only, such as a lock or
-a release of a read lock, keeps nothing. A writer before the instant keeps
-nothing either. Its lock is in the instant body, and the copy resolves it
-through its record.
+The first change of a marked object after the instant keeps its instant body:
+the body before the change, with its holders. The writer creates the instant
+body as an object of the backup instant, and then sends its CAS. The path of
+the object comes from the instant identity, the object, and the sequence
+number of the body that the writer read. The CAS puts that sequence number on
+the mark. The copy reads only the instant body with the sequence number of the
+mark, so it reads the body of the CAS that landed.
 
-A split moves keys after the instant. It keeps the instant body on the
-source node. A node that a split creates after the instant has no state at
+The create and the CAS are two operations. A writer can create an instant
+body from a stale view of the object, and then its CAS fails. A later writer
+then lands the first change from another view. One path for each object would
+keep the body of the first create, not the body of the CAS that landed, and
+the stale body can miss a lock that a writer before the instant took. The
+sequence number gives each view its own path. A body of a CAS that failed
+stays under a path that the copy does not read.
+
+Later changes keep the instant body as it is. A change of the locks only, such
+as a lock or a release of a read lock, keeps nothing. A writer before the
+instant keeps nothing either. Its lock is in the instant body, and the copy
+resolves it through its record.
+
+A split moves keys after the instant. It keeps the instant body of the source
+node. A node that a split creates after the instant has no state at
 the instant, and the walk of the copy does not reach it. A node that a split
 creates before the instant gets the mark of its source. If the source gets its
 mark after the split created the node, the split marks the node before it
@@ -124,8 +138,8 @@ the directory lock on the parent record.
 ### The copy streams the state at the instant
 
 After the instant, the copy walks the collections and the leaves as they were
-at the instant. For each object, it uses the instant body if there is one, and
-else the current body. In each body:
+at the instant. For each object, it reads the instant body if the mark names
+one, and else it uses the current body. In each body:
 
 - A holder that committed before the instant gives its value.
 - A holder that committed after the instant, or that has no commit, gives the
@@ -138,13 +152,19 @@ keeps at most the leaves of its reads in flight in memory. GC keeps the
 records that the bodies name while the copy identity is pending, as in
 ADR-122.
 
-A writer removes a mark and its instant body in its own CAS when it knows that
-the copy identity of the mark is final. It knows that from a status read, from
-a final status that it already knows, or from a missing record: the backup
-writes both records before the first mark, and GC deletes only final records.
-Before that, a writer keeps the instant body, because the copy can still read
-it. The mark of the next backup replaces the old mark and instant body on an
-object that nobody changed. No GC walk removes them.
+A writer removes a mark in its own CAS when it knows that the copy identity of
+the mark is final. It knows that from a status read, from a final status that
+it already knows, or from a missing record: the backup writes both records
+before the first mark, and GC deletes only final records. The mark of the next
+backup replaces an old mark on an object that nobody changed. No GC walk
+removes marks.
+
+When its copy ends, a backup deletes the instant bodies. A full GC does the
+same, so the next backup or a full GC deletes the bodies that a stopped backup
+leaves. Each lists one page of bodies at a time, and then deletes the listed
+ones if no copy identity in the registry is pending. A backup that registers
+after that check creates its instant bodies after it, so the page does not have
+them.
 
 ## Consequences
 
@@ -157,13 +177,14 @@ object that nobody changed. No GC walk removes them.
   identity, which adds one round trip. The marks take about as long as the
   freezes of ADR-122: hours for the target database. After the instant, each
   database instance reads the status once before its first commit on a marked
-  object, and later knows it as final. The first CAS on each changed leaf is
-  larger, and a writer reads the status of the copy identity before it removes
-  a mark.
+  object, and later knows it as final. The first change of each object after
+  the instant writes one more object before its CAS, and a writer reads the
+  status of the copy identity before it removes a mark.
 - Each backup costs one CAS for each object and one read for each leaf, plus
-  the reads of the external values.
-- A leaf can hold its body twice until the copy ends. The node size limits
-  count the instant body.
+  the reads of the external values. Each object that changes during the copy
+  costs one more object, two more reads, and one delete.
+- The size of a node does not change during a backup, so the node size limits
+  and the splits do not count instant bodies.
 - Memory stays bounded at any database size.
 - Merges and drops wait for the whole backup, which can take hours. Splits and
   creates continue.
@@ -197,9 +218,11 @@ object that nobody changed. No GC walk removes them.
 - **Wound the holders when a leaf gets its mark.** The model shows that the
   side rule does not need it. It would add wounds and replays to a step that
   now changes no key.
-- **Keep the instant body in a separate object.** Each first change after the
-  instant then writes one more object, and the object and the leaf change in
-  two operations.
+- **Keep the instant body in the node, in the same CAS as the change.** It saves
+  the write of one object for each first change. But a changed node then
+  holds its body twice until a writer learns that the copy ended, so each CAS
+  on a hot leaf sends about twice the bytes for the hours of the copy. The
+  node size limits and the splits must also count the instant body.
 - **A shared object that every commit reads.** It charges every commit of
   every database, also when no backup runs. ADR-066 to ADR-068 reject the
   designs that charge every commit.

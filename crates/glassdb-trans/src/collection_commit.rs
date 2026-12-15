@@ -7,6 +7,7 @@ use glassdb_data::{CollectionAddress, CollectionId, CollectionName, TxId};
 use glassdb_storage::transaction::{TxCollectionChange, TxCollectionOp, TxLock};
 use glassdb_storage::{CurrentnessBarrier, NodeSizePolicy, Requirement};
 
+use crate::backup_marks::MarkIds;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
@@ -139,6 +140,7 @@ impl CollectionHandleState {
             locks,
             collection_changes: self.encoded_changes(),
             prepared_collections: self.prepared.iter().cloned().collect(),
+            backup_copy: None,
         }
     }
 
@@ -298,6 +300,16 @@ impl CollectionCommit {
             .await
     }
 
+    /// Puts the backup mark `ids` on the record of the collection
+    /// `collection` that this transaction creates (ADR-126).
+    pub(crate) async fn mark_created(
+        &self,
+        collection: &CollectionAddress,
+        ids: &MarkIds,
+    ) -> Result<(), TransError> {
+        self.lifecycle.mark_created(collection, ids).await
+    }
+
     /// Installs drop intents for every drop in the current body run.
     pub(crate) async fn fence(
         &self,
@@ -336,7 +348,11 @@ impl CollectionCommit {
             .collect::<Vec<_>>();
         // Proof for an absent object: publication and lifecycle (created
         // before seen, nodes outlive links). The drop fenced these objects.
-        if let Err(error) = self.lifecycle.reclaim(&dropped, Requirement::ANY).await {
+        if let Err(error) = self
+            .lifecycle
+            .reclaim_dropped(&dropped, Requirement::ANY)
+            .await
+        {
             tracing::debug!(%error, "dropped-collection cleanup deferred");
         }
     }

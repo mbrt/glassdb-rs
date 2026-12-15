@@ -1060,9 +1060,8 @@ impl StructuralRecovery {
                     // no reuse). The fenced worker can no longer link the
                     // node, and no other change links it, so its current
                     // state is safe to delete. Another writer can still
-                    // change it, for example a backup that freezes and
-                    // releases each listed node, but only a bounded number of
-                    // times. A late create can leave an orphan (ADR-043).
+                    // change it, but only a bounded number of times. A late
+                    // create can leave an orphan (ADR-043).
                     let node = self
                         .nodes
                         .reads()

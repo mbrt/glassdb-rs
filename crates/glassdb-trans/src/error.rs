@@ -40,6 +40,9 @@ pub enum TransError {
     /// The addressed collection was dropped.
     #[error("stale collection handle")]
     StaleCollection,
+    /// Another backup of the database runs (ADR-126).
+    #[error("another backup of the database is in progress")]
+    BackupInProgress,
     /// A CAS that adds a holder can still land after this error (ADR-106,
     /// ADR-117). The owner keeps its owner operation unresolved, so its
     /// identity stays pinned.
@@ -92,6 +95,7 @@ impl TransError {
             | TransError::NoSingleWrite
             | TransError::InvalidInput(_)
             | TransError::StaleCollection
+            | TransError::BackupInProgress
             | TransError::Other { .. } => false,
         }
     }
@@ -151,6 +155,7 @@ pub(crate) fn trans_to_storage(e: TransError) -> StorageError {
         | TransError::LockTimeout
         | TransError::NoSingleWrite
         | TransError::InvalidInput(_)
+        | TransError::BackupInProgress
         | TransError::Other { .. }) => StorageError::other(e.to_string()),
     }
 }

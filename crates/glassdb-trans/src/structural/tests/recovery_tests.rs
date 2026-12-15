@@ -1213,7 +1213,7 @@ async fn recovery_reclaims_an_orphan_whose_source_a_later_split_now_gates() {
     );
 }
 
-// A backup freezes each listed node, so it can change an orphan between the
+// A backup marks each listed node, so it can change an orphan between the
 // load and the delete of the recovery. The recovery deletes the new state.
 #[tokio::test]
 async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
@@ -1223,7 +1223,8 @@ async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
     let peer = store_with_backend(memory);
     let abandoned = TxId::with_priority(1, b"abandoned-split");
     let newcomer = TxId::with_priority(2, b"later-split");
-    let freeze = TxId::with_priority(3, b"backup-freeze");
+    let instant = TxId::with_priority(3, b"backup-instant");
+    let copy = TxId::with_priority(4, b"backup-copy");
     let bg = Arc::new(Background::new());
     let sp = restructurer(&s, &bg, tiny());
     sp.mon.begin_tx(&newcomer);
@@ -1269,7 +1270,10 @@ async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
                 if freeze_first {
                     let (mut node, observed) =
                         peer.load_node(COLL, "R", Requirement::ANY).await.unwrap();
-                    assert!(node.locks_mut().install_leaf_freeze(freeze));
+                    assert!(
+                        node.locks_mut()
+                            .install_backup_mark(glassdb_storage::BackupMark::new(instant, copy))
+                    );
                     assert!(
                         peer.store_node(COLL, "R", &node, Some(&observed))
                             .await
@@ -1285,7 +1289,7 @@ async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
 
     assert!(
         frozen.load(Ordering::SeqCst),
-        "the freeze ran before the delete"
+        "the mark ran before the delete"
     );
     assert!(matches!(
         s.load_node(

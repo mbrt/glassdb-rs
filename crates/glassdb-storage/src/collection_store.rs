@@ -13,12 +13,13 @@ use glassdb_data::{CollectionAddress, CollectionId, CollectionName, ObjectPath, 
 use glassdb_proto as pb;
 use prost::Message;
 
-use crate::backup_mark::{InstantDirectory, RecordMark, decode_children, encode_children};
+use crate::backup_mark::{BackupMark, InstantDirectory, decode_children, encode_children};
 use crate::cached_store::{
     CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
     Observation, Requirement, Sequenced,
 };
 use crate::error::StorageError;
+use crate::instant_body_store::InstantBodyStore;
 use crate::lock::SharedExclusiveLock;
 use crate::wire_id::{decode_id, decode_optional_id};
 
@@ -32,8 +33,7 @@ pub struct CollectionRecord {
     directory_lock: SharedExclusiveLock,
     directory_generation: u64,
     topology_freeze: Option<TxId>,
-    backup_freeze: Option<TxId>,
-    backup_mark: Option<RecordMark>,
+    backup_mark: Option<BackupMark>,
     topology_participants: BTreeSet<TxId>,
     /// Changes on each change of the record, from a random start at its
     /// creation (ADR-106, ADR-109). Only the collection store sets it.
@@ -59,7 +59,6 @@ impl CollectionRecord {
             directory_lock: SharedExclusiveLock::default(),
             directory_generation: 0,
             topology_freeze: None,
-            backup_freeze: None,
             backup_mark: None,
             topology_participants: BTreeSet::new(),
             record_sequence: 0,
@@ -167,36 +166,8 @@ impl CollectionRecord {
         true
     }
 
-    /// Returns the freeze identity of a backup that allows no new topology
-    /// participant (ADR-122).
-    pub fn backup_freeze(&self) -> Option<&TxId> {
-        self.backup_freeze.as_ref()
-    }
-
-    /// Installs the backup freeze of `id` if no other backup holds one.
-    pub fn set_backup_freeze(&mut self, id: TxId) -> bool {
-        if self
-            .backup_freeze
-            .as_ref()
-            .is_some_and(|holder| holder != &id)
-        {
-            return false;
-        }
-        self.backup_freeze = Some(id);
-        true
-    }
-
-    /// Clears a backup freeze held by `id`.
-    pub fn remove_backup_freeze(&mut self, id: &TxId) -> bool {
-        if self.backup_freeze.as_ref() != Some(id) {
-            return false;
-        }
-        self.backup_freeze = None;
-        true
-    }
-
     /// Returns the mark of a backup on this record (ADR-126).
-    pub fn backup_mark(&self) -> Option<&RecordMark> {
+    pub fn backup_mark(&self) -> Option<&BackupMark> {
         self.backup_mark.as_ref()
     }
 
@@ -204,7 +175,7 @@ impl CollectionRecord {
     /// Returns whether the record has `mark` now. The caller removes a mark
     /// that has no effect first.
     #[must_use]
-    pub fn install_backup_mark(&mut self, mark: RecordMark) -> bool {
+    pub fn install_backup_mark(&mut self, mark: BackupMark) -> bool {
         match &self.backup_mark {
             Some(current) => current.instant() == mark.instant(),
             None => {
@@ -214,28 +185,37 @@ impl CollectionRecord {
         }
     }
 
-    /// Removes the mark of the backup with the instant identity `instant`,
-    /// with its instant body. Returns whether it did.
+    /// Removes the mark of the backup with the instant identity `instant`.
+    /// Returns whether it did.
     pub fn remove_backup_mark(&mut self, instant: &TxId) -> bool {
-        if self.backup_mark.as_ref().map(RecordMark::instant) != Some(instant) {
+        if self.backup_mark.as_ref().map(BackupMark::instant) != Some(instant) {
             return false;
         }
         self.backup_mark = None;
         true
     }
 
-    /// Keeps `observed`, the state of this record before a change, as the
-    /// instant body of its backup mark, unless the mark keeps one (ADR-126).
-    /// Call it for a change of the directory after the backup instant.
-    /// Returns whether it kept `observed`.
-    pub fn keep_instant_directory(&mut self, observed: &CollectionRecord) -> bool {
-        let Some(mark) = self.backup_mark.as_mut() else {
-            return false;
-        };
-        mark.keep(InstantDirectory {
-            children: observed.children.clone(),
-            directory_lock: observed.directory_lock.clone(),
-        })
+    /// Names the record at `sequence` as the instant body of the backup mark,
+    /// unless the mark names one (ADR-126). Returns whether it named
+    /// `sequence`.
+    pub fn keep_instant_body(&mut self, sequence: u32) -> bool {
+        self.backup_mark
+            .as_mut()
+            .is_some_and(|mark| mark.keep(sequence))
+    }
+
+    /// Returns the record sequence. A state of the record never repeats while
+    /// the record exists (ADR-106, ADR-109).
+    pub fn record_sequence(&self) -> u32 {
+        self.record_sequence
+    }
+
+    /// Returns the directory of this record as an instant body (ADR-126).
+    pub fn instant_directory(&self) -> InstantDirectory {
+        InstantDirectory {
+            children: self.children.clone(),
+            directory_lock: self.directory_lock.clone(),
+        }
     }
 
     /// Returns structural operations that joined collection topology.
@@ -245,8 +225,11 @@ impl CollectionRecord {
 
     /// Joins collection topology unless a different transaction froze it.
     pub fn add_topology_participant(&mut self, id: TxId) -> bool {
-        let frozen = |freeze: &Option<TxId>| freeze.as_ref().is_some_and(|holder| holder != &id);
-        if frozen(&self.topology_freeze) || frozen(&self.backup_freeze) {
+        if self
+            .topology_freeze
+            .as_ref()
+            .is_some_and(|holder| holder != &id)
+        {
             return false;
         }
         self.topology_participants.insert(id);
@@ -273,7 +256,6 @@ impl CollectionRecord {
         let mut record = self.clone();
         record.directory_lock = SharedExclusiveLock::default();
         record.topology_freeze = None;
-        record.backup_freeze = None;
         record.topology_participants.clear();
         record.encoded_len()
     }
@@ -292,11 +274,7 @@ impl CollectionRecord {
                 &raw.topology_freeze,
                 "collection record has an invalid topology freeze",
             )?,
-            backup_freeze: decode_optional_id(
-                &raw.backup_freeze,
-                "collection record has an invalid backup freeze",
-            )?,
-            backup_mark: RecordMark::from_pb(raw.backup_mark)?,
+            backup_mark: BackupMark::from_pb(raw.backup_mark)?,
             topology_participants: raw
                 .topology_participants
                 .iter()
@@ -323,12 +301,7 @@ impl CollectionRecord {
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),
             record_sequence: self.record_sequence,
-            backup_freeze: self
-                .backup_freeze
-                .as_ref()
-                .map(|id| id.as_bytes().to_vec())
-                .unwrap_or_default(),
-            backup_mark: self.backup_mark.as_ref().map(RecordMark::to_pb),
+            backup_mark: self.backup_mark.map(BackupMark::to_pb),
         }
     }
 }
@@ -370,6 +343,7 @@ pub struct CollectionStore {
     records: crate::cached_store::TypedCachedStore<CollectionRecord>,
     /// The bound on the parallel checks of one batch of records.
     parallelism: NonZeroUsize,
+    instant_bodies: InstantBodyStore,
 }
 
 impl CollectionStore {
@@ -407,7 +381,14 @@ impl CollectionStore {
         CollectionStore {
             records: objects.typed(),
             parallelism,
+            instant_bodies: InstantBodyStore::new(objects),
         }
+    }
+
+    /// Returns the store of the states of records at backup instants
+    /// (ADR-126).
+    pub fn instant_bodies(&self) -> &InstantBodyStore {
+        &self.instant_bodies
     }
 
     /// Adds retained record observations to a cut search (ADR-097).

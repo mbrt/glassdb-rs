@@ -3,25 +3,26 @@
 //! A mark names the instant identity and the copy identity of one backup. It
 //! has an effect only while the copy identity has no final status. The first
 //! change of a marked object after the backup instant keeps the instant body:
-//! the state of the object at the instant, which the copy reads.
+//! the state of the object at the instant, in its own object. The mark names
+//! the sequence number of that body.
 
 use std::collections::BTreeMap;
 
 use glassdb_data::{CollectionId, CollectionName, NodeId, TxId};
 use glassdb_proto as pb;
+use prost::Message;
 
 use crate::error::StorageError;
 use crate::leaf::LeafBody;
 use crate::lock::SharedExclusiveLock;
 use crate::wire_id::{decode_id, decode_optional_id};
 
-/// The mark of a backup on one object, with the instant body `B` that the
-/// object keeps after the instant.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackupMark<B> {
+/// The mark of a backup on one object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupMark {
     instant: TxId,
     copy: TxId,
-    instant_body: Option<B>,
+    instant_body: Option<u32>,
 }
 
 /// The state of a leaf at the backup instant.
@@ -44,13 +45,7 @@ pub struct InstantDirectory {
     pub directory_lock: SharedExclusiveLock,
 }
 
-/// A mark on a leaf.
-pub type LeafMark = BackupMark<InstantLeaf>;
-
-/// A mark on a collection record.
-pub type RecordMark = BackupMark<InstantDirectory>;
-
-impl<B> BackupMark<B> {
+impl BackupMark {
     /// Creates a mark of the backup with these identities and no instant body.
     pub fn new(instant: TxId, copy: TxId) -> Self {
         Self {
@@ -70,30 +65,64 @@ impl<B> BackupMark<B> {
         &self.copy
     }
 
-    /// Returns the state of the object at the instant, if a change after the
-    /// instant kept it.
-    pub fn instant_body(&self) -> Option<&B> {
-        self.instant_body.as_ref()
+    /// Returns the sequence number of the instant body, if a change after the
+    /// instant kept one.
+    pub fn instant_body(&self) -> Option<u32> {
+        self.instant_body
     }
 
-    /// Keeps `body` as the state at the instant, unless the mark already
-    /// keeps one. Returns whether it kept `body`.
-    pub fn keep(&mut self, body: B) -> bool {
+    /// Names the body at `sequence` as the instant body, unless the mark names
+    /// one. Returns whether it named `sequence`.
+    pub fn keep(&mut self, sequence: u32) -> bool {
         if self.instant_body.is_some() {
             return false;
         }
-        self.instant_body = Some(body);
+        self.instant_body = Some(sequence);
         true
     }
 
-    /// Removes the instant body. The size checks of splits use the rest.
+    /// Returns the mark without its instant body, for an object that does not
+    /// have the body of this one.
     pub(crate) fn without_instant_body(&self) -> Self {
         Self::new(self.instant, self.copy)
+    }
+
+    pub(crate) fn to_pb(self) -> pb::BackupMark {
+        pb::BackupMark {
+            instant_identity: self.instant.as_bytes().to_vec(),
+            copy_identity: self.copy.as_bytes().to_vec(),
+            instant_body_sequence: self.instant_body,
+        }
+    }
+
+    pub(crate) fn from_pb(raw: Option<pb::BackupMark>) -> Result<Option<Self>, StorageError> {
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let instant = decode_id(
+            &raw.instant_identity,
+            "backup mark has an invalid instant identity",
+        )?;
+        let copy = decode_id(
+            &raw.copy_identity,
+            "backup mark has an invalid copy identity",
+        )?;
+        if instant == copy {
+            return Err(StorageError::other(
+                "backup mark has the same instant and copy identity",
+            ));
+        }
+        Ok(Some(Self {
+            instant,
+            copy,
+            instant_body: raw.instant_body_sequence,
+        }))
     }
 }
 
 impl InstantLeaf {
-    fn to_pb(&self) -> pb::InstantLeaf {
+    /// Encodes the body of its object.
+    pub fn encode(&self) -> Vec<u8> {
         pb::InstantLeaf {
             high_key: self.high_key.clone().unwrap_or_default(),
             right_sibling: self
@@ -102,9 +131,13 @@ impl InstantLeaf {
                 .unwrap_or_default(),
             leaf: Some(self.leaf.to_pb()),
         }
+        .encode_to_vec()
     }
 
-    fn from_pb(raw: pb::InstantLeaf) -> Result<Self, StorageError> {
+    /// Decodes the body of its object.
+    pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
+        let raw = pb::InstantLeaf::decode(bytes)
+            .map_err(|error| StorageError::other(format!("invalid instant leaf: {error}")))?;
         Ok(Self {
             high_key: (!raw.high_key.is_empty()).then_some(raw.high_key),
             right_sibling: decode_optional_id(
@@ -117,96 +150,25 @@ impl InstantLeaf {
 }
 
 impl InstantDirectory {
-    fn to_pb(&self) -> pb::InstantDirectory {
+    /// Encodes the body of its object.
+    pub fn encode(&self) -> Vec<u8> {
         pb::InstantDirectory {
             children: encode_children(&self.children),
             directory_lock: (!self.directory_lock.is_empty()).then(|| self.directory_lock.to_pb()),
         }
+        .encode_to_vec()
     }
 
-    fn from_pb(raw: pb::InstantDirectory) -> Result<Self, StorageError> {
+    /// Decodes the body of its object.
+    pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
+        let raw = pb::InstantDirectory::decode(bytes)
+            .map_err(|error| StorageError::other(format!("invalid instant directory: {error}")))?;
         Ok(Self {
             children: decode_children(raw.children)?,
             directory_lock: SharedExclusiveLock::from_pb(raw.directory_lock)
                 .map_err(|_| StorageError::other("instant directory has an invalid lock"))?,
         })
     }
-}
-
-impl LeafMark {
-    pub(crate) fn to_pb(&self) -> pb::BackupMark {
-        pb::BackupMark {
-            instant_identity: self.instant.as_bytes().to_vec(),
-            copy_identity: self.copy.as_bytes().to_vec(),
-            instant_leaf: self.instant_body.as_ref().map(InstantLeaf::to_pb),
-            instant_directory: None,
-        }
-    }
-
-    pub(crate) fn from_pb(raw: Option<pb::BackupMark>) -> Result<Option<Self>, StorageError> {
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let (instant, copy) = decode_identities(&raw)?;
-        if raw.instant_directory.is_some() {
-            return Err(StorageError::other(
-                "leaf backup mark has an instant directory",
-            ));
-        }
-        Ok(Some(Self {
-            instant,
-            copy,
-            instant_body: raw.instant_leaf.map(InstantLeaf::from_pb).transpose()?,
-        }))
-    }
-}
-
-impl RecordMark {
-    pub(crate) fn to_pb(&self) -> pb::BackupMark {
-        pb::BackupMark {
-            instant_identity: self.instant.as_bytes().to_vec(),
-            copy_identity: self.copy.as_bytes().to_vec(),
-            instant_leaf: None,
-            instant_directory: self.instant_body.as_ref().map(InstantDirectory::to_pb),
-        }
-    }
-
-    pub(crate) fn from_pb(raw: Option<pb::BackupMark>) -> Result<Option<Self>, StorageError> {
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let (instant, copy) = decode_identities(&raw)?;
-        if raw.instant_leaf.is_some() {
-            return Err(StorageError::other(
-                "collection backup mark has an instant leaf",
-            ));
-        }
-        Ok(Some(Self {
-            instant,
-            copy,
-            instant_body: raw
-                .instant_directory
-                .map(InstantDirectory::from_pb)
-                .transpose()?,
-        }))
-    }
-}
-
-fn decode_identities(raw: &pb::BackupMark) -> Result<(TxId, TxId), StorageError> {
-    let instant = decode_id(
-        &raw.instant_identity,
-        "backup mark has an invalid instant identity",
-    )?;
-    let copy = decode_id(
-        &raw.copy_identity,
-        "backup mark has an invalid copy identity",
-    )?;
-    if instant == copy {
-        return Err(StorageError::other(
-            "backup mark has the same instant and copy identity",
-        ));
-    }
-    Ok((instant, copy))
 }
 
 /// Encodes child bindings in canonical raw-name order.

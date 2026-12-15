@@ -123,9 +123,15 @@ async fn committed_manifest_preserves_prepared_roots_from_earlier_body_runs() {
     let id = *handle.id();
     tm.mon.begin_tx(&id);
 
-    tm.commit_writes(&AccessSet::default(), &handle.collections, Vec::new(), &id)
-        .await
-        .unwrap();
+    tm.commit_writes(
+        &AccessSet::default(),
+        &handle.collections,
+        Vec::new(),
+        &id,
+        None,
+    )
+    .await
+    .unwrap();
 
     let record = tctx.tx_records.get_at(&id, Requirement::ANY).await.unwrap();
     let record = record.value().unwrap();
@@ -206,9 +212,15 @@ async fn end_preserves_prepared_collection_when_commit_won() {
     let id = *handle.id();
     tm.mon.begin_tx(&id);
     handle.engage(tm.locker.admit_outside_limit(handle.id()));
-    tm.commit_writes(&AccessSet::default(), &handle.collections, Vec::new(), &id)
-        .await
-        .unwrap();
+    tm.commit_writes(
+        &AccessSet::default(),
+        &handle.collections,
+        Vec::new(),
+        &id,
+        None,
+    )
+    .await
+    .unwrap();
 
     tm.end(&mut handle).await.unwrap();
 

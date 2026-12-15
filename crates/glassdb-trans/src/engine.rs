@@ -18,6 +18,7 @@ use glassdb_storage::{
 use crate::access::AccessSet;
 use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
+use crate::backup_marks::LeafMarker;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
@@ -365,8 +366,9 @@ impl Engine {
     }
 
     /// Writes the backup `name` of the database to `dest`, where `name` must
-    /// have no object (ADR-122). Dropping the future stops the backup, and
-    /// a waited background task gives its identities a final status.
+    /// have no object (ADR-122, ADR-126). Dropping the future stops the
+    /// backup, and a waited background task gives its identities a final
+    /// status.
     pub async fn backup(
         &self,
         dest: Arc<dyn Backend>,
@@ -672,6 +674,13 @@ impl DormantEngine {
             retry.contention,
             Arc::new(restructurer.clone()),
         );
+        let marker = LeafMarker::new(
+            nodes.clone(),
+            locker.clone(),
+            monitor.clone(),
+            timeline.clone(),
+            retry.contention,
+        );
         let backups = Backups::new(
             db_prefix,
             records.clone(),
@@ -679,7 +688,6 @@ impl DormantEngine {
             tx_records.clone(),
             BackupRegistryStore::new(objects.clone()),
             locker.clone(),
-            Arc::new(restructurer.clone()),
             monitor.clone(),
             timeline.clone(),
             retry.contention,
@@ -730,6 +738,7 @@ impl DormantEngine {
             inline_policy,
             restructurer.hint_sink(),
             restructurer.landed_splits(),
+            marker,
         );
         let engine = Engine {
             backend,

@@ -343,6 +343,7 @@ impl Restructurer {
         let landed_splits = LandedSplits::new();
         let splitter = Splitter::new(
             nodes.clone(),
+            mon.clone(),
             router.clone(),
             timeline.clone(),
             candidates.clone(),

@@ -17,6 +17,7 @@ use crate::cached_store::{
     ObservationCheck, Requirement, Sequenced,
 };
 use crate::error::StorageError;
+use crate::instant_body_store::InstantBodyStore;
 use crate::leaf::LeafBody;
 use crate::lock::LockType;
 use crate::node::{Node, NodeLocks};
@@ -36,6 +37,7 @@ pub struct NodeStore {
     nodes: crate::cached_store::TypedCachedStore<Node>,
     parallelism: NonZeroUsize,
     reads: NodeReads,
+    instant_bodies: InstantBodyStore,
 }
 
 /// Reads B-link nodes, and never writes them. Routing reads through it.
@@ -146,16 +148,6 @@ impl LeafEdit {
     /// Replaces the staged node-level coordination state without changing topology.
     pub fn set_locks(&mut self, locks: NodeLocks) {
         self.node.set_locks(locks);
-    }
-
-    /// Keeps the observed leaf as the instant body of its backup mark, unless
-    /// the mark keeps one (ADR-126). Call it for a change of a value after
-    /// the backup instant. Returns whether it kept the observed leaf.
-    pub fn keep_instant_body(&mut self) -> bool {
-        let Some(observed) = self.observation.value() else {
-            return false;
-        };
-        self.node.keep_instant_leaf(observed)
     }
 
     /// Returns the exact observation against which this edit will commit.
@@ -314,7 +306,13 @@ impl NodeStore {
             },
             nodes,
             parallelism,
+            instant_bodies: InstantBodyStore::new(objects),
         }
+    }
+
+    /// Returns the store of the states of nodes at backup instants (ADR-126).
+    pub fn instant_bodies(&self) -> &InstantBodyStore {
+        &self.instant_bodies
     }
 
     /// Checks whether a retained leaf observation satisfies `requirement`.

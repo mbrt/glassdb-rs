@@ -48,8 +48,9 @@ fn backups_keep_the_total() {
         block_on_with(TapeScheduler::new(tape(seed)), seed, async move {
             run_and_assert(workload).await
         });
-        // A run drops a backup that lost its lease. Without faults, the
-        // tape schedules must still let a backup complete.
+        // A run drops a backup that lost its lease or that found another
+        // backup. Without faults, the tape schedules must still let a backup
+        // complete.
         assert!(
             verified.load(Ordering::SeqCst) > 0,
             "seed {seed}: no backup completed"

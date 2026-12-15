@@ -119,15 +119,6 @@ impl TopologyMembership {
                     TxCommitStatus::Pending => Err(TransError::Retry),
                 };
             }
-            if let Some(holder) = record.backup_freeze().copied() {
-                // A backup freeze changes no binding, so any final status
-                // releases it (ADR-122).
-                if !self.mon.tx_status(&holder).await?.is_final() {
-                    return Err(TransError::Retry);
-                }
-                record.remove_backup_freeze(&holder);
-                return Ok(Decision::Advance(record));
-            }
             for id in missing {
                 if !record.add_topology_participant(id) {
                     return Err(TransError::Retry);

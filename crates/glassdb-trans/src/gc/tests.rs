@@ -368,7 +368,6 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             tx_records.clone(),
             registry.clone(),
             locker.clone(),
-            Arc::new(UnexpectedTopologySettler),
             mon.clone(),
             timeline.clone(),
             RetrySchedule::default(),
@@ -461,6 +460,7 @@ fn committed(id: TxId, offset: Duration, writes: &[&[u8]], locks: &[&[u8]]) -> T
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
         after_instant: None,
+        backup_copy: None,
     }
 }
 
@@ -2436,6 +2436,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         } else {
             Vec::new()
         },
+        backup_copy: None,
     };
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
     manifest.clone().apply_to(&mut record);
@@ -4716,6 +4717,43 @@ async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
         .await
         .unwrap();
     assert!(registry.is_empty(), "GC removes final copy identities");
+}
+
+// Writers read the status of an instant identity while its copy runs
+// (ADR-126). Its record has no writes, so only the copy identity that it names
+// keeps it.
+#[tokio::test(start_paused = true)]
+async fn a_pending_copy_identity_keeps_its_instant_record() {
+    let ctx = new_ctx().await;
+    let (instant, copy) = (tx(1), tx(9));
+    let mut record = committed(instant, PAST_HORIZON, &[], &[]);
+    record.backup_copy = Some(copy);
+    ctx.tx_records.set(&record).await.unwrap();
+    let mut pending = TxRecord::new(copy, TxCommitStatus::Pending);
+    pending.timestamp = Some(base());
+    ctx.tx_records.set(&pending).await.unwrap();
+    let db = DbPrefix::try_from("db").unwrap();
+    ctx.registry
+        .change(&db, |registry| Some(registry.with(copy)))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        check_candidate(&ctx.gc, &instant).await,
+        Ok(GcOutcome::Deferred(_))
+    ));
+    assert!(!is_gone(&ctx.tx_records, &instant).await);
+
+    let observed = ctx
+        .tx_records
+        .get_at(&copy, Requirement::ANY)
+        .await
+        .unwrap();
+    let mut aborted = TxRecord::new(copy, TxCommitStatus::Aborted);
+    aborted.timestamp = Some(base());
+    ctx.tx_records.set_if(&aborted, &observed).await.unwrap();
+    check_candidate(&ctx.gc, &instant).await.unwrap();
+    assert!(is_gone(&ctx.tx_records, &instant).await);
 }
 
 #[tokio::test(start_paused = true)]

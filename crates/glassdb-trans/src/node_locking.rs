@@ -17,6 +17,7 @@ use glassdb_storage::{
     Node, NodeLocks, NodeStore, Requirement, StorageError,
 };
 
+use crate::backup_marks::{MarkRules, MarkState};
 use crate::error::TransError;
 use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
@@ -190,29 +191,6 @@ impl<'a> NodeLockReconciler<'a> {
         Ok(Some(holder))
     }
 
-    /// Admits a change of the keys of a leaf by proving that no backup still
-    /// freezes it (ADR-122). Returns the freeze identity to wait for. A leaf
-    /// freeze whose holder has a final status is removed by the same CAS: the
-    /// backup either reached its backup instant or can no longer reach it.
-    pub(crate) async fn admit_key_change(
-        &self,
-        locks: &mut NodeLocks,
-    ) -> Result<Option<TxId>, TransError> {
-        let Some(holder) = locks.leaf_freeze().cloned() else {
-            return Ok(None);
-        };
-        if &holder == self.id {
-            return Ok(None);
-        }
-        // The CAS on the node checks that the freeze is current, and a final
-        // status does not change.
-        if self.monitor.tx_status(&holder).await?.is_final() {
-            locks.release_leaf_freeze(&holder);
-            return Ok(None);
-        }
-        Ok(Some(holder))
-    }
-
     /// Closes the structural gate in `locks` after quiescing membership
     /// holders. An index node needs only this. For a leaf, use
     /// [`Self::gate_leaf`]: its quiesced entries have no key lock of the
@@ -226,11 +204,6 @@ impl<'a> NodeLockReconciler<'a> {
         locks: &mut NodeLocks,
     ) -> Result<Option<GateBlocker>, TransError> {
         if let Some(holder) = self.reconcile_drop_intent(locks).await? {
-            return Ok(Some(GateBlocker::Holder(holder)));
-        }
-        // A split or a merge moves keys between leaves, so a frozen leaf
-        // keeps its shape until the backup instant.
-        if let Some(holder) = self.admit_key_change(locks).await? {
             return Ok(Some(GateBlocker::Holder(holder)));
         }
         if locks.merge_reservation().is_some() {
@@ -395,7 +368,8 @@ impl<'a> NodeLockReconciler<'a> {
     /// share the lock with it (ADR-119), and a membership writer that this
     /// removes puts the release of its key locks into `draft`. Otherwise, the publication does not wait
     /// for readers, and its own CAS removes the ones known to be final. The
-    /// keys of `collection` resolve at `requirement`.
+    /// keys of `collection` resolve at `requirement`. A backup mark blocks it
+    /// until this instance knows the backup instant.
     pub(crate) async fn admit_publication(
         &self,
         draft: &mut StageDraft<'_>,
@@ -406,9 +380,13 @@ impl<'a> NodeLockReconciler<'a> {
         if let Some(holder) = self.admit_non_structural(draft.locks_mut()).await? {
             return Ok(Some(holder));
         }
-        // A publication writes keys (ADR-122).
-        if let Some(holder) = self.admit_key_change(draft.locks_mut()).await? {
-            return Ok(Some(holder));
+        // A direct commit has no record that keeps a backup side. So on a
+        // marked leaf, it commits only after the backup instant, and else it
+        // takes the locked commit (ADR-126). The instant identity then stands
+        // in for a holder.
+        let rules = MarkRules::new(self.monitor);
+        if let Some((ids, MarkState::Unknown)) = rules.prune_leaf(draft.locks_mut()) {
+            return Ok(Some(ids.instant));
         }
         if changes_membership {
             return self

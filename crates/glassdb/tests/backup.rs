@@ -1,4 +1,4 @@
-//! Backups and restores (ADR-122).
+//! Backups and restores (ADR-122, ADR-126).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -104,7 +104,8 @@ async fn backup_and_restore() {
     let nested_after = users_after.open_collection(b"nested").await.unwrap();
     assert_eq!(contents(&nested_after).await, contents(&nested).await);
 
-    // A second backup works after the first one: its freezes are released.
+    // A second backup works after the first one: the marks of the first one
+    // have no effect after it ends.
     db.backup(dest.clone(), "b2").await.unwrap();
     root.write(b"later", b"y").await.unwrap();
 }
@@ -227,16 +228,16 @@ fn backup_future_is_send(db: &Database, dest: Arc<dyn Backend>) {
     assert_send(db.backup(dest, "b"));
 }
 
-/// A backend that parks one leaf freeze of a backup forever.
-struct ParkedFreeze {
+/// A backend that parks one mark of a backup forever.
+struct ParkedMark {
     backend: Arc<dyn Backend>,
     armed: Arc<std::sync::atomic::AtomicBool>,
     parked: tokio::sync::oneshot::Receiver<()>,
 }
 
-impl ParkedFreeze {
-    /// Once armed, parks the second CAS on a tree node, so that one leaf is
-    /// frozen and the freeze identity is pending. `parked` fires then.
+impl ParkedMark {
+    /// Once armed, parks the second CAS on a tree node, so that one object has
+    /// a mark and the instant identity is pending. `parked` fires then.
     fn new() -> Self {
         use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
         use std::sync::Mutex;
@@ -250,7 +251,7 @@ impl ParkedFreeze {
         backend.set_before({
             let armed = armed.clone();
             move |op| {
-                // During a backup, a leaf freeze is the only CAS on a tree node.
+                // During a backup, a mark is the only CAS on a tree node.
                 let tree_cas = matches!(op, BackendOp::WriteIf { path, .. }
                     if path.ends_with("/_r") || path.contains("/_n/"));
                 let park = armed.load(Ordering::SeqCst)
@@ -279,10 +280,13 @@ impl ParkedFreeze {
     }
 }
 
+/// The number of keys that `fill` writes.
+const FILLED: u32 = 20;
+
 /// Writes keys that fill several leaves.
 async fn fill(db: &Database) {
     let root = db.root_collection();
-    for i in 0..20u32 {
+    for i in 0..FILLED {
         root.write(format!("k{i:02}").as_bytes(), b"v")
             .await
             .unwrap();
@@ -295,7 +299,7 @@ async fn fill(db: &Database) {
 async fn rewrite_all(db: &Database) -> Result<(), Error> {
     let root = &db.root_collection();
     db.tx(|tx| async move {
-        for i in 0..20u32 {
+        for i in 0..FILLED {
             tx.write(root, format!("k{i:02}").as_bytes(), b"w")?;
         }
         Ok(())
@@ -303,12 +307,12 @@ async fn rewrite_all(db: &Database) -> Result<(), Error> {
     .await
 }
 
-// The writes must not wait for the lease of the freeze identity to expire.
+// The writes must not wait for the lease of a backup identity to expire.
 const SOON: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[tokio::test(start_paused = true)]
-async fn a_dropped_backup_releases_its_freeze() {
-    let park = ParkedFreeze::new();
+async fn a_dropped_backup_ends_its_identities() {
+    let park = ParkedMark::new();
     let db = open(park.backend.clone()).await;
     fill(&db).await;
     park.arm();
@@ -331,7 +335,7 @@ async fn a_dropped_backup_releases_its_freeze() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_stops_a_running_backup() {
-    let park = ParkedFreeze::new();
+    let park = ParkedMark::new();
     let db = open(park.backend.clone()).await;
     fill(&db).await;
     park.arm();
@@ -352,4 +356,535 @@ async fn shutdown_stops_a_running_backup() {
         .await
         .expect("a write waits for a stopped backup")
         .unwrap();
+}
+
+/// A backend that parks the commit of the instant identity of a backup twice:
+/// before the write, and after the write but before the backup sees it.
+struct ParkedInstant {
+    backend: Arc<dyn Backend>,
+    /// Fires when the commit is about to be written.
+    before: tokio::sync::oneshot::Receiver<()>,
+    release_before: Arc<tokio::sync::Semaphore>,
+    /// Fires when the commit is written.
+    after: tokio::sync::oneshot::Receiver<()>,
+    release_after: Arc<tokio::sync::Semaphore>,
+}
+
+impl ParkedInstant {
+    /// Only the backup writes transaction records through this backend: the
+    /// first record that it creates is the copy identity, and the second one
+    /// is the instant identity.
+    fn new(inner: Arc<dyn Backend>) -> Self {
+        use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture, HookOutcome};
+        use std::sync::Mutex;
+        use tokio::sync::{Semaphore, oneshot};
+
+        /// Fires `signal` once, then waits for `release`.
+        fn park(
+            signal: &Mutex<Option<oneshot::Sender<()>>>,
+            release: &Arc<Semaphore>,
+        ) -> HookFuture {
+            let signal = signal.lock().unwrap().take();
+            let release = release.clone();
+            Box::pin(async move {
+                if let Some(signal) = signal {
+                    let _ = signal.send(());
+                    // The release closes the semaphore.
+                    let _ = release.acquire().await;
+                }
+                Ok(())
+            })
+        }
+
+        let backend = HookBackend::new(inner);
+        let created = Arc::new(Mutex::new(Vec::<String>::new()));
+        let is_commit = {
+            let created = created.clone();
+            move |op: &BackendOp<'_>| {
+                matches!(op, BackendOp::WriteIf { path, .. }
+                    if created.lock().unwrap().get(1).is_some_and(|instant| instant == path))
+            }
+        };
+        let (before_tx, before) = oneshot::channel();
+        let before_tx = Mutex::new(Some(before_tx));
+        let release_before = Arc::new(Semaphore::new(0));
+        let (after_tx, after) = oneshot::channel();
+        let after_tx = Mutex::new(Some(after_tx));
+        let release_after = Arc::new(Semaphore::new(0));
+        backend.set_before({
+            let is_commit = is_commit.clone();
+            let release = release_before.clone();
+            move |op| {
+                if let BackendOp::WriteIfNotExists { path, .. } = op
+                    && path.contains("/_t/")
+                {
+                    created.lock().unwrap().push(path.to_string());
+                }
+                if is_commit(op) {
+                    return park(&before_tx, &release);
+                }
+                Box::pin(async { Ok(()) })
+            }
+        });
+        backend.set_after({
+            let release = release_after.clone();
+            move |op, outcome: HookOutcome<'_>| {
+                if is_commit(op) && outcome.is_success() {
+                    return park(&after_tx, &release);
+                }
+                Box::pin(async { Ok(()) })
+            }
+        });
+        Self {
+            backend: Arc::new(backend),
+            before,
+            release_before,
+            after,
+            release_after,
+        }
+    }
+}
+
+/// Takes the backup `b1` of `db` to `dest`. It runs `before` while the commit
+/// of the instant identity is parked before its write, and `after` while it is
+/// parked after its write. So `before` commits before the instant, and
+/// `after` commits after it, before the copy reads anything.
+async fn backup_around_instant(
+    park: &mut ParkedInstant,
+    db: &Database,
+    dest: Arc<dyn Backend>,
+    before: impl std::future::Future<Output = ()>,
+    after: impl std::future::Future<Output = ()>,
+) -> Result<glassdb::BackupStats, Error> {
+    let (result, ()) = tokio::join!(db.backup(dest, "b1"), async {
+        (&mut park.before).await.unwrap();
+        tokio::time::timeout(SOON, before)
+            .await
+            .expect("a write waits for the backup instant");
+        park.release_before.close();
+        (&mut park.after).await.unwrap();
+        tokio::time::timeout(SOON * 4, after)
+            .await
+            .expect("a write waits for the copy");
+        park.release_after.close();
+    });
+    result
+}
+
+/// Restores the backup `b1` at `dest` to a new database.
+async fn restored(dest: Arc<dyn Backend>) -> Database {
+    let target = open(Arc::new(MemoryBackend::new())).await;
+    restore(&target, dest, "b1").await.unwrap();
+    target
+}
+
+/// Returns the paths under `prefix` in `backend`.
+async fn objects(backend: &Arc<dyn Backend>, prefix: &str) -> Vec<String> {
+    backend
+        .list(prefix, None, NonZeroUsize::new(1000).unwrap())
+        .await
+        .unwrap()
+        .objects
+}
+
+const ROOT_NODES: &str = "db/_c/0000000000000000000000/_n/";
+const INSTANT_BODIES: &str = "db/_v/";
+
+// A write that commits before the backup instant is in the backup, also when
+// it commits after the marks. A write after the instant is not in the backup,
+// also when it commits before the copy reads its leaf. The backup deletes the
+// instant bodies of the writes after the instant when it ends.
+#[tokio::test(start_paused = true)]
+async fn the_backup_has_the_writes_before_its_instant() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    fill(&writer).await;
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let root = writer.root_collection();
+    let after = async {
+        writer
+            .tx(|tx| async move {
+                let root = tx.root_collection();
+                tx.write(&root, b"k05", b"after")?;
+                tx.write(&root, b"k06", b"after")?;
+                tx.write(&root, b"new", b"after")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // The write-back of the changes keeps the instant bodies.
+        while objects(&memory, INSTANT_BODIES).await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // A writer that loses its CAS leaves a body at the sequence that it
+        // read. The copy reads only the body at the sequence of the mark.
+        for path in objects(&memory, INSTANT_BODIES).await {
+            let (object, sequence) = path.rsplit_once('/').unwrap();
+            let sequence = u32::from_str_radix(sequence, 16).unwrap();
+            for stale in [sequence.wrapping_sub(1), sequence + 1] {
+                let stale = format!("{object}/{stale:08x}");
+                // An empty leaf.
+                memory
+                    .write_if_not_exists(&stale, Vec::new())
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    backup_around_instant(
+        &mut park,
+        &db,
+        dest.clone(),
+        async { root.write(b"k05", b"before").await.unwrap() },
+        after,
+    )
+    .await
+    .unwrap();
+
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(restored.read(b"k05").await.unwrap().unwrap(), b"before");
+    assert_eq!(restored.read(b"k06").await.unwrap().unwrap(), b"v");
+    assert_eq!(restored.read(b"new").await.unwrap(), None);
+    assert_eq!(contents(&restored).await.len(), FILLED as usize);
+    assert!(objects(&memory, INSTANT_BODIES).await.is_empty());
+}
+
+/// Writes `count` new keys after `prefix` in one transaction, and waits for
+/// the background splits that they cause.
+async fn grow(db: &Database, prefix: &str, count: u32) {
+    db.tx(|tx| async move {
+        let root = tx.root_collection();
+        for i in 0..count {
+            tx.write(&root, format!("{prefix}{i:02}").as_bytes(), b"grown")?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+}
+
+// A split after the instant moves keys out of a leaf. The leaf keeps its
+// instant body, and the copy does not read the new leaf.
+#[tokio::test(start_paused = true)]
+async fn a_split_after_the_instant_keeps_the_instant_body() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    fill(&writer).await;
+    let expected = contents(&writer.root_collection()).await;
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let after = async {
+        let nodes = objects(&memory, ROOT_NODES).await.len();
+        grow(&writer, "k05-", 12).await;
+        assert!(objects(&memory, ROOT_NODES).await.len() > nodes, "no split");
+    };
+    backup_around_instant(&mut park, &db, dest.clone(), async {}, after)
+        .await
+        .unwrap();
+
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(contents(&restored).await, expected);
+}
+
+// A root split after the instant makes the root an index. The root keeps the
+// whole leaf at the instant as its instant body.
+#[tokio::test(start_paused = true)]
+async fn a_root_split_after_the_instant_keeps_the_instant_body() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    for key in [b"a", b"b", b"c"] {
+        writer.root_collection().write(key, b"v").await.unwrap();
+    }
+    assert!(
+        objects(&memory, ROOT_NODES).await.is_empty(),
+        "the root split"
+    );
+    let expected = contents(&writer.root_collection()).await;
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let after = async {
+        grow(&writer, "d", 12).await;
+        assert!(!objects(&memory, ROOT_NODES).await.is_empty(), "no split");
+    };
+    backup_around_instant(&mut park, &db, dest.clone(), async {}, after)
+        .await
+        .unwrap();
+
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(contents(&restored).await, expected);
+}
+
+// A collection that a transaction creates while the backup marks gets the
+// mark of its parent, also below another collection that the same
+// transaction creates. A collection created after the instant is not in the
+// backup.
+#[tokio::test(start_paused = true)]
+async fn the_backup_has_the_collections_created_before_its_instant() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    fill(&writer).await;
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let before = async {
+        writer
+            .tx(|tx| async move {
+                let parent = tx
+                    .create_collection(&tx.root_collection(), b"parent")
+                    .await?;
+                let child = tx.create_collection(&parent, b"child").await?;
+                tx.write(&child, b"key", b"value")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+    let after = async {
+        writer
+            .root_collection()
+            .create_collection(b"late")
+            .await
+            .unwrap();
+    };
+    backup_around_instant(&mut park, &db, dest.clone(), before, after)
+        .await
+        .unwrap();
+
+    let restored = restored(dest).await.root_collection();
+    let child = restored
+        .open_collection(b"parent")
+        .await
+        .unwrap()
+        .open_collection(b"child")
+        .await
+        .unwrap();
+    assert_eq!(child.read(b"key").await.unwrap().unwrap(), b"value");
+    assert!(matches!(
+        restored.open_collection(b"late").await,
+        Err(Error::NotFound)
+    ));
+}
+
+/// A backend that parks the second CAS on a collection record, so that the
+/// backup marked the root record and not its child yet. `parked` gives the
+/// path of the parked record.
+struct ParkedRecordMark {
+    backend: Arc<dyn Backend>,
+    parked: tokio::sync::oneshot::Receiver<String>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl ParkedRecordMark {
+    fn new(inner: Arc<dyn Backend>) -> Self {
+        use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let backend = HookBackend::new(inner);
+        let (arrived, parked) = tokio::sync::oneshot::channel();
+        let arrived = Mutex::new(Some(arrived));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let record_writes = AtomicUsize::new(0);
+        backend.set_before({
+            let release = release.clone();
+            move |op| {
+                let park = matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_i"))
+                    && record_writes.fetch_add(1, Ordering::SeqCst) == 1;
+                let arrived = park.then(|| arrived.lock().unwrap().take()).flatten();
+                let path = op.path().to_string();
+                let release = release.clone();
+                let future: HookFuture = Box::pin(async move {
+                    if let Some(arrived) = arrived {
+                        let _ = arrived.send(path);
+                        // The release closes the semaphore.
+                        let _ = release.acquire().await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        Self {
+            backend: Arc::new(backend),
+            parked,
+            release,
+        }
+    }
+}
+
+// A drop that commits while the backup marks is before the instant. GC can
+// reclaim the record before the backup marks it, and the backup then has no
+// state of the collection.
+#[tokio::test(start_paused = true)]
+async fn a_collection_dropped_while_the_backup_marks_is_not_in_it() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    let gone = writer
+        .root_collection()
+        .create_collection(b"gone")
+        .await
+        .unwrap();
+    gone.write(b"key", b"value").await.unwrap();
+    writer.root_collection().write(b"kept", b"v").await.unwrap();
+    let park = ParkedRecordMark::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (result, ()) = tokio::join!(db.backup(dest.clone(), "b1"), async {
+        let path = park.parked.await.unwrap();
+        gone.drop_collection().await.unwrap();
+        tokio::time::timeout(SOON * 4, async {
+            while memory.read(&path).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the record of the dropped collection stays");
+        park.release.close();
+    });
+    result.unwrap();
+
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(
+        contents(&restored).await,
+        vec![(b"kept".to_vec(), b"v".to_vec())]
+    );
+    assert!(matches!(
+        restored.open_collection(b"gone").await,
+        Err(Error::NotFound)
+    ));
+}
+
+// GC deletes the records of the identities of a backup after it ends, and
+// the marks stay on the objects. Another instance then takes a backup: it
+// finds no record of the old identities, which are final.
+#[tokio::test(start_paused = true)]
+async fn another_instance_takes_a_backup_after_gc_deletes_the_old_identities() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let first = open(memory.clone()).await;
+    fill(&first).await;
+    first
+        .backup(Arc::new(MemoryBackend::new()), "b1")
+        .await
+        .unwrap();
+    // Past the retention of the final records.
+    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    first
+        .collect_garbage(NonZeroUsize::new(4).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        objects(&memory, "db/_t/").await.is_empty(),
+        "GC kept a record"
+    );
+
+    let second = open(memory.clone()).await;
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    tokio::time::timeout(SOON, second.backup(dest.clone(), "b1"))
+        .await
+        .expect("a backup waits for an old backup")
+        .unwrap();
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(contents(&restored).await.len(), FILLED as usize);
+}
+
+// A full GC deletes the instant bodies that a stopped backup leaves, when no
+// copy runs.
+#[tokio::test(start_paused = true)]
+async fn a_full_gc_deletes_the_instant_bodies_of_a_stopped_backup() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let db = open(memory.clone()).await;
+    let left = "db/_v/0000000000000000000000/0000000000000000000000/r/00000000";
+    memory.write_if_not_exists(left, Vec::new()).await.unwrap();
+
+    let report = db
+        .collect_garbage(NonZeroUsize::new(4).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(report.instant_bodies, 1);
+    assert!(objects(&memory, INSTANT_BODIES).await.is_empty());
+}
+
+// The copy reads the values of a fixed number of leaf entries at a time, 4096
+// in this version. A collection with more keys reads them in several batches,
+// and the backup still has each key once, with its own value.
+#[tokio::test(start_paused = true)]
+async fn the_backup_has_each_key_of_a_large_collection() {
+    const KEYS: u32 = 10_000;
+    const KEYS_PER_TX: u32 = 500;
+    let db = Database::builder("db", Arc::new(MemoryBackend::new()))
+        .open()
+        .await
+        .unwrap();
+    for start in (0..KEYS).step_by(KEYS_PER_TX as usize) {
+        db.tx(|tx| async move {
+            let root = tx.root_collection();
+            for i in start..start + KEYS_PER_TX {
+                tx.write(
+                    &root,
+                    format!("k{i:05}").as_bytes(),
+                    format!("v{i}").as_bytes(),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let expected = contents(&db.root_collection()).await;
+    assert_eq!(expected.len(), KEYS as usize);
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let stats = db.backup(dest.clone(), "b1").await.unwrap();
+    assert_eq!(stats.keys, u64::from(KEYS));
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(contents(&restored).await, expected);
+}
+
+// A transaction that creates a collection while the backup marks gives the
+// mark to each leaf of the new collection. The collection has more keys than
+// one leaf holds, so splits change its tree around the backup instant, and
+// the backup still has all of its keys.
+#[tokio::test(start_paused = true)]
+async fn the_backup_has_a_large_collection_created_while_it_marks() {
+    const KEYS: u32 = 40;
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    fill(&writer).await;
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let before = async {
+        writer
+            .tx(|tx| async move {
+                let big = tx.create_collection(&tx.root_collection(), b"big").await?;
+                for i in 0..KEYS {
+                    tx.write(&big, format!("k{i:02}").as_bytes(), b"v")?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    };
+    backup_around_instant(&mut park, &db, dest.clone(), before, async {})
+        .await
+        .unwrap();
+
+    let big = restored(dest)
+        .await
+        .root_collection()
+        .open_collection(b"big")
+        .await
+        .unwrap();
+    assert_eq!(contents(&big).await.len(), KEYS as usize);
 }

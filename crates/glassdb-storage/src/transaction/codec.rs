@@ -70,6 +70,10 @@ impl TxRecordCodec {
                 .after_instant
                 .map(|id| id.as_bytes().to_vec())
                 .unwrap_or_default(),
+            backup_copy: record
+                .backup_copy
+                .map(|id| id.as_bytes().to_vec())
+                .unwrap_or_default(),
         };
         Ok(encoded.encode_to_vec())
     }
@@ -98,6 +102,10 @@ impl TxRecordCodec {
             after_instant: decode_optional_id(
                 &encoded.after_instant,
                 "transaction record has an invalid instant identity",
+            )?,
+            backup_copy: decode_optional_id(
+                &encoded.backup_copy,
+                "transaction record has an invalid copy identity",
             )?,
         })
     }
@@ -148,10 +156,7 @@ impl Codec for TxRecordCodec {
                     TxLock::Key { key, .. } => key.key().len(),
                     TxLock::Membership { leaf, .. } => leaf.node_id().map_or(0, |_| ID_BYTES),
                     TxLock::StructuralGate { node, .. } => node.map_or(0, |_| ID_BYTES),
-                    TxLock::Directory { .. }
-                    | TxLock::TopologyParticipant { .. }
-                    | TxLock::BackupFreeze { .. }
-                    | TxLock::LeafFreezes { .. } => 0,
+                    TxLock::Directory { .. } | TxLock::TopologyParticipant { .. } => 0,
                 })
                 .sum::<usize>()
             + record
@@ -224,16 +229,6 @@ fn decode_collection_writes(
             }
             if group_locks.topology_participant {
                 locks.push(TxLock::TopologyParticipant {
-                    collection: collection.clone(),
-                });
-            }
-            if group_locks.backup_freeze {
-                locks.push(TxLock::BackupFreeze {
-                    collection: collection.clone(),
-                });
-            }
-            if group_locks.leaf_freezes {
-                locks.push(TxLock::LeafFreezes {
                     collection: collection.clone(),
                 });
             }
@@ -422,9 +417,7 @@ fn append_lock(
         TxLock::Membership { leaf, .. } => leaf.collection(),
         TxLock::Directory { collection, .. }
         | TxLock::TopologyParticipant { collection }
-        | TxLock::StructuralGate { collection, .. }
-        | TxLock::BackupFreeze { collection }
-        | TxLock::LeafFreezes { collection } => collection,
+        | TxLock::StructuralGate { collection, .. } => collection,
     };
     let group = collection_writes
         .entry(collection.clone())
@@ -455,12 +448,6 @@ fn append_lock(
         }
         TxLock::TopologyParticipant { .. } => {
             locks.topology_participant = true;
-        }
-        TxLock::BackupFreeze { .. } => {
-            locks.backup_freeze = true;
-        }
-        TxLock::LeafFreezes { .. } => {
-            locks.leaf_freezes = true;
         }
         TxLock::StructuralGate { node, .. } => {
             let target = match node {
@@ -516,9 +503,7 @@ fn validate_database_membership(
             TxLock::Membership { leaf, .. } => check(leaf.collection())?,
             TxLock::Directory { collection, .. }
             | TxLock::TopologyParticipant { collection }
-            | TxLock::StructuralGate { collection, .. }
-            | TxLock::BackupFreeze { collection }
-            | TxLock::LeafFreezes { collection } => check(collection)?,
+            | TxLock::StructuralGate { collection, .. } => check(collection)?,
         }
     }
     for change in &record.collection_changes {
@@ -590,12 +575,6 @@ mod tests {
                     collection: parent.clone(),
                     typ: LockType::Write,
                 },
-                TxLock::BackupFreeze {
-                    collection: parent.clone(),
-                },
-                TxLock::LeafFreezes {
-                    collection: parent.clone(),
-                },
                 TxLock::TopologyParticipant {
                     collection: created.clone(),
                 },
@@ -624,6 +603,7 @@ mod tests {
             ],
             prepared_collections: vec![created, dropped],
             after_instant: Some(tx_id(b"instant")),
+            backup_copy: Some(tx_id(b"copy")),
         }
     }
 
@@ -638,6 +618,7 @@ mod tests {
             collection_changes: Vec::new(),
             prepared_collection_ids: Vec::new(),
             after_instant: Vec::new(),
+            backup_copy: Vec::new(),
         }
     }
 
@@ -701,6 +682,7 @@ mod tests {
         assert_eq!(decoded.collection_changes, record.collection_changes);
         assert_eq!(decoded.prepared_collections, record.prepared_collections);
         assert_eq!(decoded.after_instant, record.after_instant);
+        assert_eq!(decoded.backup_copy, record.backup_copy);
     }
 
     #[test]
@@ -720,9 +702,7 @@ mod tests {
             TxLock::Membership { leaf, .. } => leaf.collection().db_prefix() == "moved",
             TxLock::Directory { collection, .. }
             | TxLock::TopologyParticipant { collection }
-            | TxLock::StructuralGate { collection, .. }
-            | TxLock::BackupFreeze { collection }
-            | TxLock::LeafFreezes { collection } => collection.db_prefix() == "moved",
+            | TxLock::StructuralGate { collection, .. } => collection.db_prefix() == "moved",
         }));
         assert!(relocated.collection_changes.iter().all(|change| {
             change.parent.db_prefix() == "moved" && change.collection.db_prefix() == "moved"
@@ -811,6 +791,10 @@ mod tests {
         let mut side = encoded_record();
         side.after_instant = vec![4; 15];
         assert_rejected(side);
+
+        let mut copy = encoded_record();
+        copy.backup_copy = vec![5; 15];
+        assert_rejected(copy);
     }
 
     #[test]

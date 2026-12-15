@@ -125,6 +125,9 @@ pub struct TxRecord {
     /// The instant identity of a backup whose instant the transaction is
     /// ordered after (ADR-126). `None` means none.
     pub after_instant: Option<TxId>,
+    /// The copy identity of the backup whose instant the transaction commits
+    /// (ADR-126). GC keeps the record while that identity is not final.
+    pub backup_copy: Option<TxId>,
 }
 
 impl TxRecord {
@@ -139,6 +142,7 @@ impl TxRecord {
             collection_changes: Vec::new(),
             prepared_collections: Vec::new(),
             after_instant: None,
+            backup_copy: None,
         }
     }
 }
@@ -191,15 +195,6 @@ pub enum TxLock {
         collection: CollectionAddress,
         node: Option<NodeId>,
     },
-    /// The backup freeze of the record of `collection` (ADR-122).
-    BackupFreeze {
-        collection: CollectionAddress,
-    },
-    /// The leaf freezes on every leaf of `collection`, held by the freeze
-    /// identity of a backup. One entry covers every leaf (ADR-122).
-    LeafFreezes {
-        collection: CollectionAddress,
-    },
 }
 
 impl TxLock {
@@ -209,10 +204,7 @@ impl TxLock {
             TxLock::Key { typ, .. }
             | TxLock::Membership { typ, .. }
             | TxLock::Directory { typ, .. } => *typ,
-            TxLock::TopologyParticipant { .. }
-            | TxLock::StructuralGate { .. }
-            | TxLock::BackupFreeze { .. }
-            | TxLock::LeafFreezes { .. } => LockType::Write,
+            TxLock::TopologyParticipant { .. } | TxLock::StructuralGate { .. } => LockType::Write,
         }
     }
 }

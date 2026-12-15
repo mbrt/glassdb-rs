@@ -264,7 +264,9 @@ fn classify_object(path: &ObjectPath) -> ObjectRole {
         ObjectPath::TreeRoot { .. } | ObjectPath::Node { .. } => ObjectRole::Node,
         ObjectPath::Transaction { .. } => ObjectRole::TransactionRecord,
         ObjectPath::StructuralIntent { .. } => ObjectRole::StructuralIntent,
-        ObjectPath::YieldRequests { .. } | ObjectPath::BackupRegistry { .. } => ObjectRole::Other,
+        ObjectPath::YieldRequests { .. }
+        | ObjectPath::BackupRegistry { .. }
+        | ObjectPath::InstantBody { .. } => ObjectRole::Other,
     }
 }
 

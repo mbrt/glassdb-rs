@@ -42,6 +42,7 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, WriteOp};
+use crate::backup_marks::{KnownSide, LeafMarked, MarkIds, MarkLeaf};
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
@@ -162,6 +163,8 @@ struct HeldLockGroup {
 /// write-back.
 pub(crate) struct LockedTx {
     groups: BTreeMap<ObjectPath, HeldLockGroup>,
+    /// The backup side of the commit, once the owner took it (ADR-126).
+    side: KnownSide,
 }
 
 impl LockedTx {
@@ -211,7 +214,10 @@ impl LockedTx {
                 "lock acquisition returned a hold proof for an unknown leaf",
             ));
         }
-        Ok(Self { groups: locked })
+        Ok(Self {
+            groups: locked,
+            side: KnownSide::Unknown,
+        })
     }
 
     /// Reports whether this transaction acquired its hold from the exact leaf
@@ -262,6 +268,21 @@ impl LockedTx {
             .binary_search_by(|intent| intent.raw_key.as_slice().cmp(raw_key))
             .ok()
             .map(|_| group.proof.held().prior_generation)
+    }
+
+    /// Returns the backup marks that the held leaves had when this
+    /// transaction locked them, or later (ADR-126).
+    pub(crate) fn backup_marks(&self) -> BTreeSet<MarkIds> {
+        self.groups
+            .values()
+            .filter_map(|group| group.proof.evidence.observation().value())
+            .filter_map(|node| node.locks().backup_mark().map(MarkIds::of))
+            .collect()
+    }
+
+    /// Records the backup side of the commit, for the write-back.
+    pub(crate) fn set_after_instant(&mut self, after_instant: Option<TxId>) {
+        self.side = KnownSide::Known { after_instant };
     }
 
     /// The typed entry and leaf locks that this acquisition holds. The owner
@@ -455,15 +476,6 @@ impl MemberPolicy for AcquireOperation {
                 outcome: MemberOutcome::Wait(holder),
             });
         }
-        // Read locks change no key, so a leaf freeze lets them land
-        // (ADR-122).
-        let changes_keys = !self.reorderable() || self.membership == LockType::Write;
-        if changes_keys && let Some(holder) = reconciler.admit_key_change(draft.locks_mut()).await?
-        {
-            return Ok(Step::Skip {
-                outcome: MemberOutcome::Wait(holder),
-            });
-        }
         let mut membership = self.membership;
         let mut admission = StageAdmission::ExistingKeys;
         // The holders that this stage removed from its own entries.
@@ -607,6 +619,7 @@ impl LeafOperation for AcquireOperation {
             | MemberOutcome::Released { .. }
             | MemberOutcome::Reroute
             | MemberOutcome::Landed
+            | MemberOutcome::Marked
             | MemberOutcome::Moved
             | MemberOutcome::Replay => Ok(AcquireOutcome::Conflict),
         }
@@ -636,10 +649,16 @@ struct WriteBackOperation {
     /// the leaf, including the writes of `intents`. A merge can move the keys
     /// of another group into this leaf.
     writes: CollectionWrites,
+    /// The backup side of the commit, if the owner knows it.
+    side: KnownSide,
 }
 
 #[async_trait]
 impl MemberPolicy for WriteBackOperation {
+    fn backup_side(&self) -> KnownSide {
+        self.side
+    }
+
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
         let owns_entry = self.intents.iter().any(|intent| {
             staged
@@ -1232,6 +1251,20 @@ impl Locker {
 }
 
 impl KeyLocker {
+    /// Puts the backup mark of `ids` on the leaf at `path`, in the CAS rounds
+    /// of the writers of the leaf (ADR-126). The mark replaces the mark
+    /// `ended` of another backup, which the caller read as ended.
+    pub(crate) async fn mark(
+        &self,
+        path: &ObjectPath,
+        ids: &MarkIds,
+        ended: Option<MarkIds>,
+    ) -> Result<LeafMarked, TransError> {
+        self.coord
+            .coordinate(MarkLeaf::new(path.clone(), *ids, ended))
+            .await
+    }
+
     /// Acquires the locks of the identity of `admission` while resolving
     /// predicate-lock coverage against the supplied pre-lock requirement
     /// barrier.
@@ -1300,8 +1333,14 @@ impl KeyLocker {
                 .cloned()
                 .unwrap_or_default();
             operations.push(async move {
-                self.write_back_routed(id, &group.path, Arc::new(group.intents.clone()), writes)
-                    .await
+                self.write_back_routed(
+                    id,
+                    &group.path,
+                    Arc::new(group.intents.clone()),
+                    writes,
+                    locked.side,
+                )
+                .await
             });
         }
         let results = join_all_bounded(operations, self.parallelism).await;
@@ -1384,9 +1423,7 @@ impl KeyLocker {
                 }
                 TxLock::Directory { .. }
                 | TxLock::TopologyParticipant { .. }
-                | TxLock::StructuralGate { .. }
-                | TxLock::BackupFreeze { .. }
-                | TxLock::LeafFreezes { .. } => {}
+                | TxLock::StructuralGate { .. } => {}
             }
         }
         for items in by_collection.into_values() {
@@ -1519,12 +1556,13 @@ impl KeyLocker {
         path: &ObjectPath,
         intents: Arc<Vec<KeyIntent>>,
         writes: CollectionWrites,
+        side: KnownSide,
     ) -> Vec<TxId> {
         let mut pending = VecDeque::from([(path.clone(), intents)]);
         let mut superseded = Vec::new();
         while let Some((path, intents)) = pending.pop_front() {
             let outcome = match self
-                .write_back_leaf(id, &path, intents.clone(), writes.clone())
+                .write_back_leaf(id, &path, intents.clone(), writes.clone(), side)
                 .await
             {
                 Ok(outcome) => outcome,
@@ -1596,12 +1634,14 @@ impl KeyLocker {
         path: &ObjectPath,
         intents: Arc<Vec<KeyIntent>>,
         writes: CollectionWrites,
+        side: KnownSide,
     ) -> Result<WriteBackOutcome, TransError> {
         let operation = WriteBackOperation {
             id: *id,
             path: path.clone(),
             intents,
             writes,
+            side,
         };
         self.coord.coordinate(operation).await
     }

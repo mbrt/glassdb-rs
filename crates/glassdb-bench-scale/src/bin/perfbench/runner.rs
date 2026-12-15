@@ -591,13 +591,13 @@ async fn run_cell(
         Some(task) => {
             let (start, stats) = task.await??;
             crate::progress::debug!(
-                "  backup froze {} leaves for {}ms",
+                "  backup marked {} leaves in {}ms",
                 stats.leaves,
-                stats.freeze.as_millis()
+                stats.mark.as_millis()
             );
             Some(BackupResult {
                 start_ms: start.as_secs_f64() * 1000.0,
-                freeze_ms: stats.freeze.as_secs_f64() * 1000.0,
+                mark_ms: stats.mark.as_secs_f64() * 1000.0,
                 duration_ms: stats.duration.as_secs_f64() * 1000.0,
                 leaves: stats.leaves,
                 collections: stats.collections,

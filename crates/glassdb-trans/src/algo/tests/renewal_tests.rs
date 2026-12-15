@@ -57,9 +57,15 @@ async fn renewed_identity_keeps_accesses_without_old_physical_resources() {
     let old_id = retired_reservations.reserve(&parent, &child).unwrap();
     // A won commit point leaves the physical resources in the handle, so
     // only the renewal can drop them.
-    tm.commit_writes(&AccessSet::default(), &handle.collections, Vec::new(), &id)
-        .await
-        .unwrap();
+    tm.commit_writes(
+        &AccessSet::default(),
+        &handle.collections,
+        Vec::new(),
+        &id,
+        None,
+    )
+    .await
+    .unwrap();
     tm.end(&mut handle).await.unwrap();
 
     handle.renew();

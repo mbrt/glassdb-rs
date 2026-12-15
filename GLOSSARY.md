@@ -671,19 +671,8 @@ Whether a writer is ordered before or after the backup instant.
 _Avoid_: Backup epoch
 
 **Instant body**:
-The body of a marked object at the backup instant, which the object keeps from its first change after the instant until the copy of the backup ends.
+The body of a marked object at the backup instant, which the first change of the object after the instant keeps as a separate object until the copy of the backup ends.
 _Avoid_: Pre-image, snapshot
-
-**Backup freeze**:
-A claim on a collection record, held by the freeze identity of a backup, that allows no new topology participant. Unlike a topology freeze, it does not change the bindings of the record.
-_Avoid_: Backup topology freeze
-
-**Leaf freeze**:
-A claim on one leaf, held by the freeze identity of a backup, that stops changes to the logical keys of the leaf while the holder can still commit.
-_Avoid_: Backup lock
-
-**Freeze identity**:
-The transaction identity that holds the backup freezes, the directory locks, and the leaf freezes of one backup. It commits at the backup instant.
 
 **Copy identity**:
 The transaction identity that keeps GC from deleting the transaction records that a backup still reads, until the backup ends.

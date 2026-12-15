@@ -14,6 +14,7 @@ use glassdb_storage::{
     Observation, Requirement, StorageError, Timeline,
 };
 
+use crate::backup_marks::{InstantBodies, KnownSide, MarkIds};
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::HolderWait;
@@ -41,7 +42,8 @@ impl DirectoryLocks {
         Self { locks }
     }
 
-    /// Returns read locks on `parents`.
+    // Fixture: read locks on `parents`, for tests that lock directories.
+    #[cfg(test)]
     pub(crate) fn reads(parents: impl IntoIterator<Item = CollectionAddress>) -> Self {
         Self {
             locks: parents
@@ -173,6 +175,24 @@ impl CollectionLocker {
             self.lock_directory(parent, id, *typ).await?;
         }
         Ok(())
+    }
+
+    /// Returns the backup marks of the records of `locks`, as this instance
+    /// knows them after it took the locks (ADR-126).
+    pub(crate) async fn backup_marks(
+        &self,
+        locks: &DirectoryLocks,
+    ) -> Result<BTreeMap<CollectionAddress, MarkIds>, TransError> {
+        let mut marks = BTreeMap::new();
+        for parent in locks.locks.keys() {
+            // Proof: shared local knowledge (same cache). The lock CAS went
+            // through this cache, so the record is from that CAS or later.
+            let (record, _) = self.records.load_record(parent, Requirement::ANY).await?;
+            if let Some(mark) = record.backup_mark() {
+                marks.insert(parent.clone(), MarkIds::of(mark));
+            }
+        }
+        Ok(marks)
     }
 
     /// Applies committed directory effects and releases their locks.
@@ -570,16 +590,24 @@ impl CollectionStateResolver {
                 parent,
                 requirement,
                 CasRetries::Unbounded(self.retry),
-                |mut record, _| {
-                    ready(
-                        Self::write_back_record(&mut record, id, parent, changes).map(|applies| {
-                            if applies {
-                                Decision::Write(record, ())
-                            } else {
-                                Decision::Done(())
-                            }
-                        }),
-                    )
+                |mut record, _| async move {
+                    let observed = record.backup_mark().is_some().then(|| record.clone());
+                    if !Self::write_back_record(&mut record, id, parent, changes)? {
+                        return Ok(Decision::Done(()));
+                    }
+                    if let Some(observed) = observed {
+                        // The first change of the children after the backup
+                        // instant keeps the instant body (ADR-126).
+                        InstantBodies::new(&self.monitor, self.records.instant_bodies())
+                            .prepare_record(
+                                parent,
+                                &observed,
+                                &mut record,
+                                std::iter::once(KnownSide::Unknown),
+                            )
+                            .await?;
+                    }
+                    Ok::<_, TransError>(Decision::Write(record, ()))
                 },
             )
             .await?

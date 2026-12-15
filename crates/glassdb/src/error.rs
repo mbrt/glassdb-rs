@@ -166,6 +166,7 @@ impl Error {
             | TransError::NoSingleWrite
             | TransError::InvalidInput(_)
             | TransError::StaleCollection
+            | TransError::BackupInProgress
             | TransError::Other { .. }) => e.into(),
         }
     }
@@ -211,6 +212,8 @@ impl From<TransError> for Error {
             TransError::StaleCollection => Error::StaleCollection,
             TransError::InvalidInput(msg) => Error::InvalidInput(msg),
             TransError::MutationInDoubt(msg) => Error::InDoubt(msg),
+            // The backup can succeed when the other one ends.
+            TransError::BackupInProgress => Error::Unavailable(e.to_string()),
             TransError::Other { msg, source } => Error::Internal { msg, source },
             TransError::Retry
             | TransError::Wounded

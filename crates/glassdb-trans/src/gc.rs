@@ -153,8 +153,11 @@ pub struct GcReport {
     pub retry_after: Option<Duration>,
     /// Records that stored objects still name, or that are pending or wounded.
     pub retained: u64,
-    /// Checks that failed. A later full GC or background GC can repeat them.
+    /// Checks that failed, with a failed deletion of instant bodies. A later
+    /// full GC or background GC can repeat them.
     pub failed: u64,
+    /// Instant bodies of ended backups that the full GC deleted (ADR-126).
+    pub instant_bodies: u64,
 }
 
 struct Reclamation {
@@ -396,7 +399,7 @@ pub(crate) struct Gc {
     writes: Option<WriteMeter>,
     // Paces the in-place retries of a LIST of a full GC.
     retry: RetrySchedule,
-    // Reads the backup registry and releases backup claims (ADR-122).
+    // Reads the backup registry and deletes leftover instant bodies (ADR-126).
     backups: Backups,
     // Where this clone counts its estimated writes. Background GC spends
     // them from its budget; full GCs count them only so that GC earns no
@@ -457,13 +460,22 @@ impl Gc {
     }
 
     /// Runs one full GC: checks every transaction record that one listing
-    /// finds, with at most `parallelism` checks at the same time.
+    /// finds, with at most `parallelism` checks at the same time. It also
+    /// deletes the instant bodies that a stopped backup left.
     pub(crate) async fn collect(&self, parallelism: NonZeroUsize) -> Result<GcReport, TransError> {
         let full_gc = Self {
             own_writes: self.hints.counters.full_gc_writes.clone(),
             ..self.clone()
         };
-        full_gc.collect_inner(parallelism).await
+        let mut report = full_gc.collect_inner(parallelism).await?;
+        match self.backups.delete_instant_bodies().await {
+            Ok(deleted) => report.instant_bodies = deleted as u64,
+            Err(error) => {
+                tracing::debug!(target: "glassdb::gc", %error, "deleting instant bodies failed");
+                report.failed += 1;
+            }
+        }
+        Ok(report)
     }
 
     async fn collect_inner(&self, parallelism: NonZeroUsize) -> Result<GcReport, TransError> {
@@ -664,17 +676,11 @@ impl Gc {
     }
 
     /// Adds an estimate of the lock releases of a check: one write for each
-    /// recorded lock, when the check changed anything. Collection deletes and
-    /// backup releases are counted where they happen.
+    /// recorded lock, when the check changed anything. Collection deletes are
+    /// counted where they happen.
     fn count_lock_writes(&self, record: &TxRecord, changed: bool) {
         if changed {
-            let locks = record.locks.iter().filter(|lock| {
-                !matches!(
-                    lock,
-                    TxLock::BackupFreeze { .. } | TxLock::LeafFreezes { .. }
-                )
-            });
-            self.count_writes(locks.count() as u64);
+            self.count_writes(record.locks.len() as u64);
         }
     }
 
@@ -770,9 +776,12 @@ impl Gc {
         // names its new nodes before it creates them, and a recovery of the
         // change can read them. So an absence must meet the barrier, or the
         // node keeps a drop intent after GC deleted this record.
-        changed |= self
-            .reclaim_collections(&dropped, Requirement::after(barrier))
+        let deleted = self
+            .collection_lifecycle
+            .reclaim_dropped(&dropped, Requirement::after(barrier))
             .await?;
+        self.count_writes(deleted);
+        changed |= deleted > 0;
         // An in-doubt create of a prepared object can land after this
         // instance cached its absence.
         changed |= self
@@ -820,11 +829,15 @@ impl Gc {
         if !released.complete {
             return Ok(GcOutcome::from_progress(changed));
         }
-        // A backup can still read the values of this record from a leaf that
-        // it froze before the reference check above. The reference checks of
-        // an epoch run together, so the cached store shares one fresh registry
-        // read among them.
-        if !record.writes.is_empty() && self.backups.copy_in_progress().await? {
+        // A backup can still read this record through an instant body, which
+        // the reference check above does not read, and writers read the status
+        // of an instant identity while its copy runs (ADR-126). The reference
+        // checks of an epoch run together, so the cached store shares one
+        // fresh registry read among them.
+        let copy_reads = record.backup_copy.is_some()
+            || !record.writes.is_empty()
+            || !record.collection_changes.is_empty();
+        if copy_reads && self.backups.copy_in_progress().await? {
             return Ok(GcOutcome::Deferred(BACKUP_PIN_DELAY));
         }
         self.tx_records.delete(observation).await?;
@@ -971,14 +984,6 @@ impl Gc {
             .locker
             .release(tid, locks, Requirement::after(barrier))
             .await?;
-        // A leaf freeze claim names every leaf of a collection, so the
-        // backup releases count their own writes.
-        let backup_writes = self
-            .backups
-            .release(tid, locks, Requirement::after(barrier))
-            .await?;
-        self.count_writes(backup_writes);
-        changed |= backup_writes > 0;
         let topology: BTreeSet<_> = locks
             .iter()
             .filter_map(|lock| match lock {

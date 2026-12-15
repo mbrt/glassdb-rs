@@ -279,6 +279,7 @@ async fn round_trip() {
         }],
         prepared_collections: vec![child],
         after_instant: None,
+        backup_copy: None,
     };
     t.set(&record).await.unwrap();
 

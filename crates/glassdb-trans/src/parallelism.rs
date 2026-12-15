@@ -17,10 +17,10 @@ pub struct Parallelism {
     /// candidate check can issue multiple backend operations.
     pub gc: NonZeroUsize,
     /// Maximum concurrent requests of each step of a backup. Defaults to 256.
-    /// The writes of a backup pause for about the leaf count divided by this
-    /// limit, times one backend round trip. After the pause, the backup reads
-    /// the values with the same limit, while transactions run again and share
-    /// the backend with it.
+    /// The backup marks the leaves in about the leaf count divided by this
+    /// limit, times one backend round trip. Then it reads the values with the
+    /// same limit. Transactions run all the time and share the backend with
+    /// it.
     pub backup: NonZeroUsize,
 }
 
@@ -28,11 +28,10 @@ const DEFAULT_TRANSACTION_LEAF: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 // A safety limit for memory and backend connections. The write budget, not the
 // parallelism, limits how fast GC writes (ADR-078).
 const DEFAULT_GC: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-// Leaf freezes of one backup in flight at a time. The pause of writes
-// scales with the leaf count divided by this limit (ADR-122). At 256, the
-// `backup` experiment pauses writes for about 2 s. The cost to the
+// Backend requests of one backup step in flight at a time. The time to mark
+// scales with the leaf count divided by this limit (ADR-126). The cost to the
 // foreground is up to 256 more backend requests in flight while the backup
-// freezes, and then while it reads the values, when writes run again.
+// marks and reads the values.
 const DEFAULT_BACKUP: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 impl Default for Parallelism {

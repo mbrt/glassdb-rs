@@ -37,11 +37,12 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, WriteOp};
+use crate::backup_marks::{LeafMarker, MarkRules, MarkState};
 use crate::collection_commit::{
     CollectionCommit, CollectionHandleState, CollectionReservations, IdentityCollectionResources,
 };
 use crate::collection_coordination::DirectoryLocks;
-use crate::collections::CatalogAccesses;
+use crate::collections::{CatalogAccesses, CollectionOp};
 use crate::error::TransError;
 use crate::gc::GcHints;
 use crate::leaf_coord::LeafCoordinator;
@@ -426,6 +427,9 @@ pub struct Algo {
     node_size_policy: NodeSizePolicy,
     collection_reservation_limit: usize,
     collection_commit: CollectionCommit,
+    /// Marks the leaves of a collection that a commit creates while a backup
+    /// marks.
+    marker: LeafMarker,
     retirement: Arc<IdentityRetirement>,
     // Weak so a captured `Algo` clone inside a spawned retirement task does not
     // keep [`Background`] alive past DB shutdown.
@@ -454,6 +458,7 @@ impl Algo {
         inline_policy: InlinePolicy,
         structural_hints: StructuralHintSink,
         landed_splits: LandedSplits,
+        marker: LeafMarker,
     ) -> Self {
         let direct_commit = DirectCommit::new(
             router,
@@ -481,6 +486,7 @@ impl Algo {
             node_size_policy,
             collection_reservation_limit,
             collection_commit,
+            marker,
             retirement,
             background,
         }
@@ -971,7 +977,7 @@ impl Algo {
         // reads it protects against this same bound.
         let barrier = self.timeline.currentness_barrier();
         let requirement = Requirement::after(barrier);
-        let locked = match self.acquire_locks(tx, requirement).await? {
+        let mut locked = match self.acquire_locks(tx, requirement).await? {
             Acquired::Locked(l) => l,
             // A higher-priority peer aborted us: renew the id and replay the body.
             Acquired::Wounded => return Err(TransError::Wounded),
@@ -988,6 +994,8 @@ impl Algo {
         // lists the set of every pass, so that GC can release the locks that
         // the last pass did not take again (ADR-095).
         let locks = self.mon.add_tx_locks(&tx.id, locked.locked_paths());
+        let after_instant = self.backup_side(tx, &locked).await?;
+        locked.set_after_instant(after_instant);
 
         // Validate point reads and scans after their entry/predicate locks are
         // held. An invalidated read replays the body under the same id while the
@@ -1017,7 +1025,13 @@ impl Algo {
 
         // Commit point: create-or-flip the transaction record to committed.
         if let Err(e) = self
-            .commit_writes(&tx.accesses, &tx.collections, locks.clone(), &tx.id)
+            .commit_writes(
+                &tx.accesses,
+                &tx.collections,
+                locks.clone(),
+                &tx.id,
+                after_instant,
+            )
             .await
         {
             if matches!(e, TransError::AlreadyFinalized) {
@@ -1134,6 +1148,48 @@ impl Algo {
         };
         tx.engage(admission);
         true
+    }
+
+    /// Takes the backup side of a locked commit that holds all its locks,
+    /// before its validation (ADR-126). Returns the instant identity of the
+    /// backup instant that the commit is after.
+    ///
+    /// The locks keep the commit in its place from this read to its commit. A
+    /// commit that locked no marked object took each lock before the last
+    /// mark, so it is before the instant.
+    async fn backup_side(
+        &self,
+        tx: &Handle,
+        locked: &LockedTx,
+    ) -> Result<Option<TxId>, TransError> {
+        let rules = MarkRules::new(&self.mon);
+        let records = self
+            .locker
+            .collections()
+            .backup_marks(&tx.directory_locks)
+            .await?;
+        let mut marks = locked.backup_marks();
+        marks.extend(records.values().copied());
+        // A collection that a commit creates below a marked record gets the
+        // mark too, before the commit makes it visible. A collection that the
+        // commit creates below such a collection gets it in turn, because a
+        // create of a child follows the create of its parent.
+        let mut marked = records;
+        for change in &tx.collections.accesses().changes {
+            if change.op == CollectionOp::Create
+                && let Some(ids) = marked.get(&change.parent).copied()
+                && rules.known(&ids) != MarkState::Ended
+            {
+                self.collection_commit
+                    .mark_created(&change.collection, &ids)
+                    .await?;
+                // A split can make the fresh root an index before this, while
+                // this transaction fills the root with its locks.
+                self.marker.mark_tree(&change.collection, &ids).await?;
+                marked.insert(change.collection.clone(), ids);
+            }
+        }
+        rules.side(marks).await
     }
 
     /// Takes the directory locks of a pass, unless the identity already holds
@@ -1311,8 +1367,10 @@ impl Algo {
         collections: &CollectionHandleState,
         locks: Vec<TxLock>,
         id: &TxId,
+        after_instant: Option<TxId>,
     ) -> Result<(), TransError> {
         let mut record = TxRecord::new(*id, TxCommitStatus::Committed);
+        record.after_instant = after_instant;
         for w in accesses.final_writes() {
             let (value, deleted): (Arc<[u8]>, bool) = match w.operation() {
                 WriteOp::Put(value) => (value.clone(), false),
