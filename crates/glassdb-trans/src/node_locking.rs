@@ -18,6 +18,7 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
+use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
@@ -25,7 +26,6 @@ use crate::leaf_coord::{
     StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::monitor::Monitor;
-use crate::wound_wait::{Reclaim, try_reclaim};
 
 /// Bounded compare-and-swap attempts on one contended structural node. When
 /// they run out, the caller stops its step, and a later sweep, recovery
@@ -36,6 +36,7 @@ pub(crate) const NODE_CAS_ATTEMPTS: usize = 8;
 pub(crate) struct NodeLockReconciler<'a> {
     key_state: &'a KeyStateResolver,
     monitor: &'a Monitor,
+    holders: RequesterWait<'a>,
     id: &'a TxId,
     acquisition: GateAcquisition,
 }
@@ -86,6 +87,7 @@ impl<'a> NodeLockReconciler<'a> {
         Self {
             key_state,
             monitor,
+            holders: monitor.holder_wait().of(id),
             id,
             acquisition,
         }
@@ -624,7 +626,7 @@ impl<'a> NodeLockReconciler<'a> {
 
     async fn reclaim(&self, holder: &TxId) -> Result<Reclaim, TransError> {
         match self.acquisition {
-            GateAcquisition::WoundWait => try_reclaim(self.monitor, self.id, holder).await,
+            GateAcquisition::WoundWait => self.holders.wound(holder).await,
             GateAcquisition::Polite => Ok(Reclaim::Wait),
         }
     }

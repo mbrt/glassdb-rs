@@ -44,6 +44,7 @@ use glassdb_storage::{
 use crate::access::{AccessSet, WriteOp};
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
+use crate::holder_wait::Reclaim;
 use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
@@ -51,7 +52,6 @@ use crate::leaf_coord::{
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
-use crate::wound_wait::{Reclaim, try_reclaim};
 
 mod admission;
 
@@ -929,8 +929,9 @@ async fn resolve_and_lock(
     let compatible = matches!(intent.desired, Desired::Read)
         && !matches!(e.lock_type(), LockType::Write | LockType::Create);
     if !compatible {
+        let holders = ctx.tmon.holder_wait().of(id);
         for holder in &pending {
-            match try_reclaim(ctx.tmon, id, holder).await? {
+            match holders.wound(holder).await? {
                 Reclaim::Wounded => {}
                 Reclaim::Wait => return Ok(EntryResolution::Wait(*holder)),
             }
@@ -1619,11 +1620,10 @@ impl KeyLocker {
         let intents = Arc::new(group.intents.clone());
         // Paces the hold-and-wait re-poll. It advances across successive blind
         // polls of a holder that will not budge, and resets whenever a holder
-        // finalizes — real progress.
-        let wait = self.tmon.holder_wait();
-        // The leaf waits from the first wait for a holder until it is locked.
-        // A wait for the next holder after a poll is the same wait.
-        let mut waiting = None;
+        // finalizes — real progress. The leaf waits for a lock holder from the
+        // first wait until it is locked: a wait for the next holder after a
+        // poll is the same wait.
+        let wait = self.tmon.holder_wait().of(id).reporting(&self.waits);
         loop {
             let operation = AcquireOperation {
                 id: *id,
@@ -1652,8 +1652,7 @@ impl KeyLocker {
                 // cannot-deadlock serial order.
                 AcquireOutcome::Wait(holder) => {
                     let _phase = probe::time!("lock.holder_wait");
-                    waiting.get_or_insert_with(|| self.waits.mark(id));
-                    let status = wait.final_status(&holder).await?;
+                    let status = wait.pending(&holder).await?;
                     tracing::debug!(
                         target: "glassdb::lock",
                         tx = %id,

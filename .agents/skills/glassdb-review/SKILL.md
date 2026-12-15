@@ -38,7 +38,7 @@ change does, not only by its paths. If you are not sure, pick the higher tier.
 
 | Tier | The change | Path hints |
 |---|---|---|
-| `protocol` | Changes the semantics of the transaction algorithm, locks, transaction records, splits and merges, the cache, evidence types, conditional backend operations, or the on-the-wire format. | `glassdb-trans/src/{algo,wound_wait,tlocker,node_locking,leaf_coord,collection_commit,gc,structural}`, `glassdb-storage/src/{cached_store,timeline,lock,txrecord,transaction,disk_cache,structural_intent,leaf,node,wire_id,wire_size}`, `glassdb-proto`, `glassdb-data`, `glassdb-backend*` |
+| `protocol` | Changes the semantics of the transaction algorithm, locks, transaction records, splits and merges, the cache, evidence types, conditional backend operations, or the on-the-wire format. | `glassdb-trans/src/{algo,holder_wait,tlocker,node_locking,leaf_coord,collection_commit,gc,structural}`, `glassdb-storage/src/{cached_store,timeline,lock,txrecord,transaction,disk_cache,structural_intent,leaf,node,wire_id,wire_size}`, `glassdb-proto`, `glassdb-data`, `glassdb-backend*` |
 | `design` | Adds or changes interfaces, modules, ownership of state, public API, configuration, or behavior outside the protocol. | New files, changed `pub` items, `glassdb/src`, changed dependencies between crates |
 | `tests` | Changes only tests and test helpers. | `tests`, `sim`, `#[cfg(test)]` modules |
 | `light` | Changes no behavior (deletions of unused code, renames, moves, formatting), or changes only benchmarks, CI, tools, or docs. | `glassdb-bench-scale`, `hack/`, `.github/`, `docs/`, `*.md`, `Makefile` |

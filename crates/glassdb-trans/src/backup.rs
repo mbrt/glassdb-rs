@@ -24,10 +24,10 @@ use glassdb_storage::{
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::TopologySettler;
 use crate::error::TransError;
+use crate::holder_wait::Reclaim;
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
 use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest};
 use crate::tlocker::Locker;
-use crate::wound_wait::{Reclaim, resolve_tx_conflict, try_reclaim};
 
 /// The freezes that a backup tries before it fails when writers wound its
 /// freeze identity.
@@ -590,7 +590,7 @@ impl Backups {
         collection: &CollectionAddress,
         id: &TxId,
     ) -> Result<(), TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id);
         let wait = &wait;
         let frozen = self
             .records
@@ -602,7 +602,7 @@ impl Backups {
                     if record.backup_freeze() != Some(id)
                         && let Some(holder) = record.backup_freeze().cloned()
                     {
-                        if resolve_tx_conflict(wait, id, &holder).await?.is_none() {
+                        if wait.resolve(&holder).await?.is_none() {
                             // The holder can have left the record (ADR-024).
                             return Ok(Decision::Reload(self.fresh()));
                         }
@@ -619,7 +619,7 @@ impl Backups {
                         // participants can only leave.
                         return Ok(Decision::Done(()));
                     };
-                    if resolve_tx_conflict(wait, id, &participant).await?.is_none() {
+                    if wait.resolve(&participant).await?.is_none() {
                         return Ok(Decision::Reload(self.fresh()));
                     }
                     match self
@@ -656,7 +656,7 @@ impl Backups {
         path: &ObjectPath,
         id: &TxId,
     ) -> Result<Option<Arc<Node>>, TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id);
         let wait = &wait;
         let frozen = self
             .nodes
@@ -678,7 +678,7 @@ impl Backups {
                         return Ok(Decision::Done(Arc::new(node)));
                     }
                     if let Some(holder) = node.locks().leaf_freeze().cloned() {
-                        if resolve_tx_conflict(wait, id, &holder).await?.is_none() {
+                        if wait.resolve(&holder).await?.is_none() {
                             // The holder can have left the node (ADR-024).
                             return Ok(Decision::Reload(self.fresh()));
                         }
@@ -761,11 +761,11 @@ impl Backups {
                     return Ok(true);
                 }
                 probe::count!("backup.leaf_writer");
-                Ok::<_, TransError>(match try_reclaim(&self.monitor, own, &holder).await? {
+                let wait = self.monitor.holder_wait().of(own);
+                Ok::<_, TransError>(match wait.wound(&holder).await? {
                     Reclaim::Wounded => true,
                     Reclaim::Wait => {
                         probe::count!("backup.leaf_wait");
-                        let wait = self.monitor.holder_wait();
                         wait.final_status(&holder).await?.is_some()
                     }
                 })

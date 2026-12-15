@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::ready;
 use std::num::NonZeroUsize;
-use std::sync::OnceLock;
 
 use glassdb_concurr::{RetrySchedule, map_all_bounded};
 use glassdb_data::{CollectionAddress, TxId};
@@ -17,10 +16,9 @@ use glassdb_storage::{
 
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
-use crate::monitor::HolderWait;
+use crate::holder_wait::HolderWait;
 use crate::monitor::{Monitor, TxFinalStatus};
-use crate::tlocker::{LockAdmission, WaitMark, WaitReporter};
-use crate::wound_wait::resolve_tx_conflict_now;
+use crate::tlocker::{LockAdmission, WaitReporter};
 
 /// The directory locks of a transaction identity, with their lock types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,25 +89,6 @@ pub(crate) enum RecordHolders {
     /// other holder. Such a holder had not committed at the requirement
     /// (ADR-120).
     SkipIfPendingAt(Requirement),
-}
-
-/// The wait of one directory-lock request for lock holders.
-struct DirectoryWait<'a> {
-    waits: &'a WaitReporter,
-    id: &'a TxId,
-    /// From the first wait for a pending holder until the lock is taken.
-    mark: OnceLock<WaitMark>,
-}
-
-impl DirectoryWait<'_> {
-    fn started(&self) -> bool {
-        self.mark.get().is_some()
-    }
-
-    /// Marks the request as waiting for a lock holder, if it is not yet.
-    fn start(&self) {
-        self.mark.get_or_init(|| self.waits.mark(self.id));
-    }
 }
 
 /// What a resolution found for one foreign holder of a collection record.
@@ -270,25 +249,12 @@ impl CollectionLocker {
         id: &TxId,
         desired: LockType,
     ) -> Result<(), TransError> {
-        let wait = self.monitor.holder_wait();
+        let wait = self.monitor.holder_wait().of(id).reporting(&self.waits);
         let wait = &wait;
-        let waiting = DirectoryWait {
-            waits: &self.waits,
-            id,
-            mark: OnceLock::new(),
-        };
-        let waiting = &waiting;
         let decide = |record: CollectionRecord, _| async move {
             let mut record = match self
                 .state
-                .resolve_record(
-                    parent,
-                    record,
-                    Some(id),
-                    RecordHolders::Wait,
-                    wait,
-                    Some(waiting),
-                )
+                .resolve_record(parent, record, Some(id), RecordHolders::Wait, wait)
                 .await?
             {
                 Ok(record) => record,
@@ -312,14 +278,7 @@ impl CollectionLocker {
             if conflicts
                 && let Some(holder) = lock.holders().iter().find(|holder| *holder != id).cloned()
             {
-                let status = match resolve_tx_conflict_now(&self.monitor, id, &holder).await? {
-                    Some(status) => Some(status),
-                    None => {
-                        waiting.start();
-                        wait.final_status(&holder).await?
-                    }
-                };
-                return match status {
+                return match wait.resolve(&holder).await? {
                     // Barrier: fresh state (the holder can have left the
                     // record already, ADR-024).
                     None => Ok(Decision::Reload(Requirement::after(
@@ -474,7 +433,7 @@ impl CollectionStateResolver {
                     }
                     Ok::<_, TransError>(
                         match self
-                            .resolve_record(parent, record, own, pending, wait, None)
+                            .resolve_record(parent, record, own, pending, wait)
                             .await?
                         {
                             Ok(record) => Decision::Done((record, observed)),
@@ -510,12 +469,11 @@ impl CollectionStateResolver {
         own: Option<&TxId>,
         pending: RecordHolders,
         wait: &HolderWait<'_>,
-        waiting: Option<&DirectoryWait<'_>>,
     ) -> Result<Result<CollectionRecord, Decision<CollectionRecord, T>>, TransError> {
         if let Some(holder) = record.topology_freeze().cloned()
             && Some(&holder) != own
         {
-            match self.holder_status(&holder, pending, wait, waiting).await? {
+            match self.holder_status(&holder, pending, wait).await? {
                 HolderState::Final(TxFinalStatus::Committed) => {
                     return Err(TransError::StaleCollection);
                 }
@@ -539,7 +497,7 @@ impl CollectionStateResolver {
         let Some(holder) = holder else {
             return Ok(Ok(record));
         };
-        match self.holder_status(&holder, pending, wait, waiting).await? {
+        match self.holder_status(&holder, pending, wait).await? {
             HolderState::Final(TxFinalStatus::Committed) => {
                 match self.help_committed_write_back(parent, &holder).await? {
                     HelpedWriteBack::Applied => Ok(Err(Decision::Reload(Requirement::ANY))),
@@ -568,18 +526,17 @@ impl CollectionStateResolver {
     }
 
     /// Resolves the status of `holder` as `pending` tells. A wait waits for at
-    /// most one step of `wait`, and starts `waiting` if the holder is pending.
+    /// most one step of `wait`.
     async fn holder_status(
         &self,
         holder: &TxId,
         pending: RecordHolders,
         wait: &HolderWait<'_>,
-        waiting: Option<&DirectoryWait<'_>>,
     ) -> Result<HolderState, TransError> {
         let waited =
             |status: Option<TxFinalStatus>| status.map_or(HolderState::Waited, HolderState::Final);
         match pending {
-            RecordHolders::Wait => Ok(waited(self.wait_for(holder, wait, waiting).await?)),
+            RecordHolders::Wait => Ok(waited(wait.final_status(holder).await?)),
             RecordHolders::Skip => Ok(match self.monitor.tx_status(holder).await? {
                 TxCommitStatus::Committed => HolderState::Final(TxFinalStatus::Committed),
                 // The CAS on the collection record checks that the lock is
@@ -593,31 +550,9 @@ impl CollectionStateResolver {
                 if self.monitor.is_pending_at(holder, requirement).await? {
                     return Ok(HolderState::Kept);
                 }
-                Ok(waited(self.wait_for(holder, wait, waiting).await?))
+                Ok(waited(wait.final_status(holder).await?))
             }
         }
-    }
-
-    /// Waits for at most one step of `wait` for the final status of `holder`.
-    /// A wait for a pending holder starts `waiting`. A committed holder that
-    /// is not written back yet is not a wait for a lock holder. After the
-    /// start, the status is not read again.
-    async fn wait_for(
-        &self,
-        holder: &TxId,
-        wait: &HolderWait<'_>,
-        waiting: Option<&DirectoryWait<'_>>,
-    ) -> Result<Option<TxFinalStatus>, TransError> {
-        if let Some(waiting) = waiting
-            && !waiting.started()
-            && matches!(
-                self.monitor.tx_status(holder).await?,
-                TxCommitStatus::Pending
-            )
-        {
-            waiting.start();
-        }
-        wait.final_status(holder).await
     }
 
     async fn apply_committed_write_back(

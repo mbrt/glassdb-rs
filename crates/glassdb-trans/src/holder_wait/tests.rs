@@ -7,6 +7,7 @@ use glassdb_data::DbPrefix;
 
 use super::*;
 use crate::engine::{AssemblyFixture, EngineConfig};
+use crate::monitor::TxFinalStatus;
 use crate::monitor::{OwnerAbortOutcome, TxRecoveryManifest};
 use crate::retry_timing::RetryTiming;
 
@@ -44,7 +45,11 @@ async fn an_older_requester_wounds_a_pending_holder_with_one_read() {
     let (_owner, peer, ops, holder) = pending_holder().await;
     let requester = TxId::with_priority(1, b"requester");
 
-    let status = resolve_tx_conflict(&peer.monitor.holder_wait(), &requester, &holder)
+    let status = peer
+        .monitor
+        .holder_wait()
+        .of(&requester)
+        .resolve(&holder)
         .await
         .unwrap();
 
@@ -84,9 +89,8 @@ async fn a_younger_requester_reads_a_pending_holder_once_before_it_polls() {
     let requester = TxId::with_priority(9, b"requester");
 
     let monitor = peer.monitor.clone();
-    let wait = tokio::spawn(async move {
-        resolve_tx_conflict(&monitor.holder_wait(), &requester, &holder).await
-    });
+    let wait =
+        tokio::spawn(async move { monitor.holder_wait().of(&requester).resolve(&holder).await });
     // Paused time advances only when every task waits. The poller then
     // waits for its first backoff, which is longer than this sleep.
     tokio::time::sleep(Duration::from_millis(1)).await;
