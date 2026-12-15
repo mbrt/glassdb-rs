@@ -21,7 +21,7 @@ Raw backend latency is measured by `backendbench`, in the same crate.
 
    | Part | What it does | Built-in parts |
    | --- | --- | --- |
-   | Kind (`runner/kinds.rs`) | Runs one transaction with the selected keys. | `read-modify-write`, `read`, `write`, `scan`, `create-delete`, `delete`, `steps` |
+   | Kind (`runner/kinds.rs`) | Runs one transaction with the selected keys. | `ops`, and the kinds `read-modify-write`, `read`, `write`, `scan`, `create-delete`, and `delete`, which are each one operation |
    | Key source (`runner/sources.rs`) | Selects the keys of one transaction. | `stripe`, `pool`, `adjacent`, `index`, `sequence`, `overlap`, `zipf` |
    | End condition (`runner/until.rs`) | Decides when a measurement ends. | `converged`, `duration`, `passes` |
    | Axis generator | Gives the values of a coupled axis. | none |
@@ -45,8 +45,9 @@ A scenario never needs its own subcommand.
 | Cell parameter | A parameter that changes only the load, the databases, or the timing of a cell. |
 | Part | A named piece of code that the configuration selects: a kind, a key source, an end condition, or an axis generator. |
 | Kind | A part that runs one transaction. |
+| Operation | One read, write, scan, or operation on rows of a transaction, on one pool. |
 | Key source | A part that selects the keys of a transaction from a pool. |
-| Shape | A named kind with its parameters, its pool, and its key source. |
+| Shape | A named type of transaction: a list of operations, or a kind with its parameters, its pool, and its key source. |
 | Group | Database instances that run the same shapes. The result reports each group and each shape apart. |
 | Workload | A named set of groups that run at the same time. |
 | Experiment | A TOML file with parameter values and axes. Its name is the file name without `.toml`. One invocation runs one or more experiments, one after the other. |
@@ -196,65 +197,102 @@ Two files merge in order, and a later value wins, with these rules:
 The result records each experiment after `--set`, and the configuration that
 it uses, so that a result file is enough to repeat its run.
 
-## Kinds
+## Shapes
 
-The built-in kinds:
-
-| Kind | Parameters | Transaction |
-| --- | --- | --- |
-| `read-modify-write` | `keys`, `value-bytes`, `collections`, `open-in-body` | Reads `keys` keys and writes each of them. With `collections` > 1, it uses the same keys in that many collections of the pool, from the home collection on. With `open-in-body`, the body first opens each of its collections by name, so the transaction also reads the directory of the root collection. |
-| `read` | `keys`, `staleness`, `view` | Serializable read of `keys` keys. With `staleness`, it runs a stale read-only transaction (`StaleDatabaseView::read_tx`) with that bound. With `view = "call"`, each transaction uses a new view of `Database::stale`. With `view = "worker"`, a worker uses one view for all its transactions. `view` needs `staleness`. |
-| `write` | `value-bytes` | Writes one key without a read. A single-key write commits direct. |
-| `scan` | `span`, `staleness`, `view` | Scans `span` keys from the selected key. `span = "all"` scans the whole collection. `staleness` and `view` work as for `read`. |
-| `create-delete` | `value-bytes`, `locked` | Creates the selected key, and deletes it in the next transaction of the worker. With `locked = true`, the transaction first scans the whole collection, so it cannot commit direct and takes the membership lock. |
-| `delete` | none | Deletes the selected key. |
-| `steps` | `steps` | Runs its steps in order, in one transaction. Each step uses its own pool (see below). |
-
-`value-bytes` defaults to the `value-bytes` of the pool, `collections` to 1,
-`span` to `"all"`, `locked` to `false`, and `view` to `"call"`.
-
-### Steps
-
-A shape of the kind `steps` has no `pool` and no `source`, because each step
-gives its own. A workload cannot replace them either.
+A shape is one type of transaction. Its `ops` are a list of operations, which
+it runs in order, in one transaction:
 
 ```toml
 [shapes.order]
-kind = "steps"
-steps = [
+ops = [
   { op = "read-modify-write", pool = "district" },
   { op = "read", pool = "item", keys = 10, source = { zipf = { theta = 0.8 } } },
   { op = "read-modify-write", pool = "stock", keys = 10, remote-pct = 10 },
 ]
 ```
 
-| Step parameter | Default | Meaning |
+Each operation uses its own pool and key source, so a shape of `ops` has no
+`pool` and no `source`, and a workload cannot replace them. These parameters
+of the shape apply to the whole transaction:
+
+| Shape parameter | Default | Meaning |
 | --- | --- | --- |
-| `op` | none | `read`, `read-modify-write`, `write` (without a read), `scan`, or one of the steps on rows (see below). |
-| `pool` | none | The pool of the step. |
-| `keys` | 1 | The keys that the step selects. A scan selects one key, its start. |
-| `source` | `pool` | The key source of the step. |
-| `remote-pct` | none | The percent of transactions in which the step uses another collection of its pool than the transaction, at random. Without it, the step uses the collection of the transaction. |
-| `span` | to the end | For a scan: the keys that it gives from its start. |
-| `values` | `false` | For a scan: also read the value of each key that it gives. |
+| `staleness` | none | Run a stale read-only transaction (`StaleDatabaseView::read_tx`) with this bound, in place of `Database::tx`. Its operations can only be `read` and `scan`. |
+| `view` | `"call"` | The stale view of each stale transaction. With `"call"`, each transaction uses a new view of `Database::stale`. With `"worker"`, a worker uses one view for all its transactions. `view` needs `staleness`. |
+| `open-in-body` | `false` | First open each collection of the operations by name in the body, so the transaction also reads the directory of the root collection. |
+
+The parameters of an operation:
+
+| Operation parameter | Default | Meaning |
+| --- | --- | --- |
+| `op` | none | What the operation does (see below). |
+| `pool` | none | The pool of the operation. |
+| `keys` | 1 | The keys that the operation selects. A scan selects one key, its start. |
+| `source` | `pool` | The key source of the operation. |
+| `remote-pct` | none | The percent of transactions in which the operation uses another collection of its pool than the transaction, at random. Without it, the operation uses the collection of the transaction. |
+| `collections` | 1 | For `read`, `read-modify-write`, `write`, `delete`, and `toggle`: use the same keys in that many collections of the pool, from the selected collection on. |
+| `value-bytes` | the pool's | For `read-modify-write`, `write`, and `toggle`: the size of each written value. |
+| `span` | the whole collection | For `scan`: the keys that it gives from its start. Without `span`, the scan reads the whole collection, and its selected key has no effect. |
+| `values` | `false` | For `scan`: also read the value of each key that it gives. |
 | `into` | none | For `append`: its pools of rows. |
 | `queue`, `update` | none | For `take-first`: its pool of rows to take from, and the pools of rows to change. |
 | `from`, `seqs` | none, 1 | For `read-latest`: its pools of rows, and the latest sequence numbers to read. |
 
-The steps on rows select keys of a counter pool (see "Pools of rows"), and
-their pools of rows must grow from that pool. Their rows are in the
+| `op` | For each selected key |
+| --- | --- |
+| `read` | Reads the key. |
+| `read-modify-write` | Reads the key and writes it with a changed first byte. |
+| `write` | Writes the key without a read. |
+| `delete` | Deletes the key. |
+| `toggle` | Creates the key in the even transactions of the worker, and deletes it in the odd ones. A worker uses the same keys in two transactions in a row. |
+| `scan` | Scans from the key (see `span`). |
+
+The operations on rows select keys of a counter pool (see "Pools of rows"),
+and their pools of rows must grow from that pool. Their rows are in the
 collection of the selected counter key:
 
-| Step | For each selected counter key |
+| `op` | For each selected counter key |
 | --- | --- |
 | `append` | Takes the next sequence number of the key, and writes its rows in each pool of `into`. Two appends on one key conflict, as two orders of one district do. |
 | `take-first` | Scans for the first sequence number of the key in `queue`, deletes its rows, and changes the rows of that sequence number in each pool of `update`. With no rows in `queue`, it changes nothing. |
 | `read-latest` | Reads the counter of the key, then scans the rows of the latest `seqs` sequence numbers in each pool of `from`, and reads their values. |
 
-All steps of a transaction use the same collection index of their pools,
-which the cell affinity selects. With one collection of each pool for each
-instance, a collection index is a partition of the data, for example one
-warehouse with all its tables.
+All operations of a transaction use the same collection index of their pools,
+which the cell affinity selects, unless they have `remote-pct`. With one
+collection of each pool for each instance, a collection index is a partition
+of the data, for example one warehouse with all its tables.
+
+### Kinds
+
+A shape with `kind` in place of `ops` has one operation on its `pool`, with
+its `source`, and the parameters of its kind next to them. A workload can
+replace the `pool` and the `source`. The built-in kinds:
+
+| Kind | Parameters | The same as |
+| --- | --- | --- |
+| `read` | `keys`, `staleness`, `view` | `op = "read"`, with the shape parameters `staleness` and `view`. |
+| `read-modify-write` | `keys`, `value-bytes`, `collections`, `open-in-body` | `op = "read-modify-write"`, with the shape parameter `open-in-body`. |
+| `write` | `value-bytes` | `op = "write"` on one key. A single-key write commits direct. |
+| `delete` | none | `op = "delete"` on one key. |
+| `scan` | `span`, `staleness`, `view` | `op = "scan"`, with the shape parameters `staleness` and `view`. |
+| `create-delete` | `value-bytes`, `locked` | `op = "toggle"` on one key. With `locked = true`, the transaction first scans the whole collection, so it cannot commit direct and takes the membership lock. |
+
+A scenario kind, such as `fresh-client-read`, runs its own code with the keys
+of its pool.
+
+### How the parts nest
+
+```text
+cell sequence   [[axes]] with start = "previous"    in time: a cell runs until its end condition,
+                                                    the next one continues on the same instances
+  workload      groups = { shape = workers, … }     at the same time: its shapes run in parallel
+    shape       one type of transaction             each worker runs it again and again
+      ops       [ { op = … }, { op = … } ]          in order, in one transaction
+```
+
+An axis orders cells in time, and `ops` orders the operations of one
+transaction. A transaction with more operations is a different shape, not a
+sequence of cells.
 
 ## Key sources and pools
 
@@ -280,9 +318,9 @@ size, so the seed writes the values that a scenario needs.
 | `overlap` | `shared` | The first `shared` keys of the pool, which all workers share, then the worker's own block of `keys - shared` keys. |
 | `zipf` | `theta` | From all keys of the pool. The popularity of the keys follows a Zipf distribution with exponent `theta`, so a few keys get most transactions. `theta = 0` is uniform. A fixed permutation spreads the popular keys over the pool, so that they do not share leaves. |
 
-A shape has `kind`, `pool`, `source`, and the parameters of its kind. A shape
-of `steps` has no `pool` and no `source`. A parameter that the kind or the
-source does not have is an error. The default source is `stripe`.
+A shape has `kind`, `pool`, `source`, and the parameters of its kind, or it
+has `ops` (see "Shapes"). A parameter that the kind or the source does not
+have is an error. The default source of a kind is `stripe`.
 
 ### Pools of rows
 
@@ -301,8 +339,8 @@ A pool with `grows-from` is a pool of rows. Each row belongs to one key of
 its counter pool, and has a sequence number and a row number. Its key is the
 counter key, `/`, the sequence number in 8 big-endian bytes, and the row number
 in 2, so the rows of one counter key sort by sequence number. A pool of rows
-has no `keys`, and a step cannot select its keys. Only the steps on rows use
-it.
+has no `keys`, and an operation cannot select its keys. Only the operations
+on rows use it.
 
 The value of a counter key ends with the next sequence number of its rows. A
 `read-modify-write` changes only the first byte of the value, so it keeps the

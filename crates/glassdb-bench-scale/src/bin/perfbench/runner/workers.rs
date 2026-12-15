@@ -14,7 +14,7 @@ use rand::{RngExt, SeedableRng};
 use tokio::task::JoinHandle;
 
 use super::Window;
-use super::kinds::{Access, Kind, Op};
+use super::kinds::{Access, Input, Kind};
 use super::model::{CollectionChoice, DatabaseOptions, PoolSpec};
 use super::seed::{open_collections_of, shutdown};
 use super::sources::WorkerKeys;
@@ -69,6 +69,9 @@ pub(crate) struct ShapeRun {
     pub(crate) pools: Vec<PoolSpec>,
     /// The collection that each access uses.
     pub(crate) choices: Vec<CollectionChoice>,
+    /// The consecutive collections that each access uses, from its chosen
+    /// one on.
+    pub(crate) collections: Vec<usize>,
     pub(crate) bench: Arc<Bench>,
 }
 
@@ -339,8 +342,8 @@ impl Worker {
     /// Runs one transaction of the shape, then spends `cpu`, the model time
     /// that stands for its CPU work, on a core of its instance. It is in the
     /// measured latency.
-    async fn run_kind(&self, op: &Op<'_>, cpu: Duration) -> Result<(), GError> {
-        let result = self.shape.kind.run(op).await;
+    async fn run_kind(&self, input: &Input<'_>, cpu: Duration) -> Result<(), GError> {
+        let result = self.shape.kind.run(input).await;
         self.cores.spend(cpu).await;
         result
     }
@@ -358,13 +361,13 @@ impl Worker {
             Target::Instance { db, collections } => {
                 let selected = self.select(collections, targets);
                 let accesses = self.accesses(&selected, keys);
-                let op = Op {
+                let input = Input {
                     db,
                     accesses: &accesses,
                     round,
                     view: &self.view,
                 };
-                bench.measure(|| self.run_kind(&op, cpu)).await
+                bench.measure(|| self.run_kind(&input, cpu)).await
             }
             Target::Fresh { opener, own } => {
                 let start = opener.breakdown.snapshot();
@@ -383,14 +386,14 @@ impl Worker {
                 // A view belongs to one instance, and this instance ends with
                 // the transaction.
                 let view = OnceLock::new();
-                let op = Op {
+                let input = Input {
                     db: &db,
                     accesses: &accesses,
                     round,
                     view: &view,
                 };
                 let before = Window::now(&db, &opener.breakdown);
-                let result = bench.measure(|| self.run_kind(&op, cpu)).await;
+                let result = bench.measure(|| self.run_kind(&input, cpu)).await;
                 let after = Window::now(&db, &opener.breakdown);
                 drop(accesses);
                 drop(selected);
@@ -417,11 +420,13 @@ impl Worker {
         collections: &[C],
         targets: &[usize],
     ) -> Vec<Vec<Collection>> {
-        let count = self.shape.kind.collections();
         collections
             .iter()
             .zip(targets)
-            .map(|(collections, first)| select_collections(collections.as_ref(), *first, count))
+            .zip(&self.shape.collections)
+            .map(|((collections, first), count)| {
+                select_collections(collections.as_ref(), *first, *count)
+            })
             .collect()
     }
 

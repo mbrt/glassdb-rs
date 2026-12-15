@@ -60,8 +60,7 @@ seed-seqs = 3000
 value-bytes = 48
 
 [shapes.new-order]
-kind = "steps"
-steps = [
+ops = [
   { op = "read", pool = "warehouse" },
   { op = "append", pool = "district", into = ["order", "new-order", "order-line"] },
   { op = "read", pool = "customer", source = { zipf = { theta = 0.8 } } },
@@ -74,8 +73,7 @@ steps = [
 ]
 
 [shapes.payment]
-kind = "steps"
-steps = [
+ops = [
   { op = "read-modify-write", pool = "warehouse" },
   { op = "read-modify-write", pool = "district" },
   { op = "read-modify-write", pool = "customer", source = { zipf = { theta = 0.8 } }, remote-pct = 15 },
@@ -83,23 +81,20 @@ steps = [
 ]
 
 [shapes.order-status]
-kind = "steps"
-steps = [
+ops = [
   { op = "read", pool = "customer", source = { zipf = { theta = 0.8 } } },
   { op = "read-latest", pool = "district", from = ["order", "order-line"] },
 ]
 
 # One delivery takes the oldest new order of each district of the warehouse.
 [shapes.delivery]
-kind = "steps"
-steps = [
+ops = [
   { op = "take-first", pool = "district", keys = 10, queue = "new-order", update = ["order", "order-line"] },
   { op = "read-modify-write", pool = "customer", keys = 10 },
 ]
 
 [shapes.stock-level]
-kind = "steps"
-steps = [
+ops = [
   { op = "read-latest", pool = "district", from = ["order-line"], seqs = 20 },
   { op = "read", pool = "stock", keys = 200 },
 ]

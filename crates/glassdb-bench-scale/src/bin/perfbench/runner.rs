@@ -342,6 +342,11 @@ async fn run_cell(
                     .iter()
                     .map(|access| access.collection)
                     .collect(),
+                collections: shape
+                    .accesses
+                    .iter()
+                    .map(|access| access.collections)
+                    .collect(),
                 bench: Arc::new(Bench::new(max)),
             });
             let split = workers::split_workers(shape.workers, group.instances);

@@ -98,6 +98,9 @@ pub(crate) struct AccessSpec {
     /// only the collections of its pool, and `source` selects nothing.
     pub(crate) keys: usize,
     pub(crate) collection: CollectionChoice,
+    /// The consecutive collections of its pool that the access uses, from the
+    /// collection of `collection` on.
+    pub(crate) collections: usize,
 }
 
 /// The collection of its pool that an access uses in one transaction.
@@ -545,41 +548,35 @@ impl ShapeSpec {
         measured: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let mut params = table.clone();
-        let kind_name = params
-            .remove("kind")
-            .and_then(|value| value.as_str().map(str::to_string))
-            .ok_or_else(|| format!("shape {name}: `kind` must be a string"))?;
-        let pool = params
-            .remove("pool")
-            .and_then(|value| value.as_str().map(str::to_string));
-        let source = params.remove("source");
-        let kind = kinds::build(&kind_name, params).map_err(|e| format!("shape {name}: {e}"))?;
-        let accesses = match kind.accesses() {
-            Some(accesses) => {
-                let replaced = workload_pool.is_some() || workload_source.is_some();
-                if pool.is_some() || source.is_some() || replaced {
-                    return Err(format!(
-                        "shape {name}: kind {kind_name} gives its own pools and sources"
-                    )
-                    .into());
-                }
-                accesses
+        let (kind, accesses) = if params.contains_key("ops") {
+            let given = ["kind", "pool", "source"]
+                .into_iter()
+                .any(|key| params.contains_key(key));
+            if given || workload_pool.is_some() || workload_source.is_some() {
+                return Err(format!(
+                    "shape {name}: a shape with `ops` gives its own pools and sources"
+                )
+                .into());
             }
-            None => {
-                let pool = workload_pool
-                    .map(str::to_string)
-                    .or(pool)
-                    .ok_or_else(|| format!("shape {name}: `pool` must be a string"))?;
-                let source = workload_source.cloned().or(source);
-                let source = sources::SourceSpec::from_value(source.as_ref())
-                    .map_err(|e| format!("shape {name}: {e}"))?;
-                vec![AccessSpec {
-                    pool,
-                    source,
-                    keys: kind.keys(),
-                    collection: CollectionChoice::Transaction,
-                }]
-            }
+            kinds::build_ops("ops", params).map_err(|e| format!("shape {name}: {e}"))?
+        } else {
+            let kind_name = params
+                .remove("kind")
+                .and_then(|value| value.as_str().map(str::to_string))
+                .ok_or_else(|| format!("shape {name}: `kind` or `ops` must be given"))?;
+            let pool = params
+                .remove("pool")
+                .and_then(|value| value.as_str().map(str::to_string));
+            let source = params.remove("source");
+            let pool = workload_pool
+                .map(str::to_string)
+                .or(pool)
+                .ok_or_else(|| format!("shape {name}: `pool` must be a string"))?;
+            let source = workload_source.cloned().or(source);
+            let source = sources::SourceSpec::from_value(source.as_ref())
+                .map_err(|e| format!("shape {name}: {e}"))?;
+            kinds::build(&kind_name, params, pool, source)
+                .map_err(|e| format!("shape {name}: {e}"))?
         };
         Ok(Self {
             name: name.to_string(),
