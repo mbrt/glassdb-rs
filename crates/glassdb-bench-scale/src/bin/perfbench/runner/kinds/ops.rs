@@ -27,10 +27,6 @@ pub(crate) struct Ops {
     /// Run a stale read-only transaction with this bound (ADR-097) and this
     /// view, in place of `Database::tx`.
     stale: Option<(Duration, View)>,
-    /// Open each collection of the accesses by name in the transaction body,
-    /// so that the transaction also reads the directory of the root
-    /// collection.
-    open_in_body: bool,
 }
 
 /// One operation. Its first access selects the keys of its pool. The
@@ -97,8 +93,6 @@ struct OpsTable {
     staleness: Option<Duration>,
     #[serde(default)]
     view: Option<View>,
-    #[serde(default)]
-    open_in_body: bool,
 }
 
 #[derive(Deserialize)]
@@ -213,9 +207,6 @@ struct WriteParams {
     /// Only for `read-modify-write`.
     #[serde(default)]
     collections: Option<usize>,
-    /// Only for `read-modify-write`.
-    #[serde(default)]
-    open_in_body: bool,
     /// Only for `create-delete`: scan the whole collection first, so that the
     /// transaction cannot commit direct and takes the membership lock of the
     /// leaf.
@@ -308,7 +299,6 @@ impl Ops {
             stale: table
                 .staleness
                 .map(|s| (s, table.view.unwrap_or(View::Call))),
-            open_in_body: table.open_in_body,
         })
     }
 
@@ -328,7 +318,6 @@ impl Ops {
             collections: 1,
         };
         let mut stale = None;
-        let mut open_in_body = false;
         let ops = match name {
             "read" | "scan" => {
                 let read: ReadParams = parse(params, name)?;
@@ -367,7 +356,6 @@ impl Ops {
                     "collections",
                     "read-modify-write",
                 )?;
-                only(write.open_in_body, "open-in-body", "read-modify-write")?;
                 only(write.locked, "locked", "create-delete")?;
                 if name == "delete" && write.value_bytes.is_some() {
                     return Err(format!("kind {name}: unknown field `value-bytes`").into());
@@ -378,7 +366,6 @@ impl Ops {
                         .ok_or(format!("kind {name}: missing field `keys`"))?;
                 }
                 access.collections = write.collections.unwrap_or(1);
-                open_in_body = write.open_in_body;
                 let verb = match name {
                     "read-modify-write" => Verb::ReadModifyWrite,
                     "write" => Verb::Write,
@@ -407,7 +394,6 @@ impl Ops {
             ops,
             accesses: vec![access],
             stale,
-            open_in_body,
         }))
     }
 
@@ -483,28 +469,9 @@ impl Kind for Ops {
             })
             .await;
         }
-        let names: Vec<&[u8]> = if self.open_in_body {
-            input
-                .accesses
-                .iter()
-                .flat_map(|access| access.collections)
-                .map(|collection| {
-                    collection.name().ok_or_else(|| {
-                        GError::InvalidInput("open-in-body needs named collections".into())
-                    })
-                })
-                .collect::<Result<_, _>>()?
-        } else {
-            Vec::new()
-        };
-        let names = &names;
         input
             .db
             .tx(|tx| async move {
-                let root = tx.root_collection();
-                for name in names {
-                    tx.open_collection(&root, name).await?;
-                }
                 for op in &self.ops {
                     run_op(&tx, input, op).await?;
                 }
@@ -980,7 +947,6 @@ mod tests {
             ("read", "span", Value::Integer(4)),
             ("delete", "value-bytes", Value::Integer(4)),
             ("write", "collections", Value::Integer(2)),
-            ("write", "open-in-body", Value::Boolean(true)),
             ("read-modify-write", "locked", Value::Boolean(true)),
         ] {
             assert!(

@@ -219,7 +219,6 @@ of the shape apply to the whole transaction:
 | --- | --- | --- |
 | `staleness` | none | Run a stale read-only transaction (`StaleDatabaseView::read_tx`) with this bound, in place of `Database::tx`. Its operations can only be `read` and `scan`. |
 | `view` | `"call"` | The stale view of each stale transaction. With `"call"`, each transaction uses a new view of `Database::stale`. With `"worker"`, a worker uses one view for all its transactions. `view` needs `staleness`. |
-| `open-in-body` | `false` | First open each collection of the operations by name in the body, so the transaction also reads the directory of the root collection. |
 
 The parameters of an operation:
 
@@ -271,7 +270,7 @@ replace the `pool` and the `source`. The built-in kinds:
 | Kind | Parameters | The same as |
 | --- | --- | --- |
 | `read` | `keys`, `staleness`, `view` | `op = "read"`, with the shape parameters `staleness` and `view`. |
-| `read-modify-write` | `keys`, `value-bytes`, `collections`, `open-in-body` | `op = "read-modify-write"`, with the shape parameter `open-in-body`. |
+| `read-modify-write` | `keys`, `value-bytes`, `collections` | `op = "read-modify-write"`. |
 | `write` | `value-bytes` | `op = "write"` on one key. A single-key write commits direct. |
 | `delete` | none | `op = "delete"` on one key. |
 | `scan` | `span`, `staleness`, `view` | `op = "scan"`, with the shape parameters `staleness` and `view`. |

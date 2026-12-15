@@ -42,8 +42,6 @@ kind replaces the CPU time, so the absolute values differ from real time. The
 CPU of each database instance saturates at 32 model cores, so `workers` shows
 no CPU saturation below 32 workers of each instance (see `--time=virtual` in
 the crate README).
-In real time, a cell of `open-in-body` with one database instance can miss the
-cell completion deadline, and the run then stops.
 
 | Experiment | What it measures |
 | --- | --- |
