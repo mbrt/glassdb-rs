@@ -2,7 +2,11 @@
 
 ## Status
 
-Proposed.
+Proposed. The stop of writes is superseded by
+[ADR-126](126-writers-continue-through-a-backup.md): the leaf freeze, the
+backup freeze, the freeze identity, and the GC walk that removes leftover leaf
+freezes. The copy identity, the backup registry, the logical copy, and the
+restore stand.
 
 Refines
 [ADR-095](095-the-record-lists-every-lock-of-the-identity.md) and

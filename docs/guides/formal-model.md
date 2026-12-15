@@ -321,6 +321,38 @@ Not tried yet:
 - After a change, check only the steps that read or write what the changed
   lemmas mention, and run every step once at the end.
 
+## Model of the backup instant
+
+`spec/tla/BackupInstant.tla` is a separate model. It checks the order of the
+backup instant of
+[ADR-126](../adr/126-writers-continue-through-a-backup.md), not the record
+lifecycle. Three transactions run on two leaves while a backup marks the
+leaves, commits its instant identity, and copies each leaf. Each config picks
+one of three scenarios: `chain` (a locked writer, a read-only transaction,
+and a direct commit), `anti` (two locked writers and a reader), and `mixed`
+(two locked writers and a direct commit on one leaf).
+
+| Invariant | What it states |
+| --- | --- |
+| `Serializable` | Each edge of the precedence of the history goes forward in the commit order. This checks the model itself. |
+| `InstantIsPrefix` | No writer before the instant follows a writer after it, through real-time order or a read or write dependency. |
+| `CopyMatchesInstant` | When every transaction and the copy end, the copy holds the last value of each key before the instant. |
+
+| Mutant | Rule that it turns off | Expected violation |
+| --- | --- | --- |
+| `MutantBackupInstantCheckBeforeLocks` | A locked writer reads the status after its locks. | `InstantIsPrefix` |
+| `MutantBackupInstantDirectBeforeInstant` | A direct commit on a marked leaf takes the locked commit before the instant. | `InstantIsPrefix` |
+| `MutantBackupInstantNoInstantBody` | The first change after the instant keeps the instant body. | `CopyMatchesInstant` |
+
+`ReachBackupInstantInstantBody` and `ReachBackupInstantPostWriter` show that
+the base configs reach an instant body and a writer after the instant. A
+config of this model names it with a `\* module: BackupInstant` line.
+
+Each backend call is atomic and its reply arrives. A failed transaction does
+not replay, and locks are taken in key order, so the model has no wound-wait.
+The model has no splits, creates, removal of marks, in-doubt CASes, or GC. It follows no code
+yet, so `coverage.txt` does not list it.
+
 ## Drift check
 
 `spec/tla/coverage.txt` lists the files and the functions that the model
