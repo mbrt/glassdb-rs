@@ -52,8 +52,9 @@ struct Operation {
     /// The size of each written value. The default is the value size of the
     /// pool.
     value_bytes: Option<usize>,
-    /// Whether the operation charges CPU units. The scan of a locked
-    /// `create-delete` charges none, so that the kind costs one write.
+    /// Whether the CPU units of the transaction include the operation. An
+    /// operation that is not charged adds work to the transaction, but not
+    /// to its cost in model time.
     charged: bool,
 }
 

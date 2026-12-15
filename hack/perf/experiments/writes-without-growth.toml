@@ -1,9 +1,9 @@
 # Writes that add no keys to two seeded pools of 10,000 keys each. The seed
 # splits its leaves and waits until the splits are quiet, and the workers
-# only change values. The topology still splits leaves after the seed, and
-# with one worker, the warm-up ends before the splits are quiet, so splits
-# continue in the measurement. This is the essence of the splits of
-# order-entry, which continue in all of its measurement.
+# only change values. The writes still split about one leaf for each leaf of
+# the seed, and `warmup.splitCompleted` of the result shows these splits. They
+# stop when the writes have touched the leaves. With one worker, the warm-up
+# ends at its timeout before they stop, so the measurement has their tail.
 #
 # With `one`, each transaction writes one key and commits direct. With `two`,
 # it writes one key of each pool, so it cannot commit direct.
