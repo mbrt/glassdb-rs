@@ -66,7 +66,7 @@ pub(super) fn soft_cap_split(
         .filter(|(_, key)| leaf.divides_at(key))
         .map(|(index, key)| (divided(&spans, key), index.abs_diff(median_index), key));
     let forced = leaf.len() > policy.leaf_max_entries().saturating_mul(2)
-        || node.content_encoded_len() > policy.node_soft_max_bytes();
+        || node.split_content_len() > policy.node_soft_max_bytes();
     let best = if forced {
         candidates.min_by_key(|(divided, distance, _)| (*divided, *distance))
     } else {

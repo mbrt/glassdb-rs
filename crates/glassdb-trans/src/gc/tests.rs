@@ -460,6 +460,7 @@ fn committed(id: TxId, offset: Duration, writes: &[&[u8]], locks: &[&[u8]]) -> T
         locks: locks.iter().map(|k| write_lock(k)).collect(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
+        after_instant: None,
     }
 }
 

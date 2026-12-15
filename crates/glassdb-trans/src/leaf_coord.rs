@@ -946,7 +946,7 @@ impl CasWorker {
         }
         let mut node = edit.node().clone();
         node.set_leaf(leaf)?;
-        Ok(node.content_encoded_len() > self.core.config.node_size_policy.create_limit())
+        Ok(node.split_content_len() > self.core.config.node_size_policy.create_limit())
     }
 
     /// Reports whether `proposed` stays over the content limit in every leaf

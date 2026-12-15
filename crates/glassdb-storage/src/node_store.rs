@@ -148,6 +148,16 @@ impl LeafEdit {
         self.node.set_locks(locks);
     }
 
+    /// Keeps the observed leaf as the instant body of its backup mark, unless
+    /// the mark keeps one (ADR-126). Call it for a change of a value after
+    /// the backup instant. Returns whether it kept the observed leaf.
+    pub fn keep_instant_body(&mut self) -> bool {
+        let Some(observed) = self.observation.value() else {
+            return false;
+        };
+        self.node.keep_instant_leaf(observed)
+    }
+
     /// Returns the exact observation against which this edit will commit.
     pub fn observation(&self) -> &LeafObservation {
         &self.observation

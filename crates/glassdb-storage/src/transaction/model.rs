@@ -122,6 +122,9 @@ pub struct TxRecord {
     pub locks: Vec<TxLock>,
     pub collection_changes: Vec<TxCollectionChange>,
     pub prepared_collections: Vec<CollectionAddress>,
+    /// The instant identity of a backup whose instant the transaction is
+    /// ordered after (ADR-126). `None` means none.
+    pub after_instant: Option<TxId>,
 }
 
 impl TxRecord {
@@ -135,6 +138,7 @@ impl TxRecord {
             locks: Vec::new(),
             collection_changes: Vec::new(),
             prepared_collections: Vec::new(),
+            after_instant: None,
         }
     }
 }

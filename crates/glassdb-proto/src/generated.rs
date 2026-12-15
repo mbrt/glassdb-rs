@@ -11,6 +11,10 @@ pub struct TransactionRecord {
     pub collection_changes: ::prost::alloc::vec::Vec<CollectionChange>,
     #[prost(bytes = "vec", repeated, tag = "5")]
     pub prepared_collection_ids: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// The instant identity of a backup whose instant this transaction is
+    /// ordered after (ADR-126). Empty means none.
+    #[prost(bytes = "vec", tag = "6")]
+    pub after_instant: ::prost::alloc::vec::Vec<u8>,
 }
 /// Nested message and enum types in `TransactionRecord`.
 pub mod transaction_record {
@@ -342,6 +346,9 @@ pub struct Node {
     /// leaf until it is final (ADR-122). Empty means none.
     #[prost(bytes = "vec", tag = "13")]
     pub leaf_freeze: ::prost::alloc::vec::Vec<u8>,
+    /// The mark of a backup on this leaf (ADR-126).
+    #[prost(message, optional, tag = "14")]
+    pub backup_mark: ::core::option::Option<BackupMark>,
     #[prost(oneof = "node::Body", tags = "3, 4")]
     pub body: ::core::option::Option<node::Body>,
 }
@@ -356,6 +363,43 @@ pub mod node {
         #[prost(message, tag = "4")]
         Index(super::IndexNode),
     }
+}
+/// The mark of a backup on a leaf or a collection record (ADR-126). It has an
+/// effect only while its copy identity has no final status.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BackupMark {
+    /// The identity whose commit is the backup instant.
+    #[prost(bytes = "vec", tag = "1")]
+    pub instant_identity: ::prost::alloc::vec::Vec<u8>,
+    /// The identity that stays pending while the backup copies.
+    #[prost(bytes = "vec", tag = "2")]
+    pub copy_identity: ::prost::alloc::vec::Vec<u8>,
+    /// The body of the leaf at the backup instant. The first change of the
+    /// leaf after the instant keeps it.
+    #[prost(message, optional, tag = "3")]
+    pub instant_leaf: ::core::option::Option<InstantLeaf>,
+    /// The directory of the collection record at the backup instant. The first
+    /// change of the record after the instant keeps it.
+    #[prost(message, optional, tag = "4")]
+    pub instant_directory: ::core::option::Option<InstantDirectory>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InstantLeaf {
+    /// Exclusive upper bound at the instant. Empty means +infinity.
+    #[prost(bytes = "vec", tag = "1")]
+    pub high_key: ::prost::alloc::vec::Vec<u8>,
+    /// The right sibling at the instant. Empty means none.
+    #[prost(bytes = "vec", tag = "2")]
+    pub right_sibling: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub leaf: ::core::option::Option<LeafBody>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InstantDirectory {
+    #[prost(message, repeated, tag = "1")]
+    pub children: ::prost::alloc::vec::Vec<CollectionDirectoryEntry>,
+    #[prost(message, optional, tag = "2")]
+    pub directory_lock: ::core::option::Option<NodeLock>,
 }
 /// A structural intent for one split or merge. It lives at
 /// `{db}/_s/<participant_id>/<intent_id>` until the structural change is
@@ -498,6 +542,9 @@ pub struct CollectionRecord {
     /// participant until it is final (ADR-122). Empty means none.
     #[prost(bytes = "vec", tag = "7")]
     pub backup_freeze: ::prost::alloc::vec::Vec<u8>,
+    /// The mark of a backup on this record (ADR-126).
+    #[prost(message, optional, tag = "8")]
+    pub backup_mark: ::core::option::Option<BackupMark>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CollectionDirectoryEntry {

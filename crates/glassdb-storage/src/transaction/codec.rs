@@ -11,7 +11,7 @@ use super::{TxCollectionChange, TxCollectionOp, TxCommitStatus, TxLock, TxRecord
 use crate::cached_store::{Codec, NoParts};
 use crate::error::StorageError;
 use crate::lock::{LockType, lock_type_from_proto as parse_lock_type, lock_type_to_proto};
-use crate::wire_id::decode_id;
+use crate::wire_id::{decode_id, decode_optional_id};
 use crate::wire_time::{proto_ts_to_system, system_to_proto_ts};
 
 /// Canonical protobuf codec for transaction-record objects.
@@ -66,6 +66,10 @@ impl TxRecordCodec {
                 .iter()
                 .map(|collection| collection.id().as_bytes().to_vec())
                 .collect(),
+            after_instant: record
+                .after_instant
+                .map(|id| id.as_bytes().to_vec())
+                .unwrap_or_default(),
         };
         Ok(encoded.encode_to_vec())
     }
@@ -91,6 +95,10 @@ impl TxRecordCodec {
             locks,
             collection_changes,
             prepared_collections,
+            after_instant: decode_optional_id(
+                &encoded.after_instant,
+                "transaction record has an invalid instant identity",
+            )?,
         })
     }
 
@@ -615,6 +623,7 @@ mod tests {
                 },
             ],
             prepared_collections: vec![created, dropped],
+            after_instant: Some(tx_id(b"instant")),
         }
     }
 
@@ -628,6 +637,7 @@ mod tests {
             writes: Vec::new(),
             collection_changes: Vec::new(),
             prepared_collection_ids: Vec::new(),
+            after_instant: Vec::new(),
         }
     }
 
@@ -690,6 +700,7 @@ mod tests {
         assert_eq!(decoded.locks, record.locks);
         assert_eq!(decoded.collection_changes, record.collection_changes);
         assert_eq!(decoded.prepared_collections, record.prepared_collections);
+        assert_eq!(decoded.after_instant, record.after_instant);
     }
 
     #[test]
@@ -796,6 +807,10 @@ mod tests {
         let mut prepared = encoded_record();
         prepared.prepared_collection_ids.push(vec![3; 15]);
         assert_rejected(prepared);
+
+        let mut side = encoded_record();
+        side.after_instant = vec![4; 15];
+        assert_rejected(side);
     }
 
     #[test]

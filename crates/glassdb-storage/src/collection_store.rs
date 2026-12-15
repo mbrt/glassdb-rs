@@ -13,6 +13,7 @@ use glassdb_data::{CollectionAddress, CollectionId, CollectionName, ObjectPath, 
 use glassdb_proto as pb;
 use prost::Message;
 
+use crate::backup_mark::{InstantDirectory, RecordMark, decode_children, encode_children};
 use crate::cached_store::{
     CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
     Observation, Requirement, Sequenced,
@@ -32,6 +33,7 @@ pub struct CollectionRecord {
     directory_generation: u64,
     topology_freeze: Option<TxId>,
     backup_freeze: Option<TxId>,
+    backup_mark: Option<RecordMark>,
     topology_participants: BTreeSet<TxId>,
     /// Changes on each change of the record, from a random start at its
     /// creation (ADR-106, ADR-109). Only the collection store sets it.
@@ -58,6 +60,7 @@ impl CollectionRecord {
             directory_generation: 0,
             topology_freeze: None,
             backup_freeze: None,
+            backup_mark: None,
             topology_participants: BTreeSet::new(),
             record_sequence: 0,
         }
@@ -192,6 +195,49 @@ impl CollectionRecord {
         true
     }
 
+    /// Returns the mark of a backup on this record (ADR-126).
+    pub fn backup_mark(&self) -> Option<&RecordMark> {
+        self.backup_mark.as_ref()
+    }
+
+    /// Puts `mark` on the record if it has no mark of another backup.
+    /// Returns whether the record has `mark` now. The caller removes a mark
+    /// that has no effect first.
+    #[must_use]
+    pub fn install_backup_mark(&mut self, mark: RecordMark) -> bool {
+        match &self.backup_mark {
+            Some(current) => current.instant() == mark.instant(),
+            None => {
+                self.backup_mark = Some(mark);
+                true
+            }
+        }
+    }
+
+    /// Removes the mark of the backup with the instant identity `instant`,
+    /// with its instant body. Returns whether it did.
+    pub fn remove_backup_mark(&mut self, instant: &TxId) -> bool {
+        if self.backup_mark.as_ref().map(RecordMark::instant) != Some(instant) {
+            return false;
+        }
+        self.backup_mark = None;
+        true
+    }
+
+    /// Keeps `observed`, the state of this record before a change, as the
+    /// instant body of its backup mark, unless the mark keeps one (ADR-126).
+    /// Call it for a change of the directory after the backup instant.
+    /// Returns whether it kept `observed`.
+    pub fn keep_instant_directory(&mut self, observed: &CollectionRecord) -> bool {
+        let Some(mark) = self.backup_mark.as_mut() else {
+            return false;
+        };
+        mark.keep(InstantDirectory {
+            children: observed.children.clone(),
+            directory_lock: observed.directory_lock.clone(),
+        })
+    }
+
     /// Returns structural operations that joined collection topology.
     pub fn topology_participants(&self) -> impl Iterator<Item = &TxId> {
         self.topology_participants.iter()
@@ -236,28 +282,8 @@ impl CollectionRecord {
     pub fn decode(buf: &[u8]) -> Result<Self, StorageError> {
         let raw = pb::CollectionRecord::decode(buf)
             .map_err(|e| StorageError::with_source("unmarshalling collection record", e))?;
-        let mut children = BTreeMap::new();
-        for child in raw.children {
-            let name = CollectionName::new(&child.name).map_err(|_| {
-                StorageError::other("collection record contains an invalid child name")
-            })?;
-            let id: CollectionId = decode_id(
-                &child.collection_id,
-                "collection record contains an invalid child ID",
-            )?;
-            if id.is_root() {
-                return Err(StorageError::other(
-                    "collection record binds a child to the reserved root ID",
-                ));
-            }
-            if children.insert(name, id).is_some() {
-                return Err(StorageError::other(
-                    "collection record contains a duplicate child name",
-                ));
-            }
-        }
         Ok(CollectionRecord {
-            children,
+            children: decode_children(raw.children)?,
             directory_lock: SharedExclusiveLock::from_pb(raw.directory_lock).map_err(|_| {
                 StorageError::other("collection record has an invalid directory lock")
             })?,
@@ -270,6 +296,7 @@ impl CollectionRecord {
                 &raw.backup_freeze,
                 "collection record has an invalid backup freeze",
             )?,
+            backup_mark: RecordMark::from_pb(raw.backup_mark)?,
             topology_participants: raw
                 .topology_participants
                 .iter()
@@ -282,14 +309,7 @@ impl CollectionRecord {
     fn to_pb(&self) -> pb::CollectionRecord {
         // Children are already canonical via the BTreeMap.
         pb::CollectionRecord {
-            children: self
-                .children
-                .iter()
-                .map(|(name, id)| pb::CollectionDirectoryEntry {
-                    name: name.as_bytes().to_vec(),
-                    collection_id: id.as_bytes().to_vec(),
-                })
-                .collect(),
+            children: encode_children(&self.children),
             directory_lock: (!self.directory_lock.is_empty()).then(|| self.directory_lock.to_pb()),
             directory_generation: self.directory_generation,
             topology_freeze: self
@@ -308,6 +328,7 @@ impl CollectionRecord {
                 .as_ref()
                 .map(|id| id.as_bytes().to_vec())
                 .unwrap_or_default(),
+            backup_mark: self.backup_mark.as_ref().map(RecordMark::to_pb),
         }
     }
 }

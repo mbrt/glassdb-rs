@@ -653,3 +653,23 @@ async fn a_cas_whose_fence_is_in_doubt_stays_in_doubt() {
         .or_unavailable();
     assert!(matches!(release, Err(StorageError::Unavailable(_))));
 }
+
+// ADR-126: a record mark round-trips with its instant directory, and the
+// directory is kept once.
+#[test]
+fn a_backup_mark_keeps_the_instant_directory_once() {
+    let (instant, copy) = (tx_id(b"instant"), tx_id(b"copy"));
+    let mut record = CollectionRecord::new();
+    record.add_child(name("a"), collection_id(1)).unwrap();
+    assert!(record.install_backup_mark(crate::RecordMark::new(instant, copy)));
+    let observed = record.clone();
+    record.add_child(name("b"), collection_id(2)).unwrap();
+    assert!(record.keep_instant_directory(&observed));
+    assert!(!record.keep_instant_directory(&record.clone()));
+
+    let kept = record.backup_mark().unwrap().instant_body().unwrap();
+    assert_eq!(kept.children.len(), 1);
+    assert_eq!(CollectionRecord::decode(&record.encode()).unwrap(), record);
+    assert!(record.remove_backup_mark(&instant));
+    assert!(record.backup_mark().is_none());
+}

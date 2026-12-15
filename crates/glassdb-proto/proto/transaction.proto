@@ -22,6 +22,9 @@ message TransactionRecord {
     repeated CollectionWrites writes = 3;
     repeated CollectionChange collection_changes = 4;
     repeated bytes prepared_collection_ids = 5;
+    // The instant identity of a backup whose instant this transaction is
+    // ordered after (ADR-126). Empty means none.
+    bytes after_instant = 6;
 }
 
 message CollectionWrites {
@@ -189,6 +192,36 @@ message Node {
     // The freeze identity of a backup that stops changes to the keys of this
     // leaf until it is final (ADR-122). Empty means none.
     bytes leaf_freeze = 13;
+    // The mark of a backup on this leaf (ADR-126).
+    BackupMark backup_mark = 14;
+}
+
+// The mark of a backup on a leaf or a collection record (ADR-126). It has an
+// effect only while its copy identity has no final status.
+message BackupMark {
+    // The identity whose commit is the backup instant.
+    bytes instant_identity = 1;
+    // The identity that stays pending while the backup copies.
+    bytes copy_identity = 2;
+    // The body of the leaf at the backup instant. The first change of the
+    // leaf after the instant keeps it.
+    InstantLeaf instant_leaf = 3;
+    // The directory of the collection record at the backup instant. The first
+    // change of the record after the instant keeps it.
+    InstantDirectory instant_directory = 4;
+}
+
+message InstantLeaf {
+    // Exclusive upper bound at the instant. Empty means +infinity.
+    bytes high_key = 1;
+    // The right sibling at the instant. Empty means none.
+    bytes right_sibling = 2;
+    LeafBody leaf = 3;
+}
+
+message InstantDirectory {
+    repeated CollectionDirectoryEntry children = 1;
+    NodeLock directory_lock = 2;
 }
 
 // A structural intent for one split or merge. It lives at
@@ -279,6 +312,8 @@ message CollectionRecord {
     // The freeze identity of a backup that allows no new topology
     // participant until it is final (ADR-122). Empty means none.
     bytes backup_freeze = 7;
+    // The mark of a backup on this record (ADR-126).
+    BackupMark backup_mark = 8;
 }
 
 message CollectionDirectoryEntry {

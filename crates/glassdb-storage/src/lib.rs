@@ -2,6 +2,7 @@
 //! transaction-record persistence, and structural intents for split recovery.
 
 mod backup_format;
+mod backup_mark;
 mod backup_registry;
 pub mod cache;
 mod cache_stats;
@@ -42,6 +43,7 @@ pub mod sim {
 pub use backup_format::{
     BACKUP_FORMAT_VERSION, BackupCollection, BackupEntry, BackupManifest, BackupObjects,
 };
+pub use backup_mark::{BackupMark, InstantDirectory, InstantLeaf, LeafMark, RecordMark};
 pub use backup_registry::{BackupRegistry, BackupRegistryStore};
 pub use cache_stats::CacheStats;
 pub use cached_store::{
