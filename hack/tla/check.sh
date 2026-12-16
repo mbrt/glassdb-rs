@@ -8,8 +8,9 @@
 #     fixed bugs and reachability checks use this. Such a config checks only
 #     that one, so the result does not depend on the order of the search.
 #
-# A config checks the module with the same name in its directory, or else
-# RecordLifecycle.tla of its directory.
+# A config checks the module that its `\* module:` line names, else the module
+# with the same name in its directory, or else RecordLifecycle.tla of its
+# directory.
 #
 # Usage: hack/tla/check.sh [CONFIG_GLOB]
 #   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
@@ -47,7 +48,9 @@ for cfg in spec/tla/$glob.cfg spec/apalache/$glob.cfg; do
         continue
     fi
     dir=$(dirname "$cfg")
-    spec="$dir/$name.tla"
+    # A `\* module:` line names the module of a config with another name.
+    module=$(sed -n 's/^\\\* module: *//p' "$cfg")
+    spec="$dir/${module:-$name}.tla"
     [[ -f "$spec" ]] || spec="$dir/RecordLifecycle.tla"
     # The proof modules in spec/apalache extend the model in spec/tla. TLC
     # looks for modules next to the spec, so they run in a work directory

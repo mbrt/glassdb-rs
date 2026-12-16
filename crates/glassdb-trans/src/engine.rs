@@ -10,14 +10,15 @@ use glassdb_data::{CollectionAddress, CollectionId, DatabaseId, DbPrefix, TxId};
 use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
     BackupObjects, BackupRegistryStore, CacheStats, CachedStore, CollectionStore, InlinePolicy,
-    MonotonicFloor, NodeReads, NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig,
-    PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter,
-    ViewRead, YieldRequestStore,
+    InstantBodyStore, MonotonicFloor, NodeReads, NodeSizePolicy, NodeStore, PersistentCache,
+    PersistentCacheConfig, PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore,
+    Timeline, TreeRouter, ViewRead, YieldRequestStore,
 };
 
 use crate::access::AccessSet;
 use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
+use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
@@ -365,8 +366,9 @@ impl Engine {
     }
 
     /// Writes the backup `name` of the database to `dest`, where `name` must
-    /// have no object (ADR-122). Dropping the future stops the backup, and
-    /// a waited background task gives its identities a final status.
+    /// have no object (ADR-122, ADR-126). Dropping the future stops the
+    /// backup, and a waited background task gives its identities a final
+    /// status.
     pub async fn backup(
         &self,
         dest: Arc<dyn Backend>,
@@ -420,8 +422,11 @@ struct AssemblyFoundation {
     yield_requests: YieldRequestStore,
     timeline: Timeline,
     tx_records: TxRecordStore,
+    instant_bodies: InstantBodyStore,
+    backup_registry: BackupRegistryStore,
     background: Arc<Background>,
     monitor: Monitor,
+    marks: BackupMarks,
     gc_hints: GcHints,
 }
 
@@ -440,7 +445,9 @@ impl AssemblyFoundation {
         let nodes = NodeStore::new(objects.clone(), config.parallelism.transaction_leaf);
         let structural_intents = StructuralIntentStore::new(objects.clone());
         let yield_requests = YieldRequestStore::new(objects.clone());
-        let tx_records = TxRecordStore::new(objects.clone(), db_prefix);
+        let tx_records = TxRecordStore::new(objects.clone(), db_prefix.clone());
+        let instant_bodies = InstantBodyStore::new(objects.clone());
+        let backup_registry = BackupRegistryStore::new(objects.clone());
         let background = Arc::new(Background::new());
         let gc_hints = GcHints::new(config.gc_limits);
         let monitor = Monitor::with_config(
@@ -451,6 +458,13 @@ impl AssemblyFoundation {
             config.protocol_timing,
             gc_hints.clone(),
         );
+        let marks = BackupMarks::new(
+            monitor.clone(),
+            instant_bodies.clone(),
+            backup_registry.clone(),
+            db_prefix,
+            timeline.clone(),
+        );
         Self {
             backend,
             objects,
@@ -460,8 +474,11 @@ impl AssemblyFoundation {
             yield_requests,
             timeline,
             tx_records,
+            instant_bodies,
+            backup_registry,
             background,
             monitor,
+            marks,
             gc_hints,
         }
     }
@@ -482,6 +499,9 @@ pub(crate) struct AssemblyFixture {
     pub(crate) tx_records: TxRecordStore,
     pub(crate) background: Arc<Background>,
     pub(crate) monitor: Monitor,
+    pub(crate) marks: BackupMarks,
+    pub(crate) instant_bodies: InstantBodyStore,
+    pub(crate) backup_registry: BackupRegistryStore,
     pub(crate) gc_hints: GcHints,
 }
 
@@ -511,6 +531,9 @@ impl AssemblyFixture {
             tx_records: foundation.tx_records.clone(),
             background: foundation.background.clone(),
             monitor: foundation.monitor.clone(),
+            marks: foundation.marks.clone(),
+            instant_bodies: foundation.instant_bodies.clone(),
+            backup_registry: foundation.backup_registry.clone(),
             gc_hints: foundation.gc_hints.clone(),
             foundation,
         }
@@ -598,8 +621,11 @@ impl DormantEngine {
             yield_requests,
             timeline,
             tx_records,
+            instant_bodies,
+            backup_registry,
             background,
             monitor,
+            marks,
             gc_hints,
         } = foundation;
         let background_weak = Arc::downgrade(&background);
@@ -608,6 +634,7 @@ impl DormantEngine {
             tx_records.clone(),
             timeline.clone(),
             monitor.clone(),
+            marks.clone(),
             retry.contention,
         );
         let collection_catalog = CollectionCatalog::new(collection_state.clone(), timeline.clone());
@@ -628,6 +655,7 @@ impl DormantEngine {
             structural_intents.clone(),
             timeline.clone(),
             monitor.clone(),
+            marks.clone(),
             key_state.clone(),
             CoordinatorConfig {
                 retry,
@@ -668,18 +696,29 @@ impl DormantEngine {
             nodes.clone(),
             yield_requests,
             monitor.clone(),
+            marks.clone(),
             timeline.clone(),
             retry.contention,
             Arc::new(restructurer.clone()),
+        );
+        let marker = LeafMarker::new(
+            nodes.clone(),
+            coord.clone(),
+            marks.clone(),
+            monitor.clone(),
+            timeline.clone(),
+            retry.contention,
         );
         let backups = Backups::new(
             db_prefix,
             records.clone(),
             nodes.clone(),
             tx_records.clone(),
-            BackupRegistryStore::new(objects.clone()),
+            backup_registry,
+            instant_bodies,
+            marks.clone(),
+            marker.clone(),
             locker.clone(),
-            Arc::new(restructurer.clone()),
             monitor.clone(),
             timeline.clone(),
             retry.contention,
@@ -730,6 +769,8 @@ impl DormantEngine {
             inline_policy,
             restructurer.hint_sink(),
             restructurer.landed_splits(),
+            marker,
+            marks,
         );
         let engine = Engine {
             backend,
@@ -758,6 +799,7 @@ pub(crate) struct EngineFixture {
     pub(crate) algo: Algo,
     pub(crate) locker: Locker,
     pub(crate) gc: Gc,
+    pub(crate) backups: Backups,
     _engine: DormantEngine,
 }
 
@@ -780,6 +822,7 @@ pub(crate) fn engine_fixture(
         algo: dormant.engine.algo.clone(),
         locker: dormant.engine.locker.clone(),
         gc: dormant.engine.gc.clone(),
+        backups: dormant.engine.backups.clone(),
         _engine: dormant,
     }
 }

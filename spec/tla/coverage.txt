@@ -1,17 +1,19 @@
-# The code that spec/tla/RecordLifecycle.tla models. hack/tla/drift.sh reads
-# this file. See docs/guides/formal-model.md.
+# The code that spec/tla/RecordLifecycle.tla and spec/tla/BackupInstant.tla
+# model. hack/tla/drift.sh reads this file. See docs/guides/formal-model.md.
 #
 # The sync commit is the last commit where the model was checked against this
 # code. Change it only after that check, in a commit that changes only this
 # file (see the glassdb-formal skill).
-sync: aec1428af
+sync: ee2b7db3f
 #
 # Each line: a path, the functions of that path that the model follows, a
-# colon, and the model actions that follow them.
-crates/glassdb-trans/src/leaf_coord.rs attempt run_attempts plan_mutation fence fences : SendLock OwnerReload OwnerFenceEnd OwnerGiveUp OwnerStageMerged
-crates/glassdb-trans/src/algo.rs commit_pass validation_pass pass_has_pending_writes write_back : OwnerStart EndPass OwnerWriteBack
-crates/glassdb-trans/src/tlocker.rs resolve exhausted_outcome resolve_and_lock sweep_aborted_holders writeback_changes release_changes release release_leaf : SendLock PeerResolve OwnerWriteBack GcRelease
-crates/glassdb-trans/src/node_locking.rs exhausted_outcome acquire_gate acquire_leaf_gate acquire_index_gate release_gate gate_locks admit_non_structural reclaim reclaim_holders may_wound release : WorkerGate WorkerGateReload WorkerRelease PeerResolveGate GcReleaseGate
+# colon, and the model actions that follow them. An action of
+# BackupInstant.tla has the prefix `BackupInstant.`.
+crates/glassdb-trans/src/leaf_coord.rs attempt run_attempts plan_mutation fence fences persist : SendLock OwnerReload OwnerFenceEnd OwnerGiveUp OwnerStageMerged BackupInstant.WriteBack BackupInstant.Direct BackupInstant.CreateBody
+crates/glassdb-trans/src/algo.rs commit_pass validation_pass pass_has_pending_writes write_back backup_side : OwnerStart EndPass OwnerWriteBack BackupInstant.Check
+crates/glassdb-trans/src/algo/direct_commit.rs reconcile_node_blockers : BackupInstant.Direct
+crates/glassdb-trans/src/tlocker.rs resolve exhausted_outcome resolve_and_lock sweep_aborted_holders writeback_changes release_changes release release_leaf backup_side : SendLock PeerResolve OwnerWriteBack GcRelease BackupInstant.WriteBack
+crates/glassdb-trans/src/node_locking.rs exhausted_outcome acquire_gate acquire_leaf_gate acquire_index_gate release_gate gate_locks admit_non_structural reclaim reclaim_holders may_wound release admit_publication : WorkerGate WorkerGateReload WorkerRelease PeerResolveGate GcReleaseGate
 crates/glassdb-trans/src/error.rs write_may_land : OwnerGiveUp WorkerGateGiveUp WorkerEnd
 crates/glassdb-trans/src/structural/nodes.rs begin_owned_worker begin_gated_worker end_worker finalize_worker : WorkerRecord WorkerOp WorkerEnd
 crates/glassdb-trans/src/monitor.rs begin_owner_operation known_final_status begin_operation finish_operation settle begin_commit_write finish_commit_write close commit_tx finish_persisted_tx persist_committed_record classify_commit_observation read_in_doubt_commit_before_reclaim abort_owned_tx close_and_abort_owned_tx advance_abort_transition classify_abort_observation build_abort_record preempt_tx preemption_plan refresh_pending pending_write_snapshot write_pending begin_persisted_tx persist_pending_tx committed_value final_record resolve_tx_status_at resolve_missing_tx resolve_pending_tx record_durable_observation remember_final no_value_after : OwnerCommit OwnerCommitRead OwnerClose OwnerAbortStep PreClose PreStep RefCreate RefReply RefObserve WorkerRecordReply RdHolder RdWriter
@@ -26,3 +28,7 @@ crates/glassdb-storage/src/node_store.rs converge no_key_lock_outlives_membershi
 crates/glassdb-storage/src/cached_store/converge.rs converge_fenced fence : WorkerGateReload WorkerFenceEnd
 crates/glassdb-storage/src/transaction/model.rs relation_to is_final is_immutable : AbortTarget OwnerCommitRead
 crates/glassdb-storage/src/transaction/store.rs set set_if delete commit_status_at : Send Land GcDelete
+crates/glassdb-trans/src/backup_marks.rs known instant_committed side prune_leaf decide prepare_node keep resolve complete mark_node : BackupInstant.Check BackupInstant.Observe BackupInstant.Direct BackupInstant.CreateBody BackupInstant.Mark
+crates/glassdb-trans/src/backup.rs take_instant copy_collection next_in_order read_instant_body instant_value settle instant_view names_instant_body : BackupInstant.Instant BackupInstant.Copy BackupInstant.Wound
+crates/glassdb-storage/src/instant_body_store.rs create read : BackupInstant.CreateBody BackupInstant.Copy
+crates/glassdb-storage/src/node.rs keep_instant_body instant_leaf : BackupInstant.CreateBody BackupInstant.Copy

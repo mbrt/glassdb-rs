@@ -1,0 +1,19 @@
+# The `backup` experiment with 10 times the keys, so that the marks and the
+# copy take many windows of the measurement (ADR-126). Compare with the same
+# cell without `cell.backup` for the cost of the backup to the writes.
+tags = ["extra", "area/backup"]
+include = ["../configs/workers.toml"]
+
+[pools.wide]
+keys = 200000
+
+[cell]
+workers = 200
+
+# A fixed duration that holds the whole backup.
+[cell.measure]
+until = "duration"
+duration = "120s"
+
+[cell.backup]
+after = "10s"

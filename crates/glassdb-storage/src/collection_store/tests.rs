@@ -46,13 +46,11 @@ fn lifecycle_coordination_round_trips() {
     record.advance_directory_generation();
     assert!(record.set_topology_freeze(freeze));
     assert!(record.add_topology_participant(freeze));
-    assert!(record.set_backup_freeze(freeze));
 
     let decoded = CollectionRecord::decode(&record.encode()).unwrap();
     assert_eq!(decoded.directory_generation(), 1);
     assert!(decoded.directory_lock().contains(&directory_reader));
     assert_eq!(decoded.topology_freeze(), Some(&freeze));
-    assert_eq!(decoded.backup_freeze(), Some(&freeze));
     assert!(
         decoded
             .topology_participants()
@@ -652,4 +650,27 @@ async fn a_cas_whose_fence_is_in_doubt_stays_in_doubt() {
         .unwrap()
         .or_unavailable();
     assert!(matches!(release, Err(StorageError::Unavailable(_))));
+}
+
+// ADR-126: a record mark round-trips with the sequence number of its instant
+// directory, and it names one directory once.
+#[test]
+fn a_backup_mark_names_the_instant_directory_once() {
+    let (instant, copy) = (tx_id(b"instant"), tx_id(b"copy"));
+    let mut record = CollectionRecord::new();
+    record.add_child(name("a"), collection_id(1)).unwrap();
+    assert!(record.install_backup_mark(crate::BackupMark::new(instant, copy)));
+    let body = record.instant_directory();
+    assert_eq!(body.children.len(), 1);
+    assert_eq!(
+        crate::InstantDirectory::decode(&body.encode()).unwrap(),
+        body
+    );
+    assert!(record.keep_instant_body(3));
+    assert!(!record.keep_instant_body(4));
+
+    assert_eq!(record.backup_mark().unwrap().instant_body(), Some(3));
+    assert_eq!(CollectionRecord::decode(&record.encode()).unwrap(), record);
+    assert!(record.remove_backup_mark(&instant));
+    assert!(record.backup_mark().is_none());
 }

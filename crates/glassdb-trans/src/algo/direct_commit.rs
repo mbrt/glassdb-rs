@@ -11,6 +11,7 @@ use glassdb_storage::{
 
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
+use crate::backup_marks::MarkState;
 use crate::error::TransError;
 use crate::gc::GcHints;
 use crate::key_state_resolver::HolderResolution;
@@ -302,7 +303,8 @@ impl DirectCommitOperation {
     }
 
     /// Admits a direct publication over the node locks, reporting whether a
-    /// live holder blocks it. A direct commit never waits or wounds.
+    /// live holder or a backup mark blocks it. A direct commit never waits or
+    /// wounds.
     async fn reconcile_node_blockers(
         &self,
         ctx: &ResolveCtx<'_>,
@@ -318,6 +320,20 @@ impl DirectCommitOperation {
             &self.id,
             GateAcquisition::Polite,
         );
+        if reconciler
+            .admit_non_structural(draft.locks_mut())
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        // A direct commit has no record that keeps a backup side. So on a
+        // marked leaf, it commits only after the backup instant, and else it
+        // takes the locked commit (ADR-126). The draft drops a mark that has
+        // ended.
+        if let Some((_, MarkState::Unknown)) = ctx.marks.prune_leaf(draft.locks_mut()) {
+            return Ok(true);
+        }
         Ok(reconciler
             .admit_publication(
                 draft,

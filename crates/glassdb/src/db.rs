@@ -448,25 +448,28 @@ impl Database {
     }
 
     /// Writes a backup of the database at one instant to the objects under
-    /// `name/` in `dest` (ADR-122). `name` must have no object in `dest`.
+    /// `name/` in `dest` (ADR-126). `name` must have no object in `dest`.
     /// Restore the backup with [`crate::restore`].
     ///
     /// The backup contains every key and child collection that committed
-    /// before its instant, and nothing that committed after it. Reads do not
-    /// wait. Writes wait from the moment the backup freezes their leaf until
-    /// the backup instant: about the leaf count divided by
-    /// [`Parallelism::backup`], times one backend round trip.
-    /// After the instant, the backup reads the values and writes them to
-    /// `dest`, and writes continue.
+    /// before its instant, and nothing that committed after it. Reads and
+    /// writes continue while it runs. Collection drops wait until the backup
+    /// ends. First the backup marks each leaf and each collection record,
+    /// which takes about the leaf count divided by [`Parallelism::backup`],
+    /// times one backend round trip. While it marks, a write on a marked leaf
+    /// takes the slower locked commit. Then the backup takes its instant,
+    /// reads the values, and writes them to `dest`. The first write of each
+    /// object after the instant writes one more object, which the backup
+    /// deletes when it ends.
     ///
-    /// The backup keeps all of its leaves in memory, so it suits databases of
-    /// up to a few gigabytes.
+    /// The memory of the backup does not grow with the size of the database.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidInput`] if `name` is not a valid name, or if `name`
-    /// has objects in `dest`. [`Error::Unavailable`] if the backup lost its
-    /// lease, or if `dest` stays unavailable, for example in an outage.
+    /// has objects in `dest`. [`Error::Unavailable`] if another backup of the
+    /// database runs, if the backup lost its lease, or if `dest` stays
+    /// unavailable, for example in an outage.
     /// [`Error::ShuttingDown`] if [`Database::shutdown`] started. A failed
     /// backup can leave objects under `name` without the manifest. A restore
     /// rejects such a backup, and a new backup needs another name.

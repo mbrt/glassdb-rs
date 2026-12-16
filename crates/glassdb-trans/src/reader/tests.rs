@@ -179,6 +179,7 @@ fn new_locker(local: &AssemblyFixture) -> crate::tlocker::Locker {
         local.yield_requests.clone(),
         KeyStateResolver::new(local.monitor.clone()),
         local.monitor.clone(),
+        local.marks.clone(),
         CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -187,6 +188,7 @@ fn new_locker(local: &AssemblyFixture) -> crate::tlocker::Locker {
         local.tx_records.clone(),
         local.timeline.clone(),
         local.monitor.clone(),
+        local.marks.clone(),
         RetrySchedule::default(),
     );
     let gates = GateLocker::new(

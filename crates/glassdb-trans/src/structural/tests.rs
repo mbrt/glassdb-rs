@@ -360,11 +360,13 @@ fn restructurer_with_parts(
     gc_hints: GcHints,
 ) -> Restructurer {
     let key_state = KeyStateResolver::new(mon.clone());
+    let marks = crate::backup_marks::marks_fixture(&mon, &store.objects, &store.timeline);
     let coord = LeafCoordinator::with_hinter(
         store.nodes.clone(),
         store.foundation.yield_requests.clone(),
         key_state.clone(),
         mon.clone(),
+        marks.clone(),
         CoordinatorConfig {
             node_size_policy: parts.sizes,
             ..CoordinatorConfig::default()
@@ -383,6 +385,7 @@ fn restructurer_with_parts(
         store.intent_store.clone(),
         store.timeline.clone(),
         mon,
+        marks,
         key_state,
         db_prefix("db"),
         coord,

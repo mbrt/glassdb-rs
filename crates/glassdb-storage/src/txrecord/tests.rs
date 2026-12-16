@@ -28,6 +28,8 @@ fn committed_record() -> TxRecord {
         locks: Vec::new(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
+        after_instant: None,
+        backup_copy: None,
     }
 }
 
@@ -53,6 +55,8 @@ fn pending_round_trip_carries_lease_and_locks() {
         }],
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
+        after_instant: None,
+        backup_copy: None,
     };
     let decoded = decode("db", &record.id, &encode(&record).unwrap()).unwrap();
     assert_eq!(decoded.status, TxCommitStatus::Pending);
@@ -72,6 +76,8 @@ fn aborted_round_trip() {
         locks: Vec::new(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
+        after_instant: None,
+        backup_copy: None,
     };
     let decoded = decode("db", &record.id, &encode(&record).unwrap()).unwrap();
     assert_eq!(decoded.status, TxCommitStatus::Aborted);
@@ -87,6 +93,8 @@ fn wounded_round_trip() {
         locks: Vec::new(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
+        after_instant: None,
+        backup_copy: None,
     };
     let decoded = decode("db", &record.id, &encode(&record).unwrap()).unwrap();
     assert_eq!(decoded.status, TxCommitStatus::Wounded);

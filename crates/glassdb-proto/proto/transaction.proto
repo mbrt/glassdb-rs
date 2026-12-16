@@ -22,6 +22,14 @@ message TransactionRecord {
     repeated CollectionWrites writes = 3;
     repeated CollectionChange collection_changes = 4;
     repeated bytes prepared_collection_ids = 5;
+    // The instant identity of a backup whose instant this transaction is
+    // ordered after (ADR-126). Empty means none.
+    bytes after_instant = 6;
+    // The copy identity of the backup that this identity belongs to: the
+    // identity itself for a copy identity, and the copy identity of its backup
+    // for an instant identity (ADR-126). GC keeps the record while marks can
+    // name it. Empty means none.
+    bytes backup_copy = 7;
 }
 
 message CollectionWrites {
@@ -47,11 +55,6 @@ message CollectionLocks {
     Lock.LockType directory_lock = 3;
     bool topology_participant = 4;
     repeated StructuralGateLock structural_gates = 5;
-    // The backup freeze of the collection record (ADR-122).
-    bool backup_freeze = 6;
-    // The leaf freezes on every leaf of the collection, held by the freeze
-    // identity of a backup (ADR-122). One claim covers every leaf.
-    bool leaf_freezes = 7;
 }
 
 message CollectionChange {
@@ -186,9 +189,37 @@ message Node {
     // creation. Each replace stores the expected value plus one, wrapping, so a
     // state of the node never repeats (ADR-105, ADR-109).
     uint32 node_sequence = 12;
-    // The freeze identity of a backup that stops changes to the keys of this
-    // leaf until it is final (ADR-122). Empty means none.
-    bytes leaf_freeze = 13;
+    // The mark of a backup on this leaf (ADR-126).
+    BackupMark backup_mark = 14;
+}
+
+// The mark of a backup on a leaf or a collection record (ADR-126). It has an
+// effect only while its copy identity has no final status.
+message BackupMark {
+    // The identity whose commit is the backup instant.
+    bytes instant_identity = 1;
+    // The identity that stays pending while the backup copies.
+    bytes copy_identity = 2;
+    reserved 3, 4;
+    // The sequence number of the body that the first change of the object
+    // after the instant kept as an instant body. Absent means none.
+    optional uint32 instant_body_sequence = 5;
+}
+
+// The body of a leaf at a backup instant, in its own object (ADR-126).
+message InstantLeaf {
+    // Exclusive upper bound at the instant. Empty means +infinity.
+    bytes high_key = 1;
+    // The right sibling at the instant. Empty means none.
+    bytes right_sibling = 2;
+    LeafBody leaf = 3;
+}
+
+// The directory of a collection record at a backup instant, in its own object
+// (ADR-126).
+message InstantDirectory {
+    repeated CollectionDirectoryEntry children = 1;
+    NodeLock directory_lock = 2;
 }
 
 // A structural intent for one split or merge. It lives at
@@ -276,9 +307,8 @@ message CollectionRecord {
     // creation. Each replace stores the expected value plus one, wrapping, so a
     // state of the record never repeats (ADR-106, ADR-109).
     uint32 record_sequence = 6;
-    // The freeze identity of a backup that allows no new topology
-    // participant until it is final (ADR-122). Empty means none.
-    bytes backup_freeze = 7;
+    // The mark of a backup on this record (ADR-126).
+    BackupMark backup_mark = 8;
 }
 
 message CollectionDirectoryEntry {
@@ -304,9 +334,10 @@ message YieldRequest {
     uint64 gap_micros = 3;
 }
 
-// The copy identities of the backups of one database, at `{db}/_b`
-// (ADR-122), sorted so the encoding is canonical. While a listed identity is
-// pending, GC keeps the committed records that hold writes.
+// The copy identities of the backups of one database whose marks can exist,
+// at `{db}/_b` (ADR-122, ADR-126), sorted so the encoding is canonical. GC
+// keeps the records of the identities of a listed backup. While a listed
+// identity is pending, GC also keeps the committed records that hold writes.
 message BackupRegistry {
     repeated bytes copy_identities = 1;
 }

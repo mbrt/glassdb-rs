@@ -23,6 +23,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use glassdb_proto as pb;
 use prost::Message;
 
+use crate::backup_mark::{BackupMark, InstantLeaf};
 use crate::error::StorageError;
 use crate::leaf::{LeafBody, LeafEntry};
 use crate::lock::{ExclusiveGate, GroupLock, LockType};
@@ -450,7 +451,7 @@ pub struct NodeLocks {
     membership_generation: u64,
     drop_intent: SoleHolder<TxId>,
     merge_reservation: SoleHolder<StructuralIntentId>,
-    leaf_freeze: SoleHolder<TxId>,
+    backup_mark: Option<BackupMark>,
 }
 
 /// A claim on a node that at most one holder has at a time. Another holder
@@ -531,21 +532,42 @@ impl NodeLocks {
         self.drop_intent.release(id)
     }
 
-    /// Returns the freeze identity of a backup that holds this leaf (ADR-122).
-    pub fn leaf_freeze(&self) -> Option<&TxId> {
-        self.leaf_freeze.holder()
+    /// Returns the mark of a backup on this leaf (ADR-126).
+    pub fn backup_mark(&self) -> Option<&BackupMark> {
+        self.backup_mark.as_ref()
     }
 
-    /// Installs the leaf freeze of the freeze identity `id` if no other
-    /// backup holds one. Returns whether `id` holds it now.
+    /// Puts `mark` on the leaf if it has no mark of another backup. Returns
+    /// whether the leaf has `mark` now. The caller removes a mark that has
+    /// no effect first.
     #[must_use]
-    pub fn install_leaf_freeze(&mut self, id: TxId) -> bool {
-        self.leaf_freeze.install(id)
+    pub fn install_backup_mark(&mut self, mark: BackupMark) -> bool {
+        match &self.backup_mark {
+            Some(current) => current.instant() == mark.instant(),
+            None => {
+                self.backup_mark = Some(mark);
+                true
+            }
+        }
     }
 
-    /// Removes the leaf freeze when it is held by `id`.
-    pub fn release_leaf_freeze(&mut self, id: &TxId) -> bool {
-        self.leaf_freeze.release(id)
+    /// Removes the mark of the backup with the instant identity `instant`.
+    /// Returns whether it did.
+    pub fn remove_backup_mark(&mut self, instant: &TxId) -> bool {
+        if self.backup_mark().map(BackupMark::instant) != Some(instant) {
+            return false;
+        }
+        self.backup_mark = None;
+        true
+    }
+
+    /// Names the body at `sequence` as the instant body of the backup mark,
+    /// unless the mark names one (ADR-126). Returns whether it named
+    /// `sequence`.
+    pub fn keep_instant_body(&mut self, sequence: u32) -> bool {
+        self.backup_mark
+            .as_mut()
+            .is_some_and(|mark| mark.keep(sequence))
     }
 
     /// Closes the structural gate for one structural operation.
@@ -628,9 +650,8 @@ impl NodeLocks {
 
     /// Clears transient holders while preserving the membership generation.
     ///
-    /// The leaf freeze stays, so a split copies it to the new right sibling.
-    /// That is intended: a split cannot start on a leaf whose freeze holder is
-    /// pending, and the gate removes a freeze whose holder is final.
+    /// The backup mark stays, so a split copies it to the new right sibling,
+    /// without the instant body of the source.
     fn clear_holders(&mut self) {
         self.structure.clear();
         self.membership.clear();
@@ -1024,6 +1045,16 @@ impl Node {
         Some(self.link_right_sibling(right_id, NodeBody::Leaf(upper), split_key.to_vec()))
     }
 
+    /// Returns the state of this leaf as an instant body (ADR-126), or `None`
+    /// for an index.
+    pub fn instant_leaf(&self) -> Option<InstantLeaf> {
+        Some(InstantLeaf {
+            high_key: self.high_key.clone(),
+            right_sibling: self.right_sibling,
+            leaf: self.as_leaf()?.clone(),
+        })
+    }
+
     /// Encodes the node to its canonical protobuf body (the CAS unit).
     pub fn encode(&self) -> Vec<u8> {
         self.to_pb().encode_to_vec()
@@ -1084,11 +1115,7 @@ impl Node {
                 .unwrap_or_default(),
             low_key: self.low_key.clone(),
             node_sequence: self.node_sequence,
-            leaf_freeze: self
-                .locks
-                .leaf_freeze()
-                .map(|id| id.as_bytes().to_vec())
-                .unwrap_or_default(),
+            backup_mark: self.locks.backup_mark().copied().map(BackupMark::to_pb),
         }
     }
 
@@ -1103,7 +1130,6 @@ impl Node {
         let membership = GroupLock::from_pb(raw.membership_lock)
             .map_err(|_| StorageError::other("node has invalid membership lock"))?;
         let drop_intent = decode_optional_id(&raw.drop_intent, "node has an invalid drop intent")?;
-        let leaf_freeze = decode_optional_id(&raw.leaf_freeze, "node has an invalid leaf freeze")?;
         let right_sibling =
             decode_optional_id(&raw.right_sibling, "node has an invalid right-sibling ID")?;
         let merge_reservation = decode_optional_id(
@@ -1130,7 +1156,7 @@ impl Node {
                 membership_generation: raw.membership_generation,
                 drop_intent: SoleHolder(drop_intent),
                 merge_reservation: SoleHolder(merge_reservation),
-                leaf_freeze: SoleHolder(leaf_freeze),
+                backup_mark: BackupMark::from_pb(raw.backup_mark)?,
             },
             drained: raw.drained,
             node_sequence: raw.node_sequence,
@@ -1155,6 +1181,9 @@ impl Node {
             locks: {
                 let mut locks = self.locks.clone();
                 locks.clear_holders();
+                // The instant body is a state of this node, not of the new
+                // sibling.
+                locks.backup_mark = locks.backup_mark.map(|mark| mark.without_instant_body());
                 locks
             },
             drained: false,
@@ -1217,7 +1246,6 @@ mod tests {
             node.node_sequence = u32::MAX;
             node.locks.membership_generation = u64::MAX;
             node.locks.drop_intent = SoleHolder(Some(holder));
-            node.locks.leaf_freeze = SoleHolder(Some(holder));
 
             assert!(
                 node.content_encoded_len() <= policy.content_limit(),
@@ -1451,10 +1479,6 @@ mod tests {
                 drop_intent: bad.clone(),
                 ..pb::Node::default()
             };
-            let freeze = pb::Node {
-                leaf_freeze: bad.clone(),
-                ..pb::Node::default()
-            };
             let index = pb::Node {
                 body: Some(pb::node::Body::Index(pb::IndexNode {
                     entries: vec![pb::IndexEntry {
@@ -1472,7 +1496,7 @@ mod tests {
                 merge_reservation: bad,
                 ..pb::Node::default()
             };
-            for raw in [index, sibling, reservation, gate, membership, drop, freeze] {
+            for raw in [index, sibling, reservation, gate, membership, drop] {
                 assert!(Node::decode(&raw.encode_to_vec()).is_err());
             }
         }
@@ -1716,6 +1740,73 @@ mod tests {
         assert_eq!(right_keys, vec![b"mango".as_slice(), b"pear"]);
         assert_eq!(right.high_key(), Some(b"tiger".as_slice()));
         assert_eq!(right.right_sibling(), Some(id("oldRight")));
+    }
+
+    // ADR-126: a mark round-trips with the sequence number of its instant
+    // body, it names one body once, and a split gives the new sibling the
+    // mark without the body.
+    #[test]
+    fn a_backup_mark_names_its_instant_body_once_and_a_split_does_not_copy_it() {
+        let (instant, copy) = (tx_id(b"instant"), tx_id(b"copy"));
+        let mut node = Node::leaf(LeafBody::from_entries([entry(b"a", 1), entry(b"m", 2)]))
+            .with_high_key(Some(b"z".to_vec()))
+            .with_right_sibling(Some(id("next")));
+        assert!(
+            node.locks_mut()
+                .install_backup_mark(BackupMark::new(instant, copy))
+        );
+        assert!(
+            !node
+                .locks_mut()
+                .install_backup_mark(BackupMark::new(tx_id(b"other"), copy))
+        );
+        assert!(node.locks_mut().keep_instant_body(7));
+        assert!(!node.locks_mut().keep_instant_body(8));
+        let mark = *node.locks().backup_mark().unwrap();
+        assert_eq!(mark.instant_body(), Some(7));
+        assert_eq!(Node::decode(&node.encode()).unwrap(), node);
+
+        let (right, _) = node.split(id("right")).expect("splittable");
+        assert_eq!(node.locks().backup_mark(), Some(&mark));
+        let right_mark = right.locks().backup_mark().unwrap();
+        assert_eq!(right_mark.instant(), &instant);
+        assert!(right_mark.instant_body().is_none());
+
+        assert!(node.locks_mut().remove_backup_mark(&instant));
+        assert!(node.locks().backup_mark().is_none());
+    }
+
+    // ADR-126: an instant body holds the leaf with its bounds.
+    #[test]
+    fn an_instant_leaf_round_trips() {
+        let node = Node::leaf(LeafBody::from_entries([entry(b"a", 1), entry(b"m", 2)]))
+            .with_high_key(Some(b"z".to_vec()))
+            .with_right_sibling(Some(id("next")));
+        let body = node.instant_leaf().unwrap();
+        assert_eq!(body.leaf, *node.as_leaf().unwrap());
+        assert_eq!(body.high_key.as_deref(), Some(b"z".as_slice()));
+        assert_eq!(body.right_sibling, Some(id("next")));
+        assert_eq!(InstantLeaf::decode(&body.encode()).unwrap(), body);
+    }
+
+    // ADR-126: a mark names two different identities.
+    #[test]
+    fn a_node_rejects_an_invalid_backup_mark() {
+        let mut node = Node::leaf(LeafBody::from_entries([entry(b"a", 1)]));
+        assert!(
+            node.locks_mut()
+                .install_backup_mark(BackupMark::new(tx_id(b"instant"), tx_id(b"copy")))
+        );
+        let valid = node.to_pb();
+        let reject = |change: fn(&mut pb::BackupMark)| {
+            let mut raw = valid.clone();
+            change(raw.backup_mark.as_mut().unwrap());
+            Node::decode(&raw.encode_to_vec()).unwrap_err();
+        };
+
+        reject(|mark| mark.instant_identity = b"short".to_vec());
+        reject(|mark| mark.copy_identity.clear());
+        reject(|mark| mark.copy_identity = mark.instant_identity.clone());
     }
 
     #[test]
@@ -2173,11 +2264,5 @@ mod tests {
         assert!(locks.release_drop_intent(&first));
         assert!(locks.install_drop_intent(second));
         assert_eq!(locks.drop_intent(), Some(&second));
-
-        assert!(locks.install_leaf_freeze(first));
-        assert!(!locks.install_leaf_freeze(second));
-        assert!(locks.release_leaf_freeze(&first));
-        assert!(locks.install_leaf_freeze(second));
-        assert_eq!(locks.leaf_freeze(), Some(&second));
     }
 }

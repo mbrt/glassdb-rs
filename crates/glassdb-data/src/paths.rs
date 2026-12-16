@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::base64;
 use crate::ids::{CollectionId, ID_BYTES, NodeId, StructuralIntentId, TxId};
 
+mod instant;
 mod structural;
 mod transaction;
 mod tree;
@@ -290,6 +291,23 @@ pub enum ObjectPath {
         participant: TxId,
         intent_id: StructuralIntentId,
     },
+    /// The state of `object` of `collection` at the backup instant that the
+    /// commit of `instant` is, as its body was at `sequence` (ADR-126).
+    InstantBody {
+        collection: CollectionAddress,
+        instant: TxId,
+        object: InstantObject,
+        sequence: u32,
+    },
+}
+
+/// The object of a collection that an instant body holds the state of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum InstantObject {
+    /// The collection record.
+    Record,
+    /// A tree node, or the tree root when the ID is `None`.
+    Node(Option<NodeId>),
 }
 
 impl ObjectPath {
@@ -336,6 +354,17 @@ impl ObjectPath {
         structural::directory(db_prefix.as_str())
     }
 
+    /// Returns the listing prefix of all instant bodies of the database.
+    pub fn instant_bodies_prefix(db_prefix: &DbPrefix) -> String {
+        instant::directory(db_prefix.as_str())
+    }
+
+    /// Returns the listing prefix of the instant bodies of the backup instant
+    /// that the commit of `instant` is.
+    pub fn instant_bodies_of(db_prefix: &DbPrefix, instant: &TxId) -> String {
+        instant::instant_directory(db_prefix.as_str(), instant)
+    }
+
     /// Returns one participant's structural-intent listing prefix.
     pub fn participant_structural_intents_prefix(
         db_prefix: &DbPrefix,
@@ -368,6 +397,12 @@ impl std::fmt::Display for ObjectPath {
                 participant,
                 intent_id,
             } => structural::write_intent(f, db_prefix.as_str(), participant, intent_id),
+            ObjectPath::InstantBody {
+                collection,
+                instant,
+                object,
+                sequence,
+            } => instant::write_body(f, collection, instant, object, *sequence),
         }
     }
 }
@@ -383,6 +418,9 @@ impl TryFrom<&str> for ObjectPath {
             return result;
         }
         if let Some(result) = structural::parse_object(path) {
+            return result;
+        }
+        if let Some(result) = instant::parse_object(path) {
             return result;
         }
         if let Some(result) = tree::parse_object(path) {
@@ -649,11 +687,32 @@ mod tests {
             ObjectPath::YieldRequests {
                 collection: collection.clone(),
             },
-            ObjectPath::Node { collection, id },
+            ObjectPath::Node {
+                collection: collection.clone(),
+                id,
+            },
             ObjectPath::StructuralIntent {
                 db_prefix,
                 participant,
                 intent_id,
+            },
+            ObjectPath::InstantBody {
+                collection: collection.clone(),
+                instant: tx_id(4),
+                object: InstantObject::Record,
+                sequence: 0,
+            },
+            ObjectPath::InstantBody {
+                collection: collection.clone(),
+                instant: tx_id(4),
+                object: InstantObject::Node(None),
+                sequence: u32::MAX,
+            },
+            ObjectPath::InstantBody {
+                collection,
+                instant: tx_id(4),
+                object: InstantObject::Node(Some(id)),
+                sequence: 0x1234_abcd,
             },
         ];
 
@@ -692,6 +751,30 @@ mod tests {
             ("db/_s/!/intent", ErrorKind::InvalidComponent),
             ("db/_s/!!!!!!!!!!!!!!!!!!!!!!/intent", ErrorKind::Decode),
             ("db/_s/participant/intent/extra", ErrorKind::Parse),
+            (
+                "db/_v/0000000000000000000000/0000000000000000000000/x/00000000",
+                ErrorKind::Parse,
+            ),
+            (
+                "db/_v/0000000000000000000000/0000000000000000000000/i",
+                ErrorKind::Parse,
+            ),
+            (
+                "db/_v/0000000000000000000000/0000000000000000000000/n/00000000",
+                ErrorKind::Parse,
+            ),
+            (
+                "db/_v/0000000000000000000000/0000000000000000000000/i/0000000",
+                ErrorKind::InvalidComponent,
+            ),
+            (
+                "db/_v/0000000000000000000000/0000000000000000000000/i/0000000A",
+                ErrorKind::InvalidComponent,
+            ),
+            (
+                "db/_v/0000000000000000000000/0000000000000000000000/i/0000000g",
+                ErrorKind::InvalidComponent,
+            ),
             ("db-x/glassdb", ErrorKind::InvalidComponent),
             ("db-x/_b", ErrorKind::InvalidComponent),
             ("/_b", ErrorKind::InvalidComponent),

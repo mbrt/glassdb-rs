@@ -2,6 +2,7 @@
 //! transaction-record persistence, and structural intents for split recovery.
 
 mod backup_format;
+mod backup_mark;
 mod backup_registry;
 pub mod cache;
 mod cache_stats;
@@ -10,6 +11,7 @@ mod collection_store;
 mod disk_cache;
 mod error;
 mod inline;
+mod instant_body_store;
 mod leaf;
 mod lock;
 mod node;
@@ -42,6 +44,7 @@ pub mod sim {
 pub use backup_format::{
     BACKUP_FORMAT_VERSION, BackupCollection, BackupEntry, BackupManifest, BackupObjects,
 };
+pub use backup_mark::{BackupMark, InstantDirectory, InstantLeaf};
 pub use backup_registry::{BackupRegistry, BackupRegistryStore};
 pub use cache_stats::CacheStats;
 pub use cached_store::{
@@ -54,6 +57,7 @@ pub use disk_cache::{
 };
 pub use error::StorageError;
 pub use inline::InlinePolicy;
+pub use instant_body_store::{InstantBody, InstantBodyPage, InstantBodyStore};
 pub use leaf::{CurrentState, LeafBody, LeafEntry};
 pub use lock::{ExclusiveGate, GroupLock, KeyLockState, LockType, SharedExclusiveLock};
 pub use node::{

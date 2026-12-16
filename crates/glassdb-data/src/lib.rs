@@ -11,4 +11,6 @@ mod paths;
 pub use entropy::shuffle;
 pub use ids::{CollectionId, DatabaseId, ID_BYTES, NodeId, StructuralIntentId, TxId};
 pub use names::{CollectionName, InvalidCollectionName, MAX_COLLECTION_NAME_BYTES};
-pub use paths::{CollectionAddress, DbPrefix, LeafRef, LogicalKey, ObjectPath, PathError};
+pub use paths::{
+    CollectionAddress, DbPrefix, InstantObject, LeafRef, LogicalKey, ObjectPath, PathError,
+};

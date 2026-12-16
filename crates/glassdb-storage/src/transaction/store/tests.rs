@@ -278,6 +278,8 @@ async fn round_trip() {
             op: TxCollectionOp::Create,
         }],
         prepared_collections: vec![child],
+        after_instant: None,
+        backup_copy: None,
     };
     t.set(&record).await.unwrap();
 

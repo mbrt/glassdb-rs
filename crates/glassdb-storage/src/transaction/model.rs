@@ -122,6 +122,14 @@ pub struct TxRecord {
     pub locks: Vec<TxLock>,
     pub collection_changes: Vec<TxCollectionChange>,
     pub prepared_collections: Vec<CollectionAddress>,
+    /// The instant identity of a backup whose instant the transaction is
+    /// ordered after (ADR-126). `None` means none.
+    pub after_instant: Option<TxId>,
+    /// The copy identity of the backup that this identity belongs to: the
+    /// identity itself for a copy identity, and the copy identity of its
+    /// backup for an instant identity (ADR-126). GC keeps the record while
+    /// marks can name it.
+    pub backup_copy: Option<TxId>,
 }
 
 impl TxRecord {
@@ -135,6 +143,8 @@ impl TxRecord {
             locks: Vec::new(),
             collection_changes: Vec::new(),
             prepared_collections: Vec::new(),
+            after_instant: None,
+            backup_copy: None,
         }
     }
 }
@@ -187,15 +197,6 @@ pub enum TxLock {
         collection: CollectionAddress,
         node: Option<NodeId>,
     },
-    /// The backup freeze of the record of `collection` (ADR-122).
-    BackupFreeze {
-        collection: CollectionAddress,
-    },
-    /// The leaf freezes on every leaf of `collection`, held by the freeze
-    /// identity of a backup. One entry covers every leaf (ADR-122).
-    LeafFreezes {
-        collection: CollectionAddress,
-    },
 }
 
 impl TxLock {
@@ -205,10 +206,7 @@ impl TxLock {
             TxLock::Key { typ, .. }
             | TxLock::Membership { typ, .. }
             | TxLock::Directory { typ, .. } => *typ,
-            TxLock::TopologyParticipant { .. }
-            | TxLock::StructuralGate { .. }
-            | TxLock::BackupFreeze { .. }
-            | TxLock::LeafFreezes { .. } => LockType::Write,
+            TxLock::TopologyParticipant { .. } | TxLock::StructuralGate { .. } => LockType::Write,
         }
     }
 }

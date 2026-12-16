@@ -515,7 +515,8 @@ struct ForeignTxRuntime {
 }
 
 enum TxRuntimeRole {
-    Owned(OwnedTxRuntime),
+    // Boxed: an owned entry is much larger than a foreign one.
+    Owned(Box<OwnedTxRuntime>),
     Foreign(ForeignTxRuntime),
 }
 
@@ -527,7 +528,7 @@ struct TxRuntimeEntry {
 impl TxRuntimeEntry {
     fn owned(record: Option<TxStatusEntry>) -> Self {
         Self {
-            role: TxRuntimeRole::Owned(OwnedTxRuntime::new(record)),
+            role: TxRuntimeRole::Owned(Box::new(OwnedTxRuntime::new(record))),
             waiters: Vec::new(),
         }
     }
@@ -748,6 +749,9 @@ pub(crate) struct TxRecoveryManifest {
     pub(crate) locks: Vec<TxLock>,
     pub(crate) collection_changes: Vec<TxCollectionChange>,
     pub(crate) prepared_collections: Vec<CollectionAddress>,
+    /// The copy identity of the backup that the identity belongs to
+    /// (ADR-126).
+    pub(crate) backup_copy: Option<TxId>,
 }
 
 impl TxRecoveryManifest {
@@ -756,6 +760,7 @@ impl TxRecoveryManifest {
         record.locks = self.locks;
         record.collection_changes = self.collection_changes;
         record.prepared_collections = self.prepared_collections;
+        record.backup_copy = self.backup_copy;
     }
 
     /// Adds `locks` to the lock set of the identity (ADR-095). A lock on a
@@ -792,8 +797,6 @@ enum LockTarget {
     Directory(CollectionAddress),
     TopologyParticipant(CollectionAddress),
     StructuralGate(CollectionAddress, Option<NodeId>),
-    BackupFreeze(CollectionAddress),
-    LeafFreezes(CollectionAddress),
 }
 
 impl LockTarget {
@@ -808,8 +811,6 @@ impl LockTarget {
             TxLock::StructuralGate { collection, node } => {
                 Self::StructuralGate(collection.clone(), *node)
             }
-            TxLock::BackupFreeze { collection } => Self::BackupFreeze(collection.clone()),
-            TxLock::LeafFreezes { collection } => Self::LeafFreezes(collection.clone()),
         }
     }
 }
@@ -835,6 +836,8 @@ pub(crate) struct TValue {
 pub(crate) struct KeyCommitStatus {
     pub status: TxCommitStatus,
     pub value: TValue,
+    /// The backup instant that a committed transaction is after (ADR-126).
+    pub after_instant: Option<TxId>,
 }
 
 /// What this database instance knows about the value of a transaction for one
@@ -1138,7 +1141,8 @@ impl Monitor {
         let tid = record.id;
         // In v2 the transaction record is the value store: it must be persisted
         // whenever the transaction has writes (the committed values readers
-        // help-forward) or a recovery manifest. A read-only transaction
+        // help-forward), a recovery manifest, or a backup instant that other
+        // instances read (ADR-126). A read-only transaction
         // carries neither, so it skips the write entirely — its in-memory
         // bookkeeping is simply cleared below. This is the create-or-flip commit
         // point: `persist_committed_record` creates the committed record when no
@@ -1148,6 +1152,7 @@ impl Monitor {
             || !record.writes.is_empty()
             || !record.collection_changes.is_empty()
             || !record.prepared_collections.is_empty()
+            || record.backup_copy.is_some()
         {
             // The refresh stops first, so that it sends no create of the
             // pending record after the check of `begin_commit_write`.
@@ -1520,12 +1525,18 @@ impl Monitor {
     ) -> Result<CommittedValue, TransError> {
         let evidence = self.resolve_tx_status_at(tid, requirement).await?;
         let status = evidence.status();
-        let known = |value| Ok(CommittedValue::Known(KeyCommitStatus { status, value }));
+        let known = |value, after_instant| {
+            Ok(CommittedValue::Known(KeyCommitStatus {
+                status,
+                value,
+                after_instant,
+            }))
+        };
         if !matches!(
             status,
             TxCommitStatus::Committed | TxCommitStatus::BlindWounded
         ) {
-            return known(TValue::default());
+            return known(TValue::default(), None);
         }
         let after = self.no_value_after(tid, &evidence);
         if after.is_some() || status == TxCommitStatus::BlindWounded {
@@ -1555,7 +1566,7 @@ impl Monitor {
                 ..Default::default()
             },
         };
-        known(value)
+        known(value, record.after_instant)
     }
 
     /// Conditionally pins an exact foreign transaction observation as wounded.
@@ -2068,12 +2079,9 @@ impl Monitor {
         matches!(
             st.transactions.get(tid),
             Some(TxRuntimeEntry {
-                role: TxRuntimeRole::Owned(OwnedTxRuntime {
-                    abort_retrying: true,
-                    ..
-                }),
+                role: TxRuntimeRole::Owned(owned),
                 ..
-            })
+            }) if owned.abort_retrying
         )
     }
 
@@ -2830,27 +2838,26 @@ impl Monitor {
         matches!(
             st.transactions.get(tid),
             Some(TxRuntimeEntry {
-                role: TxRuntimeRole::Owned(OwnedTxRuntime {
-                    record: Some(record),
-                    ..
-                }),
+                role: TxRuntimeRole::Owned(owned),
                 ..
-            }) if record.status == TxCommitStatus::Pending
-                && record.refresh_state == RefreshState::Running
+            }) if owned.record.as_ref().is_some_and(|record| {
+                record.status == TxCommitStatus::Pending
+                    && record.refresh_state == RefreshState::Running
+            })
         )
     }
 
     fn stop_tx_refresh(&self, tid: &TxId) -> bool {
         let mut st = self.shard_for(tid).lock().unwrap();
-        match st.transactions.get_mut(tid) {
-            Some(TxRuntimeEntry {
-                role:
-                    TxRuntimeRole::Owned(OwnedTxRuntime {
-                        record: Some(record),
-                        ..
-                    }),
-                ..
-            }) if record.refresh_state == RefreshState::Running => {
+        let Some(TxRuntimeEntry {
+            role: TxRuntimeRole::Owned(owned),
+            ..
+        }) = st.transactions.get_mut(tid)
+        else {
+            return false;
+        };
+        match &mut owned.record {
+            Some(record) if record.refresh_state == RefreshState::Running => {
                 record.refresh_state = RefreshState::Stopped;
                 true
             }
@@ -3438,6 +3445,7 @@ mod tests {
             }],
             collection_changes: Vec::new(),
             prepared_collections: vec![created],
+            backup_copy: None,
         };
         mon.begin_persisted_tx(&tid, recovery.clone())
             .await
@@ -3909,6 +3917,7 @@ mod tests {
                 op: TxCollectionOp::Create,
             }],
             prepared_collections: vec![created],
+            backup_copy: None,
         };
 
         mon.begin_persisted_tx(&tx, recovery.clone()).await.unwrap();

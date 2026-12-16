@@ -44,6 +44,7 @@ use glassdb_storage::{
     StorageError, YieldRequestStore,
 };
 
+use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::error::TransError;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::Monitor;
@@ -177,6 +178,8 @@ pub(crate) enum MemberOutcome {
     /// body may be reevaluated against the current leaf state under the same id
     /// rather than publishing a holder (ADR-053).
     Replay,
+    /// The leaf has the backup mark of this member (ADR-126).
+    Marked,
     /// A commit-critical CAS was in-doubt (`Unavailable`) and policy evaluation
     /// could not prove whether it landed, so the commit may or may not have happened:
     /// the one irreducible in-doubt case, surfaced rather than risking a
@@ -198,6 +201,15 @@ impl CoordinationEvidence {
     pub(crate) fn into_observation(self) -> LeafObservation {
         match self {
             Self::Installed(receipt) => receipt.into_installed(),
+            Self::Observed(observation) => observation,
+        }
+    }
+
+    /// Returns the leaf state of this evidence: the installed state, or the
+    /// loaded state of a member that staged no change.
+    pub(crate) fn observation(&self) -> &LeafObservation {
+        match self {
+            Self::Installed(receipt) => receipt.installed(),
             Self::Observed(observation) => observation,
         }
     }
@@ -306,6 +318,7 @@ impl Step {
 pub(crate) struct ResolveCtx<'a> {
     pub(crate) key_state: &'a KeyStateResolver,
     pub(crate) tmon: &'a Monitor,
+    pub(crate) marks: &'a BackupMarks,
     /// The combined bound for dependent reads and eventual leaf evidence. The
     /// loaded and staged entries do not necessarily satisfy it yet.
     pub(crate) requirement: Requirement,
@@ -401,6 +414,12 @@ pub(crate) trait MemberPolicy: Send + Sync {
     /// Whether a leaf write that stages this member is a topology signal.
     fn signals_topology(&self) -> bool {
         true
+    }
+
+    /// Returns what this member knows of the backup side of the values that
+    /// it stages (ADR-126).
+    fn backup_side(&self) -> KnownSide {
+        KnownSide::Unknown
     }
 
     /// Whether a stage of this member can add a holder that names its
@@ -540,6 +559,7 @@ impl StructuralHinter for NoStructuralHints {
 /// storage handles, retry config, and stats.
 struct CoordCore {
     tmon: Monitor,
+    marks: BackupMarks,
     nodes: NodeStore,
     key_state: KeyStateResolver,
     config: CoordinatorConfig,
@@ -571,6 +591,8 @@ struct PlannedMember {
     id: TxId,
     outcome: MemberOutcome,
     participation: Participation,
+    /// The backup side of a staged member that changes a value.
+    writes: Option<KnownSide>,
 }
 
 struct MutationPlan {
@@ -591,6 +613,11 @@ impl MutationPlan {
         self.members
             .iter()
             .any(|member| member.participation == Participation::Staged)
+    }
+
+    /// Returns the backup sides of the staged members that change a value.
+    fn value_writers(&self) -> impl Iterator<Item = KnownSide> + '_ {
+        self.members.iter().filter_map(|member| member.writes)
     }
 }
 
@@ -761,6 +788,7 @@ impl CasWorker {
             let ctx = ResolveCtx {
                 key_state: &self.core.key_state,
                 tmon: &self.core.tmon,
+                marks: &self.core.marks,
                 requirement,
                 cause: if reloaded {
                     ReloadCause::Reloaded {
@@ -781,6 +809,7 @@ impl CasWorker {
                     id: *tx,
                     outcome: member.policy.reroute_outcome(member_in_doubt),
                     participation: Participation::Skipped,
+                    writes: None,
                 });
                 continue;
             }
@@ -807,6 +836,7 @@ impl CasWorker {
                     id: *tx,
                     outcome: member.policy.exhausted_outcome(member_in_doubt),
                     participation: Participation::Skipped,
+                    writes: None,
                 });
                 continue;
             }
@@ -820,6 +850,7 @@ impl CasWorker {
                     id: *tx,
                     outcome: member.policy.excluded_outcome(member_in_doubt),
                     participation: Participation::Skipped,
+                    writes: None,
                 });
                 continue;
             }
@@ -832,6 +863,10 @@ impl CasWorker {
                 Step::Stage(proposed) => {
                     match self.capacity_decision(path, edit, &plan.staged, proposed)? {
                         CapacityDecision::Admitted(proposed) => {
+                            let writes = plan
+                                .staged
+                                .changes_values(&proposed.entries)
+                                .then(|| member.policy.backup_side());
                             plan.staged.apply(proposed.entries, proposed.locks);
                             protected_markers.extend(
                                 member
@@ -845,6 +880,7 @@ impl CasWorker {
                                 id: *tx,
                                 outcome: proposed.outcome,
                                 participation: Participation::Staged,
+                                writes,
                             });
                         }
                         CapacityDecision::Rejected(outcome) => {
@@ -852,6 +888,7 @@ impl CasWorker {
                                 id: *tx,
                                 outcome,
                                 participation: Participation::Skipped,
+                                writes: None,
                             });
                         }
                     }
@@ -870,6 +907,7 @@ impl CasWorker {
                         id: *tx,
                         outcome,
                         participation: Participation::Skipped,
+                        writes: None,
                     })
                 }
             }
@@ -1039,8 +1077,23 @@ impl CasWorker {
         // every path (acquire / write-back / release, ADR-029) instead
         // of leaving dead entries for a later GC cycle.
         let new_leaf = plan.staged.take_leaf();
+        let mut locks = plan.staged.locks().clone();
+        // The first change of a value after the backup instant keeps the
+        // instant body before this CAS (ADR-126).
+        if let Some(observed) = edit.observation().value() {
+            self.core
+                .marks
+                .prepare_node(
+                    edit.observation().path(),
+                    observed,
+                    &mut locks,
+                    plan.value_writers().next().is_some(),
+                    plan.value_writers(),
+                )
+                .await?;
+        }
         edit.set_entries(new_leaf.clone());
-        edit.set_locks(plan.staged.locks().clone());
+        edit.set_locks(locks);
         match self.core.nodes.commit_leaf(edit).await {
             // Hint the background restructurer if this write left the leaf
             // over the soft cap (ADR-031); the restructurer reloads and
@@ -1588,6 +1641,7 @@ impl LeafCoordinator {
         yield_requests: YieldRequestStore,
         key_state: KeyStateResolver,
         tmon: Monitor,
+        marks: BackupMarks,
         config: CoordinatorConfig,
         hinter: Arc<dyn StructuralHinter>,
     ) -> Self {
@@ -1595,6 +1649,7 @@ impl LeafCoordinator {
         let core = Arc::new(CoordCore {
             yielding,
             tmon,
+            marks,
             nodes,
             key_state,
             config,

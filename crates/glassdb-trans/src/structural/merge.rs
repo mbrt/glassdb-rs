@@ -14,6 +14,7 @@ use glassdb_storage::{
     NodeSizePolicy, NodeStore, Requirement, StorageError, Timeline, TreeRouter,
 };
 
+use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
@@ -51,6 +52,7 @@ pub(super) struct Merger {
     router: TreeRouter,
     timeline: Timeline,
     mon: Monitor,
+    marks: BackupMarks,
     // The limits of nodes, which every topology policy keeps.
     sizes: NodeSizePolicy,
     decisions: Arc<dyn TopologyDecisions>,
@@ -90,6 +92,7 @@ impl Merger {
         router: TreeRouter,
         timeline: Timeline,
         mon: Monitor,
+        marks: BackupMarks,
         sizes: NodeSizePolicy,
         decisions: Arc<dyn TopologyDecisions>,
         stats: Arc<Stats>,
@@ -101,6 +104,7 @@ impl Merger {
             router,
             timeline,
             mon,
+            marks,
             sizes,
             decisions,
             stats,
@@ -152,6 +156,10 @@ impl Merger {
             .and_then(|parent| parent.node())
             .is_some_and(|parent| parent.covers(boundary))
         {
+            return Ok(None);
+        }
+        // A merge removes a node that a backup copies (ADR-126).
+        if self.backed_up(&left).await? || self.backed_up(&target.node).await? {
             return Ok(None);
         }
         if left.locks().merge_reservation().is_some()
@@ -276,6 +284,9 @@ impl Merger {
             self.count_veto(veto);
             return Ok(None);
         }
+        if self.backed_up(&target.node).await? {
+            return Ok(None);
+        }
         if target.node.locks().merge_reservation().is_some()
             || self.has_live_holder(&target.node).await?
         {
@@ -363,6 +374,16 @@ impl Merger {
         }
     }
 
+    /// Reports whether `node` has a backup mark that can still have an effect.
+    /// A merge waits for the copy of that backup to end (ADR-126).
+    async fn backed_up(&self, node: &Node) -> Result<bool, TransError> {
+        let Some(mark) = node.locks().backup_mark() else {
+            return Ok(false);
+        };
+        let state = self.marks.refreshed(&MarkIds::of(mark)).await?;
+        Ok(state != MarkState::Ended)
+    }
+
     /// Reports whether a holder of any claim on `node` can still be live.
     async fn has_live_holder(&self, node: &Node) -> Result<bool, TransError> {
         let entry_holders = node
@@ -377,7 +398,6 @@ impl Merger {
             .iter()
             .chain(node.locks().membership().holders())
             .chain(node.locks().drop_intent())
-            .chain(node.locks().leaf_freeze())
             .chain(entry_holders);
         for holder in holders {
             if !self.mon.tx_status(holder).await?.is_final() {
@@ -425,10 +445,7 @@ impl Merger {
                     {
                         return Ok(Decision::Stop(None));
                     }
-                    // An absorb changes the keys of the target (ADR-122).
-                    if let Some(holder) = right.locks().leaf_freeze()
-                        && !self.mon.tx_status(holder).await?.is_final()
-                    {
+                    if self.backed_up(&right).await? {
                         return Ok(Decision::Stop(None));
                     }
                     if let Some(holder) = right.locks().structural_gate().holders().first().cloned()

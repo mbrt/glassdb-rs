@@ -307,6 +307,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         foundation.yield_requests.clone(),
         key_state,
         mon.clone(),
+        foundation.marks.clone(),
         crate::leaf_coord::CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -326,6 +327,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             tx_records.clone(),
             timeline.clone(),
             mon.clone(),
+            foundation.marks.clone(),
             RetrySchedule::default(),
         ),
         mon.clone(),
@@ -334,7 +336,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
     );
     // The monitor reports wounds to the same hints that this GC drains.
     let hints = foundation.gc_hints.clone();
-    let registry = BackupRegistryStore::new(foundation.objects.clone());
+    let registry = foundation.backup_registry.clone();
     let gc = Gc::new(
         tx_records.clone(),
         nodes.clone(),
@@ -352,6 +354,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             nodes.clone(),
             foundation.yield_requests.clone(),
             mon.clone(),
+            foundation.marks.clone(),
             timeline.clone(),
             RetrySchedule::default(),
             Arc::new(UnexpectedTopologySettler),
@@ -367,8 +370,17 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             nodes.clone(),
             tx_records.clone(),
             registry.clone(),
+            foundation.instant_bodies.clone(),
+            foundation.marks.clone(),
+            crate::backup_marks::LeafMarker::new(
+                nodes.clone(),
+                coord.clone(),
+                foundation.marks.clone(),
+                mon.clone(),
+                timeline.clone(),
+                RetrySchedule::default(),
+            ),
             locker.clone(),
-            Arc::new(UnexpectedTopologySettler),
             mon.clone(),
             timeline.clone(),
             RetrySchedule::default(),
@@ -460,6 +472,8 @@ fn committed(id: TxId, offset: Duration, writes: &[&[u8]], locks: &[&[u8]]) -> T
         locks: locks.iter().map(|k| write_lock(k)).collect(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
+        after_instant: None,
+        backup_copy: None,
     }
 }
 
@@ -1747,6 +1761,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
         owner.yield_requests.clone(),
         KeyStateResolver::new(owner.monitor.clone()),
         owner.monitor.clone(),
+        owner.marks.clone(),
         crate::leaf_coord::CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -1766,6 +1781,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
             owner.tx_records.clone(),
             owner.timeline.clone(),
             owner.monitor.clone(),
+            owner.marks.clone(),
             RetrySchedule::default(),
         ),
         owner.monitor.clone(),
@@ -1934,6 +1950,7 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
         owner.tx_records.clone(),
         owner.timeline.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         RetrySchedule::default(),
     ));
     let id = tx(83);
@@ -2253,6 +2270,7 @@ async fn committed_directory_removal_does_not_prove_other_records_clear() {
             owner.tx_records.clone(),
             owner.timeline.clone(),
             owner.monitor.clone(),
+            owner.marks.clone(),
             RetrySchedule::default(),
         ));
         let id = tx(84);
@@ -2383,6 +2401,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         owner.tx_records.clone(),
         owner.timeline.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         RetrySchedule::default(),
     ));
     let lifecycle = CollectionLifecycle::new(
@@ -2390,6 +2409,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         owner.nodes.clone(),
         owner.yield_requests.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         owner.timeline.clone(),
         RetrySchedule::default(),
         Arc::new(UnexpectedTopologySettler),
@@ -2435,6 +2455,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         } else {
             Vec::new()
         },
+        backup_copy: None,
     };
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
     manifest.clone().apply_to(&mut record);
@@ -2940,6 +2961,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         owner.nodes.clone(),
         owner.yield_requests.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         owner.timeline.clone(),
         RetrySchedule::default(),
         Arc::new(UnexpectedTopologySettler),
@@ -2949,6 +2971,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         owner.tx_records.clone(),
         owner.timeline.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         RetrySchedule::default(),
     ));
     let target = CollectionAddress::new("db", CollectionId::from_bytes([37; 16]));
@@ -4714,7 +4737,49 @@ async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
         .read(&db, Requirement::after(ctx.timeline.currentness_barrier()))
         .await
         .unwrap();
-    assert!(registry.is_empty(), "GC removes final copy identities");
+    assert!(
+        registry.copy_identities().any(|id| *id == copy),
+        "the marks of the backup can still name its identities"
+    );
+}
+
+// Marks name the identities of a backup after its copy ends (ADR-126). So GC
+// keeps the instant record and the copy record while the registry lists the
+// backup, until the instant of a later backup replaces its marks.
+#[tokio::test(start_paused = true)]
+async fn gc_keeps_the_records_of_a_listed_backup() {
+    let ctx = new_ctx().await;
+    let (instant, copy) = (tx(1), tx(9));
+    let mut committed_instant = committed(instant, PAST_HORIZON, &[], &[]);
+    committed_instant.backup_copy = Some(copy);
+    ctx.tx_records.set(&committed_instant).await.unwrap();
+    let mut aborted_copy = TxRecord::new(copy, TxCommitStatus::Aborted);
+    aborted_copy.timestamp = Some(base() - PAST_HORIZON);
+    aborted_copy.backup_copy = Some(copy);
+    ctx.tx_records.set(&aborted_copy).await.unwrap();
+    let db = DbPrefix::try_from("db").unwrap();
+    ctx.registry
+        .change(&db, |registry| Some(registry.with(copy)))
+        .await
+        .unwrap();
+
+    for id in [instant, copy] {
+        assert!(matches!(
+            check_candidate(&ctx.gc, &id).await,
+            Ok(GcOutcome::Retained)
+        ));
+        assert!(!is_gone(&ctx.tx_records, &id).await);
+    }
+
+    // The instant of a later backup removes the ended backup.
+    ctx.registry
+        .change(&db, |registry| Some(registry.without(|id| *id == copy)))
+        .await
+        .unwrap();
+    for id in [instant, copy] {
+        check_candidate(&ctx.gc, &id).await.unwrap();
+        assert!(is_gone(&ctx.tx_records, &id).await);
+    }
 }
 
 #[tokio::test(start_paused = true)]

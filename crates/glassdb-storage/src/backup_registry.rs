@@ -12,7 +12,8 @@ use crate::error::StorageError;
 use crate::timeline::Requirement;
 use crate::wire_id::decode_id;
 
-/// The copy identities of the backups of one database.
+/// The copy identities of the backups of one database whose marks can exist
+/// (ADR-126).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackupRegistry {
     copy_identities: BTreeSet<TxId>,
@@ -22,6 +23,11 @@ impl BackupRegistry {
     /// Returns the listed copy identities.
     pub fn copy_identities(&self) -> impl Iterator<Item = &TxId> {
         self.copy_identities.iter()
+    }
+
+    /// Returns whether the registry lists the copy identity `copy`.
+    pub fn lists(&self, copy: &TxId) -> bool {
+        self.copy_identities.contains(copy)
     }
 
     /// Returns whether the registry lists no copy identity.

@@ -27,7 +27,7 @@ There are two levels of check:
 
 | Check | Command | Time | When |
 | --- | --- | --- | --- |
-| Bounded | `make test-formal` | about 25 minutes | Each time that you change the model or bring it in sync |
+| Bounded | `make test-formal` | about 70 minutes | Each time that you change the model or bring it in sync |
 | Full proof | `hack/tla/prove.sh` | 3 to 4 hours | Before a release, or when the user asks |
 
 ## 1. Find what changed

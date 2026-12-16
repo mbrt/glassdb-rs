@@ -14,6 +14,7 @@ use glassdb_storage::{
     Observation, Requirement, StorageError, Timeline,
 };
 
+use crate::backup_marks::{BackupMarks, KnownSide, MarkIds};
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::HolderWait;
@@ -41,7 +42,8 @@ impl DirectoryLocks {
         Self { locks }
     }
 
-    /// Returns read locks on `parents`.
+    // Fixture: read locks on `parents`, for tests that lock directories.
+    #[cfg(test)]
     pub(crate) fn reads(parents: impl IntoIterator<Item = CollectionAddress>) -> Self {
         Self {
             locks: parents
@@ -117,6 +119,7 @@ pub(crate) struct CollectionStateResolver {
     transactions: TxRecordStore,
     timeline: Timeline,
     monitor: Monitor,
+    marks: BackupMarks,
     retry: RetrySchedule,
 }
 
@@ -173,6 +176,24 @@ impl CollectionLocker {
             self.lock_directory(parent, id, *typ).await?;
         }
         Ok(())
+    }
+
+    /// Returns the backup marks of the records of `locks`, as this instance
+    /// knows them after it took the locks (ADR-126).
+    pub(crate) async fn backup_marks(
+        &self,
+        locks: &DirectoryLocks,
+    ) -> Result<BTreeMap<CollectionAddress, MarkIds>, TransError> {
+        let mut marks = BTreeMap::new();
+        for parent in locks.locks.keys() {
+            // Proof: shared local knowledge (same cache). The lock CAS went
+            // through this cache, so the record is from that CAS or later.
+            let (record, _) = self.records.load_record(parent, Requirement::ANY).await?;
+            if let Some(mark) = record.backup_mark() {
+                marks.insert(parent.clone(), MarkIds::of(mark));
+            }
+        }
+        Ok(marks)
     }
 
     /// Applies committed directory effects and releases their locks.
@@ -397,6 +418,7 @@ impl CollectionStateResolver {
         transactions: TxRecordStore,
         timeline: Timeline,
         monitor: Monitor,
+        marks: BackupMarks,
         retry: RetrySchedule,
     ) -> Self {
         Self {
@@ -404,6 +426,7 @@ impl CollectionStateResolver {
             transactions,
             timeline,
             monitor,
+            marks,
             retry,
         }
     }
@@ -570,16 +593,24 @@ impl CollectionStateResolver {
                 parent,
                 requirement,
                 CasRetries::Unbounded(self.retry),
-                |mut record, _| {
-                    ready(
-                        Self::write_back_record(&mut record, id, parent, changes).map(|applies| {
-                            if applies {
-                                Decision::Write(record, ())
-                            } else {
-                                Decision::Done(())
-                            }
-                        }),
-                    )
+                |mut record, _| async move {
+                    let observed = record.backup_mark().is_some().then(|| record.clone());
+                    if !Self::write_back_record(&mut record, id, parent, changes)? {
+                        return Ok(Decision::Done(()));
+                    }
+                    if let Some(observed) = observed {
+                        // The first change of the children after the backup
+                        // instant keeps the instant body (ADR-126).
+                        self.marks
+                            .prepare_record(
+                                parent,
+                                &observed,
+                                &mut record,
+                                std::iter::once(KnownSide::Unknown),
+                            )
+                            .await?;
+                    }
+                    Ok::<_, TransError>(Decision::Write(record, ()))
                 },
             )
             .await?
@@ -776,7 +807,7 @@ mod tests {
             None,
         );
         let records = CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN);
-        let transactions = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
+        let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
             transactions.clone(),
@@ -786,11 +817,13 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );
+        let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,
             timeline,
             monitor,
+            marks,
             RetrySchedule::default(),
         );
         (StandaloneCollectionLocker::new(state), records, background)
@@ -915,6 +948,7 @@ mod tests {
             local.tx_records.clone(),
             local.timeline.clone(),
             local.monitor.clone(),
+            local.marks.clone(),
             RetrySchedule::default(),
         );
         let resolved = resolver
@@ -1253,6 +1287,7 @@ mod tests {
             local.tx_records.clone(),
             local.timeline.clone(),
             local.monitor.clone(),
+            local.marks.clone(),
             RetrySchedule::default(),
         ));
 
@@ -1275,7 +1310,7 @@ mod tests {
         let timeline = Timeline::new();
         let objects = CachedStore::new(backend, 1 << 20, timeline.clone(), None);
         let records = CollectionStore::new(objects.clone(), NonZeroUsize::MIN);
-        let transactions = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
+        let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
             transactions.clone(),
@@ -1285,11 +1320,13 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );
+        let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,
             timeline.clone(),
             monitor.clone(),
+            marks,
             RetrySchedule::default(),
         );
         Instance {

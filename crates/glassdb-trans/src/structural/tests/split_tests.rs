@@ -304,6 +304,7 @@ async fn root_leaf_gate_acquisition_uses_one_coordinator_round() {
         s.foundation.yield_requests.clone(),
         KeyStateResolver::new(mon.clone()),
         mon.clone(),
+        crate::backup_marks::marks_fixture(&mon, &s.objects, &s.timeline),
         CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -1668,11 +1669,14 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
         crate::monitor::ProtocolTiming::default(),
     );
     let other_key_state = KeyStateResolver::new(other_mon.clone());
+    let other_marks =
+        crate::backup_marks::marks_fixture(&other_mon, &other.objects, &other.timeline);
     let other_coord = LeafCoordinator::with_hinter(
         other.nodes.clone(),
         other.foundation.yield_requests.clone(),
         other_key_state,
         other_mon.clone(),
+        other_marks.clone(),
         crate::leaf_coord::CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -1691,6 +1695,7 @@ async fn split_help_forwards_a_committed_entry_holder_before_moving_its_entry() 
             other_transactions,
             other.timeline.clone(),
             other_mon.clone(),
+            other_marks,
             RetrySchedule::default(),
         ),
         other_mon.clone(),

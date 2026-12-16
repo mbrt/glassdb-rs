@@ -62,6 +62,20 @@ impl StagedLeaf {
         self.locks = locks;
     }
 
+    /// Reports whether `changes` change the value of a staged key. A key has
+    /// one value for each writer, and a delete has the value of an absent
+    /// key (ADR-126).
+    pub(super) fn changes_values(&self, changes: &[(Vec<u8>, LeafEntry)]) -> bool {
+        let value = |entry: Option<&LeafEntry>| {
+            entry
+                .filter(|entry| entry.current.exists())
+                .and_then(|entry| entry.current.writer().copied())
+        };
+        changes
+            .iter()
+            .any(|(key, entry)| value(self.entries.get(key)) != value(Some(entry)))
+    }
+
     /// Returns the leaf body that the staged entries make. It drops vestigial
     /// entries: they name no transaction and read as absent (ADR-029).
     pub(super) fn leaf(&self) -> LeafBody {

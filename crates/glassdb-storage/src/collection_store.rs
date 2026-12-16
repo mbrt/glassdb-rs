@@ -13,6 +13,7 @@ use glassdb_data::{CollectionAddress, CollectionId, CollectionName, ObjectPath, 
 use glassdb_proto as pb;
 use prost::Message;
 
+use crate::backup_mark::{BackupMark, InstantDirectory, decode_children, encode_children};
 use crate::cached_store::{
     CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
     Observation, Requirement, Sequenced,
@@ -31,7 +32,7 @@ pub struct CollectionRecord {
     directory_lock: SharedExclusiveLock,
     directory_generation: u64,
     topology_freeze: Option<TxId>,
-    backup_freeze: Option<TxId>,
+    backup_mark: Option<BackupMark>,
     topology_participants: BTreeSet<TxId>,
     /// Changes on each change of the record, from a random start at its
     /// creation (ADR-106, ADR-109). Only the collection store sets it.
@@ -57,7 +58,7 @@ impl CollectionRecord {
             directory_lock: SharedExclusiveLock::default(),
             directory_generation: 0,
             topology_freeze: None,
-            backup_freeze: None,
+            backup_mark: None,
             topology_participants: BTreeSet::new(),
             record_sequence: 0,
         }
@@ -164,32 +165,56 @@ impl CollectionRecord {
         true
     }
 
-    /// Returns the freeze identity of a backup that allows no new topology
-    /// participant (ADR-122).
-    pub fn backup_freeze(&self) -> Option<&TxId> {
-        self.backup_freeze.as_ref()
+    /// Returns the mark of a backup on this record (ADR-126).
+    pub fn backup_mark(&self) -> Option<&BackupMark> {
+        self.backup_mark.as_ref()
     }
 
-    /// Installs the backup freeze of `id` if no other backup holds one.
-    pub fn set_backup_freeze(&mut self, id: TxId) -> bool {
-        if self
-            .backup_freeze
-            .as_ref()
-            .is_some_and(|holder| holder != &id)
-        {
+    /// Puts `mark` on the record if it has no mark of another backup.
+    /// Returns whether the record has `mark` now. The caller removes a mark
+    /// that has no effect first.
+    #[must_use]
+    pub fn install_backup_mark(&mut self, mark: BackupMark) -> bool {
+        match &self.backup_mark {
+            Some(current) => current.instant() == mark.instant(),
+            None => {
+                self.backup_mark = Some(mark);
+                true
+            }
+        }
+    }
+
+    /// Removes the mark of the backup with the instant identity `instant`.
+    /// Returns whether it did.
+    pub fn remove_backup_mark(&mut self, instant: &TxId) -> bool {
+        if self.backup_mark.as_ref().map(BackupMark::instant) != Some(instant) {
             return false;
         }
-        self.backup_freeze = Some(id);
+        self.backup_mark = None;
         true
     }
 
-    /// Clears a backup freeze held by `id`.
-    pub fn remove_backup_freeze(&mut self, id: &TxId) -> bool {
-        if self.backup_freeze.as_ref() != Some(id) {
-            return false;
+    /// Names the record at `sequence` as the instant body of the backup mark,
+    /// unless the mark names one (ADR-126). Returns whether it named
+    /// `sequence`.
+    pub fn keep_instant_body(&mut self, sequence: u32) -> bool {
+        self.backup_mark
+            .as_mut()
+            .is_some_and(|mark| mark.keep(sequence))
+    }
+
+    /// Returns the record sequence. A state of the record never repeats while
+    /// the record exists (ADR-106, ADR-109).
+    pub fn record_sequence(&self) -> u32 {
+        self.record_sequence
+    }
+
+    /// Returns the directory of this record as an instant body (ADR-126).
+    pub fn instant_directory(&self) -> InstantDirectory {
+        InstantDirectory {
+            children: self.children.clone(),
+            directory_lock: self.directory_lock.clone(),
         }
-        self.backup_freeze = None;
-        true
     }
 
     /// Returns structural operations that joined collection topology.
@@ -199,8 +224,11 @@ impl CollectionRecord {
 
     /// Joins collection topology unless a different transaction froze it.
     pub fn add_topology_participant(&mut self, id: TxId) -> bool {
-        let frozen = |freeze: &Option<TxId>| freeze.as_ref().is_some_and(|holder| holder != &id);
-        if frozen(&self.topology_freeze) || frozen(&self.backup_freeze) {
+        if self
+            .topology_freeze
+            .as_ref()
+            .is_some_and(|holder| holder != &id)
+        {
             return false;
         }
         self.topology_participants.insert(id);
@@ -227,7 +255,6 @@ impl CollectionRecord {
         let mut record = self.clone();
         record.directory_lock = SharedExclusiveLock::default();
         record.topology_freeze = None;
-        record.backup_freeze = None;
         record.topology_participants.clear();
         record.encoded_len()
     }
@@ -236,28 +263,8 @@ impl CollectionRecord {
     pub fn decode(buf: &[u8]) -> Result<Self, StorageError> {
         let raw = pb::CollectionRecord::decode(buf)
             .map_err(|e| StorageError::with_source("unmarshalling collection record", e))?;
-        let mut children = BTreeMap::new();
-        for child in raw.children {
-            let name = CollectionName::new(&child.name).map_err(|_| {
-                StorageError::other("collection record contains an invalid child name")
-            })?;
-            let id: CollectionId = decode_id(
-                &child.collection_id,
-                "collection record contains an invalid child ID",
-            )?;
-            if id.is_root() {
-                return Err(StorageError::other(
-                    "collection record binds a child to the reserved root ID",
-                ));
-            }
-            if children.insert(name, id).is_some() {
-                return Err(StorageError::other(
-                    "collection record contains a duplicate child name",
-                ));
-            }
-        }
         Ok(CollectionRecord {
-            children,
+            children: decode_children(raw.children)?,
             directory_lock: SharedExclusiveLock::from_pb(raw.directory_lock).map_err(|_| {
                 StorageError::other("collection record has an invalid directory lock")
             })?,
@@ -266,10 +273,7 @@ impl CollectionRecord {
                 &raw.topology_freeze,
                 "collection record has an invalid topology freeze",
             )?,
-            backup_freeze: decode_optional_id(
-                &raw.backup_freeze,
-                "collection record has an invalid backup freeze",
-            )?,
+            backup_mark: BackupMark::from_pb(raw.backup_mark)?,
             topology_participants: raw
                 .topology_participants
                 .iter()
@@ -282,14 +286,7 @@ impl CollectionRecord {
     fn to_pb(&self) -> pb::CollectionRecord {
         // Children are already canonical via the BTreeMap.
         pb::CollectionRecord {
-            children: self
-                .children
-                .iter()
-                .map(|(name, id)| pb::CollectionDirectoryEntry {
-                    name: name.as_bytes().to_vec(),
-                    collection_id: id.as_bytes().to_vec(),
-                })
-                .collect(),
+            children: encode_children(&self.children),
             directory_lock: (!self.directory_lock.is_empty()).then(|| self.directory_lock.to_pb()),
             directory_generation: self.directory_generation,
             topology_freeze: self
@@ -303,11 +300,7 @@ impl CollectionRecord {
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),
             record_sequence: self.record_sequence,
-            backup_freeze: self
-                .backup_freeze
-                .as_ref()
-                .map(|id| id.as_bytes().to_vec())
-                .unwrap_or_default(),
+            backup_mark: self.backup_mark.map(BackupMark::to_pb),
         }
     }
 }

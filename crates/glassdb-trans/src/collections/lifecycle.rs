@@ -9,11 +9,12 @@ use glassdb_concurr::RetrySchedule;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, LeafBody, Node,
-    NodeStore, Requirement, StorageError, Timeline, YieldRequestStore,
+    BackupMark, CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced,
+    LeafBody, Node, NodeStore, Requirement, StorageError, Timeline, YieldRequestStore,
 };
 
 use super::{CollectionChange, CollectionOp};
+use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
 use crate::error::TransError;
 use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::monitor::{Monitor, TxFinalStatus};
@@ -43,6 +44,7 @@ pub struct CollectionLifecycle {
     nodes: NodeStore,
     yield_requests: YieldRequestStore,
     monitor: Monitor,
+    marks: BackupMarks,
     timeline: Timeline,
     retry: RetrySchedule,
     // A drop must outlive every pre-existing topology participant before its
@@ -52,11 +54,13 @@ pub struct CollectionLifecycle {
 
 impl CollectionLifecycle {
     /// Creates collection lifecycle access over the shared stores.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         records: CollectionStore,
         nodes: NodeStore,
         yield_requests: YieldRequestStore,
         monitor: Monitor,
+        marks: BackupMarks,
         timeline: Timeline,
         retry: RetrySchedule,
         topology: Arc<dyn TopologySettler>,
@@ -66,6 +70,7 @@ impl CollectionLifecycle {
             nodes,
             yield_requests,
             monitor,
+            marks,
             timeline,
             retry,
             topology,
@@ -114,6 +119,45 @@ impl CollectionLifecycle {
             }
         }
         Ok(())
+    }
+
+    /// Puts the backup mark `ids` on the record of the fresh collection
+    /// `collection` (ADR-126). Only its creator can see the collection, so no
+    /// other writer changes the record.
+    pub(crate) async fn mark_created(
+        &self,
+        collection: &CollectionAddress,
+        ids: &MarkIds,
+    ) -> Result<(), TransError> {
+        // Proof: shared local knowledge (same cache). The creator wrote both
+        // objects through this cache.
+        let record = self
+            .records
+            .converge(
+                collection,
+                Requirement::ANY,
+                CasRetries::Unbounded(self.retry),
+                |mut record, _| {
+                    ready(Ok::<_, TransError>(
+                        if record.backup_mark().map(MarkIds::of) == Some(*ids) {
+                            Decision::Done(())
+                        } else if record.install_backup_mark(BackupMark::new(ids.instant, ids.copy))
+                        {
+                            Decision::Write(record, ())
+                        } else {
+                            Decision::Stop(())
+                        },
+                    ))
+                },
+            )
+            .await?
+            .or_unavailable()?;
+        match record {
+            Converged::Written { .. } | Converged::Done(()) => Ok(()),
+            _ => Err(TransError::other(
+                "a created collection has another backup mark or no record",
+            )),
+        }
     }
 
     /// Installs drop intents on all nodes of every staged drop.
@@ -178,6 +222,30 @@ impl CollectionLifecycle {
             changed |= self.clear_root_fence(collection, id, requirement).await?;
         }
         Ok(changed)
+    }
+
+    /// Reclaims the objects of dropped collections, as [`Self::reclaim`]
+    /// does. Returns [`TransError::Retry`] while the record of one of them has
+    /// a backup mark that can still have an effect: the copy of that backup
+    /// can read the collection (ADR-126).
+    pub(crate) async fn reclaim_dropped(
+        &self,
+        collections: &[CollectionAddress],
+        requirement: Requirement,
+    ) -> Result<u64, TransError> {
+        for collection in collections {
+            let observed = self
+                .records
+                .load_record_state(collection, requirement)
+                .await?;
+            let Some(mark) = observed.value().and_then(|record| record.backup_mark()) else {
+                continue;
+            };
+            if self.marks.refreshed(&MarkIds::of(mark)).await? != MarkState::Ended {
+                return Err(TransError::Retry);
+            }
+        }
+        self.reclaim(collections, requirement).await
     }
 
     /// Reclaims physical objects for collections no longer discoverable, and

@@ -167,7 +167,7 @@ pub(crate) struct CellParams {
     pub(crate) database: DatabaseOptions,
     pub(crate) warm_up: WarmUpParams,
     pub(crate) measure: MeasureParams,
-    /// A backup of the database during the measurement (ADR-122).
+    /// A backup of the database during the measurement (ADR-126).
     #[serde(default)]
     pub(crate) backup: Option<BackupParams>,
 }

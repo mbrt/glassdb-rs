@@ -258,7 +258,7 @@ impl SimWorkload for BankWorkload {
     }
 
     async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
-        // Small leaves, so that a backup freezes several of them.
+        // Small leaves, so that a backup marks several of them.
         open_det_db(
             backend,
             tiny_node_size_policy(),
@@ -315,8 +315,9 @@ impl SimWorkload for BankWorkload {
                 let start = state.tick();
                 match db.backup(dest.clone(), BACKUP_NAME).await {
                     Ok(_) => {}
-                    // The backup lost its lease. A failed backup writes no
-                    // manifest, so there is nothing to restore.
+                    // Another backup runs, or the backup lost its lease. A
+                    // failed backup writes no manifest, so there is nothing to
+                    // restore.
                     Err(Error::Unavailable(_)) => return Ok(()),
                     Err(error) => return Err(error),
                 }
