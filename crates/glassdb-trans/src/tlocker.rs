@@ -984,7 +984,8 @@ async fn resolve_and_lock(
 
 /// Removes from the entries that `draft` does not change the locks of each
 /// holder in `removed` whose aborted or wounded status this instance already
-/// knows. A holder in `removed` left an entry of the stage, so the stage
+/// knows, from a final record or from a local owner that cannot commit
+/// (closed owner, `docs/guides/caching.md`). A holder in `removed` left an entry of the stage, so the stage
 /// writes the leaf anyway, and this adds no request. A committed holder keeps
 /// its other locks, because write-back or help-forward still needs them.
 fn sweep_aborted_holders(tmon: &Monitor, removed: &BTreeSet<TxId>, draft: &mut StageDraft<'_>) {

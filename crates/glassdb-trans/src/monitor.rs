@@ -460,6 +460,22 @@ impl OwnedTxRuntime {
             && self.lifecycle.is_quiescent()
     }
 
+    /// Reports whether this database instance knows that the engaged identity
+    /// cannot commit, although its record can still be pending: a wound or an
+    /// owner abort closed its owner admission before its commit write. An engaged
+    /// identity commits only through its record write, and
+    /// `begin_commit_write` refuses it now. So a local waiter treats it as
+    /// aborted at once. The owner abort makes the outcome durable, and other
+    /// instances still wait for the stored status.
+    fn cannot_commit(&self) -> bool {
+        self.lifecycle.admission == OwnerAdmission::Closed
+            && self.lifecycle.commit_write == CommitWrite::NotStarted
+            && self
+                .record
+                .as_ref()
+                .is_some_and(|record| !record.status.is_final())
+    }
+
     /// Closes owner admission and selects the close plan. With an
     /// acknowledgement, it also returns a copy of the recovery manifest for
     /// the `Aborted` record. An acknowledgement needs a quiescent owner: no
@@ -538,6 +554,23 @@ impl TxRuntimeEntry {
             role: TxRuntimeRole::Foreign(ForeignTxRuntime::default()),
             waiters: Vec::new(),
         }
+    }
+
+    /// Closes the owner state, as [`OwnedTxRuntime::close`] does. Returns
+    /// `None` for a foreign identity. An owner that cannot commit after the
+    /// close is aborted for local waiters, so they stop waiting now.
+    fn close_owner(
+        &mut self,
+        reason: OwnerCloseReason,
+    ) -> Option<(OwnerClosePlan, TxRecoveryManifest)> {
+        let TxRuntimeRole::Owned(owned) = &mut self.role else {
+            return None;
+        };
+        let plan = owned.close(reason);
+        if owned.cannot_commit() {
+            notify_waiters(&mut self.waiters);
+        }
+        Some(plan)
     }
 }
 
@@ -868,6 +901,9 @@ struct TxStatusEvidence {
     /// The persisted status, or `None` for a missing record.
     stored: Option<TxCommitStatus>,
     observation: Option<Observation<TxRecord>>,
+    /// The owner is in this database instance and cannot commit (see
+    /// [`OwnedTxRuntime::cannot_commit`]). The record can still be pending.
+    aborted_locally: bool,
 }
 
 impl TxStatusEvidence {
@@ -876,6 +912,7 @@ impl TxStatusEvidence {
             Some(record) => Self {
                 stored: Some(record.status),
                 observation: record.last_observation.clone(),
+                aborted_locally: false,
             },
             // An owner operation may precede entry into the locked commit.
             // Like a freshly observed absent foreign record, it is not yet
@@ -883,6 +920,7 @@ impl TxStatusEvidence {
             None => Self {
                 stored: None,
                 observation: None,
+                aborted_locally: false,
             },
         }
     }
@@ -891,6 +929,7 @@ impl TxStatusEvidence {
         Self {
             stored: status.status(),
             observation: Some(status.observation),
+            aborted_locally: false,
         }
     }
 
@@ -898,10 +937,14 @@ impl TxStatusEvidence {
         Self {
             stored: Some(status),
             observation: None,
+            aborted_locally: false,
         }
     }
 
     fn status(&self) -> TxCommitStatus {
+        if self.aborted_locally {
+            return TxCommitStatus::Aborted;
+        }
         match self.stored {
             // Missing is exposed as pending only during the observer-relative
             // appearance grace. Once the grace expires, resolution first pins
@@ -1909,13 +1952,14 @@ impl Monitor {
             TxRecoveryManifest::default(),
         );
         let mut st = self.shard_for(tid).lock().unwrap();
-        let Some(entry) = st.transactions.get_mut(tid) else {
+        let Some(plan) = st
+            .transactions
+            .get_mut(tid)
+            .and_then(|entry| entry.close_owner(OwnerCloseReason::Preemption))
+        else {
             return wound;
         };
-        let TxRuntimeRole::Owned(owned) = &mut entry.role else {
-            return wound;
-        };
-        match owned.close(OwnerCloseReason::Preemption) {
+        match plan {
             (OwnerClosePlan::Transition(transition), recovery) => (transition, recovery),
             (OwnerClosePlan::PreserveCommit | OwnerClosePlan::AlreadyFinished, _) => {
                 debug_assert!(false, "preemption must select an abort transition");
@@ -1935,13 +1979,10 @@ impl Monitor {
             TxRecoveryManifest::default(),
         );
         let mut st = self.shard_for(tid).lock().unwrap();
-        let Some(entry) = st.transactions.get_mut(tid) else {
-            return finished;
-        };
-        let TxRuntimeRole::Owned(owned) = &mut entry.role else {
-            return finished;
-        };
-        owned.close(OwnerCloseReason::OwnerAbort)
+        st.transactions
+            .get_mut(tid)
+            .and_then(|entry| entry.close_owner(OwnerCloseReason::OwnerAbort))
+            .unwrap_or(finished)
     }
 
     /// Returns the durable observation of a wound on an owned transaction, when
@@ -2449,7 +2490,11 @@ impl Monitor {
             {
                 Ok(None)
             }
-            TxRuntimeRole::Owned(owned) => Ok(Some(TxStatusEvidence::local(owned.record.as_ref()))),
+            TxRuntimeRole::Owned(owned) => {
+                let mut evidence = TxStatusEvidence::local(owned.record.as_ref());
+                evidence.aborted_locally = owned.cannot_commit();
+                Ok(Some(evidence))
+            }
             TxRuntimeRole::Foreign(_) => Ok(None),
         }
     }
@@ -2557,11 +2602,15 @@ impl Monitor {
             Entry::Occupied(entry) => {
                 let entry = entry.into_mut();
                 match &entry.role {
+                    // A close that made the owner unable to commit can come
+                    // between the caller's status read and this registration,
+                    // and it notified the waiters before this one.
                     TxRuntimeRole::Owned(owned)
-                        if owned
-                            .record
-                            .as_ref()
-                            .is_some_and(|record| record.status.is_final()) =>
+                        if owned.cannot_commit()
+                            || owned
+                                .record
+                                .as_ref()
+                                .is_some_and(|record| record.status.is_final()) =>
                     {
                         let _ = tx.send(());
                         return rx;
@@ -5317,6 +5366,134 @@ mod tests {
             "the rejected wound waited {:?}",
             started.elapsed()
         );
+    }
+
+    /// Whether `operation` writes a final status to the record of `tx`.
+    fn is_final_record_write(operation: &BackendOp<'_>, tx: TxId) -> bool {
+        matches!(
+            operation,
+            BackendOp::WriteIf { value, .. } | BackendOp::WriteIfNotExists { value, .. }
+                if glassdb_storage::txrecord::status(value).is_ok_and(TxCommitStatus::is_final)
+        ) && testing::is_record_op(operation, tx)
+    }
+
+    /// Starts a local owner of `tx` whose refresh runs, and a local waiter
+    /// for its final status.
+    async fn local_owner_with_a_waiter(
+        backend: &Arc<HookBackend>,
+        tx: TxId,
+    ) -> (Monitor, TestCtx, tokio::task::JoinHandle<TxFinalStatus>) {
+        let (mon, owner) = new_test_monitor(backend.clone());
+        mon.begin_persisted_tx(&tx, TxRecoveryManifest::default())
+            .await
+            .unwrap();
+        mon.start_refresh_tx(&tx);
+        let waiter = tokio::spawn({
+            let mon = mon.clone();
+            async move { mon.await_tx_final(&tx).await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        (mon, owner, waiter)
+    }
+
+    /// Checks that the local waiter of `tx` ends with an abort, although the
+    /// stored record of `tx` is still pending.
+    async fn assert_local_waiter_sees_an_abort(
+        owner: &TestCtx,
+        waiter: tokio::task::JoinHandle<TxFinalStatus>,
+        tx: TxId,
+    ) {
+        let stored = owner
+            .tx_records
+            .commit_status_at(&tx, Requirement::ANY)
+            .await
+            .unwrap();
+        assert_eq!(stored.status(), Some(TxCommitStatus::Pending));
+        // A waiter for a local owner has no poll, so only the close can wake
+        // it, and any timeout shows that it did.
+        let status = tokio::time::timeout(Duration::from_millis(1), waiter)
+            .await
+            .expect("the close must wake the local waiter");
+        assert_eq!(status.unwrap(), TxFinalStatus::Aborted);
+    }
+
+    // Regression: an older local transaction wounds a local owner, and the
+    // wound write fails with a definite error. The owner cannot commit any
+    // more, so its local waiters treat it as aborted. Before, they waited for
+    // a final status that nothing in this instance would learn, while another
+    // instance could wound the owner and take its locks.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_wound_of_a_local_owner_aborts_it_for_local_waiters() {
+        let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let backend = HookBackend::new(memory);
+        let tx = tx_id(b"failed-local-wound");
+        let (mon, owner, waiter) = local_owner_with_a_waiter(&backend, tx).await;
+        backend.set_before(move |operation| {
+            let reject = is_final_record_write(operation, tx);
+            Box::pin(async move {
+                if reject {
+                    return Err(BackendError::other("injected rejection"));
+                }
+                Ok(())
+            }) as HookFuture
+        });
+
+        assert!(mon.preempt_tx(&tx).await.is_err());
+        assert_local_waiter_sees_an_abort(&owner, waiter, tx).await;
+        assert_eq!(mon.known_final_status(&tx), Some(TxCommitStatus::Aborted));
+    }
+
+    // Regression: a wound of a local owner is cancelled before it settles, as
+    // the deadlock timeout of lock acquisition does. The local waiters treat
+    // the owner as aborted, as after a failed wound.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_wound_of_a_local_owner_aborts_it_for_local_waiters() {
+        let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let backend = HookBackend::new(memory);
+        let tx = tx_id(b"cancelled-local-wound");
+        let (mon, owner, waiter) = local_owner_with_a_waiter(&backend, tx).await;
+        backend.set_before(move |operation| {
+            let hold = is_final_record_write(operation, tx);
+            Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }) as HookFuture
+        });
+
+        let mut wound = Box::pin(mon.preempt_tx(&tx));
+        assert!(futures::poll!(&mut wound).is_pending());
+        drop(wound);
+        assert_local_waiter_sees_an_abort(&owner, waiter, tx).await;
+    }
+
+    // An owner whose commit write started can still commit, so a wound does
+    // not abort it for local waiters.
+    #[tokio::test(start_paused = true)]
+    async fn a_wound_during_the_commit_write_does_not_abort_the_owner_locally() {
+        let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let backend = HookBackend::new(memory);
+        let tx = tx_id(b"wounded-while-committing");
+        let (mon, _owner) = new_test_monitor(backend.clone());
+        mon.begin_persisted_tx(&tx, TxRecoveryManifest::default())
+            .await
+            .unwrap();
+        backend.set_before(move |operation| {
+            let hold = is_final_record_write(operation, tx);
+            Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }) as HookFuture
+        });
+
+        let mut commit = Box::pin(commit_with_a_lock(&mon, tx));
+        assert!(futures::poll!(&mut commit).is_pending());
+        let mut wound = Box::pin(mon.preempt_tx(&tx));
+        assert!(futures::poll!(&mut wound).is_pending());
+        assert_eq!(mon.known_final_status(&tx), None);
     }
 
     #[tokio::test(start_paused = true)]

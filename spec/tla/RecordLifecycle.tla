@@ -236,7 +236,7 @@ InitOwner ==
      writeMayLand |-> FALSE,    \* CommitAttempts::write_may_land
      commitCreateMayLand |-> FALSE, \* OwnerLifecycle::commit_create_may_land
      recSt |-> "Other",         \* OwnerRecordState
-     knownFinal |-> FALSE,      \* The instance knows an abort-side status.
+     knownFinal |-> FALSE,      \* The instance knows an abort-side status, or that the identity cannot commit.
      trans |-> "none",
      outcome |-> "none"]
 
@@ -375,6 +375,14 @@ KnowFinal(o, r) ==
     [o EXCEPT !.knownFinal = @ \/ r.st \in AbortSide,
               !.recSt = IF r.st \in {"Wounded", "BlindWounded"} THEN r.st ELSE @,
               !.admission = IF r.st \in FinalStatuses THEN "closed" ELSE @]
+
+\* OwnedTxRuntime::cannot_commit: a close before the commit write makes the
+\* identity aborted for its own instance, because begin_commit_write refuses it
+\* now. Its record can still be pending.
+\* @type: ($own) => $own;
+CloseKnown(o) ==
+    [o EXCEPT !.admission = "closed",
+              !.knownFinal = @ \/ o.commitWrite = "NotStarted"]
 
 \* OwnerRetirementProof
 \* @type: ($own) => Str;
@@ -762,8 +770,8 @@ OwnerClose(t) ==
                  ELSE IF retired /\ CommitFenced(o) THEN "Acknowledge" ELSE "EnsureWounded"
     IN
     /\ o.pc = "abort"
-    /\ SetOwn(t, [o EXCEPT !.pc = IF trans = "PreserveCommit" THEN "done" ELSE "abortStep",
-                           !.trans = trans, !.admission = "closed"])
+    /\ SetOwn(t, [CloseKnown(o) EXCEPT !.pc = IF trans = "PreserveCommit" THEN "done" ELSE "abortStep",
+                                     !.trans = trans])
     /\ StopRefresh(t)
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, pre, peer, gc, hist, env, rd, hp>>
 
@@ -811,7 +819,7 @@ PreClose(t) ==
     /\ pre[t].pc = "idle"
     /\ Engaged(o)
     /\ o.admission = "open"
-    /\ SetOwn(t, [o EXCEPT !.admission = "closed"])
+    /\ SetOwn(t, CloseKnown(o))
     /\ pre' = [pre EXCEPT ![t].pc = "step", ![t].trans = trans]
     /\ StopRefresh(t)
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, peer, gc, hist, env, rd, hp>>
