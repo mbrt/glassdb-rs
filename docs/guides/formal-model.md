@@ -32,8 +32,8 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of
 each run, with the counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 25 minutes on 22 cores. The base configs
-take most of it.
+The full suite takes about 70 minutes on 22 cores. The base configs
+take most of it, and `BackupInstantMixed` alone takes about 30 minutes.
 
 ## What the model contains
 
@@ -330,7 +330,8 @@ lifecycle. Three transactions run on two leaves while a backup marks the
 leaves, commits its instant identity, and copies each leaf. Each config picks
 one of three scenarios: `chain` (a locked writer, a read-only transaction,
 and a direct commit), `anti` (two locked writers and a reader), and `mixed`
-(two locked writers and a direct commit on one leaf).
+(two locked writers and a direct commit on one leaf). A config of this model
+names the module with a `\* module: BackupInstant` line.
 
 | Invariant | What it states |
 | --- | --- |
@@ -343,20 +344,30 @@ and a direct commit), `anti` (two locked writers and a reader), and `mixed`
 | `MutantBackupInstantCheckBeforeLocks` | A locked writer reads the status after its locks. | `InstantIsPrefix` |
 | `MutantBackupInstantDirectBeforeInstant` | A direct commit on a marked leaf takes the locked commit before the instant. | `InstantIsPrefix` |
 | `MutantBackupInstantNoInstantBody` | The first change after the instant keeps the instant body. | `CopyMatchesInstant` |
+| `MutantBackupInstantNoBodySequence` | The path of an instant body has the sequence of the revision that it holds. | `CopyMatchesInstant` |
 
-`ReachBackupInstantInstantBody` and `ReachBackupInstantPostWriter` show that
-the base configs reach an instant body and a writer after the instant. A
-config of this model names it with a `\* module: BackupInstant` line.
+`ReachBackupInstantInstantBody`, `ReachBackupInstantPostWriter`, and
+`ReachBackupInstantStaleBody` show that the base configs reach an instant body,
+a writer after the instant, and an instant body that a writer created from a
+stale revision, on a leaf whose mark names another body.
+
+A writer creates the instant body as its own object, from a revision of the
+leaf that it loaded (`Load`, `CreateBody`), and then its CAS expects that
+revision and puts its sequence on the mark (`KeepBody`). The CAS keeps the body when its
+instance knows that the instant committed, also for a writer before the
+instant. A load can come from
+any time after the mark, as a cached load in the code does. A leaf mark is one
+CAS in a round of the leaf coordinator, so `Mark` is one atomic change of the
+leaf.
 
 Each backend call is atomic and its reply arrives. A failed transaction does
 not replay, and locks are taken in key order, so the model has no wound-wait.
-The model has no splits, creates, removal of marks, in-doubt CASes, or GC. It follows no code
-yet, so `coverage.txt` does not list it.
+The model has no splits, creates, removal of marks, in-doubt CASes, or GC.
 
 ## Drift check
 
-`spec/tla/coverage.txt` lists the files and the functions that the model
-follows, and the sync commit: the last commit where the model was checked
+`spec/tla/coverage.txt` lists the files and the functions that the two models
+follow, and the sync commit: the last commit where the model was checked
 against that code. `hack/tla/drift.sh` lists the changes to those functions
 since the sync commit, or between two commits:
 
