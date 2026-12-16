@@ -593,11 +593,11 @@ async fn run_cell(
             crate::progress::debug!(
                 "  backup marked {} leaves in {}ms",
                 stats.leaves,
-                stats.mark.as_millis()
+                stats.freeze.as_millis()
             );
             Some(BackupResult {
                 start_ms: start.as_secs_f64() * 1000.0,
-                mark_ms: stats.mark.as_secs_f64() * 1000.0,
+                mark_ms: stats.freeze.as_secs_f64() * 1000.0,
                 duration_ms: stats.duration.as_secs_f64() * 1000.0,
                 leaves: stats.leaves,
                 collections: stats.collections,
