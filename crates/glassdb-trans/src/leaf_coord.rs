@@ -820,8 +820,10 @@ impl CasWorker {
             // membership lock (ADR-077), and the transaction never commits. So
             // the round stages no member of it that adds holders.
             // Proof: stable fact (transaction lifecycle). A final record never
-            // becomes pending again. A final status that this instance does
-            // not know yet only leaves the member to resolve as before.
+            // becomes pending again. Or stable fact (closed owner): a local
+            // owner that cannot commit stays unable to commit. A final status
+            // that this instance does not know yet only leaves the member to
+            // resolve as before.
             if member.policy.adds_holders()
                 && matches!(
                     self.core.tmon.known_final_status(tx),
