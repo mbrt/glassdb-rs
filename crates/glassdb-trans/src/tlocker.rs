@@ -42,7 +42,7 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, WriteOp};
-use crate::backup_marks::{KnownSide, LeafMarked, MarkIds, MarkLeaf};
+use crate::backup_marks::{KnownSide, MarkIds};
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
@@ -1251,20 +1251,6 @@ impl Locker {
 }
 
 impl KeyLocker {
-    /// Puts the backup mark of `ids` on the leaf at `path`, in the CAS rounds
-    /// of the writers of the leaf (ADR-126). The mark replaces the mark
-    /// `ended` of another backup, which the caller read as ended.
-    pub(crate) async fn mark(
-        &self,
-        path: &ObjectPath,
-        ids: &MarkIds,
-        ended: Option<MarkIds>,
-    ) -> Result<LeafMarked, TransError> {
-        self.coord
-            .coordinate(MarkLeaf::new(path.clone(), *ids, ended))
-            .await
-    }
-
     /// Acquires the locks of the identity of `admission` while resolving
     /// predicate-lock coverage against the supplied pre-lock requirement
     /// barrier.

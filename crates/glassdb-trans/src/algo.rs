@@ -37,7 +37,7 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, WriteOp};
-use crate::backup_marks::{LeafMarker, MarkRules, MarkState};
+use crate::backup_marks::{BackupMarks, LeafMarker, MarkState};
 use crate::collection_commit::{
     CollectionCommit, CollectionHandleState, CollectionReservations, IdentityCollectionResources,
 };
@@ -430,6 +430,7 @@ pub struct Algo {
     /// Marks the leaves of a collection that a commit creates while a backup
     /// marks.
     marker: LeafMarker,
+    marks: BackupMarks,
     retirement: Arc<IdentityRetirement>,
     // Weak so a captured `Algo` clone inside a spawned retirement task does not
     // keep [`Background`] alive past DB shutdown.
@@ -459,6 +460,7 @@ impl Algo {
         structural_hints: StructuralHintSink,
         landed_splits: LandedSplits,
         marker: LeafMarker,
+        marks: BackupMarks,
     ) -> Self {
         let direct_commit = DirectCommit::new(
             router,
@@ -487,6 +489,7 @@ impl Algo {
             collection_reservation_limit,
             collection_commit,
             marker,
+            marks,
             retirement,
             background,
         }
@@ -1162,7 +1165,7 @@ impl Algo {
         tx: &Handle,
         locked: &LockedTx,
     ) -> Result<Option<TxId>, TransError> {
-        let rules = MarkRules::new(&self.mon);
+        let rules = &self.marks;
         let records = self
             .locker
             .collections()

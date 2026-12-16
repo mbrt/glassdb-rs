@@ -143,6 +143,7 @@ async fn coord_and_monitor_over_config(
         foundation.yield_requests.clone(),
         key_state,
         mon.clone(),
+        foundation.marks.clone(),
         config,
         hinter,
     );

@@ -99,6 +99,7 @@ async fn new_test_locker_with_window(
         foundation.yield_requests.clone(),
         key_state,
         mon.clone(),
+        foundation.marks.clone(),
         CoordinatorConfig {
             batching_window,
             node_size_policy: policy,
@@ -121,6 +122,7 @@ async fn new_test_locker_with_window(
             tx_records,
             timeline.clone(),
             mon.clone(),
+            foundation.marks.clone(),
             RetrySchedule::default(),
         ),
         mon.clone(),

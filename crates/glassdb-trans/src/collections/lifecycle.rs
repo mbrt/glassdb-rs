@@ -14,7 +14,7 @@ use glassdb_storage::{
 };
 
 use super::{CollectionChange, CollectionOp};
-use crate::backup_marks::{MarkIds, MarkRules, MarkState};
+use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
 use crate::error::TransError;
 use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::monitor::{Monitor, TxFinalStatus};
@@ -44,6 +44,7 @@ pub struct CollectionLifecycle {
     nodes: NodeStore,
     yield_requests: YieldRequestStore,
     monitor: Monitor,
+    marks: BackupMarks,
     timeline: Timeline,
     retry: RetrySchedule,
     // A drop must outlive every pre-existing topology participant before its
@@ -53,11 +54,13 @@ pub struct CollectionLifecycle {
 
 impl CollectionLifecycle {
     /// Creates collection lifecycle access over the shared stores.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         records: CollectionStore,
         nodes: NodeStore,
         yield_requests: YieldRequestStore,
         monitor: Monitor,
+        marks: BackupMarks,
         timeline: Timeline,
         retry: RetrySchedule,
         topology: Arc<dyn TopologySettler>,
@@ -67,6 +70,7 @@ impl CollectionLifecycle {
             nodes,
             yield_requests,
             monitor,
+            marks,
             timeline,
             retry,
             topology,
@@ -229,7 +233,6 @@ impl CollectionLifecycle {
         collections: &[CollectionAddress],
         requirement: Requirement,
     ) -> Result<u64, TransError> {
-        let rules = MarkRules::new(&self.monitor);
         for collection in collections {
             let observed = self
                 .records
@@ -238,7 +241,7 @@ impl CollectionLifecycle {
             let Some(mark) = observed.value().and_then(|record| record.backup_mark()) else {
                 continue;
             };
-            if rules.refreshed(&MarkIds::of(mark)).await? != MarkState::Ended {
+            if self.marks.refreshed(&MarkIds::of(mark)).await? != MarkState::Ended {
                 return Err(TransError::Retry);
             }
         }

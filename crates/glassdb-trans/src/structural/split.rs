@@ -53,9 +53,8 @@ use glassdb_storage::{
 };
 use tokio::sync::watch;
 
-use crate::backup_marks::{InstantBodies, KnownSide};
+use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::error::TransError;
-use crate::monitor::Monitor;
 
 use super::candidates::{CandidateCause, MaintenanceCandidates};
 use super::change::{Applied, ParentRoute, Prepared};
@@ -68,7 +67,7 @@ use super::stats::Stats;
 #[derive(Clone)]
 pub(super) struct Splitter {
     nodes: NodeStore,
-    mon: Monitor,
+    marks: BackupMarks,
     router: TreeRouter,
     timeline: Timeline,
     // Receives the split outputs that are still over their soft cap.
@@ -183,7 +182,7 @@ impl Splitter {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         nodes: NodeStore,
-        mon: Monitor,
+        marks: BackupMarks,
         router: TreeRouter,
         timeline: Timeline,
         candidates: MaintenanceCandidates,
@@ -195,7 +194,7 @@ impl Splitter {
     ) -> Self {
         Self {
             nodes,
-            mon,
+            marks,
             router,
             timeline,
             candidates,
@@ -546,7 +545,7 @@ impl Splitter {
             return Ok(());
         };
         let mut locks = kept_on.locks().clone();
-        InstantBodies::new(&self.mon, self.nodes.instant_bodies())
+        self.marks
             .prepare_node(
                 observation.path(),
                 observed,

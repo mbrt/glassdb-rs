@@ -15,20 +15,19 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use glassdb_concurr::{RetrySchedule, probe, rt};
-use glassdb_data::{CollectionAddress, InstantObject, ObjectPath, TxId};
+use glassdb_data::{CollectionAddress, DbPrefix, InstantObject, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    BackupMark, CollectionRecord, InstantBody, InstantBodyStore, LeafObservation, Node, NodeLocks,
-    NodeStore, Requirement, StorageError, Timeline,
+    BackupMark, BackupRegistryStore, CollectionRecord, InstantBody, InstantBodyStore,
+    LeafObservation, Node, NodeLocks, NodeStore, Requirement, StorageError, Timeline,
 };
 
 use crate::error::TransError;
 use crate::leaf_coord::{
-    CoordinatedOutcome, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx, StageAdmission,
-    StagedLeaf, Step,
+    CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
+    StageAdmission, StagedLeaf, Step,
 };
 use crate::monitor::Monitor;
-use crate::tlocker::Locker;
 
 /// The identities that a mark names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,15 +76,32 @@ impl KnownSide {
     }
 }
 
-/// The rules of backup marks for the writers of one database instance.
-#[derive(Clone, Copy)]
-pub(crate) struct MarkRules<'a> {
-    monitor: &'a Monitor,
+/// The backup marks of one database instance: what a mark means for a
+/// writer, and the instant bodies that writers keep (ADR-126).
+#[derive(Clone)]
+pub(crate) struct BackupMarks {
+    monitor: Monitor,
+    bodies: InstantBodyStore,
+    registry: BackupRegistryStore,
+    db_prefix: DbPrefix,
+    timeline: Timeline,
 }
 
-impl<'a> MarkRules<'a> {
-    pub(crate) fn new(monitor: &'a Monitor) -> Self {
-        Self { monitor }
+impl BackupMarks {
+    pub(crate) fn new(
+        monitor: Monitor,
+        bodies: InstantBodyStore,
+        registry: BackupRegistryStore,
+        db_prefix: DbPrefix,
+        timeline: Timeline,
+    ) -> Self {
+        Self {
+            monitor,
+            bodies,
+            registry,
+            db_prefix,
+            timeline,
+        }
     }
 
     /// Returns what this instance knows of the mark `ids`, without I/O.
@@ -128,7 +144,22 @@ impl<'a> MarkRules<'a> {
         if self.monitor.known_final_status(&ids.copy).is_some() {
             return Ok(false);
         }
-        self.monitor.backup_listed(&ids.copy).await
+        self.listed(&ids.copy).await
+    }
+
+    /// Reports whether a mark can name an identity of the backup of the copy
+    /// identity `copy`: the registry lists the backup from before its first
+    /// mark until the instant of a later backup replaces its marks.
+    pub(crate) async fn listed(&self, copy: &TxId) -> Result<bool, TransError> {
+        // Barrier: fresh state. The registry lists a backup before its first
+        // mark, and a stale state can miss the entry.
+        let requirement = Requirement::after(self.timeline.currentness_barrier());
+        // The box hides the type of the registry read. Without it, the futures
+        // of a commit nest too deep for the compiler to prove that they are
+        // `Send`.
+        let registry =
+            futures::FutureExt::boxed(self.registry.read(&self.db_prefix, requirement)).await?;
+        Ok(registry.lists(copy))
     }
 
     /// Returns the state of the mark `ids`. It reads at a fresh barrier the
@@ -224,6 +255,22 @@ impl<'a> MarkRules<'a> {
     }
 }
 
+// Fixture: backup marks over the stores of a unit test.
+#[cfg(test)]
+pub(crate) fn marks_fixture(
+    monitor: &Monitor,
+    objects: &glassdb_storage::CachedStore,
+    timeline: &Timeline,
+) -> BackupMarks {
+    BackupMarks::new(
+        monitor.clone(),
+        InstantBodyStore::new(objects.clone()),
+        BackupRegistryStore::new(objects.clone()),
+        DbPrefix::try_from("db").unwrap(),
+        timeline.clone(),
+    )
+}
+
 /// What a CAS does with the mark of the object that it changes.
 enum MarkChange {
     /// It leaves the mark as it is.
@@ -234,21 +281,7 @@ enum MarkChange {
     KeepInstantBody(MarkIds),
 }
 
-/// Keeps the instant bodies of the objects that writers change after a backup
-/// instant (ADR-126).
-pub(crate) struct InstantBodies<'a> {
-    rules: MarkRules<'a>,
-    store: &'a InstantBodyStore,
-}
-
-impl<'a> InstantBodies<'a> {
-    pub(crate) fn new(monitor: &'a Monitor, store: &'a InstantBodyStore) -> Self {
-        Self {
-            rules: MarkRules::new(monitor),
-            store,
-        }
-    }
-
+impl BackupMarks {
     /// Prepares the mark in `locks` for a CAS of the node at `path` that
     /// expects `observed`. It removes a mark that has no effect. If the CAS
     /// changes values after the backup instant, it creates the instant body
@@ -267,7 +300,7 @@ impl<'a> InstantBodies<'a> {
         let Some(mark) = locks.backup_mark().copied() else {
             return Ok(());
         };
-        let ids = match self.rules.decide(&mark, changes_values, writers).await? {
+        let ids = match self.decide(&mark, changes_values, writers).await? {
             MarkChange::Keep => return Ok(()),
             MarkChange::Remove => {
                 locks.remove_backup_mark(mark.instant());
@@ -313,7 +346,7 @@ impl<'a> InstantBodies<'a> {
             return Ok(());
         };
         let changes_values = !record.children().eq(observed.children());
-        let ids = match self.rules.decide(&mark, changes_values, writers).await? {
+        let ids = match self.decide(&mark, changes_values, writers).await? {
             MarkChange::Keep => return Ok(()),
             MarkChange::Remove => {
                 record.remove_backup_mark(mark.instant());
@@ -348,8 +381,7 @@ impl<'a> InstantBodies<'a> {
         path: ObjectPath,
         body: InstantBody,
     ) -> Result<bool, TransError> {
-        let (created, ended) =
-            futures::join!(self.store.create(path, body), self.rules.copy_ended(ids));
+        let (created, ended) = futures::join!(self.bodies.create(path, body), self.copy_ended(ids));
         created?;
         Ok(!ended?)
     }
@@ -400,9 +432,7 @@ impl MemberPolicy for MarkLeaf {
             }
             // Only one copy runs at a time, so the copy of an old mark ended
             // unless another backup runs. The caller reads its status.
-            if self.ended != Some(found)
-                && MarkRules::new(ctx.tmon).known(&found) != MarkState::Ended
-            {
+            if self.ended != Some(found) && ctx.marks.known(&found) != MarkState::Ended {
                 return Ok(Step::Skip {
                     outcome: MemberOutcome::Conflict,
                 });
@@ -511,7 +541,8 @@ const MARK_ATTEMPTS: u32 = 8;
 #[derive(Clone)]
 pub(crate) struct LeafMarker {
     nodes: NodeStore,
-    locker: Locker,
+    coord: LeafCoordinator,
+    marks: BackupMarks,
     monitor: Monitor,
     timeline: Timeline,
     retry: RetrySchedule,
@@ -520,14 +551,16 @@ pub(crate) struct LeafMarker {
 impl LeafMarker {
     pub(crate) fn new(
         nodes: NodeStore,
-        locker: Locker,
+        coord: LeafCoordinator,
+        marks: BackupMarks,
         monitor: Monitor,
         timeline: Timeline,
         retry: RetrySchedule,
     ) -> Self {
         Self {
             nodes,
-            locker,
+            coord,
+            marks,
             monitor,
             timeline,
             retry,
@@ -583,7 +616,7 @@ impl LeafMarker {
             }
         };
         let wait = self.monitor.holder_wait().of(&ids.copy);
-        let rules = MarkRules::new(&self.monitor);
+        let rules = &self.marks;
         let mut backoff = self.retry.backoff();
         let mut failures = 0;
         // Proof: conditional mutation for a mark. A cached index node or
@@ -607,7 +640,11 @@ impl LeafMarker {
             // Barrier: fresh state (a mark, a holder, or a split that the last
             // load can miss).
             requirement = Requirement::after(self.timeline.currentness_barrier());
-            let marked = match self.locker.keys().mark(path, ids, ended).await {
+            let marked = match self
+                .coord
+                .coordinate(MarkLeaf::new(path.clone(), *ids, ended))
+                .await
+            {
                 Ok(marked) => marked,
                 // A merge or a drop deleted the node after the load. The node
                 // that absorbed its keys, or nothing, is linked.
@@ -670,7 +707,7 @@ mod tests {
     use crate::retry_timing::RetryTiming;
 
     struct Ctx {
-        monitor: Monitor,
+        marks: BackupMarks,
         tx_records: TxRecordStore,
         registry: BackupRegistryStore,
         _background: Arc<Background>,
@@ -685,18 +722,25 @@ mod tests {
             None,
         );
         let registry = BackupRegistryStore::new(objects.clone());
-        let tx_records = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
+        let tx_records = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
             tx_records.clone(),
-            timeline,
+            timeline.clone(),
             Arc::downgrade(&background),
             RetryTiming::uniform(RetrySchedule::default()),
             ProtocolTiming::default(),
             GcHints::default(),
         );
-        Ctx {
+        let marks = BackupMarks::new(
             monitor,
+            InstantBodyStore::new(objects),
+            registry.clone(),
+            DbPrefix::try_from("db").unwrap(),
+            timeline,
+        );
+        Ctx {
+            marks,
             tx_records,
             registry,
             _background: background,
@@ -744,7 +788,7 @@ mod tests {
         store(&ctx, new.copy, TxCommitStatus::Pending).await;
         list(&ctx, old.copy).await;
         list(&ctx, new.copy).await;
-        let rules = MarkRules::new(&ctx.monitor);
+        let rules = &ctx.marks;
         // The instance learns that the old instant committed, but it does
         // not read the old copy.
         assert!(rules.instant_committed(&old).await.unwrap());
@@ -767,7 +811,7 @@ mod tests {
             instant: id(1),
             copy: id(2),
         };
-        let rules = MarkRules::new(&ctx.monitor);
+        let rules = &ctx.marks;
 
         assert!(rules.copy_ended(&ids).await.unwrap());
         assert!(!rules.instant_committed(&ids).await.unwrap());

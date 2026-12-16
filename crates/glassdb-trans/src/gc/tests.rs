@@ -307,6 +307,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         foundation.yield_requests.clone(),
         key_state,
         mon.clone(),
+        foundation.marks.clone(),
         crate::leaf_coord::CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -326,6 +327,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             tx_records.clone(),
             timeline.clone(),
             mon.clone(),
+            foundation.marks.clone(),
             RetrySchedule::default(),
         ),
         mon.clone(),
@@ -334,7 +336,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
     );
     // The monitor reports wounds to the same hints that this GC drains.
     let hints = foundation.gc_hints.clone();
-    let registry = BackupRegistryStore::new(foundation.objects.clone());
+    let registry = foundation.backup_registry.clone();
     let gc = Gc::new(
         tx_records.clone(),
         nodes.clone(),
@@ -352,6 +354,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             nodes.clone(),
             foundation.yield_requests.clone(),
             mon.clone(),
+            foundation.marks.clone(),
             timeline.clone(),
             RetrySchedule::default(),
             Arc::new(UnexpectedTopologySettler),
@@ -367,6 +370,16 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             nodes.clone(),
             tx_records.clone(),
             registry.clone(),
+            foundation.instant_bodies.clone(),
+            foundation.marks.clone(),
+            crate::backup_marks::LeafMarker::new(
+                nodes.clone(),
+                coord.clone(),
+                foundation.marks.clone(),
+                mon.clone(),
+                timeline.clone(),
+                RetrySchedule::default(),
+            ),
             locker.clone(),
             mon.clone(),
             timeline.clone(),
@@ -1748,6 +1761,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
         owner.yield_requests.clone(),
         KeyStateResolver::new(owner.monitor.clone()),
         owner.monitor.clone(),
+        owner.marks.clone(),
         crate::leaf_coord::CoordinatorConfig::default(),
         Arc::new(NoStructuralHints),
     );
@@ -1767,6 +1781,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
             owner.tx_records.clone(),
             owner.timeline.clone(),
             owner.monitor.clone(),
+            owner.marks.clone(),
             RetrySchedule::default(),
         ),
         owner.monitor.clone(),
@@ -1935,6 +1950,7 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
         owner.tx_records.clone(),
         owner.timeline.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         RetrySchedule::default(),
     ));
     let id = tx(83);
@@ -2254,6 +2270,7 @@ async fn committed_directory_removal_does_not_prove_other_records_clear() {
             owner.tx_records.clone(),
             owner.timeline.clone(),
             owner.monitor.clone(),
+            owner.marks.clone(),
             RetrySchedule::default(),
         ));
         let id = tx(84);
@@ -2384,6 +2401,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         owner.tx_records.clone(),
         owner.timeline.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         RetrySchedule::default(),
     ));
     let lifecycle = CollectionLifecycle::new(
@@ -2391,6 +2409,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         owner.nodes.clone(),
         owner.yield_requests.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         owner.timeline.clone(),
         RetrySchedule::default(),
         Arc::new(UnexpectedTopologySettler),
@@ -2942,6 +2961,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         owner.nodes.clone(),
         owner.yield_requests.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         owner.timeline.clone(),
         RetrySchedule::default(),
         Arc::new(UnexpectedTopologySettler),
@@ -2951,6 +2971,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         owner.tx_records.clone(),
         owner.timeline.clone(),
         owner.monitor.clone(),
+        owner.marks.clone(),
         RetrySchedule::default(),
     ));
     let target = CollectionAddress::new("db", CollectionId::from_bytes([37; 16]));

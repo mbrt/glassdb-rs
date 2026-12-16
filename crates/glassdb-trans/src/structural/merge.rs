@@ -14,7 +14,7 @@ use glassdb_storage::{
     NodeSizePolicy, NodeStore, Requirement, StorageError, Timeline, TreeRouter,
 };
 
-use crate::backup_marks::{MarkIds, MarkRules, MarkState};
+use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
@@ -52,6 +52,7 @@ pub(super) struct Merger {
     router: TreeRouter,
     timeline: Timeline,
     mon: Monitor,
+    marks: BackupMarks,
     // The limits of nodes, which every topology policy keeps.
     sizes: NodeSizePolicy,
     decisions: Arc<dyn TopologyDecisions>,
@@ -91,6 +92,7 @@ impl Merger {
         router: TreeRouter,
         timeline: Timeline,
         mon: Monitor,
+        marks: BackupMarks,
         sizes: NodeSizePolicy,
         decisions: Arc<dyn TopologyDecisions>,
         stats: Arc<Stats>,
@@ -102,6 +104,7 @@ impl Merger {
             router,
             timeline,
             mon,
+            marks,
             sizes,
             decisions,
             stats,
@@ -377,9 +380,7 @@ impl Merger {
         let Some(mark) = node.locks().backup_mark() else {
             return Ok(false);
         };
-        let state = MarkRules::new(&self.mon)
-            .refreshed(&MarkIds::of(mark))
-            .await?;
+        let state = self.marks.refreshed(&MarkIds::of(mark)).await?;
         Ok(state != MarkState::Ended)
     }
 

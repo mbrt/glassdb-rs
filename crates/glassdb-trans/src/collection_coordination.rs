@@ -14,7 +14,7 @@ use glassdb_storage::{
     Observation, Requirement, StorageError, Timeline,
 };
 
-use crate::backup_marks::{InstantBodies, KnownSide, MarkIds};
+use crate::backup_marks::{BackupMarks, KnownSide, MarkIds};
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::HolderWait;
@@ -119,6 +119,7 @@ pub(crate) struct CollectionStateResolver {
     transactions: TxRecordStore,
     timeline: Timeline,
     monitor: Monitor,
+    marks: BackupMarks,
     retry: RetrySchedule,
 }
 
@@ -417,6 +418,7 @@ impl CollectionStateResolver {
         transactions: TxRecordStore,
         timeline: Timeline,
         monitor: Monitor,
+        marks: BackupMarks,
         retry: RetrySchedule,
     ) -> Self {
         Self {
@@ -424,6 +426,7 @@ impl CollectionStateResolver {
             transactions,
             timeline,
             monitor,
+            marks,
             retry,
         }
     }
@@ -598,7 +601,7 @@ impl CollectionStateResolver {
                     if let Some(observed) = observed {
                         // The first change of the children after the backup
                         // instant keeps the instant body (ADR-126).
-                        InstantBodies::new(&self.monitor, self.records.instant_bodies())
+                        self.marks
                             .prepare_record(
                                 parent,
                                 &observed,
@@ -804,7 +807,7 @@ mod tests {
             None,
         );
         let records = CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN);
-        let transactions = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
+        let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
             transactions.clone(),
@@ -814,11 +817,13 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );
+        let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,
             timeline,
             monitor,
+            marks,
             RetrySchedule::default(),
         );
         (StandaloneCollectionLocker::new(state), records, background)
@@ -943,6 +948,7 @@ mod tests {
             local.tx_records.clone(),
             local.timeline.clone(),
             local.monitor.clone(),
+            local.marks.clone(),
             RetrySchedule::default(),
         );
         let resolved = resolver
@@ -1281,6 +1287,7 @@ mod tests {
             local.tx_records.clone(),
             local.timeline.clone(),
             local.monitor.clone(),
+            local.marks.clone(),
             RetrySchedule::default(),
         ));
 
@@ -1303,7 +1310,7 @@ mod tests {
         let timeline = Timeline::new();
         let objects = CachedStore::new(backend, 1 << 20, timeline.clone(), None);
         let records = CollectionStore::new(objects.clone(), NonZeroUsize::MIN);
-        let transactions = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
+        let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
             transactions.clone(),
@@ -1313,11 +1320,13 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc::GcHints::default(),
         );
+        let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,
             timeline.clone(),
             monitor.clone(),
+            marks,
             RetrySchedule::default(),
         );
         Instance {

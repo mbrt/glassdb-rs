@@ -1435,22 +1435,6 @@ impl Monitor {
         Ok(self.resolve_tx_status_at(tid, requirement).await?.status())
     }
 
-    /// Reports whether the backup registry lists the copy identity `copy`, at
-    /// a fresh barrier. The registry lists a backup from before its first mark
-    /// until a later backup instant replaced its marks, and GC keeps the
-    /// records of its identities while it is listed (ADR-126).
-    pub(crate) async fn backup_listed(&self, copy: &TxId) -> Result<bool, TransError> {
-        // The box hides the type of the registry read. Without it, the futures
-        // of a commit nest too deep for the compiler to prove that they are
-        // `Send`.
-        let read = futures::FutureExt::boxed(
-            self.inner
-                .tx_records
-                .backup_listed(copy, self.current_requirement()),
-        );
-        Ok(read.await?)
-    }
-
     /// Returns the final status of `tid` if this database instance already
     /// knows it, without backend I/O. `None` does not mean that the identity
     /// is live.

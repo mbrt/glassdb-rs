@@ -28,7 +28,7 @@ fn new_catalog() -> (
     );
     let records = CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN);
     let background = Arc::new(Background::new());
-    let transactions = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
+    let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
     let monitor = Monitor::with_config(
         transactions.clone(),
         timeline.clone(),
@@ -37,11 +37,13 @@ fn new_catalog() -> (
         crate::monitor::ProtocolTiming::default(),
         crate::gc::GcHints::default(),
     );
+    let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
     let state = CollectionStateResolver::new(
         records.clone(),
         transactions,
         timeline.clone(),
         monitor.clone(),
+        marks,
         RetrySchedule::default(),
     );
     let catalog = CollectionCatalog::new(state, timeline.clone());

@@ -25,6 +25,11 @@ impl BackupRegistry {
         self.copy_identities.iter()
     }
 
+    /// Returns whether the registry lists the copy identity `copy`.
+    pub fn lists(&self, copy: &TxId) -> bool {
+        self.copy_identities.contains(copy)
+    }
+
     /// Returns whether the registry lists no copy identity.
     pub fn is_empty(&self) -> bool {
         self.copy_identities.is_empty()

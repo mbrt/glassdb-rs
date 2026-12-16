@@ -19,7 +19,6 @@ use crate::cached_store::{
     Observation, Requirement, Sequenced,
 };
 use crate::error::StorageError;
-use crate::instant_body_store::InstantBodyStore;
 use crate::lock::SharedExclusiveLock;
 use crate::wire_id::{decode_id, decode_optional_id};
 
@@ -343,7 +342,6 @@ pub struct CollectionStore {
     records: crate::cached_store::TypedCachedStore<CollectionRecord>,
     /// The bound on the parallel checks of one batch of records.
     parallelism: NonZeroUsize,
-    instant_bodies: InstantBodyStore,
 }
 
 impl CollectionStore {
@@ -381,14 +379,7 @@ impl CollectionStore {
         CollectionStore {
             records: objects.typed(),
             parallelism,
-            instant_bodies: InstantBodyStore::new(objects),
         }
-    }
-
-    /// Returns the store of the states of records at backup instants
-    /// (ADR-126).
-    pub fn instant_bodies(&self) -> &InstantBodyStore {
-        &self.instant_bodies
     }
 
     /// Adds retained record observations to a cut search (ADR-097).

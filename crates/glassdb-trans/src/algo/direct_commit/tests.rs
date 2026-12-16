@@ -32,6 +32,7 @@ async fn resolve_step(
     let ctx = ResolveCtx {
         key_state: &key_state,
         tmon: &tctx.tmon,
+        marks: &tctx.marks,
         requirement: Requirement::ANY,
         cause,
     };

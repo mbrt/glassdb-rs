@@ -17,7 +17,6 @@ use crate::cached_store::{
     ObservationCheck, Requirement, Sequenced,
 };
 use crate::error::StorageError;
-use crate::instant_body_store::InstantBodyStore;
 use crate::leaf::LeafBody;
 use crate::lock::LockType;
 use crate::node::{Node, NodeLocks};
@@ -37,7 +36,6 @@ pub struct NodeStore {
     nodes: crate::cached_store::TypedCachedStore<Node>,
     parallelism: NonZeroUsize,
     reads: NodeReads,
-    instant_bodies: InstantBodyStore,
 }
 
 /// Reads B-link nodes, and never writes them. Routing reads through it.
@@ -306,13 +304,7 @@ impl NodeStore {
             },
             nodes,
             parallelism,
-            instant_bodies: InstantBodyStore::new(objects),
         }
-    }
-
-    /// Returns the store of the states of nodes at backup instants (ADR-126).
-    pub fn instant_bodies(&self) -> &InstantBodyStore {
-        &self.instant_bodies
     }
 
     /// Checks whether a retained leaf observation satisfies `requirement`.

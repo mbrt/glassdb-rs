@@ -17,7 +17,6 @@ use glassdb_storage::{
     Node, NodeLocks, NodeStore, Requirement, StorageError,
 };
 
-use crate::backup_marks::{MarkRules, MarkState};
 use crate::error::TransError;
 use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
@@ -360,7 +359,7 @@ impl<'a> NodeLockReconciler<'a> {
     }
 
     /// Admits a publication that takes no node lock, returning a holder that
-    /// blocks it.
+    /// blocks it. The caller admits it first with `admit_non_structural`.
     ///
     /// It removes holders with a final status from the node locks of `draft`.
     /// When the publication changes the key membership, the membership lock
@@ -368,8 +367,7 @@ impl<'a> NodeLockReconciler<'a> {
     /// share the lock with it (ADR-119), and a membership writer that this
     /// removes puts the release of its key locks into `draft`. Otherwise, the publication does not wait
     /// for readers, and its own CAS removes the ones known to be final. The
-    /// keys of `collection` resolve at `requirement`. A backup mark blocks it
-    /// until this instance knows the backup instant.
+    /// keys of `collection` resolve at `requirement`.
     pub(crate) async fn admit_publication(
         &self,
         draft: &mut StageDraft<'_>,
@@ -377,17 +375,6 @@ impl<'a> NodeLockReconciler<'a> {
         requirement: Requirement,
         changes_membership: bool,
     ) -> Result<Option<TxId>, TransError> {
-        if let Some(holder) = self.admit_non_structural(draft.locks_mut()).await? {
-            return Ok(Some(holder));
-        }
-        // A direct commit has no record that keeps a backup side. So on a
-        // marked leaf, it commits only after the backup instant, and else it
-        // takes the locked commit (ADR-126). The instant identity then stands
-        // in for a holder.
-        let rules = MarkRules::new(self.monitor);
-        if let Some((ids, MarkState::Unknown)) = rules.prune_leaf(draft.locks_mut()) {
-            return Ok(Some(ids.instant));
-        }
         if changes_membership {
             return self
                 .admit_membership_writer(draft, collection, requirement)

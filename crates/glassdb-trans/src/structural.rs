@@ -39,6 +39,7 @@ use glassdb_storage::{
 };
 use tokio::sync::Notify;
 
+use crate::backup_marks::BackupMarks;
 use crate::collections::TopologySettler;
 use crate::error::TransError;
 use crate::gc::GcHints;
@@ -196,6 +197,7 @@ impl Restructurer {
         intent_store: StructuralIntentStore,
         timeline: Timeline,
         mon: Monitor,
+        marks: BackupMarks,
         key_state: KeyStateResolver,
         coordinator: CoordinatorConfig,
         db_prefix: DbPrefix,
@@ -209,6 +211,7 @@ impl Restructurer {
             yield_requests,
             key_state.clone(),
             mon.clone(),
+            marks.clone(),
             coordinator,
             Arc::new(parts.hints.clone()),
         );
@@ -219,6 +222,7 @@ impl Restructurer {
             intent_store,
             timeline,
             mon,
+            marks,
             key_state,
             db_prefix,
             coord.clone(),
@@ -305,6 +309,7 @@ impl Restructurer {
         intent_store: StructuralIntentStore,
         timeline: Timeline,
         mon: Monitor,
+        marks: BackupMarks,
         key_state: KeyStateResolver,
         db_prefix: DbPrefix,
         coord: LeafCoordinator,
@@ -343,7 +348,7 @@ impl Restructurer {
         let landed_splits = LandedSplits::new();
         let splitter = Splitter::new(
             nodes.clone(),
-            mon.clone(),
+            marks.clone(),
             router.clone(),
             timeline.clone(),
             candidates.clone(),
@@ -359,6 +364,7 @@ impl Restructurer {
             router,
             timeline,
             mon.clone(),
+            marks,
             sizes,
             decisions,
             stats.clone(),

@@ -24,11 +24,11 @@ use glassdb_storage::transaction::{TxCollectionOp, TxCommitStatus, TxRecord, TxR
 use glassdb_storage::{
     BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, BackupRegistryStore,
     CasRetries, CollectionRecord, CollectionStore, Converged, CurrentState, Decision, Fenced,
-    InstantBody, LeafBody, LeafEntry, LockType, Node, NodeStore, Requirement, SharedExclusiveLock,
-    StorageError, Timeline,
+    InstantBody, InstantBodyStore, LeafBody, LeafEntry, LockType, Node, NodeStore, Requirement,
+    SharedExclusiveLock, StorageError, Timeline,
 };
 
-use crate::backup_marks::{LeafMarker, MarkIds, MarkRules, MarkState};
+use crate::backup_marks::{BackupMarks, LeafMarker, MarkIds, MarkState};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
 use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest};
@@ -141,9 +141,11 @@ pub(crate) struct Backups {
     records: CollectionStore,
     /// Puts the marks on the leaves.
     marker: LeafMarker,
+    marks: BackupMarks,
     nodes: NodeStore,
     tx_records: TxRecordStore,
     registry: BackupRegistryStore,
+    bodies: InstantBodyStore,
     /// Writes back the committed directory changes that a mark waits for.
     locker: Locker,
     monitor: Monitor,
@@ -162,6 +164,9 @@ impl Backups {
         nodes: NodeStore,
         tx_records: TxRecordStore,
         registry: BackupRegistryStore,
+        bodies: InstantBodyStore,
+        marks: BackupMarks,
+        marker: LeafMarker,
         locker: Locker,
         monitor: Monitor,
         timeline: Timeline,
@@ -172,16 +177,12 @@ impl Backups {
         Self {
             db_prefix,
             records,
-            marker: LeafMarker::new(
-                nodes.clone(),
-                locker.clone(),
-                monitor.clone(),
-                timeline.clone(),
-                retry,
-            ),
+            marker,
+            marks,
             nodes,
             tx_records,
             registry,
+            bodies,
             locker,
             monitor,
             timeline,
@@ -286,7 +287,7 @@ impl Backups {
     /// that registers after the read creates its bodies after it, so the page
     /// does not have them.
     pub(crate) async fn delete_instant_bodies(&self) -> Result<usize, TransError> {
-        let store = self.nodes.instant_bodies();
+        let store = &self.bodies;
         let prefix = ObjectPath::instant_bodies_prefix(&self.db_prefix);
         let mut cursor = None;
         let mut deleted = 0;
@@ -464,13 +465,9 @@ impl Backups {
     }
 
     /// Reports whether a mark can name an identity of the backup of the copy
-    /// identity `copy`: the registry lists the backup from before its first
-    /// mark until the instant of a later backup replaces its marks.
+    /// identity `copy`. See [`BackupMarks::listed`].
     pub(crate) async fn marks_can_name(&self, copy: &TxId) -> Result<bool, TransError> {
-        // Barrier: fresh state. The registry lists the backup before its
-        // first mark, and a stale state can miss the entry.
-        let registry = self.registry.read(&self.db_prefix, self.fresh()).await?;
-        Ok(registry.copy_identities().any(|id| id == copy))
+        self.marks.listed(copy).await
     }
 
     /// Puts the marks of `ids` on each collection record, parents first, and
@@ -548,8 +545,7 @@ impl Backups {
     ) -> Result<Vec<CollectionId>, TransError> {
         let wait = self.monitor.holder_wait().of(&ids.copy);
         let wait = &wait;
-        let rules = MarkRules::new(&self.monitor);
-        let rules = &rules;
+        let rules = &self.marks;
         loop {
             let marked = self
                 .records
@@ -608,7 +604,7 @@ impl Backups {
         &self,
         record: &mut CollectionRecord,
         ids: &MarkIds,
-        rules: &MarkRules<'_>,
+        rules: &BackupMarks,
     ) -> Result<bool, TransError> {
         let Some(found) = record.backup_mark().map(MarkIds::of) else {
             return Ok(true);
@@ -981,7 +977,7 @@ impl Backups {
             sequence,
         };
         // Barrier: fresh state, for a body that this instance saw absent.
-        Ok(self.nodes.instant_bodies().read(path, self.fresh()).await?)
+        Ok(self.bodies.read(path, self.fresh()).await?)
     }
 
     async fn load_fresh(&self, path: &ObjectPath) -> Result<Arc<Node>, TransError> {

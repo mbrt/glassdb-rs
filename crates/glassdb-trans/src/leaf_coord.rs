@@ -44,7 +44,7 @@ use glassdb_storage::{
     StorageError, YieldRequestStore,
 };
 
-use crate::backup_marks::{InstantBodies, KnownSide};
+use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::error::TransError;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::Monitor;
@@ -318,6 +318,7 @@ impl Step {
 pub(crate) struct ResolveCtx<'a> {
     pub(crate) key_state: &'a KeyStateResolver,
     pub(crate) tmon: &'a Monitor,
+    pub(crate) marks: &'a BackupMarks,
     /// The combined bound for dependent reads and eventual leaf evidence. The
     /// loaded and staged entries do not necessarily satisfy it yet.
     pub(crate) requirement: Requirement,
@@ -558,6 +559,7 @@ impl StructuralHinter for NoStructuralHints {
 /// storage handles, retry config, and stats.
 struct CoordCore {
     tmon: Monitor,
+    marks: BackupMarks,
     nodes: NodeStore,
     key_state: KeyStateResolver,
     config: CoordinatorConfig,
@@ -786,6 +788,7 @@ impl CasWorker {
             let ctx = ResolveCtx {
                 key_state: &self.core.key_state,
                 tmon: &self.core.tmon,
+                marks: &self.core.marks,
                 requirement,
                 cause: if reloaded {
                     ReloadCause::Reloaded {
@@ -1078,7 +1081,8 @@ impl CasWorker {
         // The first change of a value after the backup instant keeps the
         // instant body before this CAS (ADR-126).
         if let Some(observed) = edit.observation().value() {
-            InstantBodies::new(&self.core.tmon, self.core.nodes.instant_bodies())
+            self.core
+                .marks
                 .prepare_node(
                     edit.observation().path(),
                     observed,
@@ -1637,6 +1641,7 @@ impl LeafCoordinator {
         yield_requests: YieldRequestStore,
         key_state: KeyStateResolver,
         tmon: Monitor,
+        marks: BackupMarks,
         config: CoordinatorConfig,
         hinter: Arc<dyn StructuralHinter>,
     ) -> Self {
@@ -1644,6 +1649,7 @@ impl LeafCoordinator {
         let core = Arc::new(CoordCore {
             yielding,
             tmon,
+            marks,
             nodes,
             key_state,
             config,
