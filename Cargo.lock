@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arbitrary",
  "futures",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-backend"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "glassdb-concurr",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-backend-gcs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-backend-s3"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-bench-scale"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-concurr"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1650,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-data"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "glassdb-concurr",
  "tokio",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-example-clickstream"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-example-clickstream-basic"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "futures",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-example-tpcc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "futures",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "criterion",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "glassdb-trans"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "futures",
