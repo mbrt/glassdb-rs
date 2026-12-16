@@ -1191,10 +1191,11 @@ Then it checks that the copy identity is still pending, writes its manifest
 last, aborts the copy identity, and deletes the instant bodies. A writer
 removes an old mark in its own CAS when it knows that the copy identity is
 final. If the caller drops the backup, or the database shuts down, a
-background task gives both identities a final status and removes the copy
-identity from the registry. Shutdown waits for that task. The next backup or
-a full GC deletes the instant bodies that a stopped backup leaves. A restore
-writes the backup into a new, empty database through ordinary transactions.
+background task gives both identities a final status. The registry keeps the
+copy identity, because the marks stay. Shutdown waits for that task. The next
+backup or a full GC deletes the instant bodies that a stopped backup leaves. A
+restore writes the backup into a new, empty database through ordinary
+transactions.
 
 ## Object layout
 
@@ -1275,7 +1276,12 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   this storage cost, as it does for the record of a crashed owner. After the
   reference checks, GC reads the backup registry fresh. While it lists a
   pending copy identity, GC defers the delete of a committed record with
-  writes, and of the record of the instant identity
+  writes. Marks name the identities of a backup after its copy ends, so GC
+  keeps their records while the registry lists the backup. A backup removes
+  the ended backups from the registry after its instant commits, because its
+  marks replaced theirs on the objects that it visits. A mark has an effect
+  only while the registry lists its backup, and a writer reads the registry
+  before the status of a mark
   ([ADR-126](adr/126-writers-continue-through-a-backup.md)).
 - **Retention period.** GC still waits the pending timeout plus the allowed
   clock skew, from the last update of the record, before it checks a final

@@ -153,11 +153,23 @@ records that the bodies name while the copy identity is pending, as in
 ADR-122.
 
 A writer removes a mark in its own CAS when it knows that the copy identity of
-the mark is final. It knows that from a status read, from a final status that
-it already knows, or from a missing record: the backup writes both records
-before the first mark, and GC deletes only final records. The mark of the next
-backup replaces an old mark on an object that nobody changed. No GC walk
-removes marks.
+the mark is final. It knows that from a status read, or from a final status
+that it already knows. The mark of the next backup replaces an old mark on an
+object that nobody changed. No GC walk removes marks.
+
+So marks name the identities of a backup after its copy ends. A mark has an
+effect only while the backup registry lists its backup, and GC keeps the
+records of the identities of a listed backup:
+
+- The registry lists a backup from before its first mark.
+- A backup replaces the mark of each ended backup on each object that it
+  visits, before its instant commits. After that commit, it removes from the
+  registry each listed backup that has ended. A backup that is still pending
+  stays listed. The order of the backups does not depend on clocks.
+- The records of dropped collections, index nodes, and drained leaves can keep
+  the mark of a backup that is no longer listed. A writer reads the registry
+  before it reads the status of a mark, so it never reads a deleted record.
+  The status read is then the same as for any transaction.
 
 When its copy ends, a backup deletes the instant bodies. A full GC does the
 same, so the next backup or a full GC deletes the bodies that a stopped backup
@@ -188,6 +200,16 @@ them.
 - Memory stays bounded at any database size.
 - Merges and drops wait for the whole backup, which can take hours. Splits and
   creates continue.
+- GC keeps the records of the identities of each listed backup: the copy
+  identity and each instant identity that the backup tried. The registry lists
+  the last backup whose instant committed, each backup that was pending at that
+  instant, and each backup after it. If the removal after an instant fails,
+  the entries stay until the next instant. That costs one more registry write
+  for each backup.
+- A writer that does not know the state of a mark reads the registry before
+  the status, which adds one round trip. An instance reads them until it knows
+  that the instant committed, and later only for a mark whose copy it does not
+  know as final.
 - GC keeps the committed records with writes for as long as the copy runs, as
   in ADR-122. On a large database the copy runs for hours, so this garbage
   grows for hours.

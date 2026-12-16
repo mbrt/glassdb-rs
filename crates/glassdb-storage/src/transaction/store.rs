@@ -9,6 +9,7 @@ use glassdb_backend as backend;
 use glassdb_concurr::rt;
 use glassdb_data::{DbPrefix, ObjectPath, TxId};
 
+use crate::backup_registry::BackupRegistryStore;
 use crate::cached_store::{CachedStore, CasResult, ObjectKey, Observation, Requirement};
 use crate::error::StorageError;
 use crate::transaction::{
@@ -54,6 +55,7 @@ pub struct TxListPage {
 pub struct TxRecordStore {
     db_prefix: DbPrefix,
     records: crate::cached_store::TypedCachedStore<TxRecordCodec>,
+    backups: BackupRegistryStore,
 }
 
 impl TxRecordStore {
@@ -61,8 +63,21 @@ impl TxRecordStore {
     pub fn new(objects: CachedStore, db_prefix: DbPrefix) -> Self {
         TxRecordStore {
             db_prefix,
+            backups: BackupRegistryStore::new(objects.clone()),
             records: objects.typed(),
         }
+    }
+
+    /// Reports whether the backup registry lists the copy identity `copy` at
+    /// `requirement`. GC keeps the records of the identities of a listed
+    /// backup (ADR-126).
+    pub async fn backup_listed(
+        &self,
+        copy: &TxId,
+        requirement: Requirement,
+    ) -> Result<bool, StorageError> {
+        let registry = self.backups.read(&self.db_prefix, requirement).await?;
+        Ok(registry.copy_identities().any(|id| id == copy))
     }
 
     /// Returns transaction status, revalidating mutable state at `requirement`.

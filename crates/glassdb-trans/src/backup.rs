@@ -192,7 +192,8 @@ impl Backups {
     }
 
     /// Reports whether the registry lists a copy identity with no final
-    /// status. It removes the listed identities that have a final status.
+    /// status. A listed identity with a final status stays, because the marks
+    /// of its backup can exist until the instant of a later backup.
     ///
     /// Call it after the check that no current object names a record, so that
     /// a backup that registers later cannot find a body that names it.
@@ -201,26 +202,14 @@ impl Backups {
         // miss a backup that marked an object before that check.
         let requirement = self.fresh();
         let registry = self.registry.read(&self.db_prefix, requirement).await?;
-        let mut in_progress = false;
-        let mut finished = BTreeSet::new();
         for id in registry.copy_identities() {
             // A status read of an expired lease wounds the identity, so the
-            // copy identity of a backup that stopped does not stay.
-            if self.monitor.tx_status_at(id, requirement).await?.is_final() {
-                finished.insert(*id);
-            } else {
-                in_progress = true;
+            // copy identity of a backup that stopped does not stay pending.
+            if !self.monitor.tx_status_at(id, requirement).await?.is_final() {
+                return Ok(true);
             }
         }
-        if !finished.is_empty() {
-            self.registry
-                .change(&self.db_prefix, |registry| {
-                    let stale = registry.copy_identities().any(|id| finished.contains(id));
-                    stale.then(|| registry.without(|id| finished.contains(id)))
-                })
-                .await?;
-        }
-        Ok(in_progress)
+        Ok(false)
     }
 
     /// Writes a backup of the database to `dest`, which must be empty.
@@ -247,9 +236,11 @@ impl Backups {
             instant: Arc::default(),
             armed: true,
         };
-        self.monitor
-            .begin_persisted_tx(&copy, TxRecoveryManifest::default())
-            .await?;
+        let recovery = TxRecoveryManifest {
+            backup_copy: Some(copy),
+            ..TxRecoveryManifest::default()
+        };
+        self.monitor.begin_persisted_tx(&copy, recovery).await?;
         self.monitor.start_refresh_tx(&copy);
         let registered = self
             .registry
@@ -271,24 +262,14 @@ impl Backups {
 
     /// Gives the identities of a backup a final status: the instant identity
     /// `instant` that has none yet, and the copy identity `copy`. It also
-    /// removes `copy` from the registry, and deletes the instant bodies.
+    /// deletes the instant bodies.
     async fn retire(&self, copy: &TxId, instant: Option<TxId>) {
         if let Some(instant) = instant {
             self.abort(&instant).await;
         }
-        let unregistered = self
-            .registry
-            .change(&self.db_prefix, |registry| {
-                let listed = registry.copy_identities().any(|id| id == copy);
-                listed.then(|| registry.without(|id| id == copy))
-            })
-            .await;
-        if let Err(error) = unregistered {
-            tracing::debug!(target: "glassdb::backup", %error, "unregistering a copy identity failed");
-        }
-        // An abort ends the effect of the marks and the pin of GC. The
-        // registry entry of an identity with a final status pins nothing, so
-        // a failed removal above leaves only a stale entry.
+        // An abort ends the effect of the marks and the pin of the committed
+        // records with writes. The registry keeps the entry, because the marks
+        // stay until the instant of a later backup replaces them.
         self.abort(copy).await;
         // After the abort, writers stop to create instant bodies once they
         // read the status of `copy`. The next backup or a full GC deletes a
@@ -423,8 +404,8 @@ impl Backups {
             instant,
             copy: *copy,
         };
-        // The record names the copy identity, so GC keeps it while the copy
-        // runs and writers can read its status.
+        // The record names the copy identity, so GC keeps it while marks can
+        // name it, and writers can read its status.
         let recovery = TxRecoveryManifest {
             backup_copy: Some(*copy),
             ..TxRecoveryManifest::default()
@@ -444,9 +425,52 @@ impl Backups {
         }
         *slot.lock().unwrap() = None;
         match committed? {
-            TxFinalStatus::Committed => Ok((ids, first_mark.elapsed())),
+            TxFinalStatus::Committed => {
+                self.forget_replaced(copy).await;
+                Ok((ids, first_mark.elapsed()))
+            }
             TxFinalStatus::Aborted => Err(TransError::Wounded),
         }
+    }
+
+    /// Removes from the registry each other backup whose copy identity is
+    /// final, after the instant of the backup of `copy` committed. Each object
+    /// now has the mark of this backup, which replaced the marks of the ended
+    /// backups, so GC can delete their records (ADR-126). A backup that is
+    /// still pending stays listed. A failed change only keeps records longer.
+    async fn forget_replaced(&self, copy: &TxId) {
+        let forgotten = async {
+            let registry = self.registry.read(&self.db_prefix, self.fresh()).await?;
+            let mut ended = BTreeSet::new();
+            for id in registry.copy_identities().filter(|id| *id != copy) {
+                if self.monitor.tx_status(id).await?.is_final() {
+                    ended.insert(*id);
+                }
+            }
+            if ended.is_empty() {
+                return Ok(());
+            }
+            self.registry
+                .change(&self.db_prefix, |registry| {
+                    let listed = registry.copy_identities().any(|id| ended.contains(id));
+                    listed.then(|| registry.without(|id| ended.contains(id)))
+                })
+                .await
+                .map_err(TransError::from)
+        };
+        if let Err(error) = forgotten.await {
+            tracing::debug!(target: "glassdb::backup", %error, "removing replaced backups failed");
+        }
+    }
+
+    /// Reports whether a mark can name an identity of the backup of the copy
+    /// identity `copy`: the registry lists the backup from before its first
+    /// mark until the instant of a later backup replaces its marks.
+    pub(crate) async fn marks_can_name(&self, copy: &TxId) -> Result<bool, TransError> {
+        // Barrier: fresh state. The registry lists the backup before its
+        // first mark, and a stale state can miss the entry.
+        let registry = self.registry.read(&self.db_prefix, self.fresh()).await?;
+        Ok(registry.copy_identities().any(|id| id == copy))
     }
 
     /// Puts the marks of `ids` on each collection record, parents first, and
@@ -1279,3 +1303,6 @@ impl BackupSource {
         Ok(self.objects.read_chunk(collection, chunk).await?)
     }
 }
+
+#[cfg(test)]
+mod tests;

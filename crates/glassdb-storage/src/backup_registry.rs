@@ -12,7 +12,8 @@ use crate::error::StorageError;
 use crate::timeline::Requirement;
 use crate::wire_id::decode_id;
 
-/// The copy identities of the backups of one database.
+/// The copy identities of the backups of one database whose marks can exist
+/// (ADR-126).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackupRegistry {
     copy_identities: BTreeSet<TxId>,

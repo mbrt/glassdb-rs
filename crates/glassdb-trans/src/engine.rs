@@ -767,6 +767,7 @@ pub(crate) struct EngineFixture {
     pub(crate) algo: Algo,
     pub(crate) locker: Locker,
     pub(crate) gc: Gc,
+    pub(crate) backups: Backups,
     _engine: DormantEngine,
 }
 
@@ -789,6 +790,7 @@ pub(crate) fn engine_fixture(
         algo: dormant.engine.algo.clone(),
         locker: dormant.engine.locker.clone(),
         gc: dormant.engine.gc.clone(),
+        backups: dormant.engine.backups.clone(),
         _engine: dormant,
     }
 }

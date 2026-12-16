@@ -100,28 +100,35 @@ impl<'a> MarkRules<'a> {
         }
     }
 
-    /// Reports whether the instant identity of `ids` committed. It reads at a
-    /// fresh barrier unless this instance knows a final status.
-    ///
-    /// GC keeps the record of the instant identity while the copy identity is
-    /// pending. If the record is gone, the copy ended, and a wrong answer has
-    /// no effect on a backup.
+    /// Reports whether the instant identity of `ids` committed, and its
+    /// backup can still have an effect. It reads at a fresh barrier unless
+    /// this instance knows a final status.
     pub(crate) async fn instant_committed(&self, ids: &MarkIds) -> Result<bool, TransError> {
+        Ok(self.can_have_effect(ids).await?
+            && self.monitor.tx_status(&ids.instant).await? == TxCommitStatus::Committed)
+    }
+
+    /// Reports whether the backup of `ids` ended. It reads at a fresh barrier
+    /// unless this instance knows a final status.
+    pub(crate) async fn copy_ended(&self, ids: &MarkIds) -> Result<bool, TransError> {
         Ok(
-            self.monitor.persisted_tx_status(&ids.instant).await?
-                == Some(TxCommitStatus::Committed),
+            !self.can_have_effect(ids).await?
+                || self.monitor.tx_status(&ids.copy).await?.is_final(),
         )
     }
 
-    /// Reports whether the copy identity of `ids` has a final status. It
-    /// reads at a fresh barrier unless this instance knows a final status. A
-    /// missing record is final: the backup writes it before the first mark.
-    pub(crate) async fn copy_ended(&self, ids: &MarkIds) -> Result<bool, TransError> {
-        Ok(self
-            .monitor
-            .persisted_tx_status(&ids.copy)
-            .await?
-            .is_none_or(|status| status.is_final()))
+    /// Reports whether the mark `ids` can have an effect: this instance does
+    /// not know that its copy identity is final, and the registry lists its
+    /// backup. A later backup instant replaces the marks of an ended backup on
+    /// each object that the later backup visits, but the records of dropped
+    /// collections, index nodes, and drained leaves can keep an old mark. GC
+    /// keeps the records of a listed backup, so the status reads after a
+    /// `true` find them (ADR-126).
+    async fn can_have_effect(&self, ids: &MarkIds) -> Result<bool, TransError> {
+        if self.monitor.known_final_status(&ids.copy).is_some() {
+            return Ok(false);
+        }
+        self.monitor.backup_listed(&ids.copy).await
     }
 
     /// Returns the state of the mark `ids`. It reads at a fresh barrier the
@@ -130,13 +137,11 @@ impl<'a> MarkRules<'a> {
         if self.known(ids) == MarkState::Ended || self.copy_ended(ids).await? {
             return Ok(MarkState::Ended);
         }
-        Ok(
-            match self.monitor.persisted_tx_status(&ids.instant).await? {
-                Some(TxCommitStatus::Committed) => MarkState::AfterInstant,
-                Some(TxCommitStatus::Pending) => MarkState::Unknown,
-                _ => MarkState::Ended,
-            },
-        )
+        Ok(match self.monitor.tx_status(&ids.instant).await? {
+            TxCommitStatus::Committed => MarkState::AfterInstant,
+            TxCommitStatus::Pending => MarkState::Unknown,
+            _ => MarkState::Ended,
+        })
     }
 
     /// Returns the instant identity of the backup instant that a locked
@@ -657,7 +662,7 @@ mod tests {
     use glassdb_concurr::{Background, RetrySchedule, rt};
     use glassdb_data::DbPrefix;
     use glassdb_storage::transaction::{TxRecord, TxRecordStore};
-    use glassdb_storage::{CachedStore, Requirement, StorageError, Timeline};
+    use glassdb_storage::{BackupRegistryStore, CachedStore, Requirement, StorageError, Timeline};
 
     use super::*;
     use crate::gc::GcHints;
@@ -667,6 +672,7 @@ mod tests {
     struct Ctx {
         monitor: Monitor,
         tx_records: TxRecordStore,
+        registry: BackupRegistryStore,
         _background: Arc<Background>,
     }
 
@@ -678,6 +684,7 @@ mod tests {
             timeline.clone(),
             None,
         );
+        let registry = BackupRegistryStore::new(objects.clone());
         let tx_records = TxRecordStore::new(objects, DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
@@ -691,8 +698,18 @@ mod tests {
         Ctx {
             monitor,
             tx_records,
+            registry,
             _background: background,
         }
+    }
+
+    async fn list(ctx: &Ctx, copy: TxId) {
+        ctx.registry
+            .change(&DbPrefix::try_from("db").unwrap(), |registry| {
+                Some(registry.with(copy))
+            })
+            .await
+            .unwrap();
     }
 
     fn id(byte: u8) -> TxId {
@@ -725,6 +742,8 @@ mod tests {
         store(&ctx, old.copy, TxCommitStatus::Aborted).await;
         store(&ctx, new.instant, TxCommitStatus::Committed).await;
         store(&ctx, new.copy, TxCommitStatus::Pending).await;
+        list(&ctx, old.copy).await;
+        list(&ctx, new.copy).await;
         let rules = MarkRules::new(&ctx.monitor);
         // The instance learns that the old instant committed, but it does
         // not read the old copy.
@@ -737,11 +756,12 @@ mod tests {
         assert_eq!(rules.known(&old), MarkState::Ended);
     }
 
-    // GC deletes the records of the identities of a backup when its copy
-    // ends. The backup writes both records before the first mark, so a
-    // missing record is final, and its read writes no wound.
+    // An old mark can stay on an object that a later backup does not visit,
+    // after GC deleted the records of its backup. The registry no longer
+    // lists the backup, so the mark has no effect, and its reads write no
+    // record.
     #[tokio::test]
-    async fn a_missing_record_of_a_mark_is_final() {
+    async fn the_mark_of_an_unlisted_backup_has_ended() {
         let ctx = ctx();
         let ids = MarkIds {
             instant: id(1),

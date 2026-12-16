@@ -711,6 +711,14 @@ impl Gc {
         let record = observed
             .value()
             .ok_or_else(|| StorageError::other("GC candidate has no transaction record"))?;
+        // Marks name the identities of a backup, and they stay after its copy
+        // ends (ADR-126). So, as for a lock, the record stays while an object
+        // can name it.
+        if let Some(copy) = &record.backup_copy
+            && self.backups.marks_can_name(copy).await?
+        {
+            return Ok(GcOutcome::Retained);
+        }
         match record.status {
             TxCommitStatus::Committed => {
                 self.reclaim_committed(tid, record, observed, barrier).await
@@ -830,13 +838,10 @@ impl Gc {
             return Ok(GcOutcome::from_progress(changed));
         }
         // A backup can still read this record through an instant body, which
-        // the reference check above does not read, and writers read the status
-        // of an instant identity while its copy runs (ADR-126). The reference
+        // the reference check above does not read (ADR-126). The reference
         // checks of an epoch run together, so the cached store shares one
         // fresh registry read among them.
-        let copy_reads = record.backup_copy.is_some()
-            || !record.writes.is_empty()
-            || !record.collection_changes.is_empty();
+        let copy_reads = !record.writes.is_empty() || !record.collection_changes.is_empty();
         if copy_reads && self.backups.copy_in_progress().await? {
             return Ok(GcOutcome::Deferred(BACKUP_PIN_DELAY));
         }

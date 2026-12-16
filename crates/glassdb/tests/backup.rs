@@ -327,10 +327,32 @@ async fn a_dropped_backup_ends_its_identities() {
         .await
         .expect("a write waits for a dropped backup")
         .unwrap();
+    // The marks of the dropped backup stay, so GC keeps the records of its
+    // instant and copy identities until the instant of the next backup.
+    let records = async || {
+        // Past the retention of the final records.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        db.collect_garbage(NonZeroUsize::new(4).unwrap())
+            .await
+            .unwrap();
+        objects(&park.backend, "db/_t/").await
+    };
+    let dropped = records().await;
     tokio::time::timeout(SOON, db.backup(dest, "b2"))
         .await
         .expect("a backup waits for a dropped backup")
         .unwrap();
+    // The leaves still name the committed record of the last writes, so GC
+    // keeps it in both lists.
+    let after = records().await;
+    let deleted = dropped.iter().filter(|path| !after.contains(path)).count();
+    let added = after.iter().filter(|path| !dropped.contains(path)).count();
+    assert_eq!(
+        (deleted, added),
+        (2, 2),
+        "GC replaced the records of the dropped backup with those of the next one, \
+         from {dropped:?} to {after:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -764,28 +786,30 @@ async fn a_collection_dropped_while_the_backup_marks_is_not_in_it() {
     ));
 }
 
-// GC deletes the records of the identities of a backup after it ends, and
-// the marks stay on the objects. Another instance then takes a backup: it
-// finds no record of the old identities, which are final.
+// The marks of a backup stay on the objects after it ends, so GC keeps the
+// records of its identities, the instant and the copy identity. Another
+// instance takes a second backup, whose marks replace the old ones. After its
+// instant, GC deletes the records of the first backup and keeps its own.
 #[tokio::test(start_paused = true)]
-async fn another_instance_takes_a_backup_after_gc_deletes_the_old_identities() {
+async fn gc_keeps_the_records_of_the_newest_backup() {
     let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let first = open(memory.clone()).await;
     fill(&first).await;
+    let records = async || {
+        // Past the retention of the final records.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        first
+            .collect_garbage(NonZeroUsize::new(4).unwrap())
+            .await
+            .unwrap();
+        objects(&memory, "db/_t/").await
+    };
     first
         .backup(Arc::new(MemoryBackend::new()), "b1")
         .await
         .unwrap();
-    // Past the retention of the final records.
-    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-    first
-        .collect_garbage(NonZeroUsize::new(4).unwrap())
-        .await
-        .unwrap();
-    assert!(
-        objects(&memory, "db/_t/").await.is_empty(),
-        "GC kept a record"
-    );
+    let kept = records().await;
+    assert_eq!(kept.len(), 2, "GC kept {kept:?}");
 
     let second = open(memory.clone()).await;
     let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
@@ -793,6 +817,12 @@ async fn another_instance_takes_a_backup_after_gc_deletes_the_old_identities() {
         .await
         .expect("a backup waits for an old backup")
         .unwrap();
+    let after = records().await;
+    assert_eq!(after.len(), 2, "GC kept {after:?}");
+    assert!(
+        after.iter().all(|path| !kept.contains(path)),
+        "GC kept a record of the first backup"
+    );
     let restored = restored(dest).await.root_collection();
     assert_eq!(contents(&restored).await.len(), FILLED as usize);
 }

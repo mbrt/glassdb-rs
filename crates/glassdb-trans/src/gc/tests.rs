@@ -4716,44 +4716,49 @@ async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
         .read(&db, Requirement::after(ctx.timeline.currentness_barrier()))
         .await
         .unwrap();
-    assert!(registry.is_empty(), "GC removes final copy identities");
+    assert!(
+        registry.copy_identities().any(|id| *id == copy),
+        "the marks of the backup can still name its identities"
+    );
 }
 
-// Writers read the status of an instant identity while its copy runs
-// (ADR-126). Its record has no writes, so only the copy identity that it names
-// keeps it.
+// Marks name the identities of a backup after its copy ends (ADR-126). So GC
+// keeps the instant record and the copy record while the registry lists the
+// backup, until the instant of a later backup replaces its marks.
 #[tokio::test(start_paused = true)]
-async fn a_pending_copy_identity_keeps_its_instant_record() {
+async fn gc_keeps_the_records_of_a_listed_backup() {
     let ctx = new_ctx().await;
     let (instant, copy) = (tx(1), tx(9));
-    let mut record = committed(instant, PAST_HORIZON, &[], &[]);
-    record.backup_copy = Some(copy);
-    ctx.tx_records.set(&record).await.unwrap();
-    let mut pending = TxRecord::new(copy, TxCommitStatus::Pending);
-    pending.timestamp = Some(base());
-    ctx.tx_records.set(&pending).await.unwrap();
+    let mut committed_instant = committed(instant, PAST_HORIZON, &[], &[]);
+    committed_instant.backup_copy = Some(copy);
+    ctx.tx_records.set(&committed_instant).await.unwrap();
+    let mut aborted_copy = TxRecord::new(copy, TxCommitStatus::Aborted);
+    aborted_copy.timestamp = Some(base() - PAST_HORIZON);
+    aborted_copy.backup_copy = Some(copy);
+    ctx.tx_records.set(&aborted_copy).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();
     ctx.registry
         .change(&db, |registry| Some(registry.with(copy)))
         .await
         .unwrap();
 
-    assert!(matches!(
-        check_candidate(&ctx.gc, &instant).await,
-        Ok(GcOutcome::Deferred(_))
-    ));
-    assert!(!is_gone(&ctx.tx_records, &instant).await);
+    for id in [instant, copy] {
+        assert!(matches!(
+            check_candidate(&ctx.gc, &id).await,
+            Ok(GcOutcome::Retained)
+        ));
+        assert!(!is_gone(&ctx.tx_records, &id).await);
+    }
 
-    let observed = ctx
-        .tx_records
-        .get_at(&copy, Requirement::ANY)
+    // The instant of a later backup removes the ended backup.
+    ctx.registry
+        .change(&db, |registry| Some(registry.without(|id| *id == copy)))
         .await
         .unwrap();
-    let mut aborted = TxRecord::new(copy, TxCommitStatus::Aborted);
-    aborted.timestamp = Some(base());
-    ctx.tx_records.set_if(&aborted, &observed).await.unwrap();
-    check_candidate(&ctx.gc, &instant).await.unwrap();
-    assert!(is_gone(&ctx.tx_records, &instant).await);
+    for id in [instant, copy] {
+        check_candidate(&ctx.gc, &id).await.unwrap();
+        assert!(is_gone(&ctx.tx_records, &id).await);
+    }
 }
 
 #[tokio::test(start_paused = true)]

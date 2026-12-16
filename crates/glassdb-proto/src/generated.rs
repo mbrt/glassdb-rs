@@ -15,9 +15,10 @@ pub struct TransactionRecord {
     /// ordered after (ADR-126). Empty means none.
     #[prost(bytes = "vec", tag = "6")]
     pub after_instant: ::prost::alloc::vec::Vec<u8>,
-    /// The copy identity of the backup whose instant this transaction commits
-    /// (ADR-126). GC keeps the record while that identity is not final. Empty
-    /// means none.
+    /// The copy identity of the backup that this identity belongs to: the
+    /// identity itself for a copy identity, and the copy identity of its backup
+    /// for an instant identity (ADR-126). GC keeps the record while marks can
+    /// name it. Empty means none.
     #[prost(bytes = "vec", tag = "7")]
     pub backup_copy: ::prost::alloc::vec::Vec<u8>,
 }
@@ -564,9 +565,10 @@ pub struct YieldRequest {
     #[prost(uint64, tag = "3")]
     pub gap_micros: u64,
 }
-/// The copy identities of the backups of one database, at `{db}/_b`
-/// (ADR-122), sorted so the encoding is canonical. While a listed identity is
-/// pending, GC keeps the committed records that hold writes.
+/// The copy identities of the backups of one database whose marks can exist,
+/// at `{db}/_b` (ADR-122, ADR-126), sorted so the encoding is canonical. GC
+/// keeps the records of the identities of a listed backup. While a listed
+/// identity is pending, GC also keeps the committed records that hold writes.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BackupRegistry {
     #[prost(bytes = "vec", repeated, tag = "1")]

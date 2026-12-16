@@ -749,7 +749,7 @@ pub(crate) struct TxRecoveryManifest {
     pub(crate) locks: Vec<TxLock>,
     pub(crate) collection_changes: Vec<TxCollectionChange>,
     pub(crate) prepared_collections: Vec<CollectionAddress>,
-    /// The copy identity of the backup whose instant the identity commits
+    /// The copy identity of the backup that the identity belongs to
     /// (ADR-126).
     pub(crate) backup_copy: Option<TxId>,
 }
@@ -1435,36 +1435,20 @@ impl Monitor {
         Ok(self.resolve_tx_status_at(tid, requirement).await?.status())
     }
 
-    /// Returns the status of `tid` at a fresh barrier, or `None` if its record
-    /// is gone. Use it only for an identity whose record exists before any
-    /// object names it, such as an identity of a backup (ADR-126). Then a
-    /// missing record means that GC deleted a final record, and the read does
-    /// not wound the identity again. A pending record whose lease expired is
-    /// wounded, as in [`Self::tx_status`].
-    pub(crate) async fn persisted_tx_status(
-        &self,
-        tid: &TxId,
-    ) -> Result<Option<TxCommitStatus>, TransError> {
-        if let Some(evidence) = self.owned_status_evidence(tid)? {
-            return Ok(Some(evidence.status()));
-        }
-        if let Some(status) = self.cached_final_status(tid) {
-            return Ok(Some(status));
-        }
-        let status = self
-            .inner
-            .tx_records
-            .commit_status_at(tid, self.current_requirement())
-            .await?;
-        if matches!(
-            TxRecordState::from_observation(&status.observation),
-            TxRecordState::Missing
-        ) {
-            return Ok(None);
-        }
-        Ok(Some(
-            self.resolve_remote_tx_status(tid, status).await?.status(),
-        ))
+    /// Reports whether the backup registry lists the copy identity `copy`, at
+    /// a fresh barrier. The registry lists a backup from before its first mark
+    /// until a later backup instant replaced its marks, and GC keeps the
+    /// records of its identities while it is listed (ADR-126).
+    pub(crate) async fn backup_listed(&self, copy: &TxId) -> Result<bool, TransError> {
+        // The box hides the type of the registry read. Without it, the futures
+        // of a commit nest too deep for the compiler to prove that they are
+        // `Send`.
+        let read = futures::FutureExt::boxed(
+            self.inner
+                .tx_records
+                .backup_listed(copy, self.current_requirement()),
+        );
+        Ok(read.await?)
     }
 
     /// Returns the final status of `tid` if this database instance already

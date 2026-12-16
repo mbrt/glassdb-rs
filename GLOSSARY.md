@@ -678,7 +678,7 @@ _Avoid_: Pre-image, snapshot
 The transaction identity that keeps GC from deleting the transaction records that a backup still reads, until the backup ends.
 
 **Backup registry**:
-The stored object that lists the copy identities of the backups of one database.
+The stored object that lists the copy identities of the backups of one database whose backup marks can exist.
 
 **Restore**:
 The load of a backup into a new database.

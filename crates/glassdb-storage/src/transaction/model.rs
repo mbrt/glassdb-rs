@@ -125,8 +125,10 @@ pub struct TxRecord {
     /// The instant identity of a backup whose instant the transaction is
     /// ordered after (ADR-126). `None` means none.
     pub after_instant: Option<TxId>,
-    /// The copy identity of the backup whose instant the transaction commits
-    /// (ADR-126). GC keeps the record while that identity is not final.
+    /// The copy identity of the backup that this identity belongs to: the
+    /// identity itself for a copy identity, and the copy identity of its
+    /// backup for an instant identity (ADR-126). GC keeps the record while
+    /// marks can name it.
     pub backup_copy: Option<TxId>,
 }
 
