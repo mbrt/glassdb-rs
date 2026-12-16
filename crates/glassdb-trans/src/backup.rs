@@ -62,10 +62,6 @@ pub struct BackupStats {
     /// The time from the first mark to the backup instant. Writers do not wait
     /// for it.
     pub mark: Duration,
-    /// The same as `mark`. It lets the benchmark harness of this change build
-    /// against the engine of `main`, for the performance comparison. Remove
-    /// it after the merge.
-    pub freeze: Duration,
     /// The time of the whole backup.
     pub duration: Duration,
 }
@@ -347,7 +343,6 @@ impl Backups {
         };
         let mut stats = BackupStats {
             mark,
-            freeze: mark,
             ..BackupStats::default()
         };
         let collections = match self.instant_collections(&ids).await {
