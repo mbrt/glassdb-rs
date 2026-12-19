@@ -862,7 +862,21 @@ impl Backups {
             };
             match node.low_key().cmp(high) {
                 std::cmp::Ordering::Less => return Ok(()),
-                std::cmp::Ordering::Equal => break,
+                std::cmp::Ordering::Equal => {
+                    // After a merge, the last leaf can still link the drained
+                    // leaf, while the index nodes link only the merge target.
+                    let Some(next) = copy.chain.expected.as_ref().filter(|next| *next != path)
+                    else {
+                        break;
+                    };
+                    let skipped = self.load_fresh(next).await?;
+                    if !skipped.is_drained() {
+                        return Err(gap(copy.collection));
+                    }
+                    copy.chain.expected = skipped
+                        .right_sibling()
+                        .map(|next| ObjectPath::tree_node(copy.collection, Some(&next)));
+                }
                 std::cmp::Ordering::Greater => {
                     // The index nodes do not link the next leaf yet.
                     let next = copy
@@ -875,14 +889,6 @@ impl Backups {
                     Box::pin(self.visit(copy, &next, &skipped, kept)).await?;
                 }
             }
-        }
-        if copy
-            .chain
-            .expected
-            .as_ref()
-            .is_some_and(|expected| expected != path)
-        {
-            return Err(gap(copy.collection));
         }
         let view = instant_view(node, copy.ids, kept);
         let leaf = view.as_ref().and_then(InstantView::leaf).ok_or_else(|| {
