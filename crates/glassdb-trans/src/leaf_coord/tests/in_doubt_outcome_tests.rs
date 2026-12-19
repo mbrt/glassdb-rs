@@ -848,3 +848,148 @@ async fn exhausted_budget_after_in_doubt_cas_stays_in_doubt() {
         })
     ));
 }
+
+// The caller that runs a round is dropped after the CAS of the round came back
+// in doubt, and then the leaf cannot be loaded again for the other member. The
+// CAS can still land, so the member must get its in-doubt outcome and not the
+// error of the load, which lets its owner retire (ADR-105, ADR-117).
+#[tokio::test(start_paused = true)]
+async fn a_member_stays_in_doubt_when_the_reload_fails_after_a_dropped_caller() {
+    let hooked = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let (coord, _nodes, _timeline, _bg) = coord_over(hooked.clone()).await;
+    // The first CAS and every later operation on the leaf get no reply.
+    let sent = Arc::new(tokio::sync::Notify::new());
+    hooked.set_before({
+        let sent = sent.clone();
+        let failing = std::sync::atomic::AtomicBool::new(false);
+        move |op| {
+            if matches!(op, BackendOp::WriteIf { path, .. } if path.contains("/_n/")) {
+                failing.store(true, Ordering::SeqCst);
+                sent.notify_one();
+            }
+            let fail = op.path().contains("/_n/") && failing.load(Ordering::SeqCst);
+            Box::pin(std::future::ready(if fail {
+                Err(glassdb_backend::BackendError::Unavailable(
+                    "no reply".into(),
+                ))
+            } else {
+                Ok(())
+            })) as HookFuture
+        }
+    });
+    let submit = |key: &'static [u8], priority| {
+        let coord = coord.clone();
+        let tx = TxId::with_priority(priority, key);
+        tokio::spawn(async move {
+            let probe = Arc::new(AlwaysStageProbe {
+                key: key.to_vec(),
+                tx,
+            });
+            coord
+                .submit_leaf(&leaf(), &tx, probe, Requirement::ANY)
+                .await
+        })
+    };
+
+    let caller = submit(b"caller", 1);
+    tokio::task::yield_now().await;
+    let member = submit(b"member", 2);
+    sent.notified().await;
+    tokio::task::yield_now().await;
+    assert!(!member.is_finished(), "the member waits for the round");
+    caller.abort();
+    assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+
+    let outcome = member.await.unwrap();
+    coord.close().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(Some(CoordinatedOutcome {
+                outcome: MemberOutcome::InDoubt(_),
+                ..
+            }))
+        ),
+        "the member must not get the error of the round: {:?}",
+        outcome.map(|outcome| outcome.map(|outcome| outcome.outcome))
+    );
+}
+
+// A round of a busy leaf also polls the yield requests (ADR-110), and the poll
+// can end after the CAS of the round landed. The caller that runs the round is
+// dropped in that time. The member already has its outcome, so it must not be
+// evaluated again: a direct commit that a peer overwrote would not find
+// its marker, and its body would run a second time.
+#[tokio::test(start_paused = true)]
+async fn a_member_keeps_its_outcome_when_the_caller_is_dropped_during_the_poll() {
+    let hooked = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let (coord, _nodes, _timeline, _bg) = coord_over(hooked.clone()).await;
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let poll_reply = Arc::new(tokio::sync::Notify::new());
+    hooked.set_before({
+        let (polled, poll_reply) = (polled.clone(), poll_reply.clone());
+        move |op| {
+            let poll = op.path().ends_with("/_y");
+            let (polled, poll_reply) = (polled.clone(), poll_reply.clone());
+            Box::pin(async move {
+                if poll {
+                    polled.notify_one();
+                    poll_reply.notified().await;
+                }
+                Ok(())
+            }) as HookFuture
+        }
+    });
+    let submit = |key: &'static [u8], round: u64| {
+        let coord = coord.clone();
+        let tx = TxId::with_priority(round, key);
+        tokio::spawn(async move {
+            let probe = Arc::new(StickyCommitProbe {
+                key: key.to_vec(),
+                tx,
+                evaluations: std::sync::atomic::AtomicUsize::new(0),
+                seen_in_doubt: Arc::new(Mutex::new(None)),
+            });
+            coord
+                .submit_leaf(&leaf(), &tx, probe, Requirement::ANY)
+                .await
+        })
+    };
+
+    // Rounds run back to back until one of them polls.
+    let mut round = 1;
+    let (caller, member) = loop {
+        let mut caller = submit(b"caller", round);
+        tokio::task::yield_now().await;
+        let mut member = submit(b"member", round);
+        let ended = async {
+            let _ = tokio::join!(&mut caller, &mut member);
+        };
+        tokio::select! {
+            () = ended => round += 1,
+            () = polled.notified() => break (caller, member),
+        }
+    };
+    // Let the CAS of the round land.
+    rt::sleep(Duration::from_millis(100)).await;
+    assert!(!member.is_finished(), "the round waits for its poll");
+    let snapshot = coord.dedup_snapshot();
+    assert_eq!(snapshot[0].batch_count, 2, "{snapshot:?}");
+    caller.abort();
+    assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+    poll_reply.notify_one();
+
+    let outcome = member.await.unwrap();
+    coord.close().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(Some(CoordinatedOutcome {
+                outcome: MemberOutcome::Landed,
+                ..
+            }))
+        ),
+        "the member landed in the round of the dropped caller: {:?}",
+        outcome.map(|outcome| outcome.map(|outcome| outcome.outcome))
+    );
+}
