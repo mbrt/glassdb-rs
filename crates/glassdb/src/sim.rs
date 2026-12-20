@@ -21,7 +21,8 @@
 //! - [`ApiWorkload`] checks transaction-local key operations, collection
 //!   lifecycle, nested paths, and aborts.
 //! - [`BankWorkload`] runs backups among transfers and checks that each
-//!   restored backup keeps the total balance (ADR-122).
+//!   restored backup keeps the total balance (ADR-122). Closed accounts make
+//!   leaves merge among the backups.
 //! - [`HistoryWorkload`] checks complete point/group-read, write, and
 //!   membership-scan and shared collection histories against an
 //!   implementation-independent sequential specification. Programs with no
@@ -31,6 +32,8 @@
 //! [`Covered`] runs a workload and also requires splits or merges, so that
 //! hand-written runs cannot stop exercising structural changes unnoticed. A
 //! PCT sweep requires them only in a share of its runs.
+
+use std::time::Duration;
 
 mod api;
 mod bank;
@@ -84,6 +87,10 @@ pub(super) const CLIENT_COUNT: usize = 4;
 pub(super) const CLIENTS_PER_INSTANCE: usize = 2;
 pub(super) const MAX_INSTANCES: usize = CLIENT_COUNT.div_ceil(CLIENTS_PER_INSTANCE);
 pub(super) const MAX_OPS_PER_CLIENT: usize = 6;
+/// The wait of a pause operation. It is longer than the interval after which
+/// the restructurer retries a deferred candidate, so that a structural change
+/// that a concurrent transaction deferred can still land.
+pub(super) const PAUSE: Duration = Duration::from_millis(1500);
 
 pub(super) fn write_int(value: i64) -> Vec<u8> {
     value.to_le_bytes().to_vec()
