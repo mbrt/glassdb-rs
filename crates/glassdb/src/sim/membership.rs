@@ -1,7 +1,6 @@
 //! Concurrent membership, split traversal, and phantom-safe listing workload.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use arbitrary::{Arbitrary, Unstructured};
 use glassdb_backend::Backend;
@@ -11,7 +10,7 @@ use crate::{CollectionPath, Database, Error, KeyScan};
 
 use super::harness::{InstanceId, SimWorkload, open_det_db};
 use super::{
-    CLIENT_COUNT, MAX_OPS_PER_CLIENT, SimCaches, assert_valid_listing, key_name,
+    CLIENT_COUNT, MAX_OPS_PER_CLIENT, PAUSE, SimCaches, assert_valid_listing, key_name,
     merging_node_size_policy, small_bytes_node_size_policy, tiny_node_size_policy,
 };
 // ===========================================================================
@@ -64,11 +63,6 @@ pub enum MembOp {
     /// contention. The generator does not generate it.
     Pause,
 }
-
-/// Duration of a [`MembOp::Pause`]. It is longer than the interval after which
-/// the restructurer retries a deferred candidate, so that a structural change
-/// that a concurrent transaction deferred can still land.
-const PAUSE: Duration = Duration::from_millis(1500);
 
 /// A membership workload: one op sequence per client. Each client owns a
 /// disjoint subset of `0..MEMBERSHIP_KEYS` (keys `k` with `k % nclients == i`),

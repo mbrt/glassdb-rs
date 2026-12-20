@@ -918,3 +918,27 @@ async fn the_backup_has_a_large_collection_created_while_it_marks() {
         .unwrap();
     assert_eq!(contents(&big).await.len(), KEYS as usize);
 }
+
+// Regression: a merge leaves a drained leaf that the leaf on its left still
+// links, while the index node links only the merge target. The backup followed
+// the index, took the two links for a gap, and failed on every try.
+#[tokio::test(start_paused = true)]
+async fn a_backup_passes_a_leaf_that_a_merge_drained() {
+    let db = open(Arc::new(MemoryBackend::new())).await;
+    fill(&db).await;
+    let root = db.root_collection();
+    for i in 6..14 {
+        root.delete(format!("k{i:02}").as_bytes()).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert!(db.stats().topology.merges.completed >= 1, "no leaf merged");
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    db.backup(dest.clone(), "b").await.unwrap();
+    let target = open(Arc::new(MemoryBackend::new())).await;
+    restore(&target, dest, "b").await.unwrap();
+    assert_eq!(
+        contents(&target.root_collection()).await,
+        contents(&root).await
+    );
+}

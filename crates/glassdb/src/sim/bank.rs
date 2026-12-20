@@ -6,6 +6,9 @@
 //! instance. Each backup that completes must restore to a state with the same
 //! total. A backup that sees a transfer only in part breaks the total.
 //!
+//! An account with the balance 0 has no key. So a transfer of a whole balance
+//! deletes a key, and the leaves of closed accounts merge among the backups.
+//!
 //! A backup that loses its lease fails, and no run checks it. The lease can
 //! expire in a run without transport failures too, because the simulation
 //! latency can delay a lease refresh past the pending timeout.
@@ -23,16 +26,18 @@ use std::sync::{Arc, Mutex};
 use arbitrary::{Arbitrary, Unstructured};
 use glassdb_backend::Backend;
 use glassdb_backend::memory::MemoryBackend;
+use glassdb_concurr::rt;
+use glassdb_storage::NodeSizePolicy;
 
 use crate::{CollectionPath, Database, Error, KeyScan};
 
 use super::harness::{InstanceId, SimCaches, SimWorkload, open_det_db};
 use super::{
-    CLIENT_COUNT, MAX_OPS_PER_CLIENT, key_name, read_int, tiny_node_size_policy, try_read_int,
-    write_int,
+    CLIENT_COUNT, MAX_OPS_PER_CLIENT, PAUSE, assert_valid_listing, key_name, read_int,
+    try_read_int, write_int,
 };
 
-/// The accounts. With the tiny node size policy, they fill several leaves.
+/// The accounts. With the node size policy of the bank, they fill several leaves.
 pub const BANK_ACCOUNTS: usize = 8;
 /// The starting balance of each account.
 const START_BALANCE: i64 = 100;
@@ -48,8 +53,8 @@ const MARK_COLLECTION: &[u8] = b"marks";
 /// One operation of a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BankOp {
-    /// Moves `amount` from `from` to `to`, if `from` has it, and increments
-    /// the counter of `client`, the client that runs the transfer.
+    /// Moves `amount`, or the whole balance if it is less, from `from` to
+    /// `to`, and sets the mark of `client`, the client that runs the transfer.
     Transfer {
         client: usize,
         from: usize,
@@ -58,6 +63,9 @@ pub enum BankOp {
     },
     /// Takes a backup.
     Backup,
+    /// Waits, so that background structural changes can land. The generator
+    /// does not make it.
+    Pause,
 }
 
 /// Transfers and backups, one sequence for each client.
@@ -93,7 +101,7 @@ impl<'a> Arbitrary<'a> for BankWorkload {
                         client,
                         from: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
                         to: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
-                        amount: 1 + i64::from(u.arbitrary::<u8>()? % 50),
+                        amount: 1 + i64::from(u.arbitrary::<u8>()?),
                     }
                 });
             }
@@ -138,8 +146,25 @@ impl BankState {
     }
 }
 
+/// Splits a leaf above two entries, so that a backup marks several leaves. An
+/// index node holds the leaves of all the accounts, because only leaves with
+/// the same parent merge (ADR-073).
+fn bank_node_size_policy() -> NodeSizePolicy {
+    NodeSizePolicy::builder()
+        .leaf_max_entries(2)
+        .leaf_min_entries(2)
+        .node_soft_max_bytes(1 << 20)
+        .index_max_children(BANK_ACCOUNTS)
+        .index_min_children(2)
+        .build()
+        .expect("the bank node size policy is valid")
+}
+
+/// Returns the balance of an account. A missing account has the balance 0.
 fn balance(value: Option<Vec<u8>>) -> Result<i64, Error> {
-    let value = value.ok_or(Error::NotFound)?;
+    let Some(value) = value else {
+        return Ok(0);
+    };
     try_read_int(&value).ok_or_else(|| Error::internal("a balance has the wrong width"))
 }
 
@@ -161,10 +186,15 @@ async fn transfer(
         tx.write(marks, &key_name(client), &write_int(start))?;
         let from_balance = balance(tx.read(bank, &key_name(from)).await?)?;
         let to_balance = balance(tx.read(bank, &key_name(to)).await?)?;
-        if from == to || from_balance < amount {
+        let amount = amount.min(from_balance);
+        if from == to || amount == 0 {
             return Ok(());
         }
-        tx.write(bank, &key_name(from), &write_int(from_balance - amount))?;
+        if amount == from_balance {
+            tx.delete(bank, &key_name(from))?;
+        } else {
+            tx.write(bank, &key_name(from), &write_int(from_balance - amount))?;
+        }
         tx.write(bank, &key_name(to), &write_int(to_balance + amount))
     })
     .await
@@ -179,10 +209,11 @@ async fn assert_total(db: &Database, context: &str) {
     let keys = bank
         .scan_keys(KeyScan::all())
         .await
-        .unwrap_or_else(|error| panic!("{context}: list the accounts: {error}"));
-    assert_eq!(keys.len(), BANK_ACCOUNTS, "{context}: the account count");
+        .unwrap_or_else(|error| panic!("{context}: list the accounts: {error}"))
+        .into_keys();
+    assert_valid_listing(&keys, BANK_ACCOUNTS);
     let mut total = 0;
-    for key in keys.keys() {
+    for key in &keys {
         let value = bank
             .read(key)
             .await
@@ -258,10 +289,9 @@ impl SimWorkload for BankWorkload {
     }
 
     async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
-        // Small leaves, so that a backup marks several of them.
         open_det_db(
             backend,
-            tiny_node_size_policy(),
+            bank_node_size_policy(),
             glassdb_storage::InlinePolicy::default(),
             caches,
         )
@@ -327,6 +357,10 @@ impl SimWorkload for BankWorkload {
                     .lock()
                     .unwrap()
                     .push(TakenBackup { dest, start, end });
+                Ok(())
+            }
+            BankOp::Pause => {
+                rt::sleep(PAUSE).await;
                 Ok(())
             }
         }
