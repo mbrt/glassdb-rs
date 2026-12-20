@@ -861,6 +861,12 @@ impl Backups {
                 return Ok(());
             };
             match node.low_key().cmp(high) {
+                // The next leaf of the chain starts at its end while merges
+                // wait. After the backup loses its lease, the last leaf can
+                // merge into the next one, and the chain is lost.
+                std::cmp::Ordering::Less if copy.chain.expected.as_ref() == Some(path) => {
+                    return Err(gap(copy.collection));
+                }
                 std::cmp::Ordering::Less => return Ok(()),
                 std::cmp::Ordering::Equal => {
                     // After a merge, the last leaf can still link the drained
