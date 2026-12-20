@@ -1096,3 +1096,102 @@ async fn an_in_doubt_member_stays_in_doubt_after_a_rejected_cas_of_its_round() {
         "the round's next CAS must reach the rejection"
     );
 }
+
+/// Runs an increment that shares the leaf CAS of another transaction, and
+/// drops that other transaction, which runs the coordinator round, after the
+/// CAS landed. With `reply_lost` the CAS already reported in doubt. Otherwise
+/// its reply arrives after the drop.
+///
+/// A peer overwrites the value after the CAS landed, so a later load of the leaf
+/// finds no marker of the increment. A replay of the body would apply the
+/// increment a second time. Returns the result of the increment.
+async fn increment_after_a_drop_of_the_round_caller(reply_lost: bool) -> Result<(), Error> {
+    let memory = Arc::new(MemoryBackend::new());
+    let backend = HookBackend::new(memory.clone());
+    let db = Database::open("example", backend.clone()).await.unwrap();
+    let coll = db
+        .root_collection()
+        .create_collection_if_absent(b"c")
+        .await
+        .unwrap();
+    seed(&coll, b"caller", 0).await;
+    seed(&coll, b"member", 10).await;
+    let peer = Database::open("example", memory as Arc<dyn Backend>)
+        .await
+        .unwrap();
+    let peer_coll = peer
+        .open_collection(&CollectionPath::new(b"c").unwrap())
+        .await
+        .unwrap();
+    settle_writebacks().await;
+
+    let landed = Arc::new(tokio::sync::Notify::new());
+    let reply = Arc::new(tokio::sync::Notify::new());
+    let spent = Arc::new(AtomicBool::new(false));
+    backend.set_after({
+        let (landed, reply) = (landed.clone(), reply.clone());
+        let (peer, peer_coll) = (peer.clone(), peer_coll.clone());
+        move |op, outcome| {
+            let first = leaf_cas(op) && outcome.is_success() && !spent.swap(true, Ordering::SeqCst);
+            let (landed, reply) = (landed.clone(), reply.clone());
+            let (peer, peer_coll) = (peer.clone(), peer_coll.clone());
+            Box::pin(async move {
+                if !first {
+                    return Ok(());
+                }
+                increment(&peer, &peer_coll, b"member").await.unwrap();
+                landed.notify_one();
+                if reply_lost {
+                    return Err(BackendError::Unavailable("lost ack".into()));
+                }
+                reply.notified().await;
+                Ok(())
+            })
+        }
+    });
+
+    let spawn_increment = |key: &'static [u8]| {
+        let (db, coll) = (db.clone(), coll.clone());
+        tokio::spawn(async move { increment(&db, &coll, key).await })
+    };
+    let caller = spawn_increment(b"caller");
+    tokio::task::yield_now().await;
+    let member = spawn_increment(b"member");
+    landed.notified().await;
+    tokio::task::yield_now().await;
+    assert!(!member.is_finished(), "the member waits for the round");
+    assert_eq!(
+        read_int(&peer_coll.read(b"member").await.unwrap().unwrap()),
+        12,
+        "the CAS that landed must include the member"
+    );
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    reply.notify_one();
+
+    let result = member.await.unwrap();
+    backend.clear_after();
+    assert_eq!(
+        read_int(&peer_coll.read(b"caller").await.unwrap().unwrap()),
+        1,
+        "the CAS of the dropped caller landed"
+    );
+    assert_eq!(
+        read_int(&peer_coll.read(b"member").await.unwrap().unwrap()),
+        12,
+        "the member and the peer each increment once"
+    );
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_of_an_in_doubt_round_is_not_replayed_after_the_caller_is_dropped() {
+    let result = increment_after_a_drop_of_the_round_caller(true).await;
+    assert!(matches!(result, Err(Error::InDoubt(_))), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_is_not_replayed_after_the_caller_is_dropped_during_the_cas() {
+    let result = increment_after_a_drop_of_the_round_caller(false).await;
+    assert!(result.is_ok(), "{result:?}");
+}

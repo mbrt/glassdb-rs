@@ -66,6 +66,9 @@ impl Ord for TimerEntry {
 
 struct Task {
     future: Pin<Box<dyn Future<Output = ()>>>,
+    /// The same waker for every poll, so that a future can detect with
+    /// [`Waker::will_wake`] that it moved to another task.
+    waker: Waker,
 }
 
 struct Inner {
@@ -139,7 +142,11 @@ impl Handle {
         let mut inner = self.inner.borrow_mut();
         let id = TaskId(inner.next_task);
         inner.next_task += 1;
-        inner.tasks.insert(id, Task { future: fut });
+        let waker = Waker::from(Arc::new(TaskWaker {
+            q: self.wake.clone(),
+            tid: id,
+        }));
+        inner.tasks.insert(id, Task { future: fut, waker });
         inner.ready.insert(id);
         inner.pending_spawns.push_back(id);
         id
@@ -225,7 +232,8 @@ where
 /// A future that resolves once virtual time reaches its deadline.
 pub(crate) struct DetSleep {
     deadline: u64,
-    armed: bool,
+    /// The waker of the registered timer.
+    armed: Option<Waker>,
 }
 
 pub(crate) fn det_sleep(d: Duration) -> DetSleep {
@@ -234,7 +242,7 @@ pub(crate) fn det_sleep(d: Duration) -> DetSleep {
         .now();
     DetSleep {
         deadline: now.saturating_add(d.as_nanos() as u64),
-        armed: false,
+        armed: None,
     }
 }
 
@@ -245,9 +253,14 @@ impl Future for DetSleep {
         if h.now() >= self.deadline {
             return Poll::Ready(());
         }
-        if !self.armed {
+        // A sleep that moved to another task must wake that task.
+        if !self
+            .armed
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
             h.register_timer(self.deadline, cx.waker().clone());
-            self.armed = true;
+            self.armed = Some(cx.waker().clone());
         }
         Poll::Pending
     }
@@ -453,11 +466,7 @@ fn run_loop<T>(
         if let Some(tid) = picked {
             let taken = handle.inner.borrow_mut().tasks.remove(&tid);
             if let Some(mut task) = taken {
-                let waker = Waker::from(Arc::new(TaskWaker {
-                    q: handle.wake.clone(),
-                    tid,
-                }));
-                let mut cx = Context::from_waker(&waker);
+                let mut cx = Context::from_waker(&task.waker);
                 // No executor borrow is held across the poll, so the task is free
                 // to spawn, sleep, or read the clock re-entrantly.
                 let poll = task.future.as_mut().poll(&mut cx);
@@ -569,6 +578,21 @@ mod sim_tests {
         let elapsed = block_on_with(TapeScheduler::new(Vec::new()), 0, async {
             let start = now_nanos();
             super::det_sleep(Duration::from_secs(10)).await;
+            now_nanos() - start
+        });
+        assert_eq!(elapsed, Duration::from_secs(10).as_nanos() as u64);
+    }
+
+    // Regression: a sleep woke only the task that polled it first, so a future
+    // that moved to another task during a sleep never continued. `Dedup` moves
+    // the round of a dropped caller like this.
+    #[test]
+    fn a_sleep_that_moves_to_another_task_wakes_that_task() {
+        let elapsed = block_on_with(TapeScheduler::new(Vec::new()), 0, async {
+            let start = now_nanos();
+            let mut sleep = Box::pin(super::det_sleep(Duration::from_secs(10)));
+            assert!(futures::poll!(sleep.as_mut()).is_pending());
+            det_spawn(sleep).await.unwrap();
             now_nanos() - start
         });
         assert_eq!(elapsed, Duration::from_secs(10).as_nanos() as u64);

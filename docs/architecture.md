@@ -224,12 +224,15 @@ wound-wait priority. A later member cannot wound an earlier one.
 A member's changes pass admission all together or not at all. A later member
 policy sees the changes admitted from earlier members. Evaluation can do
 protocol work, such as a wound, so building a mutation plan is not a pure
-computation. A plan with no staged changes keeps the loaded observation and
-does no CAS. After contention or an in-doubt result, the coordinator loads the
-leaf again and builds a new plan, and each member keeps its unresolved in-doubt
-state. A member receives an outcome with staged changes only after the CAS succeeds.
-A member that is skipped because an earlier member already staged its change
-also waits for that CAS.
+computation. One of the callers runs the round. If that caller is dropped, a
+new task continues the same round for the other callers, so the round does not
+lose its in-doubt state or a CAS that is in flight. A plan with no staged
+changes keeps the loaded observation and does no CAS. After contention or an
+in-doubt result, the coordinator loads the leaf again and builds a new plan,
+and each member keeps its unresolved in-doubt state. A member receives an
+outcome with staged changes only after the CAS succeeds. A member that is
+skipped because an earlier member already staged its change also waits for that
+CAS.
 
 ### Rounds yield to a starving writer of another instance
 

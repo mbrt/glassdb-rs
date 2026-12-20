@@ -18,12 +18,16 @@
 //! more work) or hands the leftover queue off to a freshly spawned owner. A
 //! caller dropping/cancelling its future can never strand the key: a queued
 //! waiter only ever drops its receiver, and a dropped inline driver hands off to
-//! a spawned owner via [`DriverGuard`]. Every handoff target is a fresh task
+//! a spawned owner via [`DriverGuard`]. If its running round still has a live
+//! caller, the owner continues that same round. So the other callers of the
+//! round never lose what it already did. Every handoff target is a fresh task
 //! (which a caller cannot drop), so worker liveness is never coupled to a
 //! caller-future's lifetime. This is the structural reason orphaned keys and
 //! lost handoffs are impossible.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -52,7 +56,8 @@ pub trait MergeRequest: Clone + Send + Sync + 'static {
 ///
 /// `run` must be cancel-safe: the dedup machinery drops the future at its
 /// current `.await` whenever it needs to abort the round (the deduplicator
-/// closed, or no live caller remains for the batch). Implementations must
+/// closed, or no live caller remains for the batch). While a caller is live, the
+/// round continues, but it can move to another task. Implementations must
 /// therefore hold no invariants across `.await` points that require running
 /// an `Err`-arm to clean up; if there is per-iteration state to settle, do it
 /// synchronously before the next `.await`.
@@ -602,6 +607,25 @@ where
         step
     }
 
+    /// Keeps the running round of a dropped driver for an owner task with the
+    /// same driver id, if a caller of the round is still live. Returns the
+    /// notifier of the round, because its merged request lost a member.
+    fn continue_round(&mut self, driver_id: DriverId, closing: bool) -> Option<Arc<Notify>> {
+        match &mut self.phase {
+            KeyPhase::Driven {
+                driver,
+                round: RoundPhase::Running(_),
+            } if driver.id == driver_id
+                && !closing
+                && self.queue.batch.iter().any(Member::live) =>
+            {
+                driver.kind = DriverKind::Owner;
+                Some(self.changed.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn driver_dropped(
         &mut self,
         driver_id: DriverId,
@@ -822,6 +846,14 @@ enum WorkerOutcome<E> {
     Shutdown,
 }
 
+/// A worker round that runs. It borrows nothing from its driver, so that an
+/// owner task can continue it when its inline driver is dropped.
+struct RunningRound<E> {
+    work: Pin<Box<dyn Future<Output = Result<(), E>> + Send>>,
+    /// Fires when no live caller remains for the batch.
+    abandoned: CancellationToken,
+}
+
 struct OwnerPermit<R, E, W> {
     inner: Arc<Inner<R, E, W>>,
 }
@@ -858,6 +890,8 @@ struct OwnerSpawn<R, E, W> {
     shard: Arc<Shard<R, E>>,
     key: String,
     driver: DriverId,
+    /// The round to continue. Without one, the owner starts a new round.
+    round: Option<RunningRound<E>>,
     permit: OwnerPermit<R, E, W>,
 }
 
@@ -873,12 +907,13 @@ where
             shard,
             key,
             driver,
+            round,
             permit,
         } = self;
         tracing::trace!(target: "glassdb::dedup", key = %key, ?driver, "spawn_owner");
         let owner = rt::spawn(async move {
             let _permit = permit;
-            inner.run_owner(&shard, key, driver).await;
+            inner.run_owner(shard, key, driver, round).await;
         });
         drop(owner);
     }
@@ -945,6 +980,7 @@ where
                 shard: shard.clone(),
                 key: key.to_owned(),
                 driver,
+                round: None,
                 permit: OwnerPermit::reserve(self.clone()),
             }),
         };
@@ -957,22 +993,21 @@ where
         )
     }
 
-    /// Runs one worker round for the identified driver, applying every cancel,
-    /// wake, delivery, drop, and spawn only after releasing the shard lock.
-    async fn drive_one_round(
+    /// Starts a worker round for the identified driver, or returns `None` when
+    /// the key has no work for it.
+    fn start_round(
         self: &Arc<Self>,
         shard: &Arc<Shard<R, E>>,
         key: &str,
         driver: DriverId,
-        handle: &mut BatchHandle<R, E>,
-    ) -> DriverFlow {
+    ) -> Option<RunningRound<E>> {
         let (started, effects) = {
             let mut map = shard.map.lock().unwrap();
             let machine = match map.get_mut(key) {
                 Some(machine) => machine,
                 None => {
                     tracing::trace!(target: "glassdb::dedup", key, "round_exit_no_state");
-                    return DriverFlow::Exit;
+                    return None;
                 }
             };
             let step = machine.start_round(driver, self.shutdown.is_cancelled());
@@ -993,20 +1028,44 @@ where
             self.commit_step(&mut map, shard, key, step)
         };
         effects.apply();
-        let Some(op_signal) = started else {
+        let worker = self.worker.clone();
+        let handle = BatchHandle {
+            shard: shard.clone(),
+            key: key.to_owned(),
+            driver,
+        };
+        started.map(|abandoned| RunningRound {
+            work: Box::pin(async move { worker.run(&handle.key, &handle).await }),
+            abandoned,
+        })
+    }
+
+    /// Runs one worker round for the driver of `guard`, or continues the round
+    /// that `guard` holds. It applies every cancel, wake, delivery, drop, and
+    /// spawn only after releasing the shard lock.
+    async fn drive_one_round(self: &Arc<Self>, guard: &mut DriverGuard<R, E, W>) -> DriverFlow {
+        if guard.round.is_none() {
+            guard.round = self.start_round(&guard.shard, &guard.key, guard.driver);
+        }
+        let Some(abandoned) = guard.round.as_ref().map(|round| round.abandoned.clone()) else {
             return DriverFlow::Exit;
         };
 
         // Drop-the-future cancellation. The worker is a plain cancel-safe
-        // async fn (see `Worker` trait contract); whichever arm wins, the
-        // others are dropped at their current `.await` point. The worker
-        // never observes a cancellation token in-band.
+        // async fn (see `Worker` trait contract). It never observes a
+        // cancellation token in-band.
         let outcome = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => WorkerOutcome::Shutdown,
-            _ = op_signal.cancelled() => WorkerOutcome::Liveness,
-            res = self.worker.run(key, handle) => WorkerOutcome::Done(res.map_err(Arc::new)),
+            _ = abandoned.cancelled() => WorkerOutcome::Liveness,
+            res = guard.run_round() => WorkerOutcome::Done(res.map_err(Arc::new)),
         };
+        // An aborted worker stops before the key can get another round.
+        guard.round = None;
+        let DriverGuard {
+            shard, key, driver, ..
+        } = &*guard;
+        let driver = *driver;
 
         let (completing, effects, delivered) = {
             let mut map = shard.map.lock().unwrap();
@@ -1043,29 +1102,33 @@ where
         flow
     }
 
-    /// Owner task loop: serves rounds until the queue drains, then exits.
-    async fn run_owner(self: &Arc<Self>, shard: &Arc<Shard<R, E>>, key: String, driver: DriverId) {
-        let (started, effects) = {
-            let mut map = shard.map.lock().unwrap();
-            let Some(machine) = map.get_mut(&key) else {
-                return;
+    /// Owner task loop: continues `round` if there is one, serves rounds until
+    /// the queue drains, then exits.
+    async fn run_owner(
+        self: &Arc<Self>,
+        shard: Arc<Shard<R, E>>,
+        key: String,
+        driver: DriverId,
+        round: Option<RunningRound<E>>,
+    ) {
+        // The owner of a running round already drives the key.
+        if round.is_none() {
+            let (started, effects) = {
+                let mut map = shard.map.lock().unwrap();
+                let Some(machine) = map.get_mut(&key) else {
+                    return;
+                };
+                let step = machine.owner_started(driver);
+                self.commit_step(&mut map, &shard, &key, step)
             };
-            let step = machine.owner_started(driver);
-            self.commit_step(&mut map, shard, &key, step)
-        };
-        effects.apply();
-        if !started {
-            return;
+            effects.apply();
+            if !started {
+                return;
+            }
         }
-        let mut guard = DriverGuard::new(self.clone(), shard.clone(), key.clone(), driver);
-        let mut handle = BatchHandle {
-            shard: shard.clone(),
-            key: key.clone(),
-            driver,
-        };
-        while let DriverFlow::Continue =
-            self.drive_one_round(shard, &key, driver, &mut handle).await
-        {}
+        let mut guard = DriverGuard::new(self.clone(), shard, key, driver);
+        guard.round = round;
+        while let DriverFlow::Continue = self.drive_one_round(&mut guard).await {}
         guard.disarm();
     }
 
@@ -1073,23 +1136,21 @@ where
     /// round on the caller's own task and returns that caller's own result.
     ///
     /// If the surrounding `run` future is dropped mid-round, the
-    /// [`DriverGuard`] (kept armed until success) runs on drop and hands any
-    /// live waiters off to a spawned owner, so cancellation is just
-    /// future-drop.
+    /// [`DriverGuard`] (kept armed until success) runs on drop and hands the
+    /// round and any live waiters off to a spawned owner, so cancellation is
+    /// just future-drop.
     async fn drive_inline(
         self: &Arc<Self>,
         shard: &Arc<Shard<R, E>>,
         key: &str,
         driver: DriverId,
-        mut rx: oneshot::Receiver<Result<(), Arc<E>>>,
+        rx: oneshot::Receiver<Result<(), Arc<E>>>,
     ) -> Result<(), DedupError<E>> {
         let mut guard = DriverGuard::new(self.clone(), shard.clone(), key.to_string(), driver);
-        let mut handle = BatchHandle {
-            shard: shard.clone(),
-            key: key.to_owned(),
-            driver,
-        };
-        let _ = self.drive_one_round(shard, key, driver, &mut handle).await;
+        // Declared after the guard, so that it drops first: the guard must not
+        // see a dropped caller as live.
+        let mut rx = rx;
+        let _ = self.drive_one_round(&mut guard).await;
         guard.disarm();
         match rx.try_recv() {
             Ok(res) => res.map_err(DedupError::Work),
@@ -1098,7 +1159,37 @@ where
         }
     }
 
-    fn driver_dropped(self: &Arc<Self>, shard: &Arc<Shard<R, E>>, key: &str, driver: DriverId) {
+    fn driver_dropped(
+        self: &Arc<Self>,
+        shard: &Arc<Shard<R, E>>,
+        key: &str,
+        driver: DriverId,
+        round: Option<RunningRound<E>>,
+    ) {
+        if let Some(round) = round {
+            let continued = {
+                let mut map = shard.map.lock().unwrap();
+                map.get_mut(key)
+                    .and_then(|machine| {
+                        machine.continue_round(driver, self.shutdown.is_cancelled())
+                    })
+                    .map(|changed| (changed, OwnerPermit::reserve(self.clone())))
+            };
+            if let Some((changed, permit)) = continued {
+                changed.notify_one();
+                OwnerSpawn {
+                    inner: self.clone(),
+                    shard: shard.clone(),
+                    key: key.to_owned(),
+                    driver,
+                    round: Some(round),
+                    permit,
+                }
+                .apply();
+                return;
+            }
+            // `round` drops here, before the key can get another round.
+        }
         let effects = {
             let mut map = shard.map.lock().unwrap();
             let Some(machine) = map.get_mut(key) else {
@@ -1154,15 +1245,16 @@ where
 }
 
 /// RAII handoff for a dropped driver. On drop while still armed (the driver's
-/// future was dropped or cancelled mid-round), it requeues undelivered live
-/// members, and either spawns a fresh owner to finish the work or removes the
-/// key. Because the successor is a spawned task, not a caller future, the
+/// future was dropped or cancelled mid-round), it gives a round that still has a
+/// live caller to a spawned owner, which continues it. A round without one is
+/// dropped, and the guard either spawns an owner for the queued work or removes
+/// the key. Because the successor is a spawned task, not a caller future, the
 /// handoff cannot be lost. The driver id makes the drop a no-op if ownership has
 /// already moved on.
 ///
-/// The worker future is part of the driver's own future tree, so it is already
-/// being dropped by the time `drop` runs. The transition still defers token
-/// cancellation so observers see every effect only after the shard unlocks.
+/// The guard owns the running round, so that a drop of the driver does not drop
+/// the round with it. A round whose worker panicked cannot continue, so its live
+/// members start again in a new round.
 struct DriverGuard<R, E, W>
 where
     R: MergeRequest,
@@ -1173,6 +1265,7 @@ where
     shard: Arc<Shard<R, E>>,
     key: String,
     driver: DriverId,
+    round: Option<RunningRound<E>>,
     armed: bool,
 }
 
@@ -1193,8 +1286,24 @@ where
             shard,
             key,
             driver,
+            round: None,
             armed: true,
         }
+    }
+
+    /// Runs the worker of the held round to its end. While it polls the worker,
+    /// the guard does not hold the round, so a worker that panics is not
+    /// polled again.
+    async fn run_round(&mut self) -> Result<(), E> {
+        poll_fn(|cx| {
+            let mut round = self.round.take().expect("the driver holds a round");
+            let polled = round.work.as_mut().poll(cx);
+            if polled.is_pending() {
+                self.round = Some(round);
+            }
+            polled
+        })
+        .await
     }
 
     fn disarm(&mut self) {
@@ -1212,8 +1321,9 @@ where
         if !self.armed {
             return;
         }
+        let round = self.round.take();
         self.inner
-            .driver_dropped(&self.shard, &self.key, self.driver);
+            .driver_dropped(&self.shard, &self.key, self.driver, round);
     }
 }
 
@@ -1610,7 +1720,7 @@ mod tests {
     }
 
     /// Worker that waits (via `changed`) until the merged counter reaches
-    /// `target`, exercising mid-flight merging without counting wakeups.
+    /// exactly `target`, exercising mid-flight merging without counting wakeups.
     struct AccumWorker {
         target: i64,
         res: Arc<StdMutex<Vec<i64>>>,
@@ -1632,7 +1742,7 @@ mod tests {
                 let Some(r) = batch.merged() else {
                     return Ok(());
                 };
-                if r.counter >= self.target {
+                if r.counter == self.target {
                     self.res.lock().unwrap().push(r.counter);
                     return Ok(());
                 }
@@ -1645,16 +1755,16 @@ mod tests {
     }
 
     /// Its first round absorbs merged work until the counter reaches `target`
-    /// and then never completes, so tests can drop its driver with a live
-    /// batch. Later rounds record their merged counter and complete.
-    struct AbsorbingWorker {
+    /// and then panics, so tests can lose a round with a live batch. Later
+    /// rounds record their merged counter and complete.
+    struct PanickingWorker {
         target: i64,
         calls: StdMutex<i64>,
         done: Arc<StdMutex<Vec<i64>>>,
     }
 
     #[async_trait]
-    impl Worker<TestRequest, ()> for AbsorbingWorker {
+    impl Worker<TestRequest, ()> for PanickingWorker {
         async fn run(&self, _key: &str, batch: &BatchHandle<TestRequest, ()>) -> Result<(), ()> {
             let first = {
                 let mut c = self.calls.lock().unwrap();
@@ -1665,7 +1775,7 @@ mod tests {
                 while batch.merged().is_some_and(|r| r.counter < self.target) {
                     batch.changed().await;
                 }
-                std::future::pending::<()>().await;
+                panic!("the first round panics");
             }
             let Some(r) = batch.merged() else {
                 return Ok(());
@@ -1886,11 +1996,66 @@ mod tests {
         }
     }
 
-    /// Drops the inline driver while its running batch holds `absorbed` and
-    /// `queued` waits behind it. Returns the merged counter of each round that
-    /// the successor owner serves.
-    async fn rounds_after_driver_drop(absorbed: TestRequest, queued: TestRequest) -> Vec<i64> {
-        let worker = AbsorbingWorker {
+    // The round of a dropped driver continues for its other callers. A worker
+    // that started again would not know what the first run already did.
+    #[tokio::test]
+    async fn a_dropped_driver_does_not_restart_the_round_of_a_live_caller() {
+        let worker = AccumWorker::new(4);
+        let res = worker.res.clone();
+        let d = Dedup::new(worker);
+
+        let mut driver = Box::pin(d.run("key", mergeable(2)));
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        let mut member = Box::pin(d.run("key", mergeable(1)));
+        assert!(futures::poll!(member.as_mut()).is_pending());
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        assert_eq!(d.snapshot()[0].batch_count, 2, "{:?}", d.snapshot());
+
+        drop(driver);
+        // The continued round still absorbs compatible work, without the
+        // request of the dropped driver: 1 + 3.
+        let joiner = d.run("key", mergeable(3));
+        let (member, joiner) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(member, joiner)
+        })
+        .await
+        .expect("a dropped driver stranded its round");
+        assert!(member.is_ok() && joiner.is_ok(), "{member:?} {joiner:?}");
+        assert_eq!(*res.lock().unwrap(), vec![4]);
+        assert_eq!(d.stats_and_reset().rounds, 1, "the round did not restart");
+        d.close().await;
+    }
+
+    // A worker that waits for a change sees that the batch lost the request of
+    // the dropped driver.
+    #[tokio::test]
+    async fn a_dropped_driver_wakes_its_continued_round() {
+        let worker = AccumWorker::new(1);
+        let res = worker.res.clone();
+        let d = Dedup::new(worker);
+
+        let mut driver = Box::pin(d.run("key", mergeable(2)));
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        let mut member = Box::pin(d.run("key", mergeable(1)));
+        assert!(futures::poll!(member.as_mut()).is_pending());
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+
+        drop(driver);
+        let member = tokio::time::timeout(Duration::from_secs(2), member)
+            .await
+            .expect("the continued round did not see the drop");
+        assert!(member.is_ok(), "{member:?}");
+        assert_eq!(*res.lock().unwrap(), vec![1]);
+        d.close().await;
+    }
+
+    /// Lets the worker of the inline driver panic while its running batch holds
+    /// `absorbed` and `queued` waits behind it. Returns the merged counter of
+    /// each round that the successor owner serves.
+    async fn rounds_after_worker_panic(absorbed: TestRequest, queued: TestRequest) -> Vec<i64> {
+        use futures::FutureExt;
+
+        let worker = PanickingWorker {
             target: 1 + absorbed.counter,
             calls: StdMutex::new(0),
             done: Arc::default(),
@@ -1902,36 +2067,34 @@ mod tests {
         assert!(futures::poll!(driver.as_mut()).is_pending());
         let mut absorbed = Box::pin(d.run("key", absorbed));
         assert!(futures::poll!(absorbed.as_mut()).is_pending());
-        assert!(futures::poll!(driver.as_mut()).is_pending());
         let mut queued = Box::pin(d.run("key", queued));
         assert!(futures::poll!(queued.as_mut()).is_pending());
-        let snap = d.snapshot();
-        assert_eq!(snap[0].batch_count, 2, "{snap:?}");
 
-        drop(driver);
+        let driver = std::panic::AssertUnwindSafe(driver).catch_unwind().await;
+        assert!(driver.is_err(), "the worker did not panic");
         let (absorbed, queued) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(absorbed, queued)
         })
         .await
-        .expect("a dropped driver stranded its batch");
+        .expect("a panicked worker stranded its batch");
         assert!(absorbed.is_ok(), "{absorbed:?}");
         assert!(queued.is_ok(), "{queued:?}");
         done.lock().unwrap().clone()
     }
 
-    // A live FIFO member of the dropped driver's batch keeps its place ahead of
-    // the work that queued behind the batch.
+    // A live FIFO member of a panicked round keeps its place ahead of the work
+    // that queued behind the batch.
     #[tokio::test]
-    async fn dropped_driver_requeues_fifo_batch_members_first() {
-        let rounds = rounds_after_driver_drop(mergeable(1), unmergeable(5)).await;
+    async fn a_worker_panic_requeues_fifo_batch_members_first() {
+        let rounds = rounds_after_worker_panic(mergeable(1), unmergeable(5)).await;
         assert_eq!(rounds, vec![1, 5]);
     }
 
-    // A reorderable member of the dropped driver's batch does not hold back the
-    // FIFO work that queued behind the batch.
+    // A reorderable member of a panicked round does not hold back the FIFO work
+    // that queued behind the batch.
     #[tokio::test]
-    async fn dropped_driver_requeues_reorderable_batch_members_as_reorderable() {
-        let rounds = rounds_after_driver_drop(reorderable(2), unmergeable(5)).await;
+    async fn a_worker_panic_requeues_reorderable_batch_members_as_reorderable() {
+        let rounds = rounds_after_worker_panic(reorderable(2), unmergeable(5)).await;
         assert_eq!(rounds, vec![5, 2]);
     }
 
