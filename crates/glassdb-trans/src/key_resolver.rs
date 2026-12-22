@@ -311,8 +311,13 @@ impl KeyResolver {
         let mut covered = Vec::new();
         loop {
             covered.push(
-                self.leaf_coverage(&leaf, own_lock_holder, PendingHolders::Wait, requirement)
-                    .await?,
+                self.leaf_coverage(
+                    &leaf,
+                    own_lock_holder,
+                    PendingHolders::ProveOrWait,
+                    requirement,
+                )
+                .await?,
             );
             if frontier.is_some_and(|end| leaf.node().is_some_and(|node| node.covers(end))) {
                 return Ok(covered);
@@ -394,7 +399,7 @@ impl KeyResolver {
                     };
                     if let Err(error) = self
                         .state
-                        .ensure_collection_live(node, PendingHolders::Wait, requirement)
+                        .ensure_collection_live(node, PendingHolders::ProveOrWait, requirement)
                         .await
                     {
                         return vec![(first_ordinal, Err(error))];

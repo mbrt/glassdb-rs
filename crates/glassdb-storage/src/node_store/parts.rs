@@ -41,7 +41,11 @@ impl ValueParts<Node> for LeafParts {
                 });
             same.push(slot);
         }
-        same.push((absent_key_state(old) == absent_key_state(new)).then(|| old_slots.generation()));
+        same.push(
+            absent_key_state(new)
+                .filter(|state| absent_key_state(old) == Some(*state))
+                .map(|_| old_slots.generation()),
+        );
         same.push(
             membership_state(new)
                 .filter(|state| membership_state(old).as_ref() == Some(state))
@@ -74,8 +78,8 @@ impl LeafParts {
 
 /// The key membership of a leaf state: its membership generation and its
 /// range. Returns `None` for a state that is not a leaf, for a drained leaf,
-/// and for a leaf whose membership lock has a writer, because the status of
-/// the writer at a past point is unknown (ADR-114).
+/// and for a leaf with a drop intent or a membership writer, because the
+/// status of the holder at a past point is unknown (ADR-114).
 ///
 /// A range scan returns keys only, and only a membership writer changes the
 /// key membership (ADR-077), so the generation covers the keys and the gaps of
@@ -83,7 +87,7 @@ impl LeafParts {
 /// restores the range of a leaf without a new generation. A drain keeps the
 /// generation and the range, but the keys of the range move to the target.
 pub(super) fn membership_state(node: &Node) -> Option<MembershipState> {
-    if node.as_leaf().is_none() || node.is_drained() {
+    if node.as_leaf().is_none() || node.is_drained() || is_dropping(node) {
         return None;
     }
     let lock = node.locks().membership();
@@ -135,11 +139,11 @@ impl LeafSlots {
 /// for a key with no writer. A writer does not come back after the key
 /// changes, and the generation only grows, so two leaf states with the same
 /// key state show the key unchanged between them. It is `None` when the leaf
-/// state does not hold the key, or when an exclusive holder can change the key
-/// without a new leaf state.
+/// state does not hold the key, or when an exclusive holder or a drop can change
+/// the key without a new leaf state.
 pub(super) fn key_state(node: &Node, key: &[u8]) -> Option<KeyState> {
     let leaf = node.as_leaf()?;
-    if node.is_below_range(key) || !node.covers(key) {
+    if is_dropping(node) || node.is_below_range(key) || !node.covers(key) {
         return None;
     }
     let entry = leaf.lookup(key);
@@ -151,14 +155,22 @@ pub(super) fn key_state(node: &Node, key: &[u8]) -> Option<KeyState> {
     }
     match entry.and_then(|entry| entry.current.writer()) {
         Some(writer) => Some((Some(*writer), None)),
-        None => Some((None, Some(absent_key_state(node)))),
+        None => Some((None, Some(absent_key_state(node)?))),
     }
 }
 
 /// The state that every absent key of a leaf state shares: its membership
-/// generation, which changes with each create or delete in the leaf.
-fn absent_key_state(node: &Node) -> u64 {
-    node.locks().membership_generation()
+/// generation, which changes with each create or delete in the leaf. It is
+/// `None` when a drop can remove the keys without a new leaf state.
+fn absent_key_state(node: &Node) -> Option<u64> {
+    (!is_dropping(node)).then(|| node.locks().membership_generation())
+}
+
+/// Reports whether a leaf state has a drop intent. The commit of the drop
+/// removes every key of the leaf without a new leaf state, so the status of
+/// the keys at a past point is unknown.
+fn is_dropping(node: &Node) -> bool {
+    node.locks().drop_intent().is_some()
 }
 
 #[cfg(test)]
@@ -245,6 +257,26 @@ mod tests {
             LeafParts::same_parts(&old, &grown),
             vec![Some(0), Some(1), None, None]
         );
+    }
+
+    #[test]
+    fn a_leaf_with_a_drop_intent_keeps_no_part() {
+        let writer = TxId::with_priority(1, b"writer");
+        let written = LeafEntry::new(b"a".to_vec()).with_current(CurrentState::External { writer });
+        let live = Node::leaf(LeafBody::from_entries(vec![written]));
+        let mut dropping = live.clone();
+        assert!(
+            dropping
+                .locks_mut()
+                .install_drop_intent(TxId::with_priority(2, b"drop"))
+        );
+
+        assert_eq!(key_state(&dropping, b"a"), None);
+        assert_eq!(key_state(&dropping, b"b"), None);
+        assert_eq!(membership_state(&dropping), None);
+        for (old, new) in [(&live, &dropping), (&dropping, &live)] {
+            assert!(LeafParts::same_parts(old, new).iter().all(Option::is_none));
+        }
     }
 
     #[test]

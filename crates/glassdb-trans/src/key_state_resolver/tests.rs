@@ -432,7 +432,7 @@ async fn exclusive_holder_resolution_matrix() {
 // body load, which does not wait for a pending drop.
 #[tokio::test]
 async fn a_blind_wounded_drop_intent_needs_a_later_node_observation() {
-    for pending in [PendingHolders::Wait, PendingHolders::Skip] {
+    for pending in [PendingHolders::ProveOrWait, PendingHolders::Skip] {
         let harness = ResolutionHarness::new();
         let dropper = TxId::with_priority(2, b"dropper");
         harness
@@ -470,6 +470,41 @@ async fn a_blind_wounded_drop_intent_needs_a_later_node_observation() {
             Err(TransError::StaleCollection)
         ));
     }
+}
+
+// ADR-127: validation serializes before a drop only when the
+// transaction record of the drop is stored as pending. GC can have deleted the
+// record of a committed drop, so a missing record shows nothing.
+#[tokio::test(start_paused = true)]
+async fn validation_accepts_a_pending_drop_only_with_a_stored_record() {
+    let harness = ResolutionHarness::new();
+    let (state, _background) = harness.resolver();
+    let mut node = Node::leaf(glassdb_storage::LeafBody::new());
+    let missing = TxId::with_priority(2, b"missing");
+    assert!(node.locks_mut().install_drop_intent(missing));
+
+    let resolved = state
+        .ensure_collection_live(&node, PendingHolders::ProveOrWait, Requirement::ANY)
+        .await;
+    assert!(
+        matches!(resolved, Err(TransError::ValidateRetry(_))),
+        "{resolved:?}"
+    );
+
+    let pending = TxId::with_priority(3, b"pending");
+    harness
+        .transactions
+        .set(&TxRecord::new(pending, TxCommitStatus::Pending))
+        .await
+        .unwrap();
+    assert!(node.locks_mut().release_drop_intent(&missing));
+    assert!(node.locks_mut().install_drop_intent(pending));
+    let started = tokio::time::Instant::now();
+    state
+        .ensure_collection_live(&node, PendingHolders::ProveOrWait, Requirement::ANY)
+        .await
+        .unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 }
 
 // A blind wound proves only that the holder cannot commit after it. An

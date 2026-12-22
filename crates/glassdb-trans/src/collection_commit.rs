@@ -30,6 +30,13 @@ pub(crate) struct IdentityCollectionResources {
     drop_intent_targets: BTreeSet<CollectionAddress>,
 }
 
+/// Physical collections that a committed transaction no longer needs.
+pub(crate) struct ObsoleteCollections {
+    /// Prepared by an earlier body run, and not created by the last one.
+    unused: Vec<CollectionAddress>,
+    dropped: Vec<CollectionAddress>,
+}
+
 /// Issues reusable collection IDs within one transaction identity.
 #[derive(Clone)]
 pub struct CollectionReservations {
@@ -73,6 +80,12 @@ impl CollectionReservations {
             ids: Arc::new(Mutex::new(HashMap::new())),
             limit,
         }
+    }
+}
+
+impl ObsoleteCollections {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unused.is_empty() && self.dropped.is_empty()
     }
 }
 
@@ -141,6 +154,16 @@ impl CollectionHandleState {
             collection_changes: self.encoded_changes(),
             prepared_collections: self.prepared.iter().cloned().collect(),
             backup_copy: None,
+        }
+    }
+
+    /// Returns the physical collections that the transaction no longer needs
+    /// once it commits.
+    pub(crate) fn obsolete(&self) -> ObsoleteCollections {
+        let created = self.created_collections().cloned().collect();
+        ObsoleteCollections {
+            unused: self.prepared.difference(&created).cloned().collect(),
+            dropped: self.drop_intent_targets.iter().cloned().collect(),
         }
     }
 
@@ -326,31 +349,24 @@ impl CollectionCommit {
 
     /// Reclaims physical collection objects that the committed logical changes
     /// no longer need.
-    pub(crate) async fn finish_committed(&self, handle: &CollectionHandleState) {
-        let active_prepared = handle
-            .created_collections()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let unused = handle
-            .prepared
-            .difference(&active_prepared)
-            .cloned()
-            .collect::<Vec<_>>();
+    ///
+    /// It can stop at any point: GC reclaims the rest from the transaction
+    /// record.
+    pub(crate) async fn finish_committed(&self, obsolete: &ObsoleteCollections) {
         // A stale absence of a prepared object only delays work: an in-doubt
         // create can land after this, and GC reads again at its barrier.
-        if let Err(error) = self.lifecycle.reclaim(&unused, Requirement::ANY).await {
+        if let Err(error) = self
+            .lifecycle
+            .reclaim(&obsolete.unused, Requirement::ANY)
+            .await
+        {
             tracing::debug!(%error, "prepared-collection cleanup deferred");
         }
-        let dropped = handle
-            .drop_intent_targets
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
         // Proof for an absent object: publication and lifecycle (created
         // before seen, nodes outlive links). The drop fenced these objects.
         if let Err(error) = self
             .lifecycle
-            .reclaim_dropped(&dropped, Requirement::ANY)
+            .reclaim_dropped(&obsolete.dropped, Requirement::ANY)
             .await
         {
             tracing::debug!(%error, "dropped-collection cleanup deferred");

@@ -383,11 +383,11 @@ The start that a leaf state keeps for one of its parts, such as a key with the s
 _Avoid_: Key start, inherited start
 
 **Key interval**:
-The span of sequence points over which one logical key is known to have kept one committed writer: from the earliest start or carried start to the latest currentness watermark among the known leaf states that show the key with that writer.
+The span of sequence points over which one logical key is known to have kept one committed writer: from the earliest start or carried start to the latest currentness watermark among the known leaf states that show the key with that writer and have no drop intent.
 _Avoid_: Key version lifetime
 
 **Membership interval**:
-The span of sequence points over which one leaf is known to have kept one key membership: from the earliest start or carried start to the latest currentness watermark among the known states of the leaf that have the same membership generation and range, no membership writer, and no drain.
+The span of sequence points over which one leaf is known to have kept one key membership: from the earliest start or carried start to the latest currentness watermark among the known states of the leaf that have the same membership generation and range, no membership writer, no drop intent, and no drain.
 _Avoid_: Scan interval
 
 **Stale read-only transaction**:

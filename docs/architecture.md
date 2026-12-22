@@ -568,7 +568,7 @@ membership carry their start to the new state, also into the persistent cache
 So an interval keeps its start after the cache evicts the earlier states. A
 range scan of a view uses the membership interval
 of each covered leaf: the leaf states with the same membership generation and
-range, no membership writer, and no drain
+range, no membership writer, no drop intent, and no drain
 ([ADR-114](adr/114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
 A scan returns keys only, so an overwrite does not end it. When the floor is
 older than the bound, or a read key or a covered key membership changed after
@@ -674,6 +674,8 @@ identity keeps the original priority, so the transaction does not starve.
 Serial acquisition is a safety net. If the deadlock timeout fires, because of
 sustained contention or two transactions with equal priority, the transaction
 locks its leaves one at a time in ascending object path order. A total order cannot deadlock.
+A drop fences nodes with no such order, so it wounds a holder of equal priority
+instead (see "Drops").
 
 Directory locks have no deadlock timeout, and a wait for a directory write
 holder does not wound it. Only the order of acquisition prevents a cycle: an
@@ -831,9 +833,21 @@ must settle before the drop enumerates nodes. A point operation checks only the
 node that it already reads. An aborted intent can be removed, a pending intent
 takes part in wound-wait, and a committed intent reports a stale collection
 handle. A load of a transaction body does not wait for a pending intent,
-because a body replay can hold a key lock that the drop waits for. Validation
-waits for it
+because a body replay can hold a key lock that the drop waits for
 ([ADR-118](adr/118-body-loads-do-not-wait-for-a-pending-drop-intent.md)).
+Validation does not wait for a drop whose transaction record is pending at the
+barrier. It waits for any other drop
+([ADR-127](adr/127-how-a-pending-drop-conflicts-with-other-transactions.md)).
+
+A drop commits without a new state of the nodes that it fenced. So a leaf state
+with a drop intent proves nothing about its keys when it is unchanged:
+validation reads the status of the drop, and a cut point does not use the state.
+
+A drop fences the standalone nodes in parallel, and then the tree root. So it
+can hold one node while it waits for a holder of another, and a drop also
+wounds a holder of equal priority (ADR-127). After the commit, a background
+task deletes the objects of the collection, and the drop does not wait for it.
+Shutdown stops this task, and GC deletes the objects that stay.
 
 A later drop replaces the drop intent of an aborted or wounded owner in the same
 CAS that installs its own fence. A final status does not clear the stored

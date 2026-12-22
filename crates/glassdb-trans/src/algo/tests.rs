@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 
 mod admission_tests;
 mod commit_tests;
+mod drop_tests;
 mod point_read_tests;
 mod renewal_tests;
 mod replay_tests;

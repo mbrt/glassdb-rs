@@ -171,6 +171,10 @@ impl Collection {
     }
 
     /// Non-recursively drops this exact collection.
+    ///
+    /// The drop takes effect at the commit. A background task then deletes the
+    /// stored objects of the collection. If the database shuts down before the
+    /// task ends, garbage collection deletes the objects that stay.
     pub async fn drop_collection(&self) -> Result<(), Error> {
         self.db
             .tx(|tx| async move { tx.drop_collection(self).await })

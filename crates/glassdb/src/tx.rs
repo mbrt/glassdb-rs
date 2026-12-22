@@ -292,6 +292,10 @@ impl Transaction {
     }
 
     /// Non-recursively drops the exact collection bound by `collection`.
+    ///
+    /// The drop takes effect at the commit. A background task then deletes the
+    /// stored objects of the collection. If the database shuts down before the
+    /// task ends, garbage collection deletes the objects that stay.
     pub async fn drop_collection(&self, collection: &Collection) -> Result<(), Error> {
         self.admit_operation(collection)?;
         if collection.address().id().is_root() {

@@ -40,6 +40,7 @@ use crate::access::{AccessSet, WriteOp};
 use crate::backup_marks::{BackupMarks, LeafMarker, MarkState};
 use crate::collection_commit::{
     CollectionCommit, CollectionHandleState, CollectionReservations, IdentityCollectionResources,
+    ObsoleteCollections,
 };
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::{CatalogAccesses, CollectionOp};
@@ -1061,9 +1062,7 @@ impl Algo {
             tracing::debug!(%error, "collection-directory write-back deferred");
         }
         self.write_back(&tx.id, locked).await;
-        self.collection_commit
-            .finish_committed(&tx.collections)
-            .await;
+        self.reclaim_obsolete(tx.collections.obsolete()).await;
         Ok(PassOutcome::Complete)
     }
 
@@ -1251,6 +1250,23 @@ impl Algo {
                 let superseded = self.locker.keys().write_back(id, &locked).await;
                 self.gc_hints.schedule_all(superseded);
             }
+        }
+    }
+
+    /// Deletes the collections that a committed transaction no longer needs, in
+    /// the background, so that a drop does not wait for the deletes of its
+    /// nodes. Shutdown does not wait for them either: they can take long, and GC
+    /// finishes them. Without a background executor it deletes them inline.
+    async fn reclaim_obsolete(&self, obsolete: ObsoleteCollections) {
+        if obsolete.is_empty() {
+            return;
+        }
+        match self.background.as_ref().and_then(|w| w.upgrade()) {
+            Some(bg) => {
+                let collection_commit = self.collection_commit.clone();
+                bg.spawn(async move { collection_commit.finish_committed(&obsolete).await });
+            }
+            None => self.collection_commit.finish_committed(&obsolete).await,
         }
     }
 

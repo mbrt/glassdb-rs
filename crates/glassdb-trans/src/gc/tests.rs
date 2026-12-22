@@ -357,6 +357,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             foundation.marks.clone(),
             timeline.clone(),
             RetrySchedule::default(),
+            crate::Parallelism::default().transaction_leaf,
             Arc::new(UnexpectedTopologySettler),
         ),
         mon.clone(),
@@ -2412,6 +2413,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         owner.marks.clone(),
         owner.timeline.clone(),
         RetrySchedule::default(),
+        crate::Parallelism::default().transaction_leaf,
         Arc::new(UnexpectedTopologySettler),
     );
     let id = tx(87);
@@ -2964,6 +2966,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         owner.marks.clone(),
         owner.timeline.clone(),
         RetrySchedule::default(),
+        crate::Parallelism::default().transaction_leaf,
         Arc::new(UnexpectedTopologySettler),
     );
     let locker = StandaloneCollectionLocker::new(CollectionStateResolver::new(

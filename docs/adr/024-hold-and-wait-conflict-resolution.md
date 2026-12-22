@@ -28,6 +28,9 @@ Refined by [ADR-125](125-locked-commits-take-a-lock-admission.md): each
 database instance limits the transactions that waited for a lock holder and
 can hold locks.
 
+Refined by [ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md):
+a drop wounds a node holder of equal priority instead of waiting for it.
+
 It **supersedes the MVP-only deviations** of
 [ADR-020](020-commit-write-back-protocol.md) (§ "MVP realisation" and § "MVP vs.
 the v1 hold-and-wait model") and [ADR-021](021-wound-wait-leases-shard.md) (the
