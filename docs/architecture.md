@@ -568,7 +568,7 @@ membership carry their start to the new state, also into the persistent cache
 So an interval keeps its start after the cache evicts the earlier states. A
 range scan of a view uses the membership interval
 of each covered leaf: the leaf states with the same membership generation and
-range, no membership writer, and no drain
+range, no membership writer, no drop intent, and no drain
 ([ADR-114](adr/114-a-stale-view-cuts-a-range-scan-with-the-membership-interval.md)).
 A scan returns keys only, so an overwrite does not end it. When the floor is
 older than the bound, or a read key or a covered key membership changed after
@@ -834,6 +834,10 @@ handle. A load of a transaction body does not wait for a pending intent,
 because a body replay can hold a key lock that the drop waits for. Validation
 waits for it
 ([ADR-118](adr/118-body-loads-do-not-wait-for-a-pending-drop-intent.md)).
+
+A drop commits without a new state of the nodes that it fenced. So a leaf state
+with a drop intent proves nothing about its keys when it is unchanged:
+validation reads the status of the drop, and a cut point does not use the state.
 
 A later drop replaces the drop intent of an aborted or wounded owner in the same
 CAS that installs its own fence. A final status does not clear the stored

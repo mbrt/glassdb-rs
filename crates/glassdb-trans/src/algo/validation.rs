@@ -86,7 +86,7 @@ impl CutStates {
         }
         let mut keys = Vec::new();
         for read in accesses.point_reads() {
-            if read_observation_has_exclusive_holder(read)? {
+            if read_depends_on_holder(read)? {
                 return Ok(None);
             }
             keys.push((read.observation().clone(), read.key().key().to_vec()));
@@ -94,7 +94,8 @@ impl CutStates {
         let mut leaves = Vec::new();
         for scan in accesses.range_scans() {
             for coverage in scan.covered() {
-                if !coverage.pending_membership.is_empty() {
+                if !coverage.pending_membership.is_empty() || has_drop_intent(&coverage.observation)
+                {
                     return Ok(None);
                 }
                 leaves.push(coverage.observation.clone());
@@ -115,9 +116,19 @@ impl CutStates {
     }
 }
 
-/// Reports whether the observed leaf contains an exclusive holder whose final
-/// state can change the effective writer without rewriting the leaf.
-fn read_observation_has_exclusive_holder(read: &ReadAccess) -> Result<bool, TransError> {
+/// Reports whether the observed leaf has a drop intent. The commit of the drop
+/// removes the keys without a new leaf state, so an unchanged leaf proves
+/// nothing about them.
+fn has_drop_intent(observation: &LeafObservation) -> bool {
+    observation
+        .value()
+        .is_some_and(|node| node.locks().drop_intent().is_some())
+}
+
+/// Reports whether the observed leaf contains an exclusive holder or a drop
+/// intent whose final state can change the effective writer without rewriting
+/// the leaf.
+fn read_depends_on_holder(read: &ReadAccess) -> Result<bool, TransError> {
     let raw_key = read.key().key();
     let Some(node) = read.observation().value().map(AsRef::as_ref) else {
         return Ok(false);
@@ -125,10 +136,11 @@ fn read_observation_has_exclusive_holder(read: &ReadAccess) -> Result<bool, Tran
     let leaf = node
         .as_leaf()
         .ok_or_else(|| TransError::other("read observation contains a non-leaf node"))?;
-    Ok(leaf.lookup(raw_key).is_some_and(|entry| {
-        matches!(entry.lock_type(), LockType::Write | LockType::Create)
-            && !entry.lock_holders().is_empty()
-    }))
+    Ok(has_drop_intent(read.observation())
+        || leaf.lookup(raw_key).is_some_and(|entry| {
+            matches!(entry.lock_type(), LockType::Write | LockType::Create)
+                && !entry.lock_holders().is_empty()
+        }))
 }
 
 /// Certifies and validates the reads of transaction bodies.
@@ -297,7 +309,10 @@ impl ReadValidator {
             let scan_checks = checks.split_off(reads.len());
             let reads_valid = self.reads_unchanged(reads, checks)?;
             let scans = covered.zip(scan_checks).map(|(coverage, check)| {
-                let unchanged = check.map(|check| matches!(check, LeafObservationCheck::Current));
+                let unchanged = check.map(|check| {
+                    matches!(check, LeafObservationCheck::Current)
+                        && !has_drop_intent(&coverage.observation)
+                });
                 (coverage, unchanged)
             });
             return Ok((reads_valid, self.scans_unchanged(scans, barrier).await?));
@@ -324,7 +339,7 @@ impl ReadValidator {
             if !matches!(check?, LeafObservationCheck::Current) {
                 return Ok(false);
             }
-            if read_observation_has_exclusive_holder(read)? {
+            if read_depends_on_holder(read)? {
                 return Ok(false);
             }
         }

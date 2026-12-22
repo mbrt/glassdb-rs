@@ -2,8 +2,8 @@
 //! `Database::tx` calls (ADR-099), and the cut point that a stale view keeps
 //! (ADR-103).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
@@ -1031,6 +1031,148 @@ async fn read_tx_replays_when_its_body_finds_a_committed_drop() {
         })
         .await;
     assert!(matches!(child, Ok(None)), "{child:?}");
+    drop.abort();
+}
+
+/// A transaction drops a collection and writes a key of another one. It
+/// commits between the two reads of a body, and the leaf of the dropped
+/// collection does not change. The body must not commit with the old state of
+/// one collection and the new state of the other.
+#[tokio::test(start_paused = true)]
+async fn read_tx_does_not_span_the_commit_of_a_drop() {
+    for scan in [false, true] {
+        let backend = mem();
+        let hooks = HookBackend::new(backend.clone());
+        let writer = Database::open("example", hooks.clone()).await.unwrap();
+        let (c, x) = (
+            create_top(&writer, b"c").await,
+            create_top(&writer, b"x").await,
+        );
+        c.write(b"k", b"old").await.unwrap();
+        x.write(b"k", b"old").await.unwrap();
+        let reader = Database::open("example", backend).await.unwrap();
+        let (read_c, read_x) = (open_top(&reader, b"c").await, open_top(&reader, b"x").await);
+
+        // The dropper lists the nodes of the collection, fences its tree root,
+        // and then stops until the reader releases it. Its deletes never run.
+        let root = Arc::new(Mutex::new(None::<String>));
+        let fenced = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let written_back = Arc::new(AtomicBool::new(false));
+        hooks.set_before({
+            let (fenced, released) = (fenced.clone(), released.clone());
+            move |op| {
+                let delete = matches!(op, BackendOp::DeleteIf { .. });
+                let hold = fenced.load(Ordering::SeqCst);
+                let released = released.clone();
+                let future: HookFuture = Box::pin(async move {
+                    if delete {
+                        std::future::pending::<()>().await;
+                    }
+                    while hold && !released.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        hooks.set_after({
+            let (fenced, released) = (fenced.clone(), released.clone());
+            let written_back = written_back.clone();
+            move |op, outcome| {
+                match op {
+                    BackendOp::List { path, .. } => {
+                        if let Some((collection, _)) = path.split_once("/_n") {
+                            *root.lock().unwrap() = Some(format!("{collection}/_r"));
+                        }
+                    }
+                    BackendOp::WriteIf { path, .. } if outcome.is_success() => {
+                        if root.lock().unwrap().as_deref() == Some(path) {
+                            fenced.store(true, Ordering::SeqCst);
+                        } else if path.ends_with("/_r") && released.load(Ordering::SeqCst) {
+                            written_back.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    _ => {}
+                }
+                let future: HookFuture = Box::pin(async { Ok(()) });
+                future
+            }
+        });
+        // `writer` stays open for its background write-back.
+        let dropper = writer.clone();
+        let drop = tokio::spawn(async move {
+            dropper
+                .tx(|tx| {
+                    let (c, x) = (c.clone(), x.clone());
+                    async move {
+                        tx.write(&x, b"k", b"new")?;
+                        tx.drop_collection(&c).await
+                    }
+                })
+                .await
+        });
+        while !fenced.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let read = reader
+            .tx(|tx| {
+                let (read_c, read_x) = (read_c.clone(), read_x.clone());
+                let (released, written_back) = (released.clone(), written_back.clone());
+                async move {
+                    if scan {
+                        tx.scan_keys(&read_c, KeyScan::all()).await?;
+                    } else {
+                        tx.read(&read_c, b"k").await?;
+                    }
+                    released.store(true, Ordering::SeqCst);
+                    // After the write-back of the other key, no lock holder
+                    // makes validation read the status of the transaction.
+                    while !written_back.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tx.read(&read_x, b"k").await
+                }
+            })
+            .await;
+
+        assert!(
+            matches!(read, Err(Error::StaleCollection)),
+            "scan: {scan}, {read:?}"
+        );
+        drop.abort();
+    }
+}
+
+/// A drop commits without a new state of the leaves that it fenced. A stale
+/// read whose bound excludes the time before the commit must find it, although
+/// the leaf still shows the key with the same writer.
+#[tokio::test(start_paused = true)]
+async fn stale_read_finds_a_committed_drop_whose_nodes_still_exist() {
+    let backend = mem();
+    let reader = Database::open("example", backend.clone()).await.unwrap();
+    let c = create_top(&reader, b"c").await;
+    c.write(b"k", b"v").await.unwrap();
+    for key in [b"k", b"-"] {
+        // The second read gives the cached states an interval.
+        for _ in 0..2 {
+            c.stale(Duration::MAX).read(key).await.unwrap();
+        }
+    }
+    let (held, committed) = hold_after_commit(backend);
+    let writer = Database::open("example", held).await.unwrap();
+    let dropped = open_top(&writer, b"c").await;
+    let drop = tokio::spawn(async move { dropped.drop_collection().await });
+    while !committed.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+
+    for key in [b"k", b"-"] {
+        let read = c.stale(Duration::ZERO).read(key).await;
+        assert!(matches!(read, Err(Error::StaleCollection)), "{read:?}");
+    }
     drop.abort();
 }
 
