@@ -11,7 +11,8 @@ Refines [ADR-047](047-transactional-collection-management.md) and
 makes validation without locks not wait for a directory holder that is pending
 at the barrier.
 [ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md) makes
-it not wait for a pending drop intent either.
+validation with and without locks not wait for a drop intent whose holder is
+pending at the barrier.
 
 ## Context
 

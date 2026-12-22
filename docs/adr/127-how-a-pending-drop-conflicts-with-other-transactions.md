@@ -62,10 +62,10 @@ equal priority. A writer that finds a drop intent of equal priority still waits.
   as pending.
 - **Validation under locks.** A transaction that commits after its validation
   needs that no foreign drop commits between the two. Its key locks give that: a
-  drop can fence a locked leaf only after it wounds the holder of the lock, and
-  a wounded transaction cannot commit. The transaction can also find its own
-  drop intent from an earlier body run. That intent is pending, and a wait for
-  it would not end.
+  drop can fence a locked leaf only after the holder of the lock has a final
+  status, and a wounded or aborted holder cannot commit. The transaction can also
+  find its own drop intent from an earlier body run. That intent is pending, and
+  a wait for it would not end.
 - **One barrier for all reads.** A transaction can read the parent directory
   and the keys of the child, and the drop can commit between the two status
   reads. The first check then serializes before the drop, and the second one
