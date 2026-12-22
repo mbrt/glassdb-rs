@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::future::ready;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use glassdb_concurr::RetrySchedule;
+use glassdb_concurr::{RetrySchedule, map_all_bounded};
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
@@ -16,7 +17,7 @@ use glassdb_storage::{
 use super::{CollectionChange, CollectionOp};
 use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
 use crate::error::TransError;
-use crate::holder_wait::{Reclaim, RequesterWait};
+use crate::holder_wait::RequesterWait;
 use crate::monitor::{Monitor, TxFinalStatus};
 
 /// Completes the structural recovery a topology participant with a final status left
@@ -47,13 +48,15 @@ pub struct CollectionLifecycle {
     marks: BackupMarks,
     timeline: Timeline,
     retry: RetrySchedule,
+    fence_parallelism: NonZeroUsize,
     // A drop must outlive every pre-existing topology participant before its
     // commit point, so fencing settles them rather than racing them.
     topology: Arc<dyn TopologySettler>,
 }
 
 impl CollectionLifecycle {
-    /// Creates collection lifecycle access over the shared stores.
+    /// Creates collection lifecycle access over the shared stores. A drop
+    /// fences at most `fence_parallelism` nodes at the same time.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         records: CollectionStore,
@@ -63,6 +66,7 @@ impl CollectionLifecycle {
         marks: BackupMarks,
         timeline: Timeline,
         retry: RetrySchedule,
+        fence_parallelism: NonZeroUsize,
         topology: Arc<dyn TopologySettler>,
     ) -> Self {
         Self {
@@ -73,6 +77,7 @@ impl CollectionLifecycle {
             marks,
             timeline,
             retry,
+            fence_parallelism,
             topology,
         }
     }
@@ -176,10 +181,8 @@ impl CollectionLifecycle {
             // outlive links). Completed topology settlement fences abandoned
             // publication, so a late create can only leave an unreachable
             // orphan.
-            let nodes = self.nodes.list_nodes(collection, Requirement::ANY).await?;
-            for (node_id, _) in nodes {
-                self.fence_node(collection, &node_id, id).await?;
-            }
+            let nodes = self.nodes.list_node_ids(collection).await?;
+            self.fence_nodes(collection, nodes, id).await?;
             self.fence_root(collection, id).await?;
         }
         Ok(())
@@ -392,6 +395,30 @@ impl CollectionLifecycle {
         }
     }
 
+    /// Fences standalone nodes in parallel. Every started fence ends before
+    /// this returns, so no intent CAS of `id` runs after it.
+    async fn fence_nodes(
+        &self,
+        collection: &CollectionAddress,
+        nodes: Vec<NodeId>,
+        id: &TxId,
+    ) -> Result<(), TransError> {
+        let fenced = map_all_bounded(nodes, self.fence_parallelism, |node_id| async move {
+            self.fence_node(collection, &node_id, id).await
+        })
+        .await;
+        // Another error must not hide an intent that can still land, because
+        // the owner must then keep the identity pinned (ADR-117).
+        match fenced
+            .into_iter()
+            .filter_map(Result::err)
+            .max_by_key(TransError::write_may_land)
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     async fn fence_node(
         &self,
         collection: &CollectionAddress,
@@ -450,7 +477,7 @@ impl CollectionLifecycle {
                     }
                     if let Some(holder) = self.pending_node_holder(&node, id).await? {
                         return Ok(Decision::Reload(
-                            if self.resolve_pending_holder(&holder, wait).await? {
+                            if self.resolve_pending_holder(id, &holder, wait).await? {
                                 Requirement::ANY
                             } else {
                                 self.fresh()
@@ -510,17 +537,31 @@ impl CollectionLifecycle {
         Ok(None)
     }
 
-    /// Wounds or waits for a pending holder of a node. Returns whether the
-    /// holder has a final status, after at most one step of `wait`.
+    /// Waits for an older pending holder of a node, for at most one step of
+    /// `wait`, and wounds any other. Returns whether the holder has a final
+    /// status.
+    ///
+    /// Unlike wound-wait, the drop `id` also wounds a holder of equal priority
+    /// (ADR-127). Its fences run in parallel, so it can hold one node while it
+    /// waits for the holder of another, and that holder can wait for the drop.
     async fn resolve_pending_holder(
         &self,
+        id: &TxId,
         holder: &TxId,
         wait: &RequesterWait<'_>,
     ) -> Result<bool, TransError> {
-        Ok(match wait.wound(holder).await? {
-            Reclaim::Wounded => true,
-            Reclaim::Wait => wait.final_status(holder).await?.is_some(),
-        })
+        if holder.older(id) {
+            return Ok(wait.final_status(holder).await?.is_some());
+        }
+        let status = self.monitor.preempt_tx(holder).await?;
+        tracing::debug!(
+            target: "glassdb::lock",
+            tx = %id,
+            %holder,
+            ?status,
+            "drop wounded holder"
+        );
+        Ok(true)
     }
 
     /// Establishes that a foreign drop intent can be replaced. Returns `false`

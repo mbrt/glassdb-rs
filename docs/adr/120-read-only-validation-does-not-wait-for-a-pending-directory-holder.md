@@ -8,6 +8,9 @@ Refines [ADR-090](090-directory-holds-last-for-the-identity.md) and
 [ADR-118](118-body-loads-do-not-wait-for-a-pending-drop-intent.md). Uses the
 statuses of [ADR-104](104-a-blind-wound-does-not-prove-that-the-identity-never-committed.md).
 
+[ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md) applies
+the same rule to the drop intent of a node.
+
 ## Context
 
 A drop takes the write lock on the directory of its parent before it fences

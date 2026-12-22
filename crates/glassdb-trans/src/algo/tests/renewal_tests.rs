@@ -91,7 +91,7 @@ async fn renewed_identity_keeps_accesses_without_old_physical_resources() {
     // No `Handle` method shows the drop-intent targets, and the cleanup
     // after a commit reclaims every target that is left.
     tm.collection_commit
-        .finish_committed(&handle.collections)
+        .finish_committed(&handle.collections.obsolete())
         .await;
     tctx.records
         .load_record(&dropped, Requirement::ANY)

@@ -448,7 +448,7 @@ impl ReadValidator {
                     scan.overlay(),
                     own_lock_holder,
                     scan.frontier(),
-                    PendingHolders::Wait,
+                    PendingHolders::ProveOrWait,
                     Requirement::after(barrier),
                 )
                 .await?;

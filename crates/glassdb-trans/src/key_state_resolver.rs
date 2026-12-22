@@ -14,10 +14,12 @@ use crate::monitor::{CommittedValue, KeyCommitStatus, Monitor, TxFinalStatus};
 /// What a load does with a pending drop intent on a node.
 #[derive(Clone, Copy)]
 pub(crate) enum PendingHolders {
-    /// Waits for the final status.
-    Wait,
     /// Returns the loaded node with the pending holder still in it.
     Skip,
+    /// Returns the loaded node if the transaction record of the holder proves
+    /// that it was pending at the requirement of the load. Otherwise, waits
+    /// for its final status (ADR-127).
+    ProveOrWait,
 }
 
 /// What is known about the effective writer's value alongside its identity.
@@ -216,19 +218,22 @@ impl KeyStateResolver {
             return Ok(());
         };
         let status = match pending {
+            PendingHolders::Skip => self.monitor.tx_status(holder).await?,
             // Unlike the other waits for a holder (ADR-024), this wait has no
             // bounded step that reads the node again: the callers have no step
             // that reads it again. A body replay of the drop can clear the
             // intent before a final status, so the read can wait for the end
             // of the drop. The holder poll of the monitor bounds the rest of
             // the wait.
-            PendingHolders::Wait => {
+            PendingHolders::ProveOrWait => {
+                if self.monitor.is_pending_at(holder, requirement).await? {
+                    return Ok(());
+                }
                 if self.monitor.await_tx_final(holder).await? == TxFinalStatus::Committed {
                     return Err(TransError::StaleCollection);
                 }
                 self.monitor.tx_status(holder).await?
             }
-            PendingHolders::Skip => self.monitor.tx_status(holder).await?,
         };
         match status {
             TxCommitStatus::Committed => Err(TransError::StaleCollection),

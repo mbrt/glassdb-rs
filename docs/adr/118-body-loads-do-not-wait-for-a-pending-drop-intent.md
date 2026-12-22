@@ -10,6 +10,8 @@ Refines [ADR-047](047-transactional-collection-management.md) and
 [ADR-120](120-read-only-validation-does-not-wait-for-a-pending-directory-holder.md)
 makes validation without locks not wait for a directory holder that is pending
 at the barrier.
+[ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md) makes
+it not wait for a pending drop intent either.
 
 ## Context
 

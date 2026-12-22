@@ -222,6 +222,46 @@ async fn child_listing_replays_after_the_directory_changes() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
+/// Drops `child` through `dropper`, the backend of its database instance, and
+/// stops that instance once the drop fenced the tree root of the child, which
+/// it fences last. The drop then stays pending with all its holds.
+async fn hold_drop_after_fence(
+    dropper: &HookBackend,
+    child: Collection,
+) -> tokio::task::JoinHandle<Result<(), Error>> {
+    let fenced = Arc::new(AtomicBool::new(false));
+    dropper.set_before({
+        let fenced = fenced.clone();
+        move |_| {
+            let hold = fenced.load(Ordering::SeqCst);
+            let future: HookFuture = Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            });
+            future
+        }
+    });
+    dropper.set_after({
+        let fenced = fenced.clone();
+        move |op, outcome| {
+            if outcome.is_success()
+                && matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_r"))
+            {
+                fenced.store(true, Ordering::SeqCst);
+            }
+            let future: HookFuture = Box::pin(async { Ok(()) });
+            future
+        }
+    });
+    let drop_task = tokio::spawn(async move { child.drop_collection().await });
+    while !fenced.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    drop_task
+}
+
 // ADR-120: a drop holds the write lock on the directory of the parent while
 // it fences every node of its collection. A listing of the parent on another
 // database instance serializes before the pending drop and does not wait.
@@ -235,45 +275,8 @@ async fn child_listing_does_not_wait_for_a_pending_drop() {
     let lister = Database::open("example", inner).await.unwrap();
     let parent = dropper.create_collection("parent").await.unwrap();
     let child = parent.create_collection(b"child").await.unwrap();
-    child.write(b"k", b"v").await.unwrap();
     parent.create_collection(b"sibling").await.unwrap();
-
-    // Stop each backend operation of the dropper after it fenced the tree
-    // root, the only node of the child. The drop then holds its directory
-    // lock, and stays pending.
-    let dropping = Arc::new(AtomicBool::new(false));
-    let fenced = Arc::new(AtomicBool::new(false));
-    dropper_backend.set_before({
-        let fenced = fenced.clone();
-        move |_| {
-            let hold = fenced.load(Ordering::SeqCst);
-            let future: HookFuture = Box::pin(async move {
-                if hold {
-                    std::future::pending::<()>().await;
-                }
-                Ok(())
-            });
-            future
-        }
-    });
-    dropper_backend.set_after({
-        let (dropping, fenced) = (dropping.clone(), fenced.clone());
-        move |op, outcome| {
-            if dropping.load(Ordering::SeqCst)
-                && outcome.is_success()
-                && matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_r"))
-            {
-                fenced.store(true, Ordering::SeqCst);
-            }
-            let future: HookFuture = Box::pin(async { Ok(()) });
-            future
-        }
-    });
-    dropping.store(true, Ordering::SeqCst);
-    let drop_task = tokio::spawn(async move { child.drop_collection().await });
-    while !fenced.load(Ordering::SeqCst) {
-        tokio::task::yield_now().await;
-    }
+    let drop_task = hold_drop_after_fence(&dropper_backend, child).await;
 
     let parent = lister.open_collection("parent").await.unwrap();
     let names = tokio::time::timeout(Duration::from_secs(5), parent.iter_collections())
@@ -284,6 +287,63 @@ async fn child_listing_does_not_wait_for_a_pending_drop() {
         .collect::<Vec<_>>();
 
     assert_eq!(names, vec![b"child".to_vec(), b"sibling".to_vec()]);
+    drop_task.abort();
+}
+
+// ADR-127: a read-only transaction on another database instance reads the
+// keys of a collection from before a pending drop, and does not wait.
+#[tokio::test]
+async fn key_reads_do_not_wait_for_a_pending_drop_of_their_collection() {
+    let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let dropper_backend = HookBackend::new(inner.clone());
+    let dropper = Database::open("example", dropper_backend.clone())
+        .await
+        .unwrap();
+    let reader = Database::open("example", inner).await.unwrap();
+    let child = dropper.create_collection("child").await.unwrap();
+    child.write(b"k", b"v").await.unwrap();
+    let read_child = reader.open_collection("child").await.unwrap();
+    // The cached leaf has no drop intent, so validation finds the drop.
+    read_child.read(b"k").await.unwrap();
+    let drop_task = hold_drop_after_fence(&dropper_backend, child).await;
+
+    let (value, page) = tokio::time::timeout(Duration::from_secs(5), async {
+        (
+            read_child.read(b"k").await.unwrap(),
+            read_child.scan_keys(KeyScan::all()).await.unwrap(),
+        )
+    })
+    .await
+    .expect("a key read waited for the pending drop");
+
+    assert_eq!(value, Some(b"v".to_vec()));
+    assert_eq!(page.keys().to_vec(), vec![b"k".to_vec()]);
+    drop_task.abort();
+}
+
+// ADR-127: a cached leaf that misses a created key makes validation resolve the
+// page of the scan again. That resolution does not wait for the drop either.
+#[tokio::test]
+async fn a_scan_of_a_changed_leaf_does_not_wait_for_a_pending_drop() {
+    let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let dropper_backend = HookBackend::new(inner.clone());
+    let dropper = Database::open("example", dropper_backend.clone())
+        .await
+        .unwrap();
+    let reader = Database::open("example", inner).await.unwrap();
+    let child = dropper.create_collection("child").await.unwrap();
+    child.write(b"k", b"v").await.unwrap();
+    let read_child = reader.open_collection("child").await.unwrap();
+    read_child.scan_keys(KeyScan::all()).await.unwrap();
+    child.write(b"l", b"v").await.unwrap();
+    let drop_task = hold_drop_after_fence(&dropper_backend, child).await;
+
+    let page = tokio::time::timeout(Duration::from_secs(5), read_child.scan_keys(KeyScan::all()))
+        .await
+        .expect("the scan waited for the pending drop")
+        .unwrap();
+
+    assert_eq!(page.keys().to_vec(), vec![b"k".to_vec(), b"l".to_vec()]);
     drop_task.abort();
 }
 

@@ -699,6 +699,7 @@ impl DormantEngine {
             marks.clone(),
             timeline.clone(),
             retry.contention,
+            parallelism.transaction_leaf,
             Arc::new(restructurer.clone()),
         );
         let marker = LeafMarker::new(

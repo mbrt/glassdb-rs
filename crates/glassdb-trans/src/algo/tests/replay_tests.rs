@@ -246,6 +246,74 @@ async fn a_replayed_body_does_not_wait_for_a_pending_drop() {
     tm.end(&mut replayed).await.unwrap();
 }
 
+// A body replay of a drop can keep the drop intents of its identity. A body
+// that also reads the collection then validates a leaf with its own intent,
+// and must not wait for its own final status (ADR-127).
+#[tokio::test(start_paused = true)]
+async fn a_replayed_drop_does_not_wait_for_its_own_intent() {
+    let (tm, tctx) = new_algo().await;
+    let dropped = CollectionAddress::new(TEST_DB, CollectionId::from_bytes([3; 16]));
+    let name = CollectionName::new("dropped").unwrap();
+    assert!(
+        tctx.records
+            .create_record(&dropped, &CollectionRecord::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        tctx.nodes
+            .create_root(&dropped, &Node::leaf(LeafBody::new()))
+            .await
+            .unwrap()
+    );
+    let (mut parent, observed) = tctx
+        .records
+        .load_record(&test_collection(), Requirement::ANY)
+        .await
+        .unwrap();
+    parent.add_child(name.clone(), dropped.id()).unwrap();
+    assert!(tctx.records.store_record(&parent, &observed).await.unwrap());
+    let key = LogicalKey::new(dropped.clone(), b"d");
+    commit_writes(&tm, vec![wa(&key, b"live")]).await;
+    let read = do_read(&tctx, &key).await;
+    let mut handle = tm.begin(
+        AccessSet::new(vec![read], Vec::new(), Vec::new()),
+        CatalogAccesses {
+            reads: Vec::new(),
+            changes: vec![CollectionChange {
+                parent: test_collection(),
+                name,
+                collection: dropped.clone(),
+                expected: Some(dropped.id()),
+                op: CollectionOp::Drop,
+            }],
+            missing_collection: false,
+        },
+    );
+    let id = *handle.id();
+    tm.mon
+        .begin_persisted_tx(&id, TxRecoveryManifest::default())
+        .await
+        .unwrap();
+    handle.engage(tm.locker.admit_outside_limit(&id));
+    let directory_locks = DirectoryLocks::needed(&[], &handle.collections.accesses().changes);
+    tm.lock_directories(&mut handle, directory_locks)
+        .await
+        .unwrap();
+    tm.collection_commit
+        .fence(&id, &mut handle.collections)
+        .await
+        .unwrap();
+
+    let decision = rt::timeout(Duration::from_secs(60), tm.commit(&mut handle))
+        .await
+        .expect("the drop waited for its own intent")
+        .unwrap();
+
+    assert_eq!(decision, BodyDecision::ReturnOutcome);
+    assert_eq!(*handle.id(), id);
+}
+
 // A replay that needs a directory lock that its identity does not hold
 // would take it after the kept key locks. Directory waits have no deadlock
 // timeout, so that order could make a wait cycle. The replay renews its

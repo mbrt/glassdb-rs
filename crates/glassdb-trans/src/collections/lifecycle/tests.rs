@@ -140,6 +140,7 @@ fn lifecycle_over(
         crate::backup_marks::marks_fixture(monitor, &store.objects, &store.timeline),
         store.timeline.clone(),
         retry,
+        crate::Parallelism::default().transaction_leaf,
         Arc::new(UnexpectedTopologySettler),
     )
 }
@@ -159,6 +160,7 @@ fn lifecycle(fixture: &AssemblyFixture) -> CollectionLifecycle {
         fixture.marks.clone(),
         fixture.timeline.clone(),
         RetrySchedule::default(),
+        crate::Parallelism::default().transaction_leaf,
         Arc::new(UnexpectedTopologySettler),
     )
 }
@@ -719,6 +721,138 @@ async fn an_in_doubt_drop_intent_can_still_land() {
     assert!(
         installed.as_ref().is_err_and(TransError::write_may_land),
         "{installed:?}"
+    );
+}
+
+/// A collection with the standalone leaves [`SOURCE`] and [`RIGHT`], and its
+/// staged drop.
+async fn two_leaf_drop(store: &TestStore, source: Node) -> CollectionChange {
+    store
+        .records
+        .create_record(&collection(), &CollectionRecord::new())
+        .await
+        .unwrap();
+    let root = Node::index(IndexNode::from_children([
+        (Vec::new(), SOURCE),
+        (b"m".to_vec(), RIGHT),
+    ]));
+    store.nodes.create_root(&collection(), &root).await.unwrap();
+    for (id, node) in [(SOURCE, source), (RIGHT, Node::leaf(LeafBody::new()))] {
+        assert!(
+            store
+                .nodes
+                .store_node(&collection(), &id, &node, None)
+                .await
+                .unwrap()
+        );
+    }
+    CollectionChange {
+        parent: CollectionAddress::root("db"),
+        name: CollectionName::new("dropped").unwrap(),
+        collection: collection(),
+        expected: None,
+        op: CollectionOp::Drop,
+    }
+}
+
+fn leaf_path(id: NodeId) -> String {
+    ObjectPath::Node {
+        collection: collection(),
+        id,
+    }
+    .to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_fences_nodes_in_parallel() {
+    let hooks = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let store = store(hooks.clone());
+    let (monitor, _background) = monitor_over(&store);
+    let lifecycle = lifecycle_over(&store, &monitor, RetrySchedule::default());
+    let drop = two_leaf_drop(&store, Node::leaf(LeafBody::new())).await;
+    // Each leaf CAS waits for the other one.
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    hooks.set_before(move |op| {
+        let leaf = matches!(op, BackendOp::WriteIf { path, .. }
+            if [leaf_path(SOURCE), leaf_path(RIGHT)].iter().any(|leaf| leaf == path));
+        let both = both.clone();
+        Box::pin(async move {
+            if leaf {
+                both.wait().await;
+            }
+            Ok(())
+        })
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        lifecycle.install_drop_intents(&tx_id(&[1]), std::slice::from_ref(&drop)),
+    )
+    .await
+    .expect("the drop fenced one leaf after the other")
+    .unwrap();
+}
+
+// ADR-117: the fences of a drop run in parallel, and one can fail while the
+// intent CAS of another stays in doubt. The owner must learn that an intent
+// can still land.
+#[tokio::test]
+async fn an_in_doubt_drop_intent_is_reported_before_other_errors() {
+    for in_doubt in [SOURCE, RIGHT] {
+        let hooks = HookBackend::new(Arc::new(MemoryBackend::new()));
+        let store = store(hooks.clone());
+        let (monitor, _background) = monitor_over(&store);
+        let lifecycle = lifecycle_over(&store, &monitor, RetrySchedule::default());
+        let drop = two_leaf_drop(&store, Node::leaf(LeafBody::new())).await;
+        let failing = if in_doubt == SOURCE { RIGHT } else { SOURCE };
+        hooks.set_before(move |op| {
+            let result = match op {
+                BackendOp::WriteIf { path, .. } if *path == leaf_path(in_doubt) => {
+                    Err(BackendError::Unavailable("no reply".into()))
+                }
+                BackendOp::WriteIf { path, .. } if *path == leaf_path(failing) => {
+                    Err(BackendError::other("refused"))
+                }
+                _ => Ok(()),
+            };
+            Box::pin(std::future::ready(result)) as HookFuture
+        });
+
+        let installed = lifecycle
+            .install_drop_intents(&tx_id(&[1]), std::slice::from_ref(&drop))
+            .await;
+
+        assert!(
+            installed.as_ref().is_err_and(TransError::write_may_land),
+            "{installed:?}"
+        );
+    }
+}
+
+// ADR-127: a drop can hold one node while it waits for another, so a writer
+// of equal priority that waits for the drop must not hold it up.
+#[tokio::test(start_paused = true)]
+async fn a_drop_wounds_a_node_holder_of_equal_priority() {
+    let store = store(Arc::new(MemoryBackend::new()));
+    let (monitor, _background) = monitor_over(&store);
+    let lifecycle = lifecycle_over(&store, &monitor, RetrySchedule::default());
+    let (writer, dropper) = (tx_id(&[1]), tx_id(&[2]));
+    monitor.begin_tx(&writer);
+    let mut held = Node::leaf(LeafBody::new());
+    held.locks_mut().set_structural_gate(writer);
+    let drop = two_leaf_drop(&store, held).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        lifecycle.install_drop_intents(&dropper, std::slice::from_ref(&drop)),
+    )
+    .await
+    .expect("the drop waited for a holder of equal priority")
+    .unwrap();
+
+    assert_ne!(
+        monitor.tx_status(&writer).await.unwrap(),
+        TxCommitStatus::Pending
     );
 }
 

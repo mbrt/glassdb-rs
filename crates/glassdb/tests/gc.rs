@@ -397,6 +397,68 @@ async fn full_gc_releases_the_locks_of_a_reclaimed_collection() {
     db.shutdown().await;
 }
 
+// The deletes of a dropped collection do not hold up the drop or a shutdown.
+// GC of another database instance deletes the objects that stay.
+#[tokio::test(start_paused = true)]
+async fn gc_finishes_a_drop_whose_instance_shut_down() {
+    let inner: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let backend = HookBackend::new(inner.clone());
+    let timing = ProtocolTiming::new(Duration::from_millis(100), Duration::ZERO);
+    let db = Database::builder("gc", backend.clone())
+        .protocol_timing(timing)
+        .open()
+        .await
+        .unwrap();
+    let dropped = db
+        .root_collection()
+        .create_collection(b"dropped")
+        .await
+        .unwrap();
+    dropped.write(b"k", b"v").await.unwrap();
+    let collections = || async {
+        inner
+            .list("gc/_c/", None, NonZeroUsize::new(100).unwrap())
+            .await
+            .unwrap()
+            .objects
+            .len()
+    };
+    backend.set_before(|op| {
+        let stalled = matches!(op, BackendOp::DeleteIf { .. });
+        Box::pin(async move {
+            if stalled {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    });
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        dropped.drop_collection().await.unwrap();
+        db.shutdown().await;
+    })
+    .await
+    .expect("the drop or the shutdown waited for the deletes");
+    let before_gc = collections().await;
+
+    let peer = Database::builder("gc", inner.clone())
+        .protocol_timing(timing)
+        .open()
+        .await
+        .unwrap();
+    loop {
+        let report = peer.collect_garbage(NonZeroUsize::MIN).await.unwrap();
+        assert_eq!(report.failed, 0, "{report:?}");
+        if report.deferred == 0 && report.reclaimed_effects == 0 && report.deleted == 0 {
+            break;
+        }
+        tokio::time::sleep(report.retry_after.unwrap_or_default()).await;
+    }
+    // The record and the tree root of the dropped collection are gone.
+    assert_eq!(collections().await, before_gc - 2);
+    peer.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn full_gc_is_refused_after_shutdown() {
     let db = Database::open("gc", Arc::new(MemoryBackend::new()))
