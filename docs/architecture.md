@@ -393,7 +393,8 @@ writer instead. A structural change never returns a leaf to an
 earlier generation. The restructurer removes tombstones without holders under
 its structural gate, before its final split decision. If that removes the
 pressure, it cancels the split
-([ADR-062](adr/062-splitter-driven-tombstone-reclamation.md)).
+([ADR-062](adr/062-splitter-driven-tombstone-reclamation.md)). A capacity
+rejection also starts this removal in a leaf with one entry, which cannot split.
 
 Only a holder of the membership lock of a leaf can create or delete its keys.
 Writers share the membership lock with writers, and readers with readers. A

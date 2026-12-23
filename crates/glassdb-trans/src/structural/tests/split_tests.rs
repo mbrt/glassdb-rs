@@ -96,6 +96,32 @@ async fn root_reclamation_can_avoid_an_actionable_split() {
     assert_eq!(pending, expected);
 }
 
+// A leaf with one entry cannot split, but a stage can wait for the room of its
+// tombstone.
+#[tokio::test]
+async fn a_capacity_split_reclaims_the_only_tombstone_of_a_leaf() {
+    let s = store();
+    let writer = TxId::with_priority(2, b"deleter");
+    let root = Node::leaf(LeafBody::from_entries([tombstone(b"a", writer)]));
+    s.create_root(COLL, &root).await.unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, NodeSizePolicy::default());
+
+    split_path(&sp, &root_path(), &SplitReason::Capacity)
+        .await
+        .unwrap();
+
+    let (root, _) = s
+        .load_root(COLL, Requirement::after(s.timeline.currentness_barrier()))
+        .await
+        .unwrap();
+    let leaf = root.as_leaf().expect("the root stays a leaf");
+    assert_eq!(leaf.len(), 0);
+    assert!(root.locks().structural_gate().holders().is_empty());
+    let stats = sp.stats_and_reset();
+    assert_eq!((stats.splits.completed, stats.tombstones_reclaimed), (0, 1));
+}
+
 // A worker that this instance knows as wounded takes no structural gate on a
 // leaf, which the shared coordinator round gates, so the gate never names an
 // identity that does not finish its change.

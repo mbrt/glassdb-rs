@@ -59,7 +59,9 @@ use crate::error::TransError;
 use super::candidates::{CandidateCause, MaintenanceCandidates};
 use super::change::{Applied, ParentRoute, Prepared};
 use super::policy::{SplitDecision, TopologyDecisions};
-use super::reclamation::{ReclamationReporter, reclaim_holder_free_tombstones};
+use super::reclamation::{
+    ReclamationReporter, is_holder_free_tombstone, reclaim_holder_free_tombstones,
+};
 use super::recovery::{PreparedIntent, ReadyChange};
 use super::stats::Stats;
 
@@ -425,10 +427,13 @@ impl Splitter {
     fn decide(&self, target: SplitTarget<'_>, node: &Node, reason: &SplitReason) -> SplitDecision {
         match reason {
             // The rejected operation is retried by its owner. A hint only asks
-            // for one split of a divisible node, even below soft caps.
+            // for one split of a divisible node, even below soft caps. The
+            // split of a leaf reclaims its holder-free tombstones first. That
+            // also makes room in a leaf that is not divisible.
             SplitReason::Capacity => {
-                if node.as_leaf().is_some_and(|leaf| leaf.len() >= 2)
-                    || node.as_index().is_some_and(|index| index.len() >= 2)
+                if node.as_leaf().is_some_and(|leaf| {
+                    leaf.len() >= 2 || leaf.entries().any(is_holder_free_tombstone)
+                }) || node.as_index().is_some_and(|index| index.len() >= 2)
                 {
                     SplitDecision::median()
                 } else {

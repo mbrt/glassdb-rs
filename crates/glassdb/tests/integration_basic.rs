@@ -290,12 +290,15 @@ struct BeforeStage<'a> {
     deleted: &'a [&'a [u8]],
     /// A key that the stage writes below its new keys, if any.
     stage_low: Option<&'a [u8]>,
+    /// A key that the transaction of the stage reads, if any.
+    stage_read: Option<&'a [u8]>,
 }
 
 const EMPTY: BeforeStage<'static> = BeforeStage {
     written: &[],
     deleted: &[],
     stage_low: None,
+    stage_read: None,
 };
 
 /// The first bytes of the new keys of a stage. With six keys, the size of the
@@ -333,6 +336,9 @@ async fn write_new_keys(
     tokio::time::timeout(
         Duration::from_secs(5),
         db.tx(|tx| async move {
+            if let Some(key) = before.stage_read {
+                tx.read(coll_ref, key).await?;
+            }
             if let Some(low) = before.stage_low {
                 tx.write(coll_ref, low, b"x")?;
             }
@@ -392,40 +398,52 @@ async fn a_stage_that_cannot_fit_in_an_empty_leaf_fails_at_once() {
     );
 }
 
-// A tombstone below the stage can go away, so the stage waits for room.
-#[tokio::test(start_paused = true)]
-async fn a_stage_next_to_a_tombstone_waits_for_room() {
-    let largest = largest_stage(EMPTY).await;
-    let before = BeforeStage {
-        written: &[b"a"],
-        deleted: &[b"a"],
+/// Checks that the largest stage that commits in an empty collection also
+/// commits in a collection that holds only the tombstone of `key`. The
+/// transaction of the stage also reads `stage_read`, if any.
+async fn stage_next_to_the_tombstone_of(key: &[u8], stage_read: Option<&[u8]>) {
+    let empty = BeforeStage {
+        stage_read,
         ..EMPTY
     };
-
-    let result = write_new_keys(before, largest).await;
+    let largest = largest_stage(empty).await;
+    let written = BeforeStage {
+        written: &[key],
+        ..empty
+    };
+    let result = write_new_keys(written, largest).await;
     assert!(
-        !matches!(result, Ok(Err(Error::InvalidInput(_)))),
-        "the stage must not fail as if it never fits, got {result:?}"
+        !matches!(result, Ok(Ok(()))),
+        "the stage must need the room of the entry, got {result:?}"
     );
+
+    let deleted = BeforeStage {
+        deleted: &[key],
+        ..written
+    };
+    let result = write_new_keys(deleted, largest).await;
+    assert!(matches!(result, Ok(Ok(()))), "got {result:?}");
 }
 
-// A leaf with only a tombstone cannot split, but the tombstone can go away. So
-// the stage does not fail as if it never fits.
+// A leaf with only a tombstone cannot split, but the restructurer removes the
+// tombstone, so the stage commits.
 #[tokio::test(start_paused = true)]
-async fn a_stage_below_a_tombstone_does_not_fail_at_once() {
-    let largest = largest_stage(EMPTY).await;
-    let above = [b'z'; 40];
-    let before = BeforeStage {
-        written: &[&above],
-        deleted: &[&above],
-        ..EMPTY
-    };
+async fn a_stage_above_a_lone_tombstone_commits() {
+    stage_next_to_the_tombstone_of(b"a", None).await;
+}
 
-    let result = write_new_keys(before, largest).await;
-    assert!(
-        !matches!(result, Ok(Err(Error::InvalidInput(_)))),
-        "the stage must not fail as if it never fits, got {result:?}"
-    );
+#[tokio::test(start_paused = true)]
+async fn a_stage_below_a_lone_tombstone_commits() {
+    stage_next_to_the_tombstone_of(&[b'z'; 40], None).await;
+}
+
+// The read of the deleted key keeps an entry for its lock in the leaf, so the
+// stage must leave room for it. The removal of the tombstone changes what the
+// transaction read, and the transaction still commits.
+#[tokio::test(start_paused = true)]
+async fn a_stage_that_reads_a_lone_tombstone_commits() {
+    let key = [b'z'; 40];
+    stage_next_to_the_tombstone_of(&key, Some(&key)).await;
 }
 
 // A split at an existing key of the stage separates the stage from the entries
