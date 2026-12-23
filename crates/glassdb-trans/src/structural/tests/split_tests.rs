@@ -1737,6 +1737,34 @@ async fn inline_pressure_is_discarded_after_authoritative_revalidation() {
     );
 }
 
+// The drop of a collection is final. A candidate that goes back to the queue
+// would write to the backend in each sweep, with no end.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_discards_the_candidates_of_a_dropped_collection() {
+    for reason in [SplitReason::Capacity, SplitReason::SoftCap] {
+        let s = store();
+        let root = Node::leaf(LeafBody::from_entries([
+            live(b"a"),
+            live(b"b"),
+            live(b"c"),
+            live(b"d"),
+        ]));
+        // The drop deleted the collection record, and the root is still there.
+        s.nodes.create_root(&collection(), &root).await.unwrap();
+        let bg = Arc::new(Background::new());
+        let sp = restructurer(&s, &bg, tiny());
+        sp.candidates
+            .push_cause(&root_path(), CandidateCause::Split(reason));
+
+        sp.run_once(&stop_signal(&bg)).await;
+        let first = sp.stats_and_reset().splits;
+        assert_eq!((first.candidates, first.deferred), (1, 0));
+
+        sp.run_once(&stop_signal(&bg)).await;
+        assert_eq!(sp.stats_and_reset(), TopologyStats::default());
+    }
+}
+
 #[tokio::test]
 async fn contended_candidate_is_requeued() {
     let s = store();

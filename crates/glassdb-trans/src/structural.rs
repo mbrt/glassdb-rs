@@ -648,25 +648,24 @@ impl Restructurer {
         })
     }
 
-    /// Requeues `candidate` when a transient error deferred its change.
+    /// Requeues `candidate` when an error that can pass deferred its change.
+    /// An invalid change and a dropped collection stay so, so they end the
+    /// candidate.
     fn settle_candidate(&self, candidate: MaintenanceCandidate, result: Result<(), TransError>) {
         let Err(e) = result else {
             return;
         };
-        let pressure = candidate.cause.is_inline_pressure();
         tracing::debug!(
             target: "glassdb::restructurer",
             path = %candidate.path,
             error = %e,
-            "structural candidate deferred"
+            "structural candidate failed"
         );
-        let discard =
-            pressure && matches!(e, TransError::InvalidInput(_) | TransError::StaleCollection);
-        if discard {
+        if matches!(e, TransError::InvalidInput(_) | TransError::StaleCollection) {
             if let CandidateCause::Split(reason) = &candidate.cause {
                 self.stats.count_discarded_split(reason);
             }
-        } else if !matches!(e, TransError::InvalidInput(_)) {
+        } else {
             self.stats.count_deferred(&candidate.cause);
             self.candidates.requeue(candidate);
         }
