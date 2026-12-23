@@ -397,11 +397,13 @@ impl Restructurer {
         }
     }
 
-    /// Runs one sweep: split or merge every queued candidate. Best-effort — a
-    /// transient error on one candidate only defers its change to a later
-    /// cycle, so it is logged and the sweep continues. When `stop` is raised,
-    /// the sweep ends after the batch or the reconciliation that runs, and
-    /// drops the candidates that are left.
+    /// Runs one sweep: split or merge every queued candidate, except for the
+    /// capacity splits that do not fit in its batches of them, which stay in
+    /// the queue. Best-effort — a transient error on one candidate only defers
+    /// its change to a later cycle, so it is logged and the sweep continues.
+    /// When `stop` is raised, the sweep ends after the batch or the
+    /// reconciliation that runs, and drops the candidates that it drained and
+    /// did not change.
     async fn run_once(&self, stop: &StopSignal) {
         let candidates = self.candidates.drain();
         for candidate in &candidates {
@@ -437,8 +439,12 @@ impl Restructurer {
 
     /// Makes the changes of `candidates` that are still necessary, many at a
     /// time, in the order of the candidates. The changes of the same node run
-    /// one after the other, and a merge of a node runs after its splits.
+    /// one after the other, and a merge of a node runs after its splits among
+    /// `candidates`.
+    /// It starts with a batch of the queued capacity splits, and makes another
+    /// one after each batch, because a transaction waits for each of them.
     async fn change_all(&self, candidates: Vec<MaintenanceCandidate>, stop: &StopSignal) {
+        self.split_full_nodes(stop).await;
         let changes = self.locate_all(candidates).await;
         // A split gates its node, and a merge gates its source and reserves
         // its target (ADR-073). The gate or the reservation of one change
@@ -446,7 +452,9 @@ impl Restructurer {
         // state, and a change of a later round can locate other nodes, so a
         // change of a round can still meet another one, and defer. A change
         // of a later round waits for all of the earlier round, so it can get
-        // stale while it waits.
+        // stale while it waits. A capacity split between two batches can also
+        // change a node of a later batch. Each change checks its nodes again
+        // behind its gate, so it then stops, or changes the new state.
         for (index, round) in rounds_of_changes(changes).into_iter().enumerate() {
             for batch in self.batches(round) {
                 if stop.is_raised() {
@@ -466,7 +474,27 @@ impl Restructurer {
                 // overflow a 2 MiB thread stack when the batch reconciles
                 // parents.
                 Box::pin(self.change_batch(batch)).await;
+                self.split_full_nodes(stop).await;
             }
+        }
+    }
+
+    /// Makes one batch of the capacity splits that are in the queue. Only one,
+    /// so that they cannot stop the other changes of a sweep.
+    async fn split_full_nodes(&self, stop: &StopSignal) {
+        if stop.is_raised() {
+            return;
+        }
+        let candidates = self
+            .candidates
+            .drain_capacity(STRUCTURAL_CHANGE_PARALLELISM);
+        for candidate in &candidates {
+            self.stats.count_candidate(&candidate.cause);
+        }
+        let splits = self.locate_all(candidates).await;
+        if !splits.is_empty() {
+            // Boxed for the same reason as a batch (see `change_all`).
+            Box::pin(self.change_batch(splits)).await;
         }
     }
 

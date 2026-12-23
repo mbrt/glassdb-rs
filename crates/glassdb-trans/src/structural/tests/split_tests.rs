@@ -1,5 +1,6 @@
 use glassdb_backend::BackendError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 
@@ -1240,6 +1241,89 @@ async fn feed_drives_run_once() {
     assert_eq!(sp.stats_and_reset(), TopologyStats::default());
 }
 
+// Leaves with four keys each under one root index, all over the soft cap of
+// `tiny`.
+struct FullLeaves {
+    names: Vec<String>,
+    keys: Vec<[Vec<u8>; 4]>,
+}
+
+impl FullLeaves {
+    async fn seed(s: &TestStore, count: usize) -> Self {
+        let names: Vec<String> = (0..count).map(|i| format!("L{i:02}")).collect();
+        let keys: Vec<[Vec<u8>; 4]> = (0..count)
+            .map(|i| ["a", "b", "c", "d"].map(|k| format!("{i:02}{k}").into_bytes()))
+            .collect();
+        for i in 0..count {
+            let leaf_keys: Vec<&[u8]> = keys[i].iter().map(Vec::as_slice).collect();
+            let high = keys.get(i + 1).map(|next| next[0].as_slice());
+            let right = names.get(i + 1).map(String::as_str);
+            s.store_node(COLL, &names[i], &leaf_node(&leaf_keys, high, right), None)
+                .await
+                .unwrap();
+        }
+        let root = Node::index(IndexNode::from_children((0..count).map(|i| {
+            let separator = if i == 0 {
+                Vec::new()
+            } else {
+                keys[i][0].clone()
+            };
+            (separator, test_node_id(&names[i]))
+        })));
+        s.create_root(COLL, &root).await.unwrap();
+        Self { names, keys }
+    }
+
+    /// Queues the soft cap split of leaf `i`.
+    fn hint_soft_cap(&self, sp: &Restructurer, i: usize) {
+        sp.hints.observe_leaf(
+            &node_path(&self.names[i]),
+            &LeafBody::from_entries(self.keys[i].iter().map(|k| live(k))),
+        );
+    }
+
+    /// Reports whether the highest key of leaf `i` moved to a new sibling.
+    async fn is_split(&self, s: &TestStore, i: usize) -> bool {
+        let barrier = Requirement::after(s.timeline.currentness_barrier());
+        let (node, _) = s.load_node(COLL, &self.names[i], barrier).await.unwrap();
+        !node.as_leaf().unwrap().exists(&self.keys[i][3])
+    }
+}
+
+// Stalls the first structural intent write of a sweep, and thus its first
+// batch.
+#[derive(Clone)]
+struct FirstBatchStall {
+    armed: Arc<AtomicBool>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl FirstBatchStall {
+    fn new() -> Self {
+        Self {
+            armed: Arc::new(AtomicBool::new(true)),
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+
+    fn before(&self, op: &BackendOp) -> HookFuture {
+        let prefix = ObjectPath::structural_intents_prefix(&db_prefix("db"));
+        let stall = matches!(op, BackendOp::WriteIfNotExists { .. })
+            && op.path().starts_with(&prefix)
+            && self.armed.swap(false, Ordering::SeqCst);
+        let (started, release) = (self.started.clone(), self.release.clone());
+        Box::pin(async move {
+            if stall {
+                started.notify_one();
+                release.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+
 // A sweep with more splits than run at the same time makes them in two
 // batches. Graceful shutdown during the first batch waits for it, but stops
 // the sweep before the second batch starts.
@@ -1248,55 +1332,73 @@ async fn shutdown_stops_a_sweep_before_its_next_batch() {
     const LEAVES: usize = STRUCTURAL_CHANGE_PARALLELISM.get() + 1;
     let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
     let s = store_with_backend(hook.clone());
-    let names: Vec<String> = (0..LEAVES).map(|i| format!("L{i:02}")).collect();
-    let keys: Vec<[Vec<u8>; 4]> = (0..LEAVES)
-        .map(|i| ["a", "b", "c", "d"].map(|k| format!("{i:02}{k}").into_bytes()))
-        .collect();
-    for i in 0..LEAVES {
-        let leaf_keys: Vec<&[u8]> = keys[i].iter().map(Vec::as_slice).collect();
-        let high = keys.get(i + 1).map(|next| next[0].as_slice());
-        let right = names.get(i + 1).map(String::as_str);
-        s.store_node(COLL, &names[i], &leaf_node(&leaf_keys, high, right), None)
-            .await
-            .unwrap();
-    }
-    let root = Node::index(IndexNode::from_children((0..LEAVES).map(|i| {
-        let separator = if i == 0 {
-            Vec::new()
-        } else {
-            keys[i][0].clone()
-        };
-        (separator, test_node_id(&names[i]))
-    })));
-    s.create_root(COLL, &root).await.unwrap();
+    let leaves = FullLeaves::seed(&s, LEAVES).await;
     let bg = Arc::new(Background::new());
     let sp = restructurer(&s, &bg, tiny());
     for i in 0..LEAVES {
-        sp.hints.observe_leaf(
-            &node_path(&names[i]),
-            &LeafBody::from_entries(keys[i].iter().map(|k| live(k))),
-        );
+        leaves.hint_soft_cap(&sp, i);
     }
-    // The first intent write of the first batch stalls until the test
-    // releases it.
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let armed = Arc::new(AtomicBool::new(true));
+    let stall = FirstBatchStall::new();
     hook.set_before({
-        let prefix = ObjectPath::structural_intents_prefix(&db_prefix("db"));
-        let (started, release) = (started.clone(), release.clone());
+        let stall = stall.clone();
+        move |op| stall.before(op)
+    });
+    let stop = stop_signal(&bg);
+    let sweep = tokio::spawn({
+        let sp = sp.clone();
+        async move { sp.run_once(&stop).await }
+    });
+    stall.started.notified().await;
+
+    bg.shutdown().await;
+    stall.release.notify_one();
+    sweep.await.unwrap();
+
+    hook.clear_before();
+    let mut unsplit = 0;
+    for i in 0..LEAVES {
+        if !leaves.is_split(&s, i).await {
+            unsplit += 1;
+        }
+    }
+    assert_eq!(unsplit, 1, "the second batch does not start");
+}
+
+// A bulk load can queue soft cap splits faster than the sweeps make them, so
+// a sweep can take longer than the bounded wait of a transaction for leaf
+// capacity. A capacity split that arrives during a sweep thus runs before the
+// next batch, and does not wait for the whole sweep.
+#[tokio::test(start_paused = true)]
+async fn a_capacity_split_does_not_wait_for_the_sweep_that_runs() {
+    const SOFT: usize = STRUCTURAL_CHANGE_PARALLELISM.get() + 1;
+    const FULL: usize = SOFT;
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let leaves = FullLeaves::seed(&s, SOFT + 1).await;
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    for i in 0..SOFT {
+        leaves.hint_soft_cap(&sp, i);
+    }
+    let stall = FirstBatchStall::new();
+    // The leaves in the order in which the sweep first writes them.
+    let written = Arc::new(Mutex::new(Vec::<String>::new()));
+    hook.set_before({
+        let paths: Vec<String> = leaves
+            .names
+            .iter()
+            .map(|name| node_path(name).to_string())
+            .collect();
+        let (stall, written) = (stall.clone(), written.clone());
         move |op| {
-            let stall = matches!(op, BackendOp::WriteIfNotExists { .. })
-                && op.path().starts_with(&prefix)
-                && armed.swap(false, Ordering::SeqCst);
-            let (started, release) = (started.clone(), release.clone());
-            Box::pin(async move {
-                if stall {
-                    started.notify_one();
-                    release.notified().await;
+            if matches!(op, BackendOp::WriteIf { .. }) {
+                let path = op.path().to_string();
+                let mut written = written.lock().unwrap();
+                if paths.contains(&path) && !written.contains(&path) {
+                    written.push(path);
                 }
-                Ok(())
-            })
+            }
+            stall.before(op)
         }
     });
     let stop = stop_signal(&bg);
@@ -1304,28 +1406,105 @@ async fn shutdown_stops_a_sweep_before_its_next_batch() {
         let sp = sp.clone();
         async move { sp.run_once(&stop).await }
     });
-    started.notified().await;
+    stall.started.notified().await;
 
-    bg.shutdown().await;
-    release.notify_one();
+    let full = node_path(&leaves.names[FULL]);
+    sp.hints.capacity_rejected(&full);
+    stall.release.notify_one();
     sweep.await.unwrap();
 
-    hook.clear_before();
-    let mut unsplit = 0;
-    for i in 0..LEAVES {
-        let (node, _) = s
-            .load_node(
-                COLL,
-                &names[i],
-                Requirement::after(s.timeline.currentness_barrier()),
-            )
-            .await
-            .unwrap();
-        if node.as_leaf().unwrap().exists(&keys[i][3]) {
-            unsplit += 1;
-        }
+    let written = written.lock().unwrap();
+    assert_eq!(written.len(), SOFT + 1, "the sweep splits every leaf");
+    let position = written.iter().position(|path| *path == full.to_string());
+    assert_eq!(
+        position,
+        Some(STRUCTURAL_CHANGE_PARALLELISM.get()),
+        "the capacity split runs between the two batches"
+    );
+}
+
+// A capacity split that fails each time goes back to the queue, and must not
+// stop the other changes of the sweep.
+#[tokio::test(start_paused = true)]
+async fn a_capacity_split_that_defers_does_not_stop_the_sweep() {
+    const SOFT: usize = STRUCTURAL_CHANGE_PARALLELISM.get() + 1;
+    // Many more attempts than one sweep makes. If the sweep retries without an
+    // end, the split then lands, and the test fails instead of hanging.
+    const REJECTIONS: usize = 1000;
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let leaves = FullLeaves::seed(&s, SOFT + 1).await;
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    for i in 0..SOFT {
+        leaves.hint_soft_cap(&sp, i);
     }
-    assert_eq!(unsplit, 1, "the second batch does not start");
+    let full = node_path(&leaves.names[SOFT]);
+    sp.hints.capacity_rejected(&full);
+    let rejected = Arc::new(AtomicUsize::new(0));
+    hook.set_before({
+        let (full, rejected) = (full.to_string(), rejected.clone());
+        move |op| {
+            let reject = matches!(op, BackendOp::WriteIf { .. })
+                && op.path() == full
+                && rejected.fetch_add(1, Ordering::SeqCst) < REJECTIONS;
+            Box::pin(async move {
+                if reject {
+                    return Err(BackendError::other("rejected"));
+                }
+                Ok(())
+            })
+        }
+    });
+
+    sp.run_once(&stop_signal(&bg)).await;
+
+    hook.clear_before();
+    assert!(rejected.load(Ordering::SeqCst) > 0);
+    assert!(!leaves.is_split(&s, SOFT).await, "the full leaf defers");
+    for i in 0..SOFT {
+        assert!(leaves.is_split(&s, i).await, "leaf {i} is split");
+    }
+}
+
+// Each transaction that waits for a full leaf asks for its split again and
+// again. While the split waits behind an earlier batch of capacity splits, the
+// new requests join the queued one, so that the leaf splits only once.
+#[tokio::test(start_paused = true)]
+async fn repeated_capacity_requests_split_a_waiting_leaf_once() {
+    const FULL: usize = STRUCTURAL_CHANGE_PARALLELISM.get() + 1;
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let leaves = FullLeaves::seed(&s, FULL).await;
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    for name in &leaves.names {
+        sp.hints.capacity_rejected(&node_path(name));
+    }
+    let stall = FirstBatchStall::new();
+    hook.set_before({
+        let stall = stall.clone();
+        move |op| stall.before(op)
+    });
+    let stop = stop_signal(&bg);
+    let sweep = tokio::spawn({
+        let (sp, stop) = (sp.clone(), stop.clone());
+        async move { sp.run_once(&stop).await }
+    });
+    stall.started.notified().await;
+
+    let waiting = FULL - 1;
+    sp.hints
+        .capacity_rejected(&node_path(&leaves.names[waiting]));
+    stall.release.notify_one();
+    sweep.await.unwrap();
+    assert!(!leaves.is_split(&s, waiting).await, "the leaf still waits");
+    sp.run_once(&stop).await;
+    sp.run_once(&stop).await;
+
+    let splits = sp.stats_and_reset().splits.capacity.completed;
+    assert_eq!(splits, FULL as u64);
+    assert!(leaves.is_split(&s, waiting).await);
 }
 
 // One large mutation can overshoot the soft cap by enough that halving the
@@ -2496,8 +2675,7 @@ fn push_soft_cap_splits(candidates: &MaintenanceCandidates, count: usize) {
     }
 }
 
-// A sweep takes the splits first, because a full leaf can stop writes, and the
-// merges last.
+// A sweep takes the splits first, and the merges last.
 #[test]
 fn a_sweep_takes_the_splits_before_the_merges() {
     let candidates = MaintenanceCandidates::new();

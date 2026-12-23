@@ -1,6 +1,7 @@
 //! The queue of nodes that may need a structural change.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,10 @@ impl CandidateCause {
         )
     }
 
+    fn is_capacity_split(&self) -> bool {
+        matches!(self, CandidateCause::Split(SplitReason::Capacity))
+    }
+
     fn class(&self) -> u8 {
         match self {
             CandidateCause::Split(reason) => reason.class(),
@@ -87,13 +92,18 @@ impl MaintenanceCandidates {
         }
     }
 
-    /// Drains every queued candidate, de-duplicated by path and cause, for one
-    /// sweep cycle. The splits come first, because a full leaf can stop
-    /// writes, and the merges last.
+    /// Drains the queued candidates, except for the capacity splits,
+    /// de-duplicated by path and cause, for one sweep cycle. The splits come
+    /// first, and the merges last.
     pub(super) fn drain(&self) -> Vec<MaintenanceCandidate> {
         let mut q = self.queue.lock().unwrap();
+        let (capacity, others): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut *q)
+            .into_iter()
+            .partition(|candidate| candidate.cause.is_capacity_split());
+        *q = capacity;
+        drop(q);
         let mut by_path = BTreeMap::<(ObjectPath, u8), MaintenanceCandidate>::new();
-        while let Some(candidate) = q.pop_front() {
+        for candidate in others {
             let key = (candidate.path.clone(), candidate.cause.class());
             match by_path.get_mut(&key) {
                 Some(current) => current.coalesce(candidate),
@@ -107,6 +117,26 @@ impl MaintenanceCandidates {
         candidates
     }
 
+    /// Drains the capacity splits of the first `limit` paths in the queue,
+    /// de-duplicated by path. The others stay in the queue, so that a new
+    /// candidate of a path that waits still coalesces with the queued one.
+    pub(super) fn drain_capacity(&self, limit: NonZeroUsize) -> Vec<MaintenanceCandidate> {
+        let mut drained = Vec::<MaintenanceCandidate>::new();
+        let mut q = self.queue.lock().unwrap();
+        for candidate in std::mem::take(&mut *q) {
+            if !candidate.cause.is_capacity_split() {
+                q.push_back(candidate);
+            } else if let Some(current) = drained.iter_mut().find(|c| c.path == candidate.path) {
+                current.coalesce(candidate);
+            } else if drained.len() < limit.get() {
+                drained.push(candidate);
+            } else {
+                q.push_back(candidate);
+            }
+        }
+        drained
+    }
+
     /// Queues the candidate of `path` for `cause`.
     pub(super) fn push_cause(&self, path: &ObjectPath, cause: CandidateCause) {
         self.push(MaintenanceCandidate {
@@ -118,7 +148,8 @@ impl MaintenanceCandidates {
 
     /// Requeues a deferred candidate without changing its wound-wait priority.
     /// It does not wake the sweep loop, so that a candidate that fails again
-    /// and again does not retry in a tight loop.
+    /// and again does not retry in a tight loop. A sweep that already runs
+    /// takes a capacity split again after its next batch.
     pub(super) fn requeue(&self, candidate: MaintenanceCandidate) {
         self.enqueue(candidate);
     }
