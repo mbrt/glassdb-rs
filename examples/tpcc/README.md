@@ -15,15 +15,14 @@ cargo run --release -p glassdb-example-tpcc
 ```
 
 The demo runs on an in-memory backend with the S3 latency model. It loads one
-warehouse with small tables, then runs 10 terminals for 60 s. Each terminal
-runs one transaction at a time, without think time, in the mix of the
+warehouse, which takes about 4 minutes, then runs 10 terminals for 60 s. Each
+terminal runs one transaction at a time, without think time, in the mix of the
 specification: 45% New-Order, 43% Payment, and 4% each of Order-Status,
 Delivery, and Stock-Level. Run it with `--help` for the options.
 
-By default, the tables are small: 1,000 items, and 60 customers for each
-district. `--spec` loads the sizes of the specification: 100,000 items, and
-3,000 customers for each district. The load of these sizes fails today with
-the error `leaf capacity remained unavailable for 30 seconds`.
+The tables have the sizes of the specification: 100,000 items, and 3,000
+customers for each district. For a quick run, `--small` loads small tables:
+1,000 items, and 60 customers for each district.
 
 ## Data model
 

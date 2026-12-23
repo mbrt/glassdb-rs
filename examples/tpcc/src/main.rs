@@ -38,11 +38,11 @@ struct Args {
     /// Keys of the year-to-date amount of each warehouse.
     #[arg(long, default_value_t = 1)]
     ytd_shards: u16,
-    /// Use the table sizes of the specification (100,000 items and 3,000
-    /// customers for each district) instead of small tables (1,000 items and
-    /// 60 customers for each district). The load of these sizes fails today.
+    /// Use small tables (1,000 items and 60 customers for each district)
+    /// instead of the table sizes of the specification (100,000 items and
+    /// 3,000 customers for each district).
     #[arg(long)]
-    spec: bool,
+    small: bool,
     /// Use storage without latency instead of the S3 latency model.
     #[arg(long)]
     no_latency: bool,
@@ -56,10 +56,10 @@ async fn main() -> Result<(), BoxError> {
     let args = Args::parse();
     let config = Config {
         ytd_shards: args.ytd_shards.max(1),
-        ..if args.spec {
-            Config::spec(args.warehouses)
-        } else {
+        ..if args.small {
             Config::small(args.warehouses)
+        } else {
+            Config::spec(args.warehouses)
         }
     };
     let memory = Arc::new(MemoryBackend::new());
