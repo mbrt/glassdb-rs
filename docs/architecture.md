@@ -780,8 +780,9 @@ The `Monitor` handles a crash or a dropped transaction future:
    shutdown waits for a structural recovery pass that started, and starts no
    new one. A sweep stops in the same way (see
    [Restructurer schedules, StructuralRecovery owns durability](#restructurer-schedules-structuralrecovery-owns-durability)).
-   A collection drop that settles a topology participant runs workers in the
-   future of its caller, which can still cancel them.
+   A collection drop that settles a topology participant waits for clean-shutdown
+   work, so a cancelled drop does not cancel the workers of the settlement.
+   Graceful shutdown stops a settlement between two structural intents.
 
 ## Collections
 

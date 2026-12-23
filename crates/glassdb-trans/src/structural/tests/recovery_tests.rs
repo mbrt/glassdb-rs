@@ -1021,6 +1021,198 @@ async fn participant_settlement_reuses_source_reads_across_a_discovered_batch() 
     check_recovery_batch_reuses_source_reads(true).await;
 }
 
+// A collection drop settles a topology participant in the future of its
+// caller, which can cancel it at any point.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_settlement_leaves_no_structural_gate() {
+    let memory = Arc::new(MemoryBackend::new());
+    // Selects the write that publishes the parent and releases its gate.
+    let root = root_path().to_string();
+    let (backend, gate) = OpGate::wrap(memory.clone(), move |op| {
+        matches!(op, BackendOp::WriteIf { path, .. } if *path == root)
+            && gated_holder(op, &root).is_none()
+    });
+    let s = store_with_backend(backend);
+    s.store_node(
+        COLL,
+        "L",
+        &leaf_node(&[b"a", b"b", b"m", b"n"], None, None),
+        None,
+    )
+    .await
+    .unwrap();
+    s.create_root(
+        COLL,
+        &Node::index(IndexNode::from_children([(Vec::new(), test_node_id("L"))])),
+    )
+    .await
+    .unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    let participant = TxId::with_priority(1, b"cancelled-settlement");
+    sp.changes
+        .topology
+        .begin(&collection(), None, &participant)
+        .await
+        .unwrap();
+    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
+    sp.changes
+        .topology
+        .join(&collection(), &[&joining])
+        .await
+        .unwrap();
+    joining.complete();
+    // The split landed, so the settlement must add the sibling to the parent.
+    let worker = TxId::with_priority(1, b"split-worker");
+    let (published, expected) = stage_recovery_split(&s, &participant, &worker, "R").await;
+    assert!(
+        s.store_node(COLL, "L", &published, Some(&expected))
+            .await
+            .unwrap()
+    );
+    sp.mon.abort_owned_tx(&participant).await.unwrap();
+
+    gate.arm();
+    let settling = {
+        let sp = sp.clone();
+        tokio::spawn(async move {
+            sp.settle_topology_participant(&collection(), &participant)
+                .await
+        })
+    };
+    gate.wait_until_entered().await;
+    settling.abort();
+    assert!(settling.await.unwrap_err().is_cancelled());
+    gate.release();
+    // The removal of the participant is the last step of the settlement.
+    let verifier = store_with_backend(memory);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let now = Requirement::after(verifier.timeline.currentness_barrier());
+            let (record, _) = verifier
+                .records
+                .load_record(&collection(), now)
+                .await
+                .unwrap();
+            if record.topology_participants().count() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a cancelled settlement must continue");
+
+    let (root, _) = verifier.load_root(COLL, Requirement::ANY).await.unwrap();
+    assert!(
+        root.locks().structural_gate().holders().is_empty(),
+        "a cancelled settlement must not leave its gate on the parent"
+    );
+    assert_eq!(
+        root.as_index().unwrap().child_for(b"m"),
+        Some(test_node_id("R"))
+    );
+
+    bg.shutdown().await;
+    assert!(
+        sp.settle_topology_participant(&collection(), &participant)
+            .await
+            .is_err(),
+        "a settlement cannot start after shutdown"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_stops_a_settlement_between_two_intents() {
+    let memory = Arc::new(MemoryBackend::new());
+    let prefix = ObjectPath::structural_intents_prefix(&db_prefix("db"));
+    let (backend, gate) = OpGate::wrap(
+        memory.clone(),
+        move |op| matches!(op, BackendOp::DeleteIf { path, .. } if path.starts_with(&prefix)),
+    );
+    let s = store_with_backend(backend);
+    s.store_node(
+        COLL,
+        "L",
+        &leaf_node(&[b"a", b"b", b"m", b"n"], None, None),
+        None,
+    )
+    .await
+    .unwrap();
+    s.create_root(
+        COLL,
+        &Node::index(IndexNode::from_children([(Vec::new(), test_node_id("L"))])),
+    )
+    .await
+    .unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+    let participant = TxId::with_priority(1, b"stopped-settlement");
+    sp.changes
+        .topology
+        .begin(&collection(), None, &participant)
+        .await
+        .unwrap();
+    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
+    sp.changes
+        .topology
+        .join(&collection(), &[&joining])
+        .await
+        .unwrap();
+    joining.complete();
+    for sibling in ["R", "U"] {
+        let worker = TxId::with_priority(1, sibling.as_bytes());
+        stage_recovery_split(&s, &participant, &worker, sibling).await;
+        let (mut source, observed) = s.load_node(COLL, "L", Requirement::ANY).await.unwrap();
+        source.locks_mut().remove_structural_gate(&worker);
+        assert!(
+            s.store_node(COLL, "L", &source, Some(&observed))
+                .await
+                .unwrap()
+        );
+    }
+    sp.mon.abort_owned_tx(&participant).await.unwrap();
+
+    // The settlement is at the end of its first intent when shutdown starts.
+    let stop = stop_signal(&bg);
+    gate.arm();
+    let settling = {
+        let sp = sp.clone();
+        tokio::spawn(async move {
+            sp.settle_topology_participant(&collection(), &participant)
+                .await
+        })
+    };
+    gate.wait_until_entered().await;
+    let shutdown = {
+        let bg = bg.clone();
+        tokio::spawn(async move { bg.shutdown().await })
+    };
+    stop.raised().await;
+    gate.release();
+    shutdown.await.unwrap();
+    assert!(settling.await.unwrap().is_err());
+
+    let peer = store_with_backend(memory);
+    let intents = peer
+        .discover_structural_intents("db", Requirement::ANY)
+        .await
+        .unwrap();
+    assert_eq!(intents.len(), 1, "shutdown must wait for one intent only");
+    // Another database instance finishes the rest.
+    let bg = Arc::new(Background::new());
+    restructurer(&peer, &bg, tiny())
+        .settle_topology_participant(&collection(), &participant)
+        .await
+        .unwrap();
+    let (record, _) = peer
+        .records
+        .load_record(&collection(), Requirement::ANY)
+        .await
+        .unwrap();
+    assert_eq!(record.topology_participants().count(), 0);
+}
+
 #[tokio::test]
 async fn later_participant_discovery_checks_sources_after_its_own_ready_intents() {
     for explicit in [false, true] {
@@ -2085,9 +2277,9 @@ async fn explicit_settlement_returns_a_parent_split_error() {
         .await
         .unwrap();
 
-    let mut action = sp
-        .recovery
-        .begin_participant_settlement(&collection(), &participant);
+    let mut action =
+        sp.recovery
+            .begin_participant_settlement(&collection(), &participant, stop_signal(&bg));
     assert!(matches!(
         sp.recovery.advance(&mut action).await.unwrap(),
         RecoveryStep::SplitParent { .. }

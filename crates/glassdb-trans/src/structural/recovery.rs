@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, Mutex};
 
+use glassdb_concurr::StopSignal;
 use glassdb_data::{CollectionAddress, DbPrefix, NodeId, ObjectPath, StructuralIntentId, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
@@ -109,6 +110,7 @@ struct SweepAction {
 }
 
 struct SettlementAction {
+    stop: StopSignal,
     completed: bool,
     settlement: ParticipantSettlement,
     intent: Option<IntentRecovery>,
@@ -514,9 +516,11 @@ impl StructuralRecovery {
         &self,
         collection: &CollectionAddress,
         participant: &TxId,
+        stop: StopSignal,
     ) -> RecoveryAction {
         RecoveryAction {
             kind: RecoveryActionKind::Settlement(SettlementAction {
+                stop,
                 completed: false,
                 settlement: Self::new_participant_settlement(collection, participant),
                 intent: None,
@@ -736,6 +740,14 @@ impl StructuralRecovery {
                     }
                 }
                 continue;
+            }
+
+            // Each intent recovers alone, so another recovery can finish the
+            // rest, and shutdown waits for at most one intent.
+            if action.stop.is_raised() {
+                return Err(TransError::other(
+                    "topology settlement stopped: shutdown started",
+                ));
             }
 
             match self

@@ -37,7 +37,7 @@ use glassdb_storage::{
     InlinePolicy, NodeSizePolicy, NodeStore, StructuralIntentStore, Timeline, TreeRouter,
     YieldRequestStore,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::backup_marks::BackupMarks;
 use crate::collections::TopologySettler;
@@ -720,13 +720,37 @@ impl Restructurer {
 #[async_trait]
 impl TopologySettler for Restructurer {
     /// Completes structural recovery before releasing one topology participant with a final status.
+    /// A settlement continues when its caller is cancelled. Graceful shutdown
+    /// stops it between two structural intents, and then no new one starts.
     async fn settle_topology_participant(
         &self,
         collection: &CollectionAddress,
         id: &TxId,
     ) -> Result<(), TransError> {
-        let action = self.recovery.begin_participant_settlement(collection, id);
-        self.drive_recovery_action(action).await.map(|_| ())
+        // The settlement starts workers that gate nodes. If the caller, which
+        // can be cancelled, ran it, a worker record would stay pending and its
+        // gate would stay. Thus it is clean-shutdown work, as a recovery pass
+        // is.
+        let (settled, result) = oneshot::channel();
+        let restructurer = self.clone();
+        self.bg
+            .upgrade()
+            .and_then(|bg| {
+                bg.spawn_waited(|stop| {
+                    let action = self
+                        .recovery
+                        .begin_participant_settlement(collection, id, stop);
+                    async move {
+                        // The caller drops the receiver when it is cancelled.
+                        let _ = settled.send(restructurer.drive_recovery_action(action).await);
+                    }
+                })
+            })
+            .ok_or_else(|| TransError::other("topology settlement refused: shutdown started"))?;
+        result
+            .await
+            .map_err(|_| TransError::other("topology settlement ended without a result"))?
+            .map(|_| ())
     }
 }
 
