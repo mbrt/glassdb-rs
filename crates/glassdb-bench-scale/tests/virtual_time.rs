@@ -407,3 +407,29 @@ fn transactions_with_no_backend_operation_advance_virtual_time() {
         .unwrap();
     assert!(ro["committed"].as_u64().unwrap() > 0, "{ro}");
 }
+
+// A leaf over the soft cap after the quiet seed splits under the writes of the
+// cell, so that the cell has splits that its load does not cause.
+#[test]
+fn writes_without_growth_split_no_leaf_of_a_quiet_seed() {
+    let output = perfbench(
+        &[
+            &MEMORY_MODEL[..],
+            &[
+                "--time=virtual",
+                &format!("--experiment={EXPERIMENTS}/writes-without-growth.toml"),
+                "--set=cell.workload=\"one\"",
+                "--set=cell.workers=3",
+                "--set=pools.left.keys=480",
+                "--set=cell.measure.duration=\"10s\"",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let cell = &report["experiments"][0]["runs"][0]["cells"][0];
+    assert!(cell["seed"]["splits"].as_u64().unwrap() > 0, "{cell}");
+    assert_eq!(cell["warmup"]["splitCompleted"], 0);
+    assert_eq!(cell["measure"]["splitCompleted"], 0);
+}

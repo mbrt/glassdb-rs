@@ -636,6 +636,12 @@ and garbage collection stop for `seed.quiet-period`. If that takes longer than
 seed share one seed, and each cell gets its own copy. With other backends, each
 cell writes its keys again.
 
+A seed transaction writes 48 keys, the default soft cap of leaf entries. A larger
+transaction can leave leaves over the soft cap that split only when the load
+writes them (ADR-084). A seed that sets `seed.database.leaf-max-entries` writes 64
+keys in each transaction, because small transactions race the splits of small
+leaves, and the tree then differs between runs.
+
 Each cell then runs its load without measuring it. The warm-up lasts at least
 `cell.warm-up.minimum`, and then until the rate of splits, merges, and S3
 throttles in a `cell.warm-up.quiet` window of model time is at most `cell.warm-up.quiet-rate`,

@@ -1,9 +1,7 @@
 # Writes that add no keys to two seeded pools of 10,000 keys each. The seed
 # splits its leaves and waits until the splits are quiet, and the workers
-# only change values. The writes still split about one leaf for each leaf of
-# the seed, and `warmup.splitCompleted` of the result shows these splits. They
-# stop when the writes have touched the leaves. With one worker, the warm-up
-# ends at its timeout before they stop, so the measurement has their tail.
+# only change values, so the writes need no split. `warmup.splitCompleted` of the
+# result shows the splits that the seed left for the load.
 #
 # With `one`, each transaction writes one key and commits direct. With `two`,
 # it writes one key of each pool, so it cannot commit direct.

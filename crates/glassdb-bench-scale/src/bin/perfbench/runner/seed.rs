@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use glassdb::{Collection, CollectionPath, Database, Error as GError, GcStats, TopologyStats};
+use glassdb::{
+    Collection, CollectionPath, Database, Error as GError, GcStats, NodeSizePolicy, TopologyStats,
+};
 use glassdb_backend::Backend;
 use glassdb_backend::middleware::BackendLogger;
 use glassdb_bench_scale::backend_breakdown::{BackendBreakdownHandle, wrap};
@@ -22,7 +24,9 @@ use super::leaves::{self, LeavesResult};
 use super::model::{CellSpec, DatabaseOptions, PoolSpec, SeedSpec};
 use super::rows;
 
-/// The keys that one seed transaction writes.
+/// The keys that one seed transaction writes, for a seed that sets its own soft
+/// cap of leaf entries. Smaller batches race the splits of the seed more often,
+/// and the tree then differs between runs.
 const SEED_BATCH: usize = 64;
 
 // The full GCs run while no worker runs, so they can use many more checks than
@@ -235,12 +239,20 @@ async fn seed(
         .map(|pool| pool.keys.unwrap_or(0) * cell.collections)
         .sum();
     crate::progress::debug!("  seeding {keys} keys");
+    // A larger batch can leave more keys than the soft cap in one leaf. The
+    // split of that leaf waits, because its writer is recent, and comes back at
+    // the next write of the leaf (ADR-084). The splits would then start again
+    // under the load of the cell, after the seed is quiet.
+    let batch = match spec.database.leaf_max_entries {
+        Some(_) => SEED_BATCH,
+        None => SEED_BATCH.min(NodeSizePolicy::default().leaf_max_entries()),
+    };
     let db = spec
         .database
         .apply(Database::builder(database, backend.clone()))?
         .open()
         .await?;
-    let written = write_pools(&db, cell).await;
+    let written = write_pools(&db, cell, batch).await;
     if let Err(error) = written {
         // The run fails either way. The seeding error stays the reported one.
         let _ = shutdown(&db, drain_timeout).await;
@@ -303,7 +315,7 @@ async fn seed(
     Ok(report)
 }
 
-async fn write_pools(db: &Database, cell: &CellSpec) -> Result<(), GError> {
+async fn write_pools(db: &Database, cell: &CellSpec, batch: usize) -> Result<(), GError> {
     for (name, pool) in &cell.pools {
         for index in 0..cell.collections {
             let path = collection_path(name, index);
@@ -319,7 +331,7 @@ async fn write_pools(db: &Database, cell: &CellSpec) -> Result<(), GError> {
             if cell.counts(name) {
                 value = rows::with_counter(value, cell.counter_start(name));
             }
-            for batch in keys.chunks(SEED_BATCH) {
+            for batch in keys.chunks(batch) {
                 let collection = &collection;
                 let value = &value;
                 db.tx(|tx| async move {
