@@ -694,8 +694,8 @@ impl Algo {
                     | TransError::StaleCollection)
             )
             // Local Pending status cannot rule out a peer's wound. Keep the
-            // owner operation active until this durable read also completes.
-            && self.mon.has_durable_wound(&tx.id).await?
+            // owner operation active until this check also completes.
+            && self.mon.is_wounded(&tx.id).await?
         {
             return Err(TransError::Wounded);
         }
@@ -747,7 +747,8 @@ impl Algo {
             // not have to delay the replay.
             //
             // If shutdown discards the task, the record stays `Wounded`, as for
-            // any owner that does not acknowledge.
+            // any owner that does not acknowledge. If the wound is local only,
+            // peers wound the identity after its lease expires.
             let resources = tx.collections.take_resources();
             tx.retirement.disarm();
             let retirement = self.retirement.clone();
@@ -1367,7 +1368,9 @@ impl Algo {
     }
 
     /// Reports whether the transaction was already aborted by a higher-priority
-    /// transaction. Best-effort: a status read error is not treated as a wound.
+    /// transaction. Best-effort: a status read error is not treated as a wound,
+    /// and a local pending status hides the wound of a peer, which
+    /// [`Monitor::is_wounded`] finds with a backend read.
     async fn was_wounded(&self, tx: &Handle) -> bool {
         matches!(
             self.mon.tx_status(&tx.id).await,
