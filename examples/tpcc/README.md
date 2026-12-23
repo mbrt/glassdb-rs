@@ -83,18 +83,18 @@ runs.
 
 | | `--ytd-shards 1` | `--ytd-shards 8` |
 |---|---|---|
-| New orders per minute | 62 to 117 | 69 to 115 |
-| New-Order latency, p50 | 1.1 to 1.8 s | 0.9 to 2.1 s |
-| Payment latency, p50 | 0.14 to 0.32 s | 0.14 to 0.15 s |
-| Delivery latency, p50 | 2.1 to 16.9 s | 9.2 to 19.9 s |
-| Replays for each transaction | 1.41 to 1.77 | 1.20 to 1.69 |
-| Backend writes for each transaction | 61 to 82 | 64 to 80 |
+| New orders per minute | 81 to 105 | 84 to 274 |
+| New-Order latency, p50 | 0.5 to 1.0 s | 0.6 to 1.2 s |
+| Payment latency, p50 | 0.27 to 0.35 s | 0.19 to 0.38 s |
+| Delivery latency, p50 | 2.3 to 8.4 s | 2.6 to 6.3 s |
+| Replays for each transaction | 0.90 to 0.99 | 0.57 to 0.69 |
+| Backend writes for each transaction | 73 to 81 | 40 to 77 |
 
-All runs pass the consistency conditions. The difference between two runs of
-one configuration is larger than the difference between the configurations.
-With one warehouse and 10 terminals, the year-to-date amount of the warehouse
-is not the bottleneck: Payment takes about 0.14 s with 1 shard too. New-Order
-and Delivery are the slow transactions. The runs do not measure the cause.
-Possible causes are the counter of the district, which each New-Order
-increments, and the conflicts between the appends of New-Order and the scans
-of Delivery.
+All runs pass the consistency conditions. With 8 shards, transactions replay
+less. The other ranges overlap, and one run with 8 shards is much faster than
+the other five, so the table does not show that the shards increase the
+throughput. New-Order and Delivery are the slow transactions. The runs do not
+measure the cause. Possible causes are the counter of the district, which each
+New-Order increments, the conflicts between the appends of New-Order and the
+scans of Delivery, and the leaf splits that the load leaves behind, which
+continue during the run.
