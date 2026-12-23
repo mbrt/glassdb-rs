@@ -1,0 +1,100 @@
+# A bulk load, and the splits after it. The eight workers of `load` write 320
+# batches of 256 adjacent new rows into one collection, and each worker loads
+# its own range in key order. The rows arrive faster than the leaves split.
+#
+# `settle` continues on the same database instance with one reader, and its
+# warm-up lasts until 60 s pass with no split and no merge. Two results show
+# how far the splits are behind:
+#
+# - `leaves.maxEntries` of `load`: the entries of the largest leaf at the end of
+#   the load. The soft cap is 48.
+# - the last second with splits in the `timeline` of `settle`: the time from the
+#   end of the load until the splits stop.
+#
+# At the end of `settle`, some leaves can stay over the soft cap: a split waits
+# while only transactions that write both of its sides show demand (ADR-084).
+tags = ["extra", "area/topology"]
+
+# The counter keys. Each append writes the rows of one key.
+[pools.table]
+keys = 320
+value-bytes = 16
+
+[pools.rows]
+grows-from = "table"
+seeded = false
+rows = 256
+value-bytes = 64
+
+[shapes.load-0]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 0, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-1]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 40, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-2]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 80, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-3]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 120, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-4]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 160, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-5]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 200, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-6]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 240, count = 40, order = "ascending" } } },
+]
+
+[shapes.load-7]
+ops = [
+  { op = "append", pool = "table", into = ["rows"], source = { sequence = { start = 280, count = 40, order = "ascending" } } },
+]
+
+# A cell that continues keeps the pools, so the reader uses both of them.
+[shapes.idle]
+ops = [
+  { op = "read-latest", pool = "table", from = ["rows"], source = { index = { keys = [0] } } },
+]
+
+[workloads.load.groups.all]
+instances = 1
+shapes = { load-0 = 1, load-1 = 1, load-2 = 1, load-3 = 1, load-4 = 1, load-5 = 1, load-6 = 1, load-7 = 1 }
+
+[workloads.settle.groups.all]
+instances = 1
+shapes = { idle = 1 }
+
+[cell]
+collections = 1
+gc = false
+
+[cell.warm-up]
+timeout = "0s"
+
+[cell.measure]
+until = "passes"
+max-duration = "600s"
+
+[[axes]]
+name = "phase"
+start = "previous"
+values = [
+  { label = "load", set = { "cell.workload" = "load" } },
+  { label = "settle", set = { "cell.workload" = "settle", "cell.warm-up.timeout" = "600s", "cell.warm-up.quiet" = "60s", "cell.warm-up.quiet-rate" = 0.0, "cell.measure.until" = "duration", "cell.measure.duration" = "1s" } },
+]

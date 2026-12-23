@@ -590,6 +590,8 @@ the canonical plots and of the CI comparison reject them. Each entry has the `na
   (`s3Attempts`, as below); `fullGc`: the full GCs after the warm-up;
 - `measure`: wall time, whether its end condition was met, its splits and
   merges, and the worker drain time after it;
+- `leaves`, with `--backend=memory` only: the leaves of all collections after
+  the measurement, and the entries of the largest one (`maxEntries`);
 - `shapes`: for each shape of each group, its commits, whether it converged,
   the throughput windows with their `relCi`, the retries of its transactions
   in the measurement and the drain after the storage was unavailable

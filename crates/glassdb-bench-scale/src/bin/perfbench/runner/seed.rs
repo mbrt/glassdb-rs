@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use super::super::attempts::AttemptCounter;
 use super::super::backend::{Factory, ForkableBackend};
+use super::leaves::{self, LeavesResult};
 use super::model::{CellSpec, DatabaseOptions, PoolSpec, SeedSpec};
 use super::rows;
 
@@ -105,6 +106,17 @@ impl Storage {
                 seed: self.seed,
             }
         })
+    }
+
+    /// Returns the sizes of the leaves now, or none if a read of the storage
+    /// has a cost that the result would include.
+    pub(crate) async fn leaves(&self) -> Result<Option<LeavesResult>, Box<dyn Error>> {
+        match &self.forkable {
+            Some(storage) => Ok(Some(
+                leaves::measure(storage.undelayed(), &self.database).await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Opens one database instance with `options`.
