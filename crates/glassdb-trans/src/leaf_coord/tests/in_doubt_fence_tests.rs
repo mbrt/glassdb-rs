@@ -2,9 +2,9 @@ use super::*;
 
 // Regression: an unchanged leaf after an in-doubt CAS proves only that the
 // CAS has not landed yet. The round fences it first, so a capacity
-// rejection of the new stage is then a definitive conflict (ADR-105).
+// rejection of the new stage is then definitive (ADR-105).
 #[tokio::test]
-async fn a_capacity_rejection_after_a_fenced_in_doubt_cas_is_a_conflict() {
+async fn a_capacity_rejection_after_a_fenced_in_doubt_cas_is_definitive() {
     let tx = TxId::with_priority(1, b"t");
     let small = LeafEntry::new(b"k").with_current(CurrentState::Inline {
         writer: tx,
@@ -63,7 +63,7 @@ async fn a_capacity_rejection_after_a_fenced_in_doubt_cas_is_a_conflict() {
     assert!(matches!(
         outcome,
         Some(CoordinatedOutcome {
-            outcome: MemberOutcome::Conflict,
+            outcome: MemberOutcome::LeafFull,
             evidence: Some(CoordinationEvidence::Observed(_)),
             ..
         })

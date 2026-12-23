@@ -427,7 +427,8 @@ A split cannot divide a leaf with fewer than two entries, so the create limit
 does not apply to such a leaf
 ([ADR-124](adr/124-a-leaf-with-large-keys-keeps-room-for-creates.md)).
 
-A rejected stage gets `LeafFull`. The transaction keeps the holds that landed on
+A stage that adds no entries is admitted up to the hard cap. A rejected lock
+request of either kind gets `LeafFull`. The transaction keeps the holds that landed on
 other leaves and retries, so the restructurer can make room. It retries when its
 backoff ends, or at once when a split lands in its database instance, so that it
 uses the new leaves before a merge can join them again. The first capacity

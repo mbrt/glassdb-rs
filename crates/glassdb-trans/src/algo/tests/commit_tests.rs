@@ -593,3 +593,31 @@ async fn transaction_path_reads_past_a_cached_absence() {
         crate::reader::BodyReader::new(resolver, b.timeline.clone(), RetrySchedule::default());
     body.scan(&scanned, &ScanRange::all(), &[]).await.unwrap();
 }
+
+// A lock on an existing key can also find no room in its leaf, and a leaf can
+// stay full. The transaction then ends after the bounded wait for capacity.
+#[tokio::test(start_paused = true)]
+async fn an_overwrite_in_a_leaf_that_stays_full_fails_after_a_bounded_wait() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (seeder, _seeder_ctx) = new_algo_from_backend(backend.clone()).await;
+    let keys: Vec<_> = (b'a'..=b'l').map(|byte| logical_key(&[byte; 40])).collect();
+    commit_writes(&seeder, keys.iter().map(|key| wa(key, b"v1")).collect()).await;
+
+    // The keys of the leaf are over this hard cap, and no restructurer runs.
+    let policy = NodeSizePolicy::builder()
+        .node_soft_max_bytes(64)
+        .node_max_bytes(512)
+        .split_headroom_bytes(128)
+        .build()
+        .unwrap();
+    let (algo, _ctx) = new_algo_from_backend_with_cache_and_policy(backend, 1 << 20, policy).await;
+    let accesses = AccessSet::new(Vec::new(), vec![wa(&keys[0], b"v2")], Vec::new());
+    let mut handle = begin_accesses(&algo, accesses);
+
+    let error = tokio::time::timeout(2 * MAX_LEAF_FULL_WAIT, algo.commit(&mut handle))
+        .await
+        .expect("the wait for capacity has a bound")
+        .unwrap_err();
+    assert!(matches!(error, TransError::Other { .. }), "{error:?}");
+    algo.end(&mut handle).await.unwrap();
+}

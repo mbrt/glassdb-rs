@@ -447,8 +447,8 @@ async fn a_full_leaf_refuses_a_lock_rather_than_dropping_an_inline_value() {
         .unwrap();
 
     assert!(
-        matches!(outcome, LeafSetOutcome::Conflict),
-        "a leaf with no room for the lock conflicts"
+        matches!(outcome, LeafSetOutcome::LeafFull),
+        "a leaf with no room for the lock is full"
     );
     assert_eq!(
         entry_of(&ctx, key).await.unwrap().current,

@@ -146,14 +146,15 @@ pub(crate) enum MemberOutcome {
     /// outrank: wait for `holder` to finalize, then re-submit (hold-and-wait,
     /// ADR-024). Nothing was staged for this transaction in the round's CAS.
     Wait(TxId),
-    /// The bounded CAS budget was exhausted under churn, or a stage that does
-    /// not add a user key reached the absolute object limit. Release and
-    /// re-lock while the hinted split makes progress. A member that adds
-    /// holders also gets it, with nothing staged, when this instance knows its
-    /// transaction as final.
+    /// The bounded CAS budget was exhausted under churn, or an inline
+    /// publication does not fit the leaf. A member that adds holders also gets
+    /// it, with nothing staged, when this instance knows its transaction as
+    /// final.
     Conflict,
-    /// A stage that adds leaf entries does not fit the leaf now. Nothing was
-    /// staged for this member; retry after the pending split relieves the leaf.
+    /// A stage other than an inline publication does not fit the leaf now.
+    /// Nothing was staged for this member; retry after the pending split
+    /// relieves the leaf. The leaf can stay full, for example when no split
+    /// can divide it.
     LeafFull,
     /// A create can fit no leaf that a split of the current leaf can make.
     /// Nothing was staged for this member.
@@ -967,10 +968,10 @@ impl CasWorker {
         }
         // A stage certifies that the member reconciled any in-doubt CAS, and
         // the leaf fences that CAS, so the rejection is definitive (ADR-105).
-        let outcome = if proposed.admission == StageAdmission::AddsEntries {
-            MemberOutcome::LeafFull
-        } else {
+        let outcome = if inline_publication {
             MemberOutcome::Conflict
+        } else {
+            MemberOutcome::LeafFull
         };
         Ok(CapacityDecision::Rejected(outcome))
     }

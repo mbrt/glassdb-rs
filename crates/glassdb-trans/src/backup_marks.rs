@@ -524,7 +524,7 @@ impl LeafOperation for MarkLeaf {
                     .into_observation(),
             ),
             MemberOutcome::Wait(holder) => LeafMarked::Wait(holder),
-            MemberOutcome::Conflict => LeafMarked::Blocked,
+            MemberOutcome::Conflict | MemberOutcome::LeafFull => LeafMarked::Blocked,
             _ => LeafMarked::Reload,
         })
     }
@@ -764,6 +764,26 @@ mod tests {
         let mut record = TxRecord::new(id, status);
         record.timestamp = Some(rt::system_now());
         ctx.tx_records.set(&record).await.unwrap();
+    }
+
+    // A reload has no wait, so a leaf that stays full would make the mark read
+    // it again and again.
+    #[test]
+    fn a_mark_that_does_not_fit_its_leaf_waits() {
+        let path = ObjectPath::TreeRoot {
+            collection: CollectionAddress::root("db"),
+        };
+        let ids = MarkIds {
+            instant: id(1),
+            copy: id(2),
+        };
+        let marked = MarkLeaf::new(path, ids, None)
+            .complete(Some(CoordinatedOutcome {
+                outcome: MemberOutcome::LeafFull,
+                evidence: None,
+            }))
+            .unwrap();
+        assert!(matches!(marked, LeafMarked::Blocked));
     }
 
     // A mark stays on a leaf that nobody changed, so a locked commit can
