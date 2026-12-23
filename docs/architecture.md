@@ -966,7 +966,8 @@ No policy merges leaves because scans cross their boundary
 ([ADR-086](adr/086-remove-the-avoidable-time-policy.md)). A new candidate wakes
 the restructurer after a short delay, so that one sweep takes a burst of
 writes. A deferred candidate waits for the next sweep, which comes at most a
-fixed interval later, so a busy node cannot cause a tight retry loop. A merge
+fixed interval later, so a busy node cannot cause a tight retry loop. A deferred
+capacity split waits only for the next batch of capacity splits. A merge
 defers while a live transaction holds a lock on its source or target.
 
 A sweep can have many more leaf changes than one change at a time can make. So
@@ -977,9 +978,14 @@ because the gate or the reservation of one stops the other. The batches come
 from cached state, so a change of a batch can still meet another one, and
 defer.
 
-A sweep takes the splits first, because a full leaf can stop writes, and the
-merges last. A merge of a node that also needs a split waits for the split,
-and then checks again the leaves that the split made.
+A bulk load can queue soft cap splits faster than the restructurer makes them,
+so a sweep can take longer than the bounded wait for leaf capacity. Thus the
+capacity splits do not wait for all the changes of a sweep: it starts with one
+batch of them, and makes the next batch of them after each batch of other
+changes. So neither kind can stop the other. Of the other changes, a sweep takes
+the splits first and the merges last. A merge of a node that also needs one of
+these splits waits for the split, and then checks again the leaves that the
+split made.
 
 The changes of one batch often have the same parent. A batch makes the node
 writes of its changes first, and then reconciles the parent of each collection
