@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use glassdb_data::TxId;
-use glassdb_storage::{LeafBody, Node};
+use glassdb_storage::{LeafBody, LeafEntry, Node};
 
 use crate::gc::GcHints;
 
@@ -35,6 +35,11 @@ impl ReclamationReporter {
     }
 }
 
+/// Reports whether `entry` is a tombstone that no transaction holds.
+pub(super) fn is_holder_free_tombstone(entry: &LeafEntry) -> bool {
+    entry.lock_holders().is_empty() && entry.current.is_tombstone()
+}
+
 /// Removes durable absence entries that no transaction still holds.
 pub(super) fn reclaim_holder_free_tombstones(node: &mut Node) -> Vec<TxId> {
     let Some(leaf) = node.as_leaf() else {
@@ -42,7 +47,7 @@ pub(super) fn reclaim_holder_free_tombstones(node: &mut Node) -> Vec<TxId> {
     };
     let mut reclaimed = Vec::new();
     let retained = leaf.entries().filter_map(|entry| {
-        if entry.lock_holders().is_empty() && entry.current.is_tombstone() {
+        if is_holder_free_tombstone(entry) {
             reclaimed.push(
                 *entry
                     .current

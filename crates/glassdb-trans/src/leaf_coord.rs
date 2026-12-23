@@ -992,21 +992,31 @@ impl CasWorker {
     /// Reports whether `proposed` stays over the content limit in every leaf
     /// that splits can make from `entries`.
     ///
+    /// The caller found that the stage does not fit in the leaf. A leaf with
+    /// fewer than two entries cannot split, so no other leaf can hold the
+    /// stage (ADR-124).
+    ///
     /// A split moves the keys at or above an existing key to a new sibling, so
     /// it divides the keys of the stage only at an existing key above the
     /// smallest of them. When no such key is at or below the largest of them,
     /// every leaf that holds the stage holds all of it. That leaf also holds
     /// the nearest entry below the stage, unless the smallest key of the stage
     /// is an entry that a split can start at.
-    ///
-    /// The caller found that the stage does not fit in the leaf. A leaf with
-    /// fewer than two entries cannot split, so no other leaf can hold the
-    /// stage (ADR-124).
     fn never_fits(&self, entries: &BTreeMap<Vec<u8>, LeafEntry>, proposed: &ProposedStage) -> bool {
         let staged = || proposed.entries.iter().map(|(key, _)| key.as_slice());
         let (Some(low), Some(high)) = (staged().min(), staged().max()) else {
             return false;
         };
+        // A tombstone, a lock on an absent key, or the holder of a lock on the
+        // entry can make the entry smaller, and the stage can then fit.
+        let lasting = |entry: &LeafEntry| entry.exists() && entry.lock_holders().is_empty();
+        let kept: Vec<&LeafEntry> = entries
+            .values()
+            .filter(|entry| !entry.is_vestigial())
+            .collect();
+        if kept.len() < 2 {
+            return kept.into_iter().all(lasting);
+        }
         let divisible = entries
             .range::<[u8], _>((Bound::Excluded(low), Bound::Included(high)))
             .any(|(_, entry)| !entry.is_vestigial());
@@ -1020,18 +1030,8 @@ impl CasWorker {
             .map(|(_, entry)| entry)
             .find(|entry| !entry.is_vestigial())
             .filter(|_| !separable);
-        // A tombstone, a lock on an absent key, or the holder of a lock on the
-        // entry can make the entry smaller, and the stage can then fit.
-        let lasting = |entry: &LeafEntry| entry.exists() && entry.lock_holders().is_empty();
         if neighbor.is_some_and(|entry| !lasting(entry)) {
             return false;
-        }
-        let kept: Vec<&LeafEntry> = entries
-            .values()
-            .filter(|entry| !entry.is_vestigial())
-            .collect();
-        if kept.len() < 2 {
-            return kept.into_iter().all(lasting);
         }
         let stage = LeafBody::from_entries(
             proposed
