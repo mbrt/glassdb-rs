@@ -737,7 +737,9 @@ The `Monitor` handles a crash or a dropped transaction future:
    can still publish changes `Wounded` to `Aborted`. Only then does normal GC
    retention apply. Local pending state cannot rule out a wound from another
    instance, so a confirmed wound always causes identity renewal and a body
-   replay. The replay does not depend on the acknowledgement, so the owner
+   replay. A wound from the same instance has the same effect, even if its
+   write failed, because it closed the owner and the identity cannot commit.
+   The replay does not depend on the acknowledgement, so the owner
    acknowledges the wound in the background and the replay does not wait.
 
    An identity that retires without a record can be wounded after it

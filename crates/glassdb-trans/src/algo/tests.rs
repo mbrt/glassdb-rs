@@ -13,7 +13,7 @@ use crate::reader::Reader;
 use glassdb_backend::middleware::{
     BackendOp, HookBackend, HookFuture, OpLog, OpRecord, RecordingBackend,
 };
-use glassdb_backend::{Backend, StatsBackend, memory::MemoryBackend};
+use glassdb_backend::{Backend, BackendError, StatsBackend, memory::MemoryBackend};
 use glassdb_concurr::RetrySchedule;
 use glassdb_data::{
     CollectionAddress, CollectionId, CollectionName, DatabaseId, DbPrefix, LeafRef, LogicalKey,

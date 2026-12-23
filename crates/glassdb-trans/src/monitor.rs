@@ -1493,8 +1493,28 @@ impl Monitor {
         self.cached_final_status(tid)
     }
 
-    /// Checks for a durable wound that local owner state may not yet reflect.
-    pub(crate) async fn has_durable_wound(&self, tid: &TxId) -> Result<bool, TransError> {
+    /// Reports whether `tid` was wounded or aborted, for its owner before its
+    /// commit write.
+    ///
+    /// The wound can be local only: the write of a wound by another
+    /// transaction of this database instance can fail after it closed the
+    /// owner admission. The identity still cannot commit, and the other
+    /// transactions of the instance already treat it as aborted. Without a
+    /// local answer, this reads the durable status, because local owner state
+    /// may not yet reflect the wound of a peer.
+    pub(crate) async fn is_wounded(&self, tid: &TxId) -> Result<bool, TransError> {
+        let is_wound = |status| {
+            matches!(
+                status,
+                TxCommitStatus::Wounded | TxCommitStatus::BlindWounded | TxCommitStatus::Aborted
+            )
+        };
+        if self
+            .owned_status_evidence(tid)?
+            .is_some_and(|evidence| is_wound(evidence.status()))
+        {
+            return Ok(true);
+        }
         let status = self
             .inner
             .tx_records
@@ -1502,10 +1522,7 @@ impl Monitor {
             .await?;
         // The owner asks before its commit write, so it has not committed and
         // a blind wound is a wound of this identity too.
-        let wounded = matches!(
-            status.status(),
-            Some(TxCommitStatus::Wounded | TxCommitStatus::BlindWounded | TxCommitStatus::Aborted)
-        );
+        let wounded = status.status().is_some_and(is_wound);
         if wounded {
             self.record_durable_observation(tid, &status.observation);
         }
@@ -3875,7 +3892,7 @@ mod tests {
             OwnerAbortOutcome::Acknowledged
         );
         // A durable read of the acknowledged record replaces the cached wound.
-        assert!(peer.has_durable_wound(&tid).await.unwrap());
+        assert!(peer.is_wounded(&tid).await.unwrap());
         assert_eq!(peer.known_final_status(&tid), Some(TxCommitStatus::Aborted));
     }
 
@@ -3892,7 +3909,7 @@ mod tests {
         let operation = owner.begin_owner_operation(&tid).unwrap();
         owner.begin_tx(&tid);
         assert_eq!(peer.preempt_tx(&tid).await.unwrap(), TxFinalStatus::Aborted);
-        assert!(owner.has_durable_wound(&tid).await.unwrap());
+        assert!(owner.is_wounded(&tid).await.unwrap());
         operation.complete();
         operations.lock().unwrap().clear();
 
@@ -3907,7 +3924,7 @@ mod tests {
             .map(|op| op.op)
             .collect::<Vec<_>>();
         assert_eq!(ops, vec!["write_if"]);
-        assert!(peer.has_durable_wound(&tid).await.unwrap());
+        assert!(peer.is_wounded(&tid).await.unwrap());
         assert_eq!(peer.known_final_status(&tid), Some(TxCommitStatus::Aborted));
     }
 
@@ -3923,7 +3940,7 @@ mod tests {
         let operation = owner.begin_owner_operation(&tid).unwrap();
         owner.begin_tx(&tid);
         assert_eq!(peer.preempt_tx(&tid).await.unwrap(), TxFinalStatus::Aborted);
-        assert!(owner.has_durable_wound(&tid).await.unwrap());
+        assert!(owner.is_wounded(&tid).await.unwrap());
         operation.complete();
         let wounded = peer_ctx
             .tx_records
@@ -5441,6 +5458,7 @@ mod tests {
         assert!(mon.preempt_tx(&tx).await.is_err());
         assert_local_waiter_sees_an_abort(&owner, waiter, tx).await;
         assert_eq!(mon.known_final_status(&tx), Some(TxCommitStatus::Aborted));
+        assert!(mon.is_wounded(&tx).await.unwrap());
     }
 
     // Regression: a wound of a local owner is cancelled before it settles, as

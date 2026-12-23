@@ -280,3 +280,95 @@ async fn a_background_wound_acknowledgement_clears_drop_intents() {
     assert!(cleared, "the drop intent or the topology freeze remained");
     tm.end(&mut handle).await.unwrap();
 }
+
+// Regression: another transaction of the same instance wounds the transaction
+// after it locked its directories, and the write of the wound fails. The
+// instance then treats the transaction as aborted, so a drop can remove its
+// lock and delete the collection that it read. The commit must replay the
+// body, although no wound is durable. A deep PCT sweep of
+// `shared_collection_history_holds_under_contention_and_failures` found that
+// it returned `NotFound`.
+#[tokio::test(start_paused = true)]
+async fn a_wound_that_is_not_durable_replays_after_a_drop_reclaims_a_read_directory() {
+    let backend = Arc::new(HookBackend::new(Arc::new(MemoryBackend::new())));
+    let (tm, tctx) = new_algo_from_backend_with_cache_policy_and_retirement(
+        backend.clone(),
+        1024,
+        NodeSizePolicy::default(),
+        true,
+    )
+    .await;
+    let dropped = CollectionAddress::new(TEST_DB, CollectionId::from_bytes([3; 16]));
+    assert!(
+        tctx.records
+            .create_record(&dropped, &CollectionRecord::new())
+            .await
+            .unwrap()
+    );
+    let mut handle = tm.begin(
+        AccessSet::new(Vec::new(), vec![wa(&logical_key(b"k"), b"v")], Vec::new()),
+        CatalogAccesses {
+            reads: vec![DirectoryRead {
+                parent: dropped.clone(),
+                kind: DirectoryReadKind::Listing { generation: 0 },
+                evidence: Default::default(),
+            }],
+            changes: Vec::new(),
+            missing_collection: false,
+        },
+    );
+    let old_id = *handle.id();
+
+    // The key lock follows the directory lock. Hold its CAS, and reject the
+    // wound.
+    let locking = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    backend.set_before({
+        let (locking, resume) = (locking.clone(), resume.clone());
+        let leaf = ObjectPath::tree_node(&test_collection(), None).to_string();
+        let record = ObjectPath::Transaction {
+            db_prefix: test_db_prefix(),
+            id: old_id,
+        }
+        .to_string();
+        move |op| {
+            let hold = matches!(op, BackendOp::WriteIf { path, .. } if *path == leaf);
+            let reject = matches!(op, BackendOp::WriteIfNotExists { path, .. } if *path == record);
+            let (locking, resume) = (locking.clone(), resume.clone());
+            let future: HookFuture = Box::pin(async move {
+                if hold {
+                    locking.notify_one();
+                    resume.notified().await;
+                }
+                if reject {
+                    return Err(BackendError::other("injected rejection"));
+                }
+                Ok(())
+            });
+            future
+        }
+    });
+    let decision = {
+        let mut commit = Box::pin(tm.commit(&mut handle));
+        tokio::select! {
+            result = &mut commit => panic!("the commit took no key lock: {result:?}"),
+            _ = locking.notified() => {}
+        }
+        assert!(tctx.tmon.preempt_tx(&old_id).await.is_err());
+        let (record, observed) = tctx
+            .records
+            .load_record(&dropped, Requirement::ANY)
+            .await
+            .unwrap();
+        assert!(record.directory_lock().contains(&old_id));
+        tctx.records.delete_record(&observed).await.unwrap();
+        backend.clear_before();
+        resume.notify_one();
+        commit.await
+    };
+
+    assert_eq!(decision.unwrap(), BodyDecision::ReplayBody);
+    assert_ne!(*handle.id(), old_id);
+    await_tx_status(&tctx, &old_id, TxCommitStatus::Aborted).await;
+    tm.end(&mut handle).await.unwrap();
+}
