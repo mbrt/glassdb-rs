@@ -703,7 +703,8 @@ impl GateLocker {
         alone.await?.unwrap_or(Ok(None))
     }
 
-    /// Clears the holders of `leaf` for `id`, in memory only.
+    /// Clears the holders of `leaf` for `id`, in memory only. The leaf can be
+    /// stale, but a `None` only delays the work of the caller.
     async fn quiet_leaf(
         &self,
         mut leaf: OwnedLeaf,

@@ -290,8 +290,10 @@ impl Splitter {
         need_of(&self.decide(target, node, reason))
     }
 
-    /// Checks the split of the source `node` again, which has no foreign holders.
-    /// Then plans its node writes, which open the gate of `worker`, into the nodes that `prepared` reserved. Holder-free tombstones
+    /// Checks the split of the source `node` again, which has no foreign
+    /// holders. Then plans its node writes into the nodes that `prepared`
+    /// reserved. The writes open the gate of `worker`, if the source has one: a
+    /// split in a coordinator round has none (ADR-128). Holder-free tombstones
     /// are removed first, and can make the split unnecessary (ADR-062).
     pub(super) fn prepare(
         &self,

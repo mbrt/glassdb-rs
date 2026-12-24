@@ -488,7 +488,7 @@ async fn nonroot_split_partitions_the_compacted_leaf() {
         .await
         .unwrap();
     assert_eq!(leaves.len(), 2);
-    // The split keeps the generation; only the gate installation advanced it.
+    // The split advances the generation one time, as a gate does.
     assert!(leaves.iter().all(|leaf| {
         let node = leaf.node().unwrap();
         node.locks().membership_generation() == 3

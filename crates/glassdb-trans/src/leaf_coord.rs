@@ -1763,7 +1763,8 @@ impl LeafCoordinator {
     /// The other operations on the leaf of this database instance wait until
     /// `work` ends. Other database instances do not, so `work` changes the
     /// leaf only with the CAS of its [`OwnedLeaf`]. `work` must not submit an
-    /// operation for the same leaf, because it would wait for itself.
+    /// operation for the same leaf, because it would wait for itself. The leaf
+    /// can be stale until its CAS lands.
     ///
     /// Returns `None`, without a start of `work`, if the coordinator shut down.
     /// When it shuts down after the start, `work` still runs to its end.
