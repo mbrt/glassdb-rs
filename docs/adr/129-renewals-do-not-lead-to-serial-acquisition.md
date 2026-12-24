@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Accepted.
 
 Refines [ADR-024](024-hold-and-wait-conflict-resolution.md), which kept a limit
 of three renewals as a secondary trigger of serial acquisition. Refines

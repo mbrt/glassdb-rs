@@ -676,6 +676,9 @@ identity keeps the original priority, so the transaction does not starve.
 Serial acquisition is a safety net. If the deadlock timeout fires, because of
 sustained contention or two transactions with equal priority, the transaction
 locks its leaves one at a time in ascending object path order. A total order cannot deadlock.
+The number of identity renewals has no effect: almost all of them come from
+wounds, which serial acquisition does not prevent
+([ADR-129](adr/129-renewals-do-not-lead-to-serial-acquisition.md)).
 A drop fences nodes with no such order, so it wounds a holder of equal priority
 instead (see "Drops").
 

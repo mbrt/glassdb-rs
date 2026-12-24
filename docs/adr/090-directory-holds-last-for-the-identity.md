@@ -17,6 +17,9 @@ missed.
 makes validation without locks not wait for a directory holder that is pending
 at the barrier.
 
+[ADR-129](129-renewals-do-not-lead-to-serial-acquisition.md) supersedes
+the count of renewals toward the serial fallback.
+
 ## Context
 
 A locked commit pass takes the directory locks of the transaction, then its key
