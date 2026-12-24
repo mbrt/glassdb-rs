@@ -20,6 +20,7 @@ use glassdb_storage::{LeafObservation, Node, Requirement};
 use tokio::sync::Notify;
 
 use crate::error::TransError;
+use crate::leaf_coord::OwnedLeaf;
 use crate::monitor::OwnerOperation;
 use crate::node_locking::GateAcquisition;
 
@@ -831,13 +832,22 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
     /// through the ordinary clean-cancellation path.
     async fn finish_reclamation_only(
         &self,
-        node: Node,
+        mut node: Node,
         observation: &LeafObservation,
         reclaimed: &[TxId],
     ) -> ChangeAttemptOutcome {
-        match self.store_reclaimed(node, observation, reclaimed).await {
-            Ok(()) => ChangeAttemptOutcome::retry_cleanly(Ok(())),
-            Err(TransError::Retry) => self.cancel_preparing(Err(TransError::Retry)).await,
+        node.locks_mut().remove_structural_gate(self.worker());
+        match self
+            .lifecycle
+            .structural_nodes
+            .store_structural_node(&node, observation)
+            .await
+        {
+            Ok(Some(_)) => {
+                self.record_reclaimed(reclaimed);
+                ChangeAttemptOutcome::retry_cleanly(Ok(()))
+            }
+            Ok(None) => self.cancel_preparing(Err(TransError::Retry)).await,
             Err(error) => {
                 let _ = self.release_gate().await;
                 ChangeAttemptOutcome::retry_cleanly(Err(error))
@@ -845,23 +855,10 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
         }
     }
 
-    /// Stores the compacted source `node` without the gate of this worker, with
-    /// a CAS on `observation`. A lost CAS gives `Retry`.
-    async fn store_reclaimed(
-        &self,
-        mut node: Node,
-        observation: &LeafObservation,
-        reclaimed: &[TxId],
-    ) -> Result<(), TransError> {
-        node.locks_mut().remove_structural_gate(self.worker());
-        self.lifecycle
-            .structural_nodes
-            .store_structural_node(&node, observation)
-            .await?
-            .ok_or(TransError::Retry)?;
+    /// Records the tombstones that a change removed in place of its node writes.
+    fn record_reclaimed(&self, reclaimed: &[TxId]) {
         let split_avoided = matches!(self.change, PlannedChange::Split { .. });
         self.lifecycle.reclamation.record(reclaimed, split_avoided);
-        Ok(())
     }
 
     async fn release_gate(&self) -> Result<(), TransError> {
@@ -1012,8 +1009,8 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
         let written = lifecycle
             .structural_nodes
             .gates()
-            .with_quiet_leaf(&path, self.worker(), |node, observation| {
-                self.write_round_split(collection, source, reason, prepared, node, observation)
+            .with_quiet_leaf(&path, self.worker(), |leaf| {
+                self.write_round_split(collection, source, reason, prepared, leaf)
             })
             .await;
         // The clean-up is outside of the round, so that the writers of the leaf
@@ -1050,19 +1047,15 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
     }
 
     /// Makes the writes of a split in its coordinator round: the Ready intent
-    /// and the created node at the same time, and then the source CAS on
-    /// `observation`. `node` is the source as [`GateLocker::with_quiet_leaf`]
-    /// gives it.
-    ///
-    /// [`GateLocker::with_quiet_leaf`]: crate::node_locking::GateLocker::with_quiet_leaf
+    /// and the created node at the same time, and then the CAS of `leaf`, the
+    /// source without foreign holders.
     async fn write_round_split(
         &self,
         collection: &CollectionAddress,
         source: &NodeId,
         reason: &SplitReason,
         prepared: PreparedIntent,
-        mut node: Node,
-        observation: LeafObservation,
+        leaf: OwnedLeaf,
     ) -> RoundWrites {
         let lifecycle = self.lifecycle;
         let cancelled = |result| {
@@ -1070,11 +1063,12 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
                 result,
             )))
         };
+        let mut node = leaf.node().clone();
         // Before the plan, because each CAS of the round can be the first one that
         // stores the values of the removed holders (ADR-126).
         let kept = lifecycle
             .splitter
-            .keep_instant_body(&mut node, &observation)
+            .keep_instant_body(&mut node, leaf.observation())
             .await;
         if let Err(error) = kept {
             return cancelled(Err(error));
@@ -1086,9 +1080,13 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
         let (change, split) = match planned {
             Prepared::Cancel(result) => return cancelled(result),
             Prepared::ReclaimOnly { node, reclaimed } => {
-                return match self.store_reclaimed(node, &observation, &reclaimed).await {
-                    Err(TransError::Retry) => RoundWrites::ReclamationLost,
-                    result => cancelled(result),
+                return match leaf.publish(&node).await {
+                    Ok(true) => {
+                        self.record_reclaimed(&reclaimed);
+                        cancelled(Ok(()))
+                    }
+                    Ok(false) => RoundWrites::ReclamationLost,
+                    Err(error) => cancelled(Err(error.into())),
                 };
             }
             Prepared::Ready {
@@ -1100,7 +1098,7 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
         let (ready, created) = futures::join!(
             lifecycle
                 .recovery
-                .mark_ready(prepared, &observation, change),
+                .mark_ready(prepared, leaf.observation(), change),
             lifecycle.splitter.create_sibling(collection, &split),
         );
         let ready = match ready {
@@ -1123,20 +1121,21 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
             ));
         }
         let created = *split.created_id();
-        match lifecycle
-            .splitter
-            .shrink_source(collection, reason, &observation, split)
-            .await
-        {
-            Ok(Some(route)) => RoundWrites::Ended(Coordinated::Landed(LandedChange {
-                ready,
-                route: Some(route),
-            })),
-            Ok(None) => RoundWrites::Lost { ready, created },
+        match leaf.publish(split.source()).await {
+            Ok(true) => {
+                let route = lifecycle
+                    .splitter
+                    .record_sibling_split(collection, reason, split);
+                RoundWrites::Ended(Coordinated::Landed(LandedChange {
+                    ready,
+                    route: Some(route),
+                }))
+            }
+            Ok(false) => RoundWrites::Lost { ready, created },
             // The CAS can still land. It adds no holder, so only recovery has
             // to fence it.
             Err(error) => RoundWrites::Ended(Coordinated::Ended(
-                ChangeAttemptOutcome::recovery_required(ready, error),
+                ChangeAttemptOutcome::recovery_required(ready, error.into()),
             )),
         }
     }

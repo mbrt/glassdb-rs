@@ -22,8 +22,8 @@ use crate::holder_wait::{Reclaim, RequesterWait};
 use crate::key_state_resolver::HOLDER_RESOLUTION_PARALLELISM;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
-    CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
-    StageAdmission, StageDraft, StagedLeaf, Step,
+    CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, OwnedLeaf,
+    ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::monitor::Monitor;
 
@@ -93,11 +93,25 @@ impl<'a> NodeLockReconciler<'a> {
         }
     }
 
-    /// Quiesces the staged leaf of `draft` and closes its structural gate:
-    /// help-forwards or removes each foreign holder of its entries and node
-    /// locks. `draft` gets the changed entries and the gated locks. When the
-    /// result is a blocker, `draft` can hold part of these changes, and the
-    /// caller must discard it.
+    /// Quiesces the staged leaf of `draft` and closes its structural gate.
+    /// The result and `draft` are as after [`Self::quiesce_leaf`].
+    pub(crate) async fn gate_leaf(
+        &self,
+        draft: &mut StageDraft<'_>,
+        collection: &CollectionAddress,
+        requirement: Requirement,
+    ) -> Result<Option<GateBlocker>, TransError> {
+        let blocker = self.quiesce_leaf(draft, collection, requirement).await?;
+        if blocker.is_none() {
+            draft.locks_mut().set_structural_gate(*self.id);
+        }
+        Ok(blocker)
+    }
+
+    /// Quiesces the staged leaf of `draft`: help-forwards or removes each
+    /// foreign holder of its entries and node locks. `draft` gets the changed
+    /// entries and locks. When the result is a blocker, `draft` can hold part
+    /// of these changes, and the caller must discard it.
     ///
     /// The entries and the locks change together, because a membership writer
     /// leaves the membership lock only with its key locks (ADR-077).
@@ -106,7 +120,7 @@ impl<'a> NodeLockReconciler<'a> {
     /// proof that the stored node is quiescent. With `ANY`, a stale Pending
     /// status must lead to waiting or a durable wound; final decisions are
     /// stable.
-    pub(crate) async fn gate_leaf(
+    async fn quiesce_leaf(
         &self,
         draft: &mut StageDraft<'_>,
         collection: &CollectionAddress,
@@ -125,7 +139,7 @@ impl<'a> NodeLockReconciler<'a> {
                 draft.put(key, entry);
             }
         }
-        self.gate_locks(draft.locks_mut()).await
+        self.quiesce_locks(draft.locks_mut()).await
     }
 
     /// Resolves every entry and removes holders this structural operation can
@@ -202,6 +216,19 @@ impl<'a> NodeLockReconciler<'a> {
         &self,
         locks: &mut NodeLocks,
     ) -> Result<Option<GateBlocker>, TransError> {
+        let blocker = self.quiesce_locks(locks).await?;
+        if blocker.is_none() {
+            locks.set_structural_gate(*self.id);
+        }
+        Ok(blocker)
+    }
+
+    /// Removes the holders in `locks` that block a structural gate of this
+    /// operation, or returns what still blocks it.
+    async fn quiesce_locks(
+        &self,
+        locks: &mut NodeLocks,
+    ) -> Result<Option<GateBlocker>, TransError> {
         if let Some(holder) = self.reconcile_drop_intent(locks).await? {
             return Ok(Some(GateBlocker::Holder(holder)));
         }
@@ -235,7 +262,6 @@ impl<'a> NodeLockReconciler<'a> {
         for holder in &holders {
             locks.remove_membership_holder(holder);
         }
-        locks.set_structural_gate(*self.id);
         Ok(None)
     }
 
@@ -651,10 +677,9 @@ impl GateLocker {
     /// Runs `work` alone in the queue of the leaf at `path`, on the leaf that
     /// `id` could gate now (ADR-128).
     ///
-    /// `work` gets the leaf as [`Self::acquire_gate`] returns it: without
-    /// foreign holders, and with the gate of `id`. But the gate and the removal
-    /// of the holders are not stored. `work` also gets the stored state, and
-    /// must publish with a CAS on it. `work` must not store the gate.
+    /// `work` gets the leaf without foreign holders, and with the membership
+    /// generation that a gate gives it. These changes are not stored. `work`
+    /// stores them with its CAS, and must not store a gate.
     ///
     /// Returns `None`, without a start of `work`, if a holder or a merge
     /// reservation blocks the gate, if the stored leaf has a gate, or if the
@@ -664,51 +689,52 @@ impl GateLocker {
         &self,
         path: &ObjectPath,
         id: &TxId,
-        work: impl FnOnce(Node, LeafObservation) -> Fut,
+        work: impl FnOnce(OwnedLeaf) -> Fut,
     ) -> Result<Option<T>, TransError>
     where
         Fut: Future<Output = T>,
     {
-        let alone = self.coord.run_alone(path, async {
-            match self.quiet_leaf(path, id).await? {
-                Some((node, observation)) => Ok(Some(work(node, observation).await)),
+        let alone = self.coord.run_alone(path, |leaf| async {
+            match self.quiet_leaf(leaf, id).await? {
+                Some(leaf) => Ok(Some(work(leaf).await)),
                 None => Ok(None),
             }
         });
-        alone.await.unwrap_or(Ok(None))
+        alone.await?.unwrap_or(Ok(None))
     }
 
-    /// Loads the leaf at `path`, clears its holders, and closes its gate for
-    /// `id`, in memory only.
+    /// Clears the holders of `leaf` for `id`, in memory only.
     async fn quiet_leaf(
         &self,
-        path: &ObjectPath,
+        mut leaf: OwnedLeaf,
         id: &TxId,
-    ) -> Result<Option<(Node, LeafObservation)>, TransError> {
+    ) -> Result<Option<OwnedLeaf>, TransError> {
         let reconciler = NodeLockReconciler::new(&self.key_state, &self.monitor, id);
-        // Proof: conditional mutation. The CAS of the caller rejects a stale
-        // leaf.
         let mut requirement = Requirement::ANY;
         for _ in 0..NODE_CAS_ATTEMPTS {
-            let mut edit = self.nodes.load_leaf(path, requirement).await?.into_edit();
-            if !edit.locks().structural_gate().holders().is_empty() {
+            let staged = leaf.staged();
+            if !staged.locks().structural_gate().holders().is_empty() {
                 return Ok(None);
             }
-            let staged = StagedLeaf::new(edit.entries(), edit.locks());
             let mut draft = staged.draft();
+            let collection = leaf_collection(leaf.observation().path())?;
             match reconciler
-                .gate_leaf(&mut draft, leaf_collection(path)?, requirement)
+                .quiesce_leaf(&mut draft, collection, requirement)
                 .await
             {
                 Ok(None) => {
-                    draft.apply_to(&mut edit);
-                    return Ok(Some((edit.node().clone(), edit.observation().clone())));
+                    // As a gate does, so that an absorb that recorded the
+                    // earlier generation stops (ADR-073).
+                    draft.locks_mut().advance_membership_generation();
+                    leaf.apply(draft);
+                    return Ok(Some(leaf));
                 }
                 Ok(Some(_)) => return Ok(None),
                 // As in a round with members: the leaf is older than a
                 // transaction record that it refers to.
                 Err(TransError::ValidateRetry(fresh)) => {
                     requirement = requirement.stricter(fresh);
+                    leaf = leaf.reload(requirement).await?;
                 }
                 Err(error) => return Err(error),
             }

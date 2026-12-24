@@ -51,8 +51,10 @@ use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::Monitor;
 use crate::retry_timing::RetryTiming;
 
+mod owned_leaf;
 mod stage;
 mod yield_request;
+pub(crate) use owned_leaf::OwnedLeaf;
 pub(crate) use stage::{StageDraft, StagedLeaf};
 use yield_request::{REJECTIONS_TO_REQUEST, Yielding};
 
@@ -1759,17 +1761,20 @@ impl LeafCoordinator {
     /// Runs `work` in a round of the leaf at `path` that has no other member.
     ///
     /// The other operations on the leaf of this database instance wait until
-    /// `work` ends. Other database instances do not, so `work` must change the
-    /// leaf only with a CAS on the state that it loaded. `work` must not submit
-    /// an operation for the same leaf.
+    /// `work` ends. Other database instances do not, so `work` changes the
+    /// leaf only with the CAS of its [`OwnedLeaf`]. `work` must not submit an
+    /// operation for the same leaf, because it would wait for itself.
     ///
     /// Returns `None`, without a start of `work`, if the coordinator shut down.
     /// When it shuts down after the start, `work` still runs to its end.
-    pub(crate) async fn run_alone<T>(
+    pub(crate) async fn run_alone<T, Fut>(
         &self,
         path: &ObjectPath,
-        work: impl Future<Output = T>,
-    ) -> Option<T> {
+        work: impl FnOnce(OwnedLeaf) -> Fut,
+    ) -> Result<Option<T>, TransError>
+    where
+        Fut: Future<Output = T>,
+    {
         let turn = Arc::new(LeafTurn::default());
         let request = CasReq {
             path: path.clone(),
@@ -1782,7 +1787,13 @@ impl LeafCoordinator {
         let end = TurnEnd(turn.clone());
         let mut work = std::pin::pin!(async {
             turn.started.notified().await;
-            let result = work.await;
+            // Proof: conditional mutation. The CAS of the leaf rejects a stale
+            // state.
+            let leaf = OwnedLeaf::load(self.inner.core.nodes.clone(), path, Requirement::ANY).await;
+            let result = match leaf {
+                Ok(leaf) => Ok(Some(work(leaf).await)),
+                Err(error) => Err(error.into()),
+            };
             drop(end);
             result
         });
@@ -1793,13 +1804,13 @@ impl LeafCoordinator {
                 // The caller can be the driver of the queue, so it must finish
                 // the round before the next one can start.
                 let _ = round.await;
-                Some(result)
+                result
             }
             _ = &mut round => {
                 if turn.granted.load(Ordering::Acquire) {
-                    Some(work.await)
+                    work.await
                 } else {
-                    None
+                    Ok(None)
                 }
             }
         }

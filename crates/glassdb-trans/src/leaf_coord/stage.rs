@@ -169,8 +169,8 @@ impl<'a> StageDraft<'a> {
     }
 
     /// Applies this draft to `edit`, the leaf that the staged leaf started
-    /// from, for a caller that writes the leaf itself (ADR-128).
-    pub(crate) fn apply_to(self, edit: &mut LeafEdit) {
+    /// from.
+    pub(super) fn apply_to(self, edit: &mut LeafEdit) {
         let changes: Vec<_> = self.entries.into_iter().collect();
         edit.set_entries(self.staged.leaf_with(&changes));
         edit.set_locks(self.locks);

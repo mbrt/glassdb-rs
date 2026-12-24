@@ -186,6 +186,11 @@ pub(super) struct SiblingSplit {
 }
 
 impl SiblingSplit {
+    /// Returns the source without the entries that move to the created node.
+    pub(super) fn source(&self) -> &Node {
+        &self.source
+    }
+
     /// Returns the ID of the node that the split creates.
     pub(super) fn created_id(&self) -> &NodeId {
         &self.right_id
@@ -285,9 +290,8 @@ impl Splitter {
         need_of(&self.decide(target, node, reason))
     }
 
-    /// Checks the split of the source `node` again, which carries the gate of
-    /// the worker, stored or only in memory (ADR-128). Then plans its node
-    /// writes into the nodes that `prepared` reserved. Holder-free tombstones
+    /// Checks the split of the source `node` again, which has no foreign holders.
+    /// Then plans its node writes, which open the gate of `worker`, into the nodes that `prepared` reserved. Holder-free tombstones
     /// are removed first, and can make the split unnecessary (ADR-062).
     pub(super) fn prepare(
         &self,
@@ -342,13 +346,20 @@ impl Splitter {
                 self.keep_instant_body(&mut split.source, observation)
                     .await?;
                 self.create_sibling(collection, &split).await?;
-                match self
-                    .shrink_source(collection, reason, observation, split)
+                if !self
+                    .nodes
+                    .store_node(
+                        collection,
+                        &split.source_id,
+                        &split.source,
+                        Some(observation),
+                    )
                     .await?
                 {
-                    Some(route) => Ok(Applied::Landed(Some(route))),
-                    None => Err(TransError::Retry),
+                    return Err(TransError::Retry);
                 }
+                let route = self.record_sibling_split(collection, reason, split);
+                Ok(Applied::Landed(Some(route)))
             }
             SplitPlan::Root {
                 left_id,
@@ -403,28 +414,14 @@ impl Splitter {
             .await
     }
 
-    /// Shrinks the source of `split` with a CAS on `observation`, which links
-    /// its created sibling. Returns the route that the parent must hold, or
-    /// `None` if the CAS lost, and then it never lands.
-    pub(super) async fn shrink_source(
+    /// Records `split` after the CAS of its source landed. Returns the route
+    /// that the parent must hold.
+    pub(super) fn record_sibling_split(
         &self,
         collection: &CollectionAddress,
         reason: &SplitReason,
-        observation: &LeafObservation,
         split: SiblingSplit,
-    ) -> Result<Option<ParentRoute>, TransError> {
-        if !self
-            .nodes
-            .store_node(
-                collection,
-                &split.source_id,
-                &split.source,
-                Some(observation),
-            )
-            .await?
-        {
-            return Ok(None);
-        }
+    ) -> ParentRoute {
         self.record_completed_split(
             collection,
             reason,
@@ -434,10 +431,10 @@ impl Splitter {
                 (&split.right_id, &split.right),
             ],
         );
-        Ok(Some(ParentRoute {
+        ParentRoute {
             key: split.split_key,
             target: split.right_id,
-        }))
+        }
     }
 
     /// Reports whether the node `id` can split in a coordinator round now: it

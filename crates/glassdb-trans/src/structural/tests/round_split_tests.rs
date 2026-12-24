@@ -539,7 +539,7 @@ async fn a_leaf_with_a_leftover_gate_is_not_quiet() {
     mon.begin_tx(&worker);
 
     let ran = gates
-        .with_quiet_leaf(&node_path("L0"), &worker, |_, _| async {})
+        .with_quiet_leaf(&node_path("L0"), &worker, |_| async {})
         .await
         .unwrap();
 
