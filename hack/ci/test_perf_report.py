@@ -632,14 +632,18 @@ class PerfReportTest(unittest.TestCase):
                 self.assertEqual(comparison.report, reported)
                 self.assertFalse(comparison.uncertain)
 
-    def test_any_count_change_is_visible(self):
-        base = perf_report.Metric("count/tx", "cost")
-        candidate = perf_report.Metric("count/tx", "cost")
-        base.add(1.000)
-        candidate.add(1.001)
-        comparison = perf_report.compare(base, candidate)
-        self.assertTrue(comparison.report)
-        self.assertFalse(comparison.uncertain)
+    def test_one_more_operation_is_a_count_change_but_more_transactions_are_not(self):
+        # The reads of `stale-reads-view-scan-counters` in PR 245: the same
+        # reads in the window, and 7 more transactions.
+        for reads, transactions, reported in ((640, 34264, False), (641, 34257, True)):
+            with self.subTest(reads=reads, transactions=transactions):
+                base = perf_report.Metric("count/tx", "cost")
+                candidate = perf_report.Metric("count/tx", "cost")
+                base.add(640 / 34257)
+                candidate.add(reads / transactions)
+                comparison = perf_report.compare(base, candidate)
+                self.assertEqual(comparison.report, reported)
+                self.assertFalse(comparison.uncertain)
 
     def test_a_byte_of_a_timestamp_is_not_a_byte_change(self):
         for after, reported in ((1855.5, False), (1880.0, True)):

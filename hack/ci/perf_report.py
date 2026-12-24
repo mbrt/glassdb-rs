@@ -3,12 +3,13 @@
 
 Each revision has a directory with two results. `counters.json` comes from the
 experiments with the tag `ci/counters`, in five runs without latency jitter:
-their counters usually repeat. A counter changes only if the ranges of the
-runs of the two sides do not overlap, and it is inconclusive if they overlap
-but the medians differ. An inconclusive counter whose runs on one side take
-only the paths of the other side is noisy, not a warning. `timing.json` comes
-from the experiments with the tag `ci/timing`, in several runs with latency
-jitter: each run is one independent sample of the latency.
+their counters usually repeat. A counter changes only if there is a gap above a
+small threshold between the ranges of the runs of the two sides, and it is
+inconclusive if they overlap but the medians differ. An inconclusive counter
+whose runs on one side take only the paths of the other side is noisy, not a
+warning. `timing.json` comes from the experiments with the tag `ci/timing`, in
+several runs with latency jitter: each run is one independent sample of the
+latency.
 """
 
 from __future__ import annotations
@@ -61,6 +62,9 @@ SPREAD_NOTE = (
 # The size of a record with a timestamp changes by a byte with the start time
 # of the process, so a byte count can move by this much with no change.
 BYTES_NOISE_THRESHOLD = 0.01
+# A counter is divided by the committed transactions, so a few more transactions
+# in the window change each count a little when the operations do not change.
+COUNT_NOISE_THRESHOLD = 0.001
 
 
 class ReportError(ValueError):
@@ -349,14 +353,18 @@ def compare(base: Metric, candidate: Metric, family_size: int = 1) -> Comparison
         # The seed of an experiment can take another path in some runs of the
         # same binary, so the two sides can have different medians with no
         # change (hack/perf/investigations.md, 2026-12-01). A counter changes
-        # only if the ranges of the runs of the two sides do not overlap. If
-        # they overlap but the medians differ, a change smaller than the gap
-        # between the paths can hide in the overlap, so it is inconclusive.
+        # only if the gap between the ranges of the two sides is above the
+        # noise. If they overlap but the medians differ, a change smaller than
+        # the gap between the paths can hide in the overlap, so it is
+        # inconclusive.
         before = statistics.median(base.values)
         after = statistics.median(candidate.values)
         relative = (after - before) / before if before else None
         highest = max(*base.values, *candidate.values)
-        noise = BYTES_NOISE_THRESHOLD * highest if base.unit == "bytes/tx" else 0
+        threshold = (
+            BYTES_NOISE_THRESHOLD if base.unit == "bytes/tx" else COUNT_NOISE_THRESHOLD
+        )
+        noise = threshold * highest
         apart = (
             min(candidate.values) - max(base.values) > noise
             or min(base.values) - max(candidate.values) > noise
