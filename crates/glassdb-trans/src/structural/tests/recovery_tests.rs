@@ -258,7 +258,8 @@ async fn recovery_retries_a_cached_preparing_intent_after_the_peer_publishes_rea
     let owner = restructurer(&peer, &peer_bg, tiny());
     let prefix = ObjectPath::structural_intents_prefix(&db_prefix("db"));
     // The recovering instance discovers Preparing before the owner advances
-    // it. Failed intent deletion then leaves the completed split for recovery.
+    // it, so its cancellation loses. Failed intent deletion then leaves the
+    // completed split for recovery.
     hooks.set_after({
         let local = local.clone();
         let prefix = prefix.clone();
@@ -315,7 +316,7 @@ async fn recovery_retries_a_cached_preparing_intent_after_the_peer_publishes_rea
         .filter(|op| op.path.starts_with(&prefix) && op.op != "list")
         .map(|op| op.op)
         .collect();
-    assert_eq!(calls, ["delete_if", "read", "delete_if"]);
+    assert_eq!(calls, ["write_if", "read", "delete_if"]);
     let verifier = store_with_backend(memory);
     assert!(
         verifier
@@ -2013,14 +2014,14 @@ async fn gated_revision(store: &TestStore, name: &str) -> String {
 
 /// Pauses the first backend operation a test selects, so the test can
 /// interleave concurrent work at exactly that point.
-struct OpGate {
+pub(super) struct OpGate {
     armed: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
 impl OpGate {
-    fn wrap(
+    pub(super) fn wrap(
         inner: Arc<dyn Backend>,
         selects: impl Fn(&BackendOp<'_>) -> bool + Send + Sync + 'static,
     ) -> (Arc<HookBackend>, Arc<Self>) {
@@ -2049,15 +2050,15 @@ impl OpGate {
         (backend, gate)
     }
 
-    fn arm(&self) {
+    pub(super) fn arm(&self) {
         self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    async fn wait_until_entered(&self) {
+    pub(super) async fn wait_until_entered(&self) {
         self.entered.notified().await;
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.notify_one();
     }
 }

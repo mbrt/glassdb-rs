@@ -120,7 +120,7 @@ impl StructuralIntentStore {
     /// Present bodies may carry any cached evidence. A listed body observed as
     /// absent must satisfy `requirement`. This avoids indefinitely
     /// skipping a created intent when callers advance the bound between passes.
-    /// Recovery must delete Preparing at its exact revision and classify Ready
+    /// Recovery must cancel or delete Preparing at its exact revision and classify Ready
     /// under a barrier captured after observing it. Discovery does not establish
     /// that a present candidate still exists or advance its evidence.
     pub async fn discover_page(

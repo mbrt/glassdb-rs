@@ -658,7 +658,7 @@ async fn root_leaf_splits_in_place_into_an_index() {
     );
 }
 
-async fn leaf_keys(s: &TestStore) -> Vec<Vec<Vec<u8>>> {
+pub(super) async fn leaf_keys(s: &TestStore) -> Vec<Vec<Vec<u8>>> {
     let leaves = TreeRouter::new(s.nodes.clone(), std::num::NonZeroUsize::MIN)
         .leaves(
             &collection(),
@@ -2732,7 +2732,7 @@ fn a_sweep_takes_the_splits_before_the_merges() {
 
 // A leaf L0 with the keys "a" to "d" under the root index, over the soft cap
 // of `tiny`. A recent transaction wrote the keys from `first` to `last`.
-async fn seed_child_leaf(s: &TestStore, first: &[u8], last: &[u8]) {
+pub(super) async fn seed_child_leaf(s: &TestStore, first: &[u8], last: &[u8]) {
     let writer = recent_writer();
     let leaf = Node::leaf(LeafBody::from_entries(
         [b"a".as_slice(), b"b", b"c", b"d"].iter().map(|k| {
@@ -2804,19 +2804,22 @@ async fn a_soft_cap_split_waits_while_it_would_divide_keys_committed_together() 
 }
 
 // An earlier split can bring a leaf back within its soft cap before a sweep
-// takes the next candidate for it. A gate would only stop the writers of the
+// takes the next candidate for it. A split would only stop the writers of the
 // leaf.
 #[tokio::test(start_paused = true)]
-async fn a_leaf_within_its_soft_cap_takes_no_structural_gate() {
+async fn a_leaf_within_its_soft_cap_starts_no_split() {
     let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
     let s = store_with_backend(hook.clone());
     seed_child_leaf(&s, b"a", b"b").await;
-    let gated = Arc::new(std::sync::Mutex::new(None));
+    let writes = Arc::new(AtomicUsize::new(0));
     hook.set_before({
-        let gated = gated.clone();
+        let writes = writes.clone();
         move |op| {
-            if let Some(holder) = gated_holder(op, &node_path("L0").to_string()) {
-                *gated.lock().unwrap() = Some(holder);
+            if matches!(
+                op,
+                BackendOp::WriteIf { .. } | BackendOp::WriteIfNotExists { .. }
+            ) {
+                writes.fetch_add(1, Ordering::SeqCst);
             }
             let future: HookFuture = Box::pin(async { Ok(()) });
             future
@@ -2835,7 +2838,7 @@ async fn a_leaf_within_its_soft_cap_takes_no_structural_gate() {
 
     sp.run_once(&stop_signal(&bg)).await;
 
-    assert_eq!(*gated.lock().unwrap(), None);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
     assert_eq!(leaf_keys(&s).await.len(), 1);
 }
 

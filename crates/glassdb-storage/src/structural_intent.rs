@@ -12,11 +12,14 @@ use crate::wire_id::{decode_id, decode_optional_id};
 /// recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructuralIntentPhase {
-    /// The change is reserved, but no node except the gated source may have
-    /// changed yet.
+    /// The change is reserved. The source and its sibling did not change yet,
+    /// but the reserved node of a split can exist (ADR-128).
     Preparing,
-    /// The source is gated and other nodes may have started to change.
+    /// The source revision is recorded, and the change can take effect.
     Ready,
+    /// Recovery stopped the change before it was Ready, so it never takes
+    /// effect. The reserved node of a split can still exist (ADR-128).
+    Cancelled,
 }
 
 /// The tree change that one structural intent describes.
@@ -46,9 +49,9 @@ pub struct MergeTarget {
 
 /// The structural state needed to resolve a crash-interrupted split or merge.
 ///
-/// An intent identity is never reused. Its only update is Preparing to Ready;
-/// a Ready body stays fixed until deletion. Recovery relies on these rules
-/// when it accepts a cached body as a discovery candidate.
+/// An intent identity is never reused. Its only update is from Preparing to
+/// Ready or to Cancelled, and then the body stays fixed until deletion. Recovery
+/// relies on these rules when it accepts a cached body as a discovery candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuralIntent {
     pub collection: CollectionAddress,
@@ -120,6 +123,7 @@ impl StructuralIntent {
             phase: match self.phase {
                 StructuralIntentPhase::Preparing => pb::structural_intent::Phase::Preparing.into(),
                 StructuralIntentPhase::Ready => pb::structural_intent::Phase::Ready.into(),
+                StructuralIntentPhase::Cancelled => pb::structural_intent::Phase::Cancelled.into(),
             },
             merge,
         }
@@ -133,6 +137,7 @@ impl StructuralIntent {
         let phase = match pb::structural_intent::Phase::try_from(raw.phase) {
             Ok(pb::structural_intent::Phase::Preparing) => StructuralIntentPhase::Preparing,
             Ok(pb::structural_intent::Phase::Ready) => StructuralIntentPhase::Ready,
+            Ok(pb::structural_intent::Phase::Cancelled) => StructuralIntentPhase::Cancelled,
             Err(_) => {
                 return Err(StorageError::other(
                     "structural intent has an invalid phase",

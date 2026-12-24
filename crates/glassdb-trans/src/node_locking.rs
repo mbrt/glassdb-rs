@@ -648,6 +648,74 @@ impl GateLocker {
         self.acquire_index_gate(&path, id, acquisition).await
     }
 
+    /// Runs `work` alone in the queue of the leaf at `path`, on the leaf that
+    /// `id` could gate now (ADR-128).
+    ///
+    /// `work` gets the leaf as [`Self::acquire_gate`] returns it: without
+    /// foreign holders, and with the gate of `id`. But the gate and the removal
+    /// of the holders are not stored. `work` also gets the stored state, and
+    /// must publish with a CAS on it. `work` must not store the gate.
+    ///
+    /// Returns `None`, without a start of `work`, if a holder or a merge
+    /// reservation blocks the gate, if the stored leaf has a gate, or if the
+    /// coordinator shut down. Recovery reads a gate at the revision that an
+    /// intent records as the gate of the worker of that intent.
+    pub(crate) async fn with_quiet_leaf<T, Fut>(
+        &self,
+        path: &ObjectPath,
+        id: &TxId,
+        work: impl FnOnce(Node, LeafObservation) -> Fut,
+    ) -> Result<Option<T>, TransError>
+    where
+        Fut: Future<Output = T>,
+    {
+        let alone = self.coord.run_alone(path, async {
+            match self.quiet_leaf(path, id).await? {
+                Some((node, observation)) => Ok(Some(work(node, observation).await)),
+                None => Ok(None),
+            }
+        });
+        alone.await.unwrap_or(Ok(None))
+    }
+
+    /// Loads the leaf at `path`, clears its holders, and closes its gate for
+    /// `id`, in memory only.
+    async fn quiet_leaf(
+        &self,
+        path: &ObjectPath,
+        id: &TxId,
+    ) -> Result<Option<(Node, LeafObservation)>, TransError> {
+        let reconciler = NodeLockReconciler::new(&self.key_state, &self.monitor, id);
+        // Proof: conditional mutation. The CAS of the caller rejects a stale
+        // leaf.
+        let mut requirement = Requirement::ANY;
+        for _ in 0..NODE_CAS_ATTEMPTS {
+            let mut edit = self.nodes.load_leaf(path, requirement).await?.into_edit();
+            if !edit.locks().structural_gate().holders().is_empty() {
+                return Ok(None);
+            }
+            let staged = StagedLeaf::new(edit.entries(), edit.locks());
+            let mut draft = staged.draft();
+            match reconciler
+                .gate_leaf(&mut draft, leaf_collection(path)?, requirement)
+                .await
+            {
+                Ok(None) => {
+                    draft.apply_to(&mut edit);
+                    return Ok(Some((edit.node().clone(), edit.observation().clone())));
+                }
+                Ok(Some(_)) => return Ok(None),
+                // As in a round with members: the leaf is older than a
+                // transaction record that it refers to.
+                Err(TransError::ValidateRetry(fresh)) => {
+                    requirement = requirement.stricter(fresh);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
     /// Removes the structural gate of `id` from the node `node_id` of
     /// `collection`. Returns whether a CAS removed it.
     ///

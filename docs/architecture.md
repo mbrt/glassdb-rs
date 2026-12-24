@@ -181,7 +181,7 @@ not depend on. These limits keep a change to one policy from spreading.
 | `Locker::collections` | directory locks | key routing, B-link topology, the admission limit |
 | `CollectionStateResolver` | collection record loads, foreign holder reconciliation | key routing, B-link topology, catalog semantics |
 | `CollectionCatalog` | logical snapshots, read-your-writes, precondition checks | locking, CAS, wound-wait |
-| `LeafCoordinator` | batching, mutation plans, admission, one CAS per attempt, in-doubt recovery | operation-specific results, commit orchestration, GC selection |
+| `LeafCoordinator` | batching, mutation plans, admission, one CAS per attempt, in-doubt recovery, turns for one caller | operation-specific results, commit orchestration, GC selection |
 | `Restructurer` | split and merge scheduling, planning, and node writes | durable intent phases, recovery classification |
 | `TopologyMembership` | topology participant admission and departure | structural intents, GC eligibility |
 | `StructuralRecovery` | structural intent lifecycle, fencing, orphan cleanup | split and merge planning, maintenance causes |
@@ -192,8 +192,9 @@ These rules are not visible from any one module:
 
 - **Every leaf mutation goes through one `LeafCoordinator`.** Lock acquisition,
   direct commit, write-back, release, GC reclamation, and structural gates all
-  use it. It loads the leaf once per attempt and persists all changes with one
-  CAS ([ADR-028](adr/028-shard-mutation-coordinator.md),
+  use it, and a split without a gate writes the leaf in a turn that the
+  coordinator gives it. The coordinator loads the leaf once per attempt and
+  persists all changes with one CAS ([ADR-028](adr/028-shard-mutation-coordinator.md),
   [ADR-029](adr/029-gc-through-shard-coordinator.md)). The coordinator is a
   transaction-aware mutation engine: it owns identity, ordering, admission, and
   recovery across a round of different operations. `Algo`, the `Locker`, and
@@ -390,8 +391,8 @@ generation to compare is the one before the lock CAS: the key lock keeps the
 key membership unchanged after it, but the membership lock of the transaction
 itself advances the generation. A tombstone read records its
 writer instead. A structural change never returns a leaf to an
-earlier generation. The restructurer removes tombstones without holders under
-its structural gate, before its final split decision. If that removes the
+earlier generation. The restructurer removes tombstones without holders when it
+has the leaf for itself, before its final split decision. If that removes the
 pressure, it cancels the split
 ([ADR-062](adr/062-splitter-driven-tombstone-reclamation.md)). A capacity
 rejection also starts this removal in a leaf with one entry, which cannot split.
@@ -1005,6 +1006,19 @@ parent only if a read shows that the parent does not agree with its children
 yet. Without this read, these reconciliations hold the gates that the sweep
 needs.
 
+### A leaf split first tries without a gate
+
+A split of a leaf that is not the root runs in a turn of the leaf coordinator, so
+the local writers of the leaf wait. It records the leaf revision in its intent
+and creates the right node at the same time, and then shrinks the leaf with one
+CAS on that revision. If a writer of another database instance wins, the next
+attempt takes the structural gate
+([ADR-128](adr/128-a-leaf-split-lands-in-one-coordinator-round.md)). All other
+splits, and merges, always take the gate.
+
+So a Preparing intent can already have a node. Recovery changes the intent to
+Cancelled before it deletes that node, and the worker can then not link it.
+
 ### Fence on the recorded revision
 
 Recovery fences a source writer against the source revision that the Ready
@@ -1012,6 +1026,8 @@ transition of the intent recorded, not against the current structural gate. A
 worker publishes its split shrink or merge drain with one CAS that expects that
 revision. The revision alone tells whether the worker can still land, and a
 later structural change of the same source cannot protect an abandoned intent.
+A source at that revision without a gate belongs to a split in one coordinator
+round, and then the topology participant of the intent is the worker.
 A state of a node never comes back while the node exists, so the recorded
 revision cannot come back
 ([ADR-105](adr/105-a-node-state-never-repeats.md)). Structural recovery runs on its own schedule in its

@@ -31,6 +31,7 @@ mod merge_tests;
 mod policy_tests;
 mod reconcile_tests;
 mod recovery_tests;
+mod round_split_tests;
 mod split_tests;
 mod topology_tests;
 

@@ -229,6 +229,7 @@ message StructuralIntent {
     enum Phase {
         PREPARING = 0;
         READY = 1;
+        CANCELLED = 2;
     }
 
     // Stable collection ID. The database prefix comes from the intent's

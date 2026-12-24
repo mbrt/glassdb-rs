@@ -16,6 +16,9 @@ an escalated scan hold structure-R; its membership-R predicate lock remains.
 for merges and a merge reservation that transaction status cannot revoke. Each
 gate installation also advances the membership generation.
 
+[ADR-128](128-a-leaf-split-lands-in-one-coordinator-round.md) splits most leaves
+without a structural gate.
+
 ## Context
 
 ADR-032 gives splits priority over hot-node traffic by making every node

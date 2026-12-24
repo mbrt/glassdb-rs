@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Accepted — implemented.
 
 Refines [ADR-044](044-cas-fenced-structural-gate.md): most splits of leaves take
 no structural gate. Refines
@@ -39,13 +39,15 @@ root leaves and of index nodes, and merges, do not change.
 
 ### One round makes the split
 
-The split is a member of a coordinator round. It shares its CAS with no other
-member. The round does these steps:
+The split runs in a coordinator round that has no members. The coordinator gives
+the leaf to the split, and the other operations on the leaf wait until the split
+ends. The coordinator knows nothing about splits. The split does these steps:
 
-1. Load the leaf and clear its lock holders, with the rules of the gate
+1. Load the leaf and clear its lock holders in memory, with the rules of the gate
    acquisition. If an older holder is pending, the split ends and a later sweep
    tries it again.
-2. Plan the two halves.
+2. If a backup marks the leaf, keep its instant body
+   ([ADR-126](126-writers-continue-through-a-backup.md)), and plan the two halves.
 3. At the same time, change the intent to Ready and create the right node. The
    intent records the revision of the loaded leaf and the split key.
 4. When both writes landed, shrink the source with a CAS that expects the
@@ -65,8 +67,12 @@ So recovery keeps its fence. If the source is still at the recorded revision and
 the worker has a final status, recovery writes the source once, and the shrink
 can never land. The leaf at that revision has no gate that names the worker, so
 recovery reads the status of the topology participant of the intent. That is the
-worker, because only splits of index nodes and of the root run beneath the
-participant of another change.
+worker, because a split beneath the participant of another change always takes
+the gate.
+
+So a split does not run in a round if the stored leaf has a gate, also one of an
+ended worker. It takes the gate instead. Otherwise recovery would read the
+status of that other worker.
 
 ### Recovery closes a Preparing intent before it deletes the node
 
@@ -83,10 +89,11 @@ still become Ready, and the shrink would link a node that does not exist.
 
 ### The gate stays for a split that loses
 
-A writer of another database instance can win against the shrink. After a small
-number of lost attempts, the next attempt takes the gate and works as today. So
-other database instances cannot starve a split. The number is a constant in the
-code.
+A writer of another database instance can win against the shrink. After a lost
+attempt, the next attempt takes the gate and works as today. So other database
+instances cannot starve a split. The next attempt is a new change, with a new
+topology participant: recovery can already have settled the first participant,
+and a collection drop would then not wait for a new intent below it.
 
 ## Correctness
 
@@ -101,33 +108,29 @@ code.
 - **A linked node exists.** The worker sends the shrink only after the create
   landed and the intent was Ready. From then on, recovery deletes the node only
   after its fence, and only if the shrink did not land.
-- **A shrink in doubt has one result.** The coordinator fences the CAS and loads
-  the leaf again. The right link of the leaf shows if the shrink landed. If the
-  fence stays in doubt too, the intent stays for recovery, and the owner
-  operation stays unresolved
+- **A shrink in doubt has one result.** The intent stays for recovery, as after a
+  gated split. Recovery fences the CAS, and the right link of the leaf shows if
+  the shrink landed. The shrink adds no holder, so its worker needs no pin
   ([ADR-117](117-a-node-cas-is-fenced-and-a-structural-gate-is-a-listed-claim.md)).
 - **A drop stays safe.** The topology freeze settles each participant through its
   intents, which now includes the nodes of Preparing intents.
 
 ## Consequences
 
-- Transactions wait less for splits. An emulation that made the two saved writes
-  free gave 2,962 transactions, against 2,800 without it (60 s of `order-entry`,
-  mean of 4 and 8 runs, both with the change of
-  [ADR-129](129-renewals-do-not-lead-to-serial-acquisition.md)). It was 3,239
-  when the splits fell behind. The real gain must be measured.
+- Transactions wait less for splits. In 60 s of `order-entry`, they complete
+  2,978 transactions, against 2,695 before this decision and
+  [ADR-129](129-renewals-do-not-lead-to-serial-acquisition.md) (means of 12
+  runs). It was 3,239 when the splits fell behind.
 - The local writers wait in the queue of the coordinator. They do not poll the
   holder of a gate.
-- A round with a split takes two write latencies more than its CAS alone would.
 - A lost attempt costs its writes, and the transactions that it wounded replay.
 - There are two ways to split a leaf, and both need tests with failures and with
   several database instances.
 - A late create can leave an orphan, as today
   ([ADR-043](043-causally-coordinated-backend-operations.md)). It can now also
   happen after recovery of a Preparing intent.
-- The leaf coordinator must let a member change the shape of the leaf, and must
-  let it do backend writes before the CAS. Neither may put split policy into the
-  coordinator.
+- The leaf coordinator has a second entry point, which gives a leaf to one
+  caller. The caller must publish with a CAS on the state that it loaded.
 
 ## Alternatives considered
 

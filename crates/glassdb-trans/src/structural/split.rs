@@ -7,13 +7,15 @@
 //! capacity rejections, and inline admission misses — never a key-space
 //! enumeration.
 //!
-//! Every split is a sequence of independent, idempotent compare-and-swaps under
-//! a one-node structural gate. Before joining collection topology in `_i`, it
-//! writes a `Preparing` intent below its topology participant's `_s` prefix.
-//! After taking the source gate it conditionally advances that intent to
-//! `Ready`; only then may it create nodes. A lifecycle freeze can therefore
-//! find exactly one participant's work and cancel an unadvanced intent without
-//! racing late node creation:
+//! Every split is a sequence of independent, idempotent compare-and-swaps. The
+//! split of a non-root leaf first tries to make them in one coordinator round,
+//! without a structural gate, with steps 0 and 1 at the same time (ADR-128).
+//! The other splits, and a leaf split that loses to other database instances,
+//! make them under a one-node structural gate. Before joining collection
+//! topology in `_i`, a split writes a `Preparing` intent below its topology
+//! participant's `_s` prefix. It then conditionally advances that intent to
+//! `Ready`; only then may it link nodes. A lifecycle freeze can therefore find
+//! exactly one participant's work and cancel an unadvanced intent:
 //!
 //! 0. Advance the structural intent with the source observation and split key;
 //!    its created-node IDs were reserved while `Preparing`.
@@ -29,7 +31,7 @@
 //!    parent itself overflows. Purely an optimization — correctness never
 //!    depends on it landing.
 //!
-//! A leaf split, including a root-leaf split, acquires a structural gate
+//! A gated leaf split, including a root-leaf split, acquires its structural gate
 //! through the shared [`LeafCoordinator`](crate::leaf_coord::LeafCoordinator),
 //! in the same batched CAS stream as data mutations on that leaf. Interior
 //! indexes use direct structural CASes. The source shrink (or root rewrite)
@@ -156,20 +158,13 @@ pub(super) enum SplitTarget<'a> {
     NonRoot(&'a NodeId),
 }
 
-/// The node writes of one split. The source gate protects them until the
-/// source shrink or the root rewrite lands.
+/// The node writes of one split. The CAS of the source shrink or of the root
+/// rewrite lands only on the state that the split was planned from.
 // One value exists for each split, and only while it runs, so the size of its
 // largest variant costs nothing.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum SplitPlan {
-    NonRoot {
-        source_id: NodeId,
-        source: Node,
-        right_id: NodeId,
-        right: Node,
-        split_key: Vec<u8>,
-        reclaimed: Vec<TxId>,
-    },
+    NonRoot(SiblingSplit),
     Root {
         left_id: NodeId,
         right_id: NodeId,
@@ -178,6 +173,23 @@ pub(super) enum SplitPlan {
         index: Node,
         reclaimed: Vec<TxId>,
     },
+}
+
+/// The node writes of the split of a non-root node.
+pub(super) struct SiblingSplit {
+    source_id: NodeId,
+    source: Node,
+    right_id: NodeId,
+    right: Node,
+    split_key: Vec<u8>,
+    reclaimed: Vec<TxId>,
+}
+
+impl SiblingSplit {
+    /// Returns the ID of the node that the split creates.
+    pub(super) fn created_id(&self) -> &NodeId {
+        &self.right_id
+    }
 }
 
 impl Splitter {
@@ -325,33 +337,17 @@ impl Splitter {
         plan: SplitPlan,
     ) -> Result<Applied, TransError> {
         match plan {
-            SplitPlan::NonRoot {
-                source_id,
-                mut source,
-                right_id,
-                right,
-                split_key,
-                reclaimed,
-            } => {
-                self.keep_instant_body(&mut source, observation).await?;
-                self.create_node(collection, &right_id, &right).await?;
-                if !self
-                    .nodes
-                    .store_node(collection, &source_id, &source, Some(observation))
+            SplitPlan::NonRoot(mut split) => {
+                self.keep_instant_body(&mut split.source, observation)
+                    .await?;
+                self.create_sibling(collection, &split).await?;
+                match self
+                    .shrink_source(collection, reason, observation, split)
                     .await?
                 {
-                    return Err(TransError::Retry);
+                    Some(route) => Ok(Applied::Landed(Some(route))),
+                    None => Err(TransError::Retry),
                 }
-                self.record_completed_split(
-                    collection,
-                    reason,
-                    &reclaimed,
-                    [(&source_id, &source), (&right_id, &right)],
-                );
-                Ok(Applied::Landed(Some(ParentRoute {
-                    key: split_key,
-                    target: right_id,
-                })))
             }
             SplitPlan::Root {
                 left_id,
@@ -394,6 +390,69 @@ impl Splitter {
                 Ok(Applied::Landed(None))
             }
         }
+    }
+
+    /// Creates the right sibling of `split`.
+    pub(super) async fn create_sibling(
+        &self,
+        collection: &CollectionAddress,
+        split: &SiblingSplit,
+    ) -> Result<(), TransError> {
+        self.create_node(collection, &split.right_id, &split.right)
+            .await
+    }
+
+    /// Shrinks the source of `split` with a CAS on `observation`, which links
+    /// its created sibling. Returns the route that the parent must hold, or
+    /// `None` if the CAS lost, and then it never lands.
+    pub(super) async fn shrink_source(
+        &self,
+        collection: &CollectionAddress,
+        reason: &SplitReason,
+        observation: &LeafObservation,
+        split: SiblingSplit,
+    ) -> Result<Option<ParentRoute>, TransError> {
+        if !self
+            .nodes
+            .store_node(
+                collection,
+                &split.source_id,
+                &split.source,
+                Some(observation),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        self.record_completed_split(
+            collection,
+            reason,
+            &split.reclaimed,
+            [
+                (&split.source_id, &split.source),
+                (&split.right_id, &split.right),
+            ],
+        );
+        Ok(Some(ParentRoute {
+            key: split.split_key,
+            target: split.right_id,
+        }))
+    }
+
+    /// Reports whether the node `id` can split in a coordinator round now: it
+    /// is a leaf, and it has no structural gate, also not one of an ended
+    /// worker. The read also refreshes the cached node, so that a split of it
+    /// does not start from a state that another database instance changed.
+    pub(super) async fn fits_round(
+        &self,
+        collection: &CollectionAddress,
+        id: &NodeId,
+    ) -> Result<bool, TransError> {
+        // Barrier: fresh state (a stale leaf makes the split lose its CAS).
+        let fresh = Requirement::after(self.timeline.currentness_barrier());
+        let (node, _) = self.nodes.load_node(collection, id, fresh).await?;
+        let gated = !node.locks().structural_gate().holders().is_empty();
+        Ok(node.as_leaf().is_some() && !gated)
     }
 
     /// Reports whether the non-root node at `path` has a soft cap split to make
@@ -492,14 +551,14 @@ impl Splitter {
             change: ReadyChange::Split {
                 split_key: split_key.clone(),
             },
-            plan: SplitPlan::NonRoot {
+            plan: SplitPlan::NonRoot(SiblingSplit {
                 source_id: *source_id,
                 source,
                 right_id,
                 right,
                 split_key,
                 reclaimed,
-            },
+            }),
         }
     }
 
@@ -546,7 +605,7 @@ impl Splitter {
     /// Keeps the observed source of a split as the instant body that the mark
     /// on `kept_on` names, if the split is after the backup instant
     /// (ADR-126). A split moves keys, so it changes values of the source.
-    async fn keep_instant_body(
+    pub(super) async fn keep_instant_body(
         &self,
         kept_on: &mut Node,
         observation: &LeafObservation,

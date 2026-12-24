@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use glassdb_storage::{LeafBody, LeafEntry, NodeLocks};
+use glassdb_storage::{LeafBody, LeafEdit, LeafEntry, NodeLocks};
 
 use super::{MemberOutcome, ProposedStage, StageAdmission, Step};
 
@@ -166,6 +166,14 @@ impl<'a> StageDraft<'a> {
     /// staged leaf, for example by removing a membership writer.
     pub(crate) fn membership_moved(&self) -> bool {
         self.locks.membership_generation() != self.staged.locks.membership_generation()
+    }
+
+    /// Applies this draft to `edit`, the leaf that the staged leaf started
+    /// from, for a caller that writes the leaf itself (ADR-128).
+    pub(crate) fn apply_to(self, edit: &mut LeafEdit) {
+        let changes: Vec<_> = self.entries.into_iter().collect();
+        edit.set_entries(self.staged.leaf_with(&changes));
+        edit.set_locks(self.locks);
     }
 
     /// Proposes this draft as the member's stage.
