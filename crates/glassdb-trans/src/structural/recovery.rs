@@ -4,7 +4,6 @@ use std::collections::{BTreeSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, Mutex};
 
-use glassdb_concurr::StopSignal;
 use glassdb_data::{CollectionAddress, DbPrefix, NodeId, ObjectPath, StructuralIntentId, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
@@ -110,7 +109,6 @@ struct SweepAction {
 }
 
 struct SettlementAction {
-    stop: StopSignal,
     completed: bool,
     settlement: ParticipantSettlement,
     intent: Option<IntentRecovery>,
@@ -122,12 +120,17 @@ enum ParentSplitState {
     Resumed(Result<(), TransError>),
 }
 
-/// Work that the split scheduler must perform before recovery can resume.
+/// Why recovery returned to its driver.
 pub(super) enum RecoveryStep {
+    /// A settlement recovered one intent, and can have more to do. Each intent
+    /// recovers alone, so the driver can stop here, and another recovery can
+    /// finish the rest.
+    IntentRecovered,
     Completed {
         active: bool,
         failed: bool,
     },
+    /// The driver must split a parent before recovery can resume.
     SplitParent {
         path: ObjectPath,
         participant: TxId,
@@ -516,11 +519,9 @@ impl StructuralRecovery {
         &self,
         collection: &CollectionAddress,
         participant: &TxId,
-        stop: StopSignal,
     ) -> RecoveryAction {
         RecoveryAction {
             kind: RecoveryActionKind::Settlement(SettlementAction {
-                stop,
                 completed: false,
                 settlement: Self::new_participant_settlement(collection, participant),
                 intent: None,
@@ -529,7 +530,7 @@ impl StructuralRecovery {
         }
     }
 
-    /// Advances recovery until it completes or requests one recursive split.
+    /// Advances recovery to its next [`RecoveryStep`].
     pub(super) async fn advance(
         &self,
         action: &mut RecoveryAction,
@@ -725,6 +726,7 @@ impl StructuralRecovery {
                 match self.advance_intent(intent, parent_result.take()).await? {
                     IntentRecoveryStep::Completed => {
                         action.intent = None;
+                        return Ok(RecoveryStep::IntentRecovered);
                     }
                     IntentRecoveryStep::SplitParent {
                         path,
@@ -739,15 +741,6 @@ impl StructuralRecovery {
                         });
                     }
                 }
-                continue;
-            }
-
-            // Each intent recovers alone, so another recovery can finish the
-            // rest, and shutdown waits for at most one intent.
-            if action.stop.is_raised() {
-                return Err(TransError::other(
-                    "topology settlement stopped: shutdown started",
-                ));
             }
 
             match self

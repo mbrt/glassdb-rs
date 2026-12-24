@@ -2277,9 +2277,9 @@ async fn explicit_settlement_returns_a_parent_split_error() {
         .await
         .unwrap();
 
-    let mut action =
-        sp.recovery
-            .begin_participant_settlement(&collection(), &participant, stop_signal(&bg));
+    let mut action = sp
+        .recovery
+        .begin_participant_settlement(&collection(), &participant);
     assert!(matches!(
         sp.recovery.advance(&mut action).await.unwrap(),
         RecoveryStep::SplitParent { .. }

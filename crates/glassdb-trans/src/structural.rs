@@ -675,30 +675,57 @@ impl Restructurer {
 
     /// Runs one durable structural-recovery sweep.
     async fn recover_structural_intents(&self) -> Result<bool, TransError> {
-        let action = self.recovery.begin_sweep();
-        match self.drive_recovery_action(action).await {
-            Ok(active) => Ok(active),
-            Err(error) => {
-                tracing::debug!(
-                    target: "glassdb::restructurer",
-                    error = %error,
-                    "structural recovery action failed"
-                );
-                Err(error)
+        let mut action = self.recovery.begin_sweep();
+        loop {
+            match self.drive_recovery(&mut action).await {
+                Ok(Some(active)) => return Ok(active),
+                // Only a settlement returns between two intents.
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        target: "glassdb::restructurer",
+                        error = %error,
+                        "structural recovery action failed"
+                    );
+                    return Err(error);
+                }
             }
         }
     }
 
-    /// Drives one opaque recovery action, and executes the parent splits that
-    /// it requests.
-    async fn drive_recovery_action(&self, mut action: RecoveryAction) -> Result<bool, TransError> {
+    /// Settles the topology participant of `action`. Stops between two
+    /// structural intents when `stop` is raised, so that shutdown waits for at
+    /// most one intent.
+    async fn settle(
+        &self,
+        mut action: RecoveryAction,
+        stop: &StopSignal,
+    ) -> Result<(), TransError> {
+        while !stop.is_raised() {
+            if self.drive_recovery(&mut action).await?.is_some() {
+                return Ok(());
+            }
+        }
+        Err(TransError::other(
+            "topology settlement stopped: shutdown started",
+        ))
+    }
+
+    /// Drives one opaque recovery action to its end, or to the next point where
+    /// it can stop, and executes the parent splits that it requests. Returns
+    /// whether the action was active, if it ended.
+    async fn drive_recovery(
+        &self,
+        action: &mut RecoveryAction,
+    ) -> Result<Option<bool>, TransError> {
         loop {
-            match self.recovery.advance(&mut action).await? {
+            match self.recovery.advance(action).await? {
+                RecoveryStep::IntentRecovered => return Ok(None),
                 RecoveryStep::Completed { active, failed } => {
                     return if failed {
                         Err(TransError::Retry)
                     } else {
-                        Ok(active)
+                        Ok(Some(active))
                     };
                 }
                 RecoveryStep::SplitParent {
@@ -739,12 +766,10 @@ impl TopologySettler for Restructurer {
             .upgrade()
             .and_then(|bg| {
                 bg.spawn_waited(|stop| {
-                    let action = self
-                        .recovery
-                        .begin_participant_settlement(collection, id, stop);
+                    let action = self.recovery.begin_participant_settlement(collection, id);
                     async move {
                         // The caller drops the receiver when it is cancelled.
-                        let _ = settled.send(restructurer.drive_recovery_action(action).await);
+                        let _ = settled.send(restructurer.settle(action, &stop).await);
                     }
                 })
             })
@@ -752,7 +777,6 @@ impl TopologySettler for Restructurer {
         result
             .await
             .map_err(|_| TransError::other("topology settlement ended without a result"))?
-            .map(|_| ())
     }
 }
 
