@@ -707,7 +707,9 @@ holder, as a key read does not
 
 Priority comes only from the timestamp, never from the random prefix. Identity
 renewal changes the prefix. If priority used the prefix, two transactions with
-the same timestamp could change order at each renewal and livelock.
+the same timestamp could change order at each renewal and livelock. A database
+instance never gives the same timestamp to two transactions, so only
+transactions of different instances can have equal priority.
 
 ### Locked commits take a lock admission
 

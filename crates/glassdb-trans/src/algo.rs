@@ -26,8 +26,9 @@
 //! contended leaf then guarantees that one contender makes progress. Renewals
 //! for other reasons, such as a wound, keep parallel acquisition (ADR-129).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use glassdb_concurr::{Background, Backoff, RetrySchedule, probe, rt};
 use glassdb_data::TxId;
@@ -409,6 +410,34 @@ enum Acquired {
     },
 }
 
+/// Gives the start times of the transactions of one database instance. Each
+/// one is later than the one before it, so wound-wait orders all transactions
+/// of the instance. Transactions of equal priority that wait for each other
+/// would stay blocked until [`MAX_DEADLOCK_TIMEOUT`].
+#[derive(Clone, Default)]
+struct StartTimes {
+    /// The last start time, in nanoseconds since the Unix epoch.
+    last: Arc<AtomicU64>,
+}
+
+impl StartTimes {
+    /// Returns the current time, or the first free instant after the last start
+    /// time when the clock did not advance past it.
+    fn next(&self) -> SystemTime {
+        let now = rt::system_now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let after = |last: u64| now.max(last + 1);
+        let last = self
+            .last
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(after(last))
+            })
+            .expect("the update always gives a value");
+        UNIX_EPOCH + Duration::from_nanos(after(last))
+    }
+}
+
 /// Coordinates transactions: when to validate reads, locking, commit, and
 /// write-back.
 #[derive(Clone)]
@@ -421,6 +450,7 @@ pub struct Algo {
     mon: Monitor,
     gc_hints: GcHints,
     timeline: Timeline,
+    start_times: StartTimes,
     // Factory for each transaction's same-identity acquisition schedule. Other
     // coordination loops own independent schedules from the same engine policy.
     acquisition_retry: RetrySchedule,
@@ -484,6 +514,7 @@ impl Algo {
             mon,
             gc_hints,
             timeline,
+            start_times: StartTimes::default(),
             acquisition_retry,
             node_size_policy,
             collection_reservation_limit,
@@ -515,11 +546,13 @@ impl Algo {
 
     /// Starts a new transaction with its key and collection-management accesses.
     /// The id's random prefix and timestamp are deterministic under `--cfg sim`.
+    /// The transaction has priority over every transaction that this
+    /// coordinator starts later.
     ///
     /// A read-only pass of the transaction can use a cut point that follows
     /// the start of this call (ADR-099).
     pub fn begin(&self, accesses: AccessSet, catalog_accesses: CatalogAccesses) -> Handle {
-        let id = TxId::new_at(rt::system_now());
+        let id = TxId::new_at(self.start_times.next());
         Handle {
             accesses,
             collections: CollectionHandleState::new(

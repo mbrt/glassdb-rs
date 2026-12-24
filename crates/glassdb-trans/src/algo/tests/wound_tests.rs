@@ -396,3 +396,18 @@ async fn a_wound_that_is_not_durable_replays_after_a_drop_reclaims_a_read_direct
     await_tx_status(&tctx, &old_id, TxCommitStatus::Aborted).await;
     tm.end(&mut handle).await.unwrap();
 }
+
+// Two transactions that start at the same instant would have equal priority,
+// so neither could wound the other. The clock of this test does not move.
+#[tokio::test(start_paused = true)]
+async fn transactions_that_start_at_the_same_instant_have_an_order() {
+    let (tm, _tctx) = new_algo().await;
+    let now = rt::system_now();
+    let handles: Vec<_> = (0..3)
+        .map(|_| begin_accesses(&tm, AccessSet::default()))
+        .collect();
+    assert_eq!(rt::system_now(), now);
+    for pair in handles.windows(2) {
+        assert!(pair[0].id().older(pair[1].id()));
+    }
+}
