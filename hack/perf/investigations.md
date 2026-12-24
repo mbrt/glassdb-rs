@@ -9,6 +9,62 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-24: a shared floor between stale views saves little memory
+
+Status: rejected. When the floor of a stale view must move, it can move to the
+floor of another live view, so that the two views share earlier states
+(ADR-103). With 128 views, this removes a third of the distinct floors, but only
+3% to 8% of the earlier states.
+
+### Setup
+
+The base is `f0fc685`. A temporary experiment ran `ro-multi-view` (10 keys, a
+bound of 5 s) on one instance with 1, 8, 32, and 128 workers, each with its own
+view. Its load was 50 `rw-single` and 50 `rw-many` writers. The pools and the
+collections were those of `stale-reads`, with about 430 leaves. A temporary pause
+of 10 ms on average before each view call kept the views from saturating the
+model cores. Each cell ran once, with
+`--backend=memory --delays=s3 --prefix-depth=3 --time=virtual` and a window of
+20 s. Temporary counters measured the floors and the earlier states at each
+replacement of a leaf state that a view had read.
+
+An environment variable selected the rule for a floor that must move:
+
+- **Base:** the rules of ADR-103 and ADR-113.
+- **Newest:** the newest floor of another view from the cut target up to the
+  earliest watermark of the cut, or the base rule when there is none. After a
+  check of the recent leaves (ADR-113), the range has no upper end.
+- **Oldest:** the oldest floor in the same range.
+
+### Results
+
+Mean earlier states for each leaf, and mean distinct floors in parentheses:
+
+| Views | Base | Newest | Oldest |
+| ---: | ---: | ---: | ---: |
+| 1 | 2.9 (1) | 2.9 (1) | 2.9 (1) |
+| 8 | 10.6 (8) | 10.0 (7) | 10.8 (7) |
+| 32 | 27.9 (32) | 27.0 (24) | 26.7 (24) |
+| 128 | 63.8 (127) | 58.9 (84) | 61.7 (85) |
+
+- An earlier run of the base with 8 views gave 10.1 states for each leaf, so most
+  of the differences are within the variation between runs.
+- With 128 views, about 70% of the moves found a floor to share. The other floors
+  still use most of the states.
+- With the base rule, the earlier states of all leaves took 3, 16, 36, and 51 MB
+  on average with 1, 8, 32, and 128 views. The peak with 128 views was 60 MB. The
+  default size of the decoded cache is 512 MB.
+- Memory grows more slowly than the number of views. The likely reason is that a
+  path cannot keep more states than the writes to it since the oldest floor.
+- The checks for each call and the latency did not change beyond the variation
+  between runs.
+
+### Not measured
+
+A longer bound, or a larger working set, uses more memory. To save memory there,
+the views need only a few distinct floors in total, for example fixed floor
+points that all views share.
+
 ## 2026-12-23: a seed left splits for the load of its cells
 
 Status: fixed in perfbench. The seed wrote 64 keys in each transaction, over
