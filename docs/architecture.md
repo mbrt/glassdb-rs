@@ -667,7 +667,9 @@ When a lock request conflicts with a holder
 - A **younger** requester waits and keeps the locks that it has
   (hold-and-wait). The wait has bounded steps, and the requester reads the
   held object again after each step, because the holder can leave the object
-  before the requester learns its final status.
+  before the requester learns its final status. In one database instance, a
+  step ends as soon as a structural gate leaves its node: the worker of the
+  gate stays pending until its whole batch ends.
 
 For key locks, an older transaction never waits for a younger one, so no wait
 cycle can form. A wounded transaction renews its identity and replays its body. The new
@@ -990,8 +992,9 @@ these splits waits for the split, and then checks again the leaves that the
 split made.
 
 The changes of one batch often have the same parent. A batch makes the node
-writes of its changes first, and then reconciles the parent of each collection
-once for all of them, with one gate and one CAS. The sweep, the deferred
+writes of its changes first, and then reconciles each parent once for all of its
+changes, with one gate and one CAS. Different parents change at the same time,
+because the changes of a bulk load have many parents. The sweep, the deferred
 reconciliations, and structural recovery of one database instance take turns
 for each collection. Without the turns, they lose the gates of the parents to
 each other, and each loss sends changes to recovery. The turns do not cover

@@ -72,8 +72,10 @@ pub(crate) use topology::TopologyMembership;
 const STRUCTURAL_RECOVERY_IDLE_INTERVAL: Duration = Duration::from_secs(600);
 
 /// The maximum number of splits, or of merges, of different nodes that one
-/// sweep makes at the same time.
-const STRUCTURAL_CHANGE_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+/// sweep makes at the same time. A bulk load makes over-full leaves faster than
+/// 16 splits at a time can follow. A larger limit takes more memory, and more
+/// backend requests from the transactions, while many nodes must change.
+const STRUCTURAL_CHANGE_PARALLELISM: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// Background executor that halves over-full B-link nodes (ADR-031) and merges
 /// underfull nodes into their right sibling (ADR-073). Holds no

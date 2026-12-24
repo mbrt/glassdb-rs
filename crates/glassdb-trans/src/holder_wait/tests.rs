@@ -99,3 +99,26 @@ async fn a_younger_requester_reads_a_pending_holder_once_before_it_polls() {
     assert_eq!(op_names(&ops), ["read"]);
     wait.abort();
 }
+
+// A holder that left one object can still hold the object of the waiter, so an
+// exit must not make the waiter read in a loop.
+#[tokio::test(start_paused = true)]
+async fn each_exit_of_a_pending_holder_ends_one_step() {
+    let (owner, _peer, _ops, holder) = pending_holder().await;
+    let wait = owner.monitor.holder_wait();
+    let step = async || {
+        let start = tokio::time::Instant::now();
+        assert_eq!(wait.final_status(&holder).await.unwrap(), None);
+        start.elapsed()
+    };
+
+    owner.monitor.note_holder_exit(&holder);
+    assert_eq!(step().await, Duration::ZERO, "an exit before the step");
+    assert!(step().await > Duration::ZERO, "no new exit");
+
+    let (waited, ()) = tokio::join!(step(), async {
+        tokio::task::yield_now().await;
+        owner.monitor.note_holder_exit(&holder);
+    });
+    assert_eq!(waited, Duration::ZERO, "an exit during the step");
+}

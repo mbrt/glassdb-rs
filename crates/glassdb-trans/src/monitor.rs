@@ -539,6 +539,9 @@ enum TxRuntimeRole {
 struct TxRuntimeEntry {
     role: TxRuntimeRole,
     waiters: Vec<oneshot::Sender<()>>,
+    // How many times this identity left an object that it held, before its
+    // final status.
+    exits: usize,
 }
 
 impl TxRuntimeEntry {
@@ -546,6 +549,7 @@ impl TxRuntimeEntry {
         Self {
             role: TxRuntimeRole::Owned(Box::new(OwnedTxRuntime::new(record))),
             waiters: Vec::new(),
+            exits: 0,
         }
     }
 
@@ -553,6 +557,7 @@ impl TxRuntimeEntry {
         Self {
             role: TxRuntimeRole::Foreign(ForeignTxRuntime::default()),
             waiters: Vec::new(),
+            exits: 0,
         }
     }
 
@@ -1559,6 +1564,48 @@ impl Monitor {
             // again before returning so a cancelled poll cannot decide status.
             self.wait_for_tx_change(tid).await;
             requirement = self.current_requirement();
+        }
+    }
+
+    /// Records that the owned identity `tid` left an object that it held while
+    /// it is still pending, and wakes the local waiters.
+    pub(crate) fn note_holder_exit(&self, tid: &TxId) {
+        if let Some(entry) = self
+            .shard_for(tid)
+            .lock()
+            .unwrap()
+            .transactions
+            .get_mut(tid)
+        {
+            entry.exits += 1;
+            notify_waiters(&mut entry.waiters);
+        }
+    }
+
+    /// Waits until the number of exits of `tid` is not `seen`, and returns the
+    /// new number. Only an identity that this instance owns has exits, so this
+    /// does not return for a foreign or a final one.
+    pub(crate) async fn await_holder_exit(&self, tid: &TxId, seen: usize) -> usize {
+        loop {
+            let changed = match self
+                .shard_for(tid)
+                .lock()
+                .unwrap()
+                .transactions
+                .get_mut(tid)
+            {
+                Some(entry) if entry.exits != seen => return entry.exits,
+                Some(entry) if matches!(entry.role, TxRuntimeRole::Owned(_)) => {
+                    let (sender, changed) = oneshot::channel();
+                    entry.waiters.push(sender);
+                    Some(changed)
+                }
+                _ => None,
+            };
+            match changed {
+                Some(changed) => _ = changed.await,
+                None => std::future::pending::<()>().await,
+            }
         }
     }
 
@@ -2575,6 +2622,7 @@ impl Monitor {
         let Some(TxRuntimeEntry {
             role: TxRuntimeRole::Owned(owned),
             waiters,
+            ..
         }) = st.transactions.get_mut(tid)
         else {
             return;

@@ -516,3 +516,132 @@ async fn a_wound_during_an_in_doubt_index_gate_stays_pinned() {
         TxCommitStatus::Wounded
     ));
 }
+
+/// Stores two index nodes, P0 and P1, below the tree root. Each names `named`
+/// leaves, and only a right link names its last leaf. Returns the routes of
+/// these two last leaves.
+async fn seed_two_stale_parents(s: &TestStore, named: usize) -> Vec<(Vec<u8>, NodeId)> {
+    let leaves = 2 * (named + 1);
+    let key = |leaf: usize| format!("{leaf:02}").into_bytes();
+    let name = |leaf: usize| format!("L{leaf}");
+    for leaf in 0..leaves {
+        let next = (leaf + 1 < leaves).then(|| (key(leaf + 1), name(leaf + 1)));
+        let high = next.as_ref().map(|(high, _)| high.as_slice());
+        let right = next.as_ref().map(|(_, right)| right.as_str());
+        let node = leaf_node(&[&key(leaf)], high, right);
+        s.store_node(COLL, &name(leaf), &node, None).await.unwrap();
+    }
+    let separator = |leaf: usize| if leaf == 0 { Vec::new() } else { key(leaf) };
+    let index = |first: usize| {
+        Node::index(IndexNode::from_children(
+            (first..first + named).map(|leaf| (separator(leaf), test_node_id(&name(leaf)))),
+        ))
+    };
+    let middle = named + 1;
+    let first = index(0)
+        .with_high_key(Some(key(middle)))
+        .with_right_sibling(Some(test_node_id("P1")));
+    let second = index(middle).with_low_key(key(middle));
+    s.store_node(COLL, "P0", &first, None).await.unwrap();
+    s.store_node(COLL, "P1", &second, None).await.unwrap();
+    let root = Node::index(IndexNode::from_children([
+        (Vec::new(), test_node_id("P0")),
+        (key(middle), test_node_id("P1")),
+    ]));
+    s.create_root(COLL, &root).await.unwrap();
+    [middle - 1, leaves - 1]
+        .map(|leaf| (key(leaf), test_node_id(&name(leaf))))
+        .into()
+}
+
+async fn children_of(s: &TestStore, name: &str) -> usize {
+    let barrier = Requirement::after(s.timeline.currentness_barrier());
+    let (node, _) = s.load_node(COLL, name, barrier).await.unwrap();
+    node.as_index().unwrap().len()
+}
+
+// The changes of one batch can have many parents. If they change one after the
+// other, the splits fall behind a bulk load. The first write of each parent
+// here waits for the first write of the other one.
+#[tokio::test(start_paused = true)]
+async fn one_reconciliation_changes_its_parents_at_the_same_time() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let routes = seed_two_stale_parents(&s, 1).await;
+    let bg = Arc::new(Background::new());
+    let reconciler = reconciler(&s, &bg).await;
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let unwritten = Arc::new(Mutex::new(vec![
+        node_path("P0").to_string(),
+        node_path("P1").to_string(),
+    ]));
+    hook.set_before(move |op| {
+        let mut unwritten = unwritten.lock().unwrap();
+        let first = matches!(op, BackendOp::WriteIf { .. })
+            .then(|| unwritten.iter().position(|path| *path == op.path()))
+            .flatten()
+            .map(|index| unwritten.remove(index))
+            .is_some();
+        let both = both.clone();
+        Box::pin(async move {
+            if first {
+                both.wait().await;
+            }
+            Ok(())
+        })
+    });
+
+    let mut reconciliation = reconciler.begin(&collection(), routes);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        reconciler.reconcile(&mut reconciliation),
+    )
+    .await
+    .expect("no parent waits for the change of the other one");
+
+    hook.clear_before();
+    assert!(matches!(outcome, Ok(ReconciliationOutcome::Reconciled)));
+    assert_eq!(children_of(&s, "P0").await, 2);
+    assert_eq!(children_of(&s, "P1").await, 2);
+}
+
+// A reconciled parent can be over its soft cap, and it does not ask for its
+// split again. When the split of one parent fails, the reconciliation must
+// still split the other one.
+#[tokio::test(start_paused = true)]
+async fn a_failed_parent_split_does_not_drop_the_split_of_another_parent() {
+    const CAP: usize = 4;
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let routes = seed_two_stale_parents(&s, CAP).await;
+    let policy = NodeSizePolicy::builder()
+        .index_max_children(CAP)
+        .build()
+        .unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, policy);
+    // The reconciliation gates P0 and changes it. All later writes of P0
+    // belong to its split.
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    hook.set_before(move |op| {
+        let reject = matches!(op, BackendOp::WriteIf { .. })
+            && op.path() == node_path("P0").to_string()
+            && writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
+        Box::pin(async move {
+            if reject {
+                return Err(BackendError::other("rejected"));
+            }
+            Ok(())
+        })
+    });
+
+    let reconciled = sp
+        .changes
+        .reconcile_parents(&collection(), routes, None)
+        .await;
+
+    hook.clear_before();
+    assert!(reconciled.is_err(), "the split of P0 fails");
+    assert_eq!(children_of(&s, "P0").await, CAP + 1);
+    assert!(children_of(&s, "P1").await <= CAP, "P1 is split");
+}

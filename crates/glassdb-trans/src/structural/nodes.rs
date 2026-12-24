@@ -60,6 +60,12 @@ impl StructuralNodeAccess {
         started
     }
 
+    /// Wakes the local requests that wait for the worker `id`, because its gate
+    /// left the node.
+    pub(super) fn note_gate_exit(&self, id: &TxId) {
+        self.mon.note_holder_exit(id);
+    }
+
     /// Settles the owner operation of a worker from
     /// [`Self::begin_owned_worker`] after its work ended with `result`, and
     /// finalizes its record. If a gate CAS of the worker can still land, the
