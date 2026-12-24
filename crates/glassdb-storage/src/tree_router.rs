@@ -12,7 +12,7 @@
 //! the decoded object store, so index nodes stay cached and off the hot
 //! path) and never mutates the tree. Splitting and locking live above it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
 
 use futures::FutureExt;
@@ -402,6 +402,7 @@ impl<T> BatchRouting<T> {
 
 /// One node reached during a descent: its decoded body, object path, and
 /// retained physical observation.
+#[derive(Clone)]
 struct Located {
     path: ObjectPath,
     observation: LeafObservation,
@@ -602,37 +603,109 @@ impl DescentStop for FindParent {
     }
 }
 
-/// Walks retained leaf locators through their right-sibling links.
-struct LeafChain<'a> {
-    router: &'a TreeRouter,
-    collection: &'a CollectionAddress,
-    requirement: Requirement,
+/// Finds the index node above `leaf`. It stops at an index node that lists
+/// `leaf` under any separator, because a stale one can list a merged leaf for
+/// the low key of `leaf`.
+struct FindIndexAbove<'a> {
+    leaf: &'a ObjectPath,
+    index: Option<Located>,
 }
 
-impl<'a> LeafChain<'a> {
+impl DescentStop for FindIndexAbove<'_> {
+    type Output = Option<Located>;
+
+    fn stop_at(&mut self, current: &Located) -> Option<Self::Output> {
+        let NodeBody::Index(index) = current.node().body() else {
+            return None;
+        };
+        let ObjectPath::Node { id, .. } = self.leaf else {
+            return None;
+        };
+        index
+            .children()
+            .any(|(_, child)| child == *id)
+            .then(|| Some(current.clone()))
+    }
+
+    fn finish_at_leaf(self) -> Self::Output {
+        self.index
+    }
+
+    fn descended_from(&mut self, index: Located) {
+        self.index = Some(index);
+    }
+}
+
+/// How much of its range a [`LeafWalk`] uses, which decides how many leaves
+/// it loads at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkExtent {
+    /// The caller uses every leaf of the range.
+    WholeRange,
+    /// The caller can stop the walk before the end of the range.
+    CanStopEarly,
+}
+
+/// Walks the leaves of a range in key order through their right-sibling links.
+///
+/// The right links alone decide which leaf comes next. The index nodes above
+/// the leaves only tell which leaves to load early, so a stale index node can
+/// cost reads but cannot change the walk.
+pub struct LeafWalk<'a> {
+    router: &'a TreeRouter,
+    collection: &'a CollectionAddress,
+    /// The inclusive end of the range, or `None` for positive infinity.
+    end: Option<&'a [u8]>,
+    requirement: Requirement,
+    /// `None` loads one leaf at a time.
+    extent: Option<WalkExtent>,
+    /// The leaves that the caller got from the walk, with the first one.
+    used: usize,
+    /// The index node that listed the last batch.
+    index: Option<Located>,
+    /// The leaves of the last batch that the walk did not reach yet, in key
+    /// order, with their separators. The walk keeps them, so that a small
+    /// cache cannot evict them first.
+    loaded: VecDeque<(Vec<u8>, Located)>,
+}
+
+impl<'a> LeafWalk<'a> {
     fn new(
         router: &'a TreeRouter,
         collection: &'a CollectionAddress,
+        end: Option<&'a [u8]>,
         requirement: Requirement,
+        extent: Option<WalkExtent>,
     ) -> Self {
-        LeafChain {
+        LeafWalk {
             router,
             collection,
+            end,
             requirement,
+            extent,
+            used: 0,
+            index: None,
+            loaded: VecDeque::new(),
         }
     }
 
-    /// Returns the first live leaf on the right-link chain of `leaf`.
-    async fn successor(&self, leaf: &RoutedLeaf) -> Result<Option<RoutedLeaf>, StorageError> {
+    /// Returns the first live leaf to the right of `leaf`, or `None` if `leaf`
+    /// covers the end of the range or is the rightmost leaf. `leaf` is the leaf
+    /// that the walk returned last, or the first leaf of the range.
+    pub async fn next(&mut self, leaf: &RoutedLeaf) -> Result<Option<RoutedLeaf>, StorageError> {
         let Some(node) = leaf.node() else {
             return Ok(None);
         };
+        if self.end.is_some_and(|end| node.covers(end)) {
+            return Ok(None);
+        }
+        self.used += 1;
         let mut right = node.right_sibling();
         for _ in 0..MAX_SELF_CORRECTING_HOPS {
             let Some(id) = right else {
                 return Ok(None);
             };
-            let next = self.load_linked(&id, node.high_key()).await?;
+            let next = self.load_linked(leaf, &id, node.high_key()).await?;
             if !next.node().is_drained() {
                 return Ok(Some(next.into_locator()));
             }
@@ -643,19 +716,36 @@ impl<'a> LeafChain<'a> {
         ))
     }
 
+    /// Collects the leaves of the range, from its first leaf `leaf`.
+    async fn collect(mut self, mut leaf: RoutedLeaf) -> Result<Vec<RoutedLeaf>, StorageError> {
+        let mut out = Vec::new();
+        loop {
+            let next = self.next(&leaf).await?;
+            out.push(leaf);
+            match next {
+                Some(right) => leaf = right,
+                None => return Ok(out),
+            }
+        }
+    }
+
     /// Loads a linked node that must cover `first_key` or keys after it. A
     /// copy older than a merge into the node is read again (ADR-073).
     async fn load_linked(
-        &self,
+        &mut self,
+        leaf: &RoutedLeaf,
         id: &NodeId,
         first_key: Option<&[u8]>,
     ) -> Result<Located, StorageError> {
-        let linked = self
-            .router
-            .load_child(self.collection, id, self.requirement)
-            .await?;
         let Some(first_key) = first_key else {
-            return Ok(linked);
+            return self
+                .router
+                .load_child(self.collection, id, self.requirement)
+                .await;
+        };
+        let linked = match self.take_loaded(id, first_key) {
+            Some(linked) => linked,
+            None => self.load_batch(leaf, id, first_key).await?,
         };
         if !linked.node().is_below_range(first_key) {
             return Ok(linked);
@@ -675,24 +765,135 @@ impl<'a> LeafChain<'a> {
         Ok(linked)
     }
 
-    async fn collect_through(
-        &self,
-        mut leaf: RoutedLeaf,
-        end: Option<&[u8]>,
-    ) -> Result<Vec<RoutedLeaf>, StorageError> {
-        let mut out = Vec::new();
-        loop {
-            let done = end.is_some_and(|end| leaf.node().is_some_and(|node| node.covers(end)));
-            let next = if done {
-                None
-            } else {
-                self.successor(&leaf).await?
+    /// Takes the loaded node `id`, which the walk reached at `first_key`, and
+    /// drops the loaded nodes that the walk passed without a visit. A loaded
+    /// node at `first_key` itself can be the target of a merge of `id`, which
+    /// is the next node of the walk.
+    fn take_loaded(&mut self, id: &NodeId, first_key: &[u8]) -> Option<Located> {
+        let path = self.node_path(id);
+        if let Some(position) = self.loaded.iter().position(|(_, node)| node.path == path) {
+            self.loaded.drain(..position);
+            return self.loaded.pop_front().map(|(_, node)| node);
+        }
+        while self
+            .loaded
+            .front()
+            .is_some_and(|(separator, _)| separator.as_slice() < first_key)
+        {
+            self.loaded.pop_front();
+        }
+        None
+    }
+
+    /// Loads the node `id`, which the walk reached at `first_key`, and keeps
+    /// the next leaves that it loads in the same batch.
+    async fn load_batch(
+        &mut self,
+        leaf: &RoutedLeaf,
+        id: &NodeId,
+        first_key: &[u8],
+    ) -> Result<Located, StorageError> {
+        let ahead = self.leaves_ahead(leaf, id, first_key).await;
+        // The batch ends before the walk continues. A load that no task polls
+        // would block the other readers that joined it.
+        let load = |id| {
+            self.router
+                .load_child(self.collection, id, self.requirement)
+        };
+        let (needed, nodes) = futures::future::join(
+            load(id),
+            futures::future::join_all(ahead.iter().map(|(_, id)| load(id))),
+        )
+        .await;
+        let needed = needed?;
+        // If the walk reaches a leaf whose early load failed, it loads the
+        // leaf again and reports the error then.
+        self.loaded.extend(
+            ahead
+                .into_iter()
+                .zip(nodes)
+                .filter_map(|((separator, _), node)| Some((separator, node.ok()?))),
+        );
+        Ok(needed)
+    }
+
+    /// Returns the leaves to load together with the node `id`, which the walk
+    /// reached at `first_key`, with their separators.
+    async fn leaves_ahead(
+        &mut self,
+        leaf: &RoutedLeaf,
+        id: &NodeId,
+        first_key: &[u8],
+    ) -> Vec<(Vec<u8>, NodeId)> {
+        let ahead = self.batch_size() - 1;
+        // The index node did not list `id` between the loaded leaves, for
+        // example after a split. The walk still uses the loaded ones next.
+        if ahead == 0 || !self.loaded.is_empty() {
+            return Vec::new();
+        }
+        self.seek_index(leaf, first_key).await;
+        let Some(NodeBody::Index(index)) = self.index.as_ref().map(|index| index.node().body())
+        else {
+            return Vec::new();
+        };
+        index
+            .children_from(first_key)
+            .take_while(|(separator, _)| self.end.is_none_or(|end| *separator <= end))
+            .filter(|(_, child)| child != id)
+            .take(ahead)
+            .map(|(separator, child)| (separator.to_vec(), child))
+            .collect()
+    }
+
+    /// Returns the number of leaves to load in one batch.
+    ///
+    /// A walk that can stop early loads at most as many leaves as it used
+    /// before: 1, 2, 4, and so on. One of them is the next leaf. So if the
+    /// index is current, the walk always uses more leaves than it wastes.
+    fn batch_size(&self) -> usize {
+        let limit = self.router.parallelism.get();
+        match self.extent {
+            None => 1,
+            Some(WalkExtent::CanStopEarly) => self.used.min(limit),
+            Some(WalkExtent::WholeRange) => limit,
+        }
+    }
+
+    /// Moves to the index node above the leaves whose range has `first_key`.
+    /// `leaf` is the leaf before `first_key`. An index node that cannot be
+    /// loaded only makes the walk slower, so this drops the error.
+    async fn seek_index(&mut self, leaf: &RoutedLeaf, first_key: &[u8]) {
+        let mut index = match self.index.take() {
+            Some(index) => Some(index),
+            None => self
+                .router
+                .index_above(self.collection, leaf)
+                .await
+                .unwrap_or_default(),
+        };
+        for _ in 0..MAX_SELF_CORRECTING_HOPS {
+            let Some(current) = index else {
+                return;
             };
-            out.push(leaf);
-            match next {
-                Some(right) => leaf = right,
-                None => return Ok(out),
+            if current.node().covers(first_key) {
+                self.index = Some(current);
+                return;
             }
+            let Some(right) = current.node().right_sibling() else {
+                return;
+            };
+            index = self
+                .router
+                .load_child(self.collection, &right, Requirement::ANY)
+                .await
+                .ok();
+        }
+    }
+
+    fn node_path(&self, id: &NodeId) -> ObjectPath {
+        ObjectPath::Node {
+            collection: self.collection.clone(),
+            id: *id,
         }
     }
 }
@@ -744,16 +945,17 @@ impl TreeRouter {
             .map(DescentCursor::into_locator))
     }
 
-    /// Returns the right sibling of `leaf`, or `None` for the rightmost leaf.
-    pub async fn next_leaf(
-        &self,
-        collection: &CollectionAddress,
-        leaf: &RoutedLeaf,
+    /// Starts a walk over the leaves of a range that ends at the inclusive
+    /// `end`, or at positive infinity for `None`. The caller already has the
+    /// first leaf of the range. Each leaf of the walk meets `requirement`.
+    pub fn walk_leaves<'a>(
+        &'a self,
+        collection: &'a CollectionAddress,
+        end: Option<&'a [u8]>,
+        extent: WalkExtent,
         requirement: Requirement,
-    ) -> Result<Option<RoutedLeaf>, StorageError> {
-        LeafChain::new(self, collection, requirement)
-            .successor(leaf)
-            .await
+    ) -> LeafWalk<'a> {
+        LeafWalk::new(self, collection, end, requirement, Some(extent))
     }
 
     /// Returns the routed leaves from `start` through the inclusive `end`.
@@ -770,8 +972,8 @@ impl TreeRouter {
         let first = self
             .route_key_checking_leaf(collection, start, requirement)
             .await?;
-        LeafChain::new(self, collection, requirement)
-            .collect_through(first, end)
+        LeafWalk::new(self, collection, end, requirement, None)
+            .collect(first)
             .await
     }
 
@@ -845,8 +1047,8 @@ impl TreeRouter {
         let Some(first) = self.leftmost_leaf(collection, requirement).await? else {
             return Ok(Vec::new());
         };
-        LeafChain::new(self, collection, requirement)
-            .collect_through(first, None)
+        LeafWalk::new(self, collection, None, requirement, None)
+            .collect(first)
             .await
     }
 
@@ -1042,6 +1244,24 @@ impl TreeRouter {
             return Ok(None);
         };
         Ok(Some(cursor.descend_to_leaf(key).await?))
+    }
+
+    /// Returns the cached index node that lists `leaf`, or the one from which
+    /// right links lead to `leaf`. Returns `None` if the leaf is the tree root.
+    async fn index_above(
+        &self,
+        collection: &CollectionAddress,
+        leaf: &RoutedLeaf,
+    ) -> Result<Option<Located>, StorageError> {
+        let key = leaf.node().map_or(&[][..], Node::low_key);
+        let Some(cursor) = self.start_descent(collection, Requirement::ANY).await? else {
+            return Ok(None);
+        };
+        let stop = FindIndexAbove {
+            leaf: &leaf.path,
+            index: None,
+        };
+        cursor.run_until(key, stop).await
     }
 
     async fn load_child(

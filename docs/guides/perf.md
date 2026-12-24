@@ -34,6 +34,42 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## Range scans load their leaves in parallel batches
+
+A range scan found each leaf from the right link of the leaf before, so it
+loaded uncached leaves one after another. It now also loads the next leaves
+that the cached index node lists. A scan without a limit loads batches of up to
+16 leaves. A scan with a limit loads 1, 2, 4, 8, and then 16 leaves.
+
+### Setup
+
+- base: `9423779b9`; target: this change.
+- A temporary test on `MemoryBackend` with the s3 delay profile, in virtual
+  time. The collection has 10,000 keys with values of 300 bytes, and about 24
+  keys in each leaf.
+- Each value is the mean of 10 transactions that only scan. Each one runs on a
+  new database instance, which has the index node in the cache but not the
+  leaves of the scan.
+
+### Results
+
+Latency, and backend reads for each transaction in parentheses:
+
+| Scan | Base | Target |
+| --- | ---: | ---: |
+| Range of 48 keys | 63 ms (4.2) | 60 ms (4.2) |
+| Range of 250 keys | 167 ms (12.6) | 67 ms (12.6) |
+| Range of 1000 keys | 564 ms (44.0) | 112 ms (44.0) |
+| Range of 4000 keys | 2114 ms (169.0) | 285 ms (169.0) |
+| Limit of 1 key | 23 ms (1.0) | 22 ms (1.0) |
+| Limit of 48 keys | 65 ms (4.2) | 59 ms (4.3) |
+| Limit of 250 keys | 170 ms (12.6) | 120 ms (14.3) |
+| Limit of 1000 keys | 555 ms (44.0) | 189 ms (54.0) |
+
+- Ranges make no additional reads. A limit of 1000 keys makes 23% more reads.
+- A scan of 1000 keys in cached leaves takes about 2% more CPU time, 226 µs in
+  place of 222 µs in real time.
+
 ## Locked commits find the leaves of a scan from the cache
 
 The lock acquisition of a read-write transaction read each leaf of its scans

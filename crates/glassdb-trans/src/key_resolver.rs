@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 
 use glassdb_concurr::map_all_bounded;
 use glassdb_data::{CollectionAddress, LogicalKey, TxId};
-use glassdb_storage::{LeafEntry, Requirement, RoutedLeaf, StorageError, TreeRouter};
+use glassdb_storage::{LeafEntry, Requirement, RoutedLeaf, StorageError, TreeRouter, WalkExtent};
 
 use crate::access::{LeafCoverage, ScanAccess, ScanEvidence, ScanMutation, ScanRange};
 use crate::error::{TransError, trans_to_storage};
@@ -161,6 +161,15 @@ impl KeyResolver {
                 // Entries below the end of the previous live leaf belong to it:
                 // a merge target holds copies of them until the drain (ADR-073).
                 let mut floor: Option<Vec<u8>> = None;
+                let extent = if range.limit.is_some() {
+                    WalkExtent::CanStopEarly
+                } else {
+                    WalkExtent::WholeRange
+                };
+                let end = cap.or(range.end.as_deref());
+                let mut walk = self
+                    .router
+                    .walk_leaves(collection, end, extent, requirement);
 
                 loop {
                     let coverage = self
@@ -231,13 +240,8 @@ impl KeyResolver {
                     }
                     covered.push(coverage);
 
-                    let target = cap.or(range.end.as_deref());
-                    if target.is_some_and(|target| node.covers(target)) {
-                        break;
-                    }
-                    let Some(next) = self
-                        .router
-                        .next_leaf(collection, &loc, requirement)
+                    let Some(next) = walk
+                        .next(&loc)
                         .await
                         .map_err(|error| error.classify_collection_absence(collection))?
                     else {
@@ -309,6 +313,9 @@ impl KeyResolver {
             return Ok(Vec::new());
         }
         let mut covered = Vec::new();
+        let mut walk =
+            self.router
+                .walk_leaves(collection, frontier, WalkExtent::WholeRange, requirement);
         loop {
             covered.push(
                 self.leaf_coverage(
@@ -319,12 +326,8 @@ impl KeyResolver {
                 )
                 .await?,
             );
-            if frontier.is_some_and(|end| leaf.node().is_some_and(|node| node.covers(end))) {
-                return Ok(covered);
-            }
-            let Some(next) = self
-                .router
-                .next_leaf(collection, &leaf, requirement)
+            let Some(next) = walk
+                .next(&leaf)
                 .await
                 .map_err(|error| error.classify_collection_absence(collection))?
             else {

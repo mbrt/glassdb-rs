@@ -423,7 +423,7 @@ async fn terminal_freshness_checks_only_the_leaf() {
 }
 
 #[tokio::test]
-async fn next_leaf_reuses_a_warm_sibling() {
+async fn a_walk_reuses_a_warm_sibling() {
     let (backend, log) = recording_backend();
     seed_stale_leaf_parent(&store_over(backend.clone())).await;
     take_reads(&log);
@@ -443,7 +443,13 @@ async fn next_leaf_reuses_a_warm_sibling() {
         .unwrap();
     take_reads(&log);
     let middle = router
-        .next_leaf(&collection(), &first, Requirement::ANY)
+        .walk_leaves(
+            &collection(),
+            None,
+            WalkExtent::WholeRange,
+            Requirement::ANY,
+        )
+        .next(&first)
         .await
         .unwrap()
         .unwrap();
@@ -1337,7 +1343,13 @@ async fn a_leaf_chain_reads_a_stale_merge_target_again() {
         .unwrap()
         .unwrap();
     let next = router
-        .next_leaf(&collection(), &first, Requirement::ANY)
+        .walk_leaves(
+            &collection(),
+            None,
+            WalkExtent::WholeRange,
+            Requirement::ANY,
+        )
+        .next(&first)
         .await
         .unwrap()
         .unwrap();
@@ -1430,4 +1442,309 @@ async fn a_current_node_above_the_key_fails_routing() {
         routing.to_string().contains("starts above the key"),
         "unexpected routing error: {routing}"
     );
+}
+
+// The low key of the node that starts at leaf `first` of a wide tree.
+fn separator(first: u8) -> Vec<u8> {
+    if first == 0 { vec![] } else { vec![first] }
+}
+
+// Seeds `leaves` chained leaves, where leaf `i` has ID `i` and covers the keys
+// from `[i]` to `[i + 1]`. Each group of `indexes` names the leaves that one
+// index node lists. The first leaf of a group starts the range of its index
+// node. One group makes the tree root the only index node.
+async fn seed_wide_tree(s: &NodeStore, leaves: u8, indexes: &[&[u8]]) {
+    for i in 0..leaves {
+        let right = (i + 1 < leaves).then_some(i + 1);
+        let high = right.map(|right| vec![right]);
+        let node =
+            leaf(&[&[i]], high.as_deref(), right.map(node_id).as_ref()).with_low_key(separator(i));
+        s.store_node(&collection(), &node_id(i), &node, None)
+            .await
+            .unwrap();
+    }
+    let index =
+        |group: &[u8]| IndexNode::from_children(group.iter().map(|i| (separator(*i), node_id(*i))));
+    let [only] = indexes else {
+        let index_id = |position: usize| node_id(200 + position as u8);
+        for (position, group) in indexes.iter().enumerate() {
+            let next = indexes.get(position + 1);
+            let node = Node::index(index(group))
+                .with_low_key(separator(group[0]))
+                .with_high_key(next.map(|next| separator(next[0])))
+                .with_right_sibling(next.map(|_| index_id(position + 1)));
+            s.store_node(&collection(), &index_id(position), &node, None)
+                .await
+                .unwrap();
+        }
+        let children = indexes
+            .iter()
+            .enumerate()
+            .map(|(position, group)| (separator(group[0]), index_id(position)));
+        let root = Node::index(IndexNode::from_children(children));
+        s.create_root(&collection(), &root).await.unwrap();
+        return;
+    };
+    s.create_root(&collection(), &Node::index(index(only)))
+        .await
+        .unwrap();
+}
+
+// Merges leaf `source` of a wide tree into leaf `source + 1`. The index node
+// does not show the merge.
+async fn merge_into_next(s: &TestStore, source: u8) {
+    let fresh = Requirement::after(s.timeline.currentness_barrier());
+    let target = node_id(source + 1);
+    let (mut drained, observed) = s
+        .load_node(&collection(), &node_id(source), fresh)
+        .await
+        .unwrap();
+    let (old_target, observed_target) = s.load_node(&collection(), &target, fresh).await.unwrap();
+    let absorbed = leaf(
+        &[&[source], &[source + 1]],
+        old_target.high_key(),
+        old_target.right_sibling().as_ref(),
+    )
+    .with_low_key(drained.low_key().to_vec());
+    drained.drain(target);
+    for (id, node, expected) in [
+        (&target, &absorbed, &observed_target),
+        (&node_id(source), &drained, &observed),
+    ] {
+        let stored = s
+            .store_node(&collection(), id, node, Some(expected))
+            .await
+            .unwrap();
+        assert!(stored);
+    }
+}
+
+// Shows the merge of `source` into `source + 1` in the tree root.
+async fn reconcile_merge(s: &TestStore, source: u8) {
+    let fresh = Requirement::after(s.timeline.currentness_barrier());
+    let (root, observed) = s.load_root(&collection(), fresh).await.unwrap();
+    let NodeBody::Index(index) = root.body() else {
+        panic!("the tree root must be an index node");
+    };
+    let mut index = index.clone();
+    let (source, target) = (node_id(source), node_id(source + 1));
+    let (drained, _) = s.load_node(&collection(), &source, fresh).await.unwrap();
+    let (absorbed, _) = s.load_node(&collection(), &target, fresh).await.unwrap();
+    index.reconcile(&[(source, &drained), (target, &absorbed)]);
+    assert!(index.children().all(|(_, child)| child != source));
+    let stored = s
+        .store_root(&collection(), &Node::index(index), &observed)
+        .await
+        .unwrap();
+    assert!(stored);
+}
+
+// Walks at most `stop_after` leaves from the one that covers `start`, and
+// returns the first key byte of each leaf.
+async fn walk(
+    router: &TreeRouter,
+    start: &[u8],
+    end: Option<&[u8]>,
+    extent: WalkExtent,
+    stop_after: usize,
+) -> Vec<u8> {
+    let collection = collection();
+    let mut leaf = router
+        .first_leaf_at(&collection, start, Requirement::ANY)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut walk = router.walk_leaves(&collection, end, extent, Requirement::ANY);
+    let mut visited = Vec::new();
+    loop {
+        let entries = leaf.node().unwrap().as_leaf().unwrap();
+        visited.push(entries.entries().next().unwrap().key[0]);
+        if visited.len() == stop_after {
+            return visited;
+        }
+        match walk.next(&leaf).await.unwrap() {
+            Some(next) => leaf = next,
+            None => return visited,
+        }
+    }
+}
+
+// The first two reads of each walk are the tree root and the first leaf.
+#[tokio::test]
+async fn a_walk_loads_its_leaves_in_batches() {
+    let all: Vec<u8> = (0..40).collect();
+    for (extent, end, stop_after, expected) in [
+        (WalkExtent::WholeRange, None, 40, vec![1, 1, 16, 16, 7]),
+        // The end is in leaf 9, so the walk loads no leaf after it.
+        (WalkExtent::WholeRange, Some(9), 40, vec![1, 1, 9]),
+        (WalkExtent::WholeRange, Some(0), 40, vec![1, 1]),
+        (
+            WalkExtent::CanStopEarly,
+            None,
+            40,
+            vec![1, 1, 1, 2, 4, 8, 16, 8],
+        ),
+        (WalkExtent::CanStopEarly, Some(4), 40, vec![1, 1, 1, 2, 1]),
+        (WalkExtent::CanStopEarly, None, 1, vec![1, 1]),
+        (WalkExtent::CanStopEarly, None, 3, vec![1, 1, 1, 2]),
+    ] {
+        let backend = hook_backend();
+        seed_wide_tree(&store_over(backend.clone()), 40, &[&all]).await;
+        let gate = ReadGate::install(&backend);
+        let router = TreeRouter::new(store_over(backend).nodes, limit(16));
+        let end = end.map(|end| [end]);
+        let (visited, widths) = read_widths(
+            walk(
+                &router,
+                b"",
+                end.as_ref().map(|end| &end[..]),
+                extent,
+                stop_after,
+            ),
+            &gate,
+        )
+        .await;
+
+        let last = end.map_or(39, |[end]| end).min(stop_after as u8 - 1);
+        assert_eq!(visited, all[..=usize::from(last)]);
+        assert_eq!(
+            widths, expected,
+            "{extent:?} to {end:?}, stop at {stop_after}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_walk_loads_batches_across_index_nodes() {
+    let backend = hook_backend();
+    seed_wide_tree(
+        &store_over(backend.clone()),
+        8,
+        &[&[0, 1, 2, 3], &[4, 5, 6, 7]],
+    )
+    .await;
+    let gate = ReadGate::install(&backend);
+    let router = TreeRouter::new(store_over(backend).nodes, limit(16));
+    let (visited, widths) =
+        read_widths(walk(&router, b"", None, WalkExtent::WholeRange, 8), &gate).await;
+
+    assert_eq!(visited, (0..8).collect::<Vec<_>>());
+    // Two index levels and a leaf, a batch, the next index node, and a batch.
+    assert_eq!(widths, [1, 1, 1, 3, 1, 4]);
+}
+
+// The index node lists neither leaf 2, 3, nor 6. The right links still give
+// every leaf in order, and no leaf is read twice.
+#[tokio::test]
+async fn a_walk_visits_leaves_that_the_index_does_not_list() {
+    for extent in [WalkExtent::WholeRange, WalkExtent::CanStopEarly] {
+        let (backend, log) = recording_backend();
+        seed_wide_tree(&store_over(backend.clone()), 8, &[&[0, 1, 4, 5, 7]]).await;
+        take_reads(&log);
+        let router = TreeRouter::new(store_over(backend).nodes, limit(16));
+
+        assert_eq!(
+            walk(&router, b"", None, extent, 8).await,
+            (0..8).collect::<Vec<_>>()
+        );
+        // The tree root and the leaves.
+        assert_eq!(take_reads(&log).len(), 9);
+    }
+}
+
+// The left neighbor of a merged leaf still links to it, but the index node
+// lists only the merge target. The drained leaf needs a read of its own only
+// if it is not the first leaf of a batch.
+#[tokio::test]
+async fn a_batch_has_the_target_of_a_merge() {
+    for (source, expected) in [(1, vec![1, 1, 7]), (3, vec![1, 1, 6, 1])] {
+        let backend = hook_backend();
+        let writer = store_over(backend.clone());
+        seed_wide_tree(&writer, 8, &[&[0, 1, 2, 3, 4, 5, 6, 7]]).await;
+        merge_into_next(&writer, source).await;
+        reconcile_merge(&writer, source).await;
+        let gate = ReadGate::install(&backend);
+        let router = TreeRouter::new(store_over(backend).nodes, limit(16));
+        let (visited, widths) =
+            read_widths(walk(&router, b"", None, WalkExtent::WholeRange, 8), &gate).await;
+
+        // The merge target starts with the key of the merged leaf.
+        let merged: Vec<_> = (0..8).filter(|i| *i != source + 1).collect();
+        assert_eq!(visited, merged);
+        assert_eq!(widths, expected);
+    }
+}
+
+// A stale index node lists the merged leaf 3 for the low key of leaf 4. The
+// walk does not need leaf 3, so it does not load it.
+#[tokio::test]
+async fn a_walk_from_a_merge_target_does_not_load_the_merged_leaf() {
+    let backend = hook_backend();
+    let writer = store_over(backend.clone());
+    seed_wide_tree(&writer, 8, &[&[0, 1, 2, 3, 4, 5, 6, 7]]).await;
+    merge_into_next(&writer, 3).await;
+    let gate = ReadGate::install(&backend);
+    let router = TreeRouter::new(store_over(backend).nodes, limit(16));
+    let (visited, widths) =
+        read_widths(walk(&router, &[4], None, WalkExtent::WholeRange, 8), &gate).await;
+
+    assert_eq!(visited, [3, 5, 6, 7]);
+    assert_eq!(widths, [1, 1, 3]);
+}
+
+// The walk loads leaf 3 early, and then leaf 2 merges into it. The index node
+// does not list leaf 2, so the walk finds the merge only at its right link.
+#[tokio::test]
+async fn a_walk_reads_a_leaf_of_a_batch_again_after_a_merge_into_it() {
+    let (backend, log) = recording_backend();
+    let writer = store_over(backend.clone());
+    seed_wide_tree(&writer, 5, &[&[0, 1, 3, 4]]).await;
+    let router = TreeRouter::new(store_over(backend).nodes, limit(16));
+    let collection = collection();
+    let first = router
+        .first_leaf_at(&collection, b"", Requirement::ANY)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut walk = router.walk_leaves(&collection, None, WalkExtent::WholeRange, Requirement::ANY);
+    take_reads(&log);
+    let second = walk.next(&first).await.unwrap().unwrap();
+    let batch = take_reads(&log);
+    assert!(batch.contains(&read("read", node_path(3))));
+    merge_into_next(&writer, 2).await;
+
+    let target = walk.next(&second).await.unwrap().unwrap();
+    assert_eq!(target.path, node_path(3));
+    let leaf = target.node().unwrap().as_leaf().unwrap();
+    assert!(
+        leaf.lookup(&[2]).is_some(),
+        "the scan must see the merged key"
+    );
+}
+
+#[tokio::test]
+async fn a_small_cache_does_not_lose_the_leaves_of_a_batch() {
+    for merged in [None, Some(3)] {
+        let (backend, log) = recording_backend();
+        let writer = store_over(backend.clone());
+        seed_wide_tree(&writer, 8, &[&[0, 1, 2, 3, 4, 5, 6, 7]]).await;
+        if let Some(source) = merged {
+            merge_into_next(&writer, source).await;
+            reconcile_merge(&writer, source).await;
+        }
+        take_reads(&log);
+        let objects = CachedStore::new(backend, 1, Timeline::new(), None);
+        let nodes = NodeStore::new(objects, limit(1));
+        let router = TreeRouter::new(nodes, limit(16));
+
+        walk(&router, b"", None, WalkExtent::WholeRange, 8).await;
+        let mut reads: Vec<_> = take_reads(&log).into_iter().map(|(_, path)| path).collect();
+        reads.sort();
+        // The cache does not keep the tree root either, so the walk reads it
+        // again to find the leaves of the batch.
+        let mut expected: Vec<_> = (0..8).map(|i| node_path(i).to_string()).collect();
+        expected.extend([root_path().to_string(), root_path().to_string()]);
+        expected.sort();
+        assert_eq!(reads, expected);
+    }
 }

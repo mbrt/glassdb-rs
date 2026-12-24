@@ -344,6 +344,17 @@ Begin ─► Execute ─► Validate ──no conflict──► Commit ─► Wr
 conflict only causes a body replay. Dropping the transaction future at any
 point is equal to a crash. Recovery handles the state that it leaves.
 
+A range scan follows the right links of the leaves. It also loads the next
+leaves that the cached index node lists, in parallel batches of at most
+`Parallelism::transaction_leaf` leaves. The right links alone decide which leaf
+comes next, so a stale index node can only cost reads. A scan without a limit
+loads full batches, but no leaf after the end of its range. A scan with a limit
+can stop early, so it loads at most as many leaves in a batch as it used
+before. While the cached index node is current, it thus never loads more unused
+leaves than used ones. A leaf that the index node does not list still costs one
+read after another. Examples are the new leaf of a split that a stale index node
+does not show, and a drained leaf that a right link still names.
+
 ### Locks live in leaf content
 
 Each leaf holds one entry per key. An entry records the lock type, the holders,
