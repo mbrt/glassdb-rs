@@ -430,7 +430,7 @@ impl StartTimes {
         let after = |last: u64| now.max(last + 1);
         let last = self
             .last
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 Some(after(last))
             })
             .expect("the update always gives a value");
