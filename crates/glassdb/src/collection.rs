@@ -54,6 +54,9 @@ impl From<&CollectionPath> for CollectionPath {
     }
 }
 
+// Callers convert from `&str`, `String`, and `&String` in the same way. Clippy
+// before 1.101 does not know the second lint.
+#[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for CollectionPath {
     type Error = Error;
 

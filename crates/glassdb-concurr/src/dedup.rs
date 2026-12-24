@@ -1593,7 +1593,7 @@ mod tests {
 
         let (seed, _result) = test_member(mergeable(1));
         let wake = KeyMachine::new(seed, DriverId(4));
-        let mut notified = Box::pin(wake.changed.notified());
+        let mut notified = std::pin::pin!(wake.changed.notified());
         assert!(futures::poll!(notified.as_mut()).is_pending());
         let dropped = wake.waiter_dropped();
         assert!(futures::poll!(notified.as_mut()).is_pending());
@@ -2206,7 +2206,7 @@ mod tests {
         let mut a = Box::pin(d.run("key", unmergeable(1)));
         assert!(futures::poll!(a.as_mut()).is_pending());
         {
-            let mut b = Box::pin(d.run("key", unmergeable(2)));
+            let mut b = std::pin::pin!(d.run("key", unmergeable(2)));
             assert!(futures::poll!(b.as_mut()).is_pending());
         }
 
