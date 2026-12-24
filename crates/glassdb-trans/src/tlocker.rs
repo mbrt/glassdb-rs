@@ -38,10 +38,10 @@ use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock};
 use glassdb_storage::{
     CurrentState, CurrentnessBarrier, KeyLockState, LeafEntry, LeafObservation, LockType,
-    Requirement, StorageError, TreeRouter,
+    Requirement, RoutedLeaf, StorageError, TreeRouter,
 };
 
-use crate::access::{AccessSet, WriteOp};
+use crate::access::{AccessSet, ScanAccess, WriteOp};
 use crate::backup_marks::{KnownSide, MarkIds};
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
@@ -345,6 +345,7 @@ fn lock_type(desired: Desired) -> LockType {
 async fn build_groups(
     router: &TreeRouter,
     accesses: &AccessSet,
+    serial: bool,
     scan_requirement: Requirement,
 ) -> Result<BTreeMap<ObjectPath, RoutedLockGroup>, TransError> {
     // Collect before descending so the returned future does not close over a
@@ -408,23 +409,25 @@ async fn build_groups(
             },
         );
     }
-    // Lock the current cover, not the body's earlier cover. If a split moved
-    // the range before locking, validation reconciles the logical page while
-    // the new leaves are protected.
+    // Proof: later validation. The cached cover can miss a leaf of a recent
+    // split, so `scans_locked` checks the cover at the barrier while the locks
+    // are held. A leaf that it finds is locked after the others, which can
+    // break the order of serial acquisition (ADR-065). So serial acquisition
+    // finds the cover at the barrier first.
+    let cover_requirement = if serial {
+        scan_requirement
+    } else {
+        Requirement::ANY
+    };
     for scan in accesses.range_scans() {
-        if scan.range().is_empty() {
-            continue;
-        }
-        for leaf in router
-            .leaves_through(
-                scan.collection(),
-                &scan.range().start,
-                scan.frontier(),
-                scan_requirement,
-            )
-            .await
-            .map_err(|error| error.classify_collection_absence(scan.collection()))?
-        {
+        let cover = match scan_cover(router, scan, cover_requirement).await {
+            // As for the point keys above.
+            Err(StorageError::NotFound | StorageError::StaleCollection) => {
+                scan_cover(router, scan, scan_requirement).await
+            }
+            cover => cover,
+        };
+        for leaf in cover? {
             let group = groups
                 .entry(leaf.path.clone())
                 .or_insert_with(|| RoutedLockGroup {
@@ -439,6 +442,55 @@ async fn build_groups(
         }
     }
     Ok(groups)
+}
+
+/// Returns the leaves that `scan` covers now, from states that meet
+/// `requirement`.
+async fn scan_cover(
+    router: &TreeRouter,
+    scan: &ScanAccess,
+    requirement: Requirement,
+) -> Result<Vec<RoutedLeaf>, StorageError> {
+    if scan.range().is_empty() {
+        return Ok(Vec::new());
+    }
+    router
+        .leaves_through(
+            scan.collection(),
+            &scan.range().start,
+            scan.frontier(),
+            requirement,
+        )
+        .await
+        .map_err(|error| error.classify_collection_absence(scan.collection()))
+}
+
+/// Reports whether `groups` ask for a scan lock on every leaf that the scans
+/// of `accesses` cover now.
+///
+/// While the locks are held, no split can extend a complete cover. The lock
+/// CASes also make the cached leaves current, so this normally reads nothing
+/// from the backend.
+async fn scans_locked(
+    router: &TreeRouter,
+    accesses: &AccessSet,
+    groups: &BTreeMap<ObjectPath, RoutedLockGroup>,
+    requirement: Requirement,
+) -> Result<bool, TransError> {
+    for scan in accesses.range_scans() {
+        for leaf in scan_cover(router, scan, requirement).await? {
+            // The planned membership lock, not the held one: a key create also
+            // holds a write membership lock, which other creates can share
+            // (ADR-119).
+            if groups
+                .get(&leaf.path)
+                .is_none_or(|group| group.membership == LockType::None)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn leaf_ref(path: &ObjectPath) -> Result<LeafRef, TransError> {
@@ -1104,7 +1156,8 @@ pub(crate) enum LockOutcome {
     /// All locks held; drives write-back on commit.
     Locked(LockedTx),
     /// Lost a CAS-contention race, reached the absolute object limit without
-    /// adding a user key, or this instance knows the transaction as final.
+    /// adding a user key, found a scanned leaf that it did not lock, or this
+    /// instance knows the transaction as final.
     /// The caller retains landed same-identity holds and retries the complete
     /// access set. Sustained parallel contention requests
     /// owner-level renewal before sorted serial acquisition.
@@ -1277,7 +1330,7 @@ impl KeyLocker {
             "the lock admission comes from the locker of this instance"
         );
         let id = admission.id();
-        let groups = build_groups(&self.router, accesses, scan_requirement).await?;
+        let groups = build_groups(&self.router, accesses, serial, scan_requirement).await?;
         let proofs = match self
             .lock_leaves_at(id, &groups, serial, scan_requirement)
             .await?
@@ -1287,6 +1340,9 @@ impl KeyLocker {
             LeafSetOutcome::LeafFull => return Ok(LockOutcome::LeafFull),
             LeafSetOutcome::InDoubt => return Ok(LockOutcome::InDoubt),
         };
+        if !scans_locked(&self.router, accesses, &groups, scan_requirement).await? {
+            return Ok(LockOutcome::Conflict);
+        }
         Ok(LockOutcome::Locked(LockedTx::from_proofs(groups, proofs)?))
     }
 

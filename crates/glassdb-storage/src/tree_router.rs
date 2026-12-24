@@ -757,7 +757,9 @@ impl TreeRouter {
     }
 
     /// Returns the routed leaves from `start` through the inclusive `end`.
-    /// `None` scans through positive infinity.
+    /// `None` scans through positive infinity. Like
+    /// [`route_key_checking_leaf`](Self::route_key_checking_leaf), it checks
+    /// only the leaves at `requirement`.
     pub async fn leaves_through(
         &self,
         collection: &CollectionAddress,
@@ -765,9 +767,9 @@ impl TreeRouter {
         end: Option<&[u8]>,
         requirement: Requirement,
     ) -> Result<Vec<RoutedLeaf>, StorageError> {
-        let Some(first) = self.first_leaf_at(collection, start, requirement).await? else {
-            return Err(StorageError::NotFound);
-        };
+        let first = self
+            .route_key_checking_leaf(collection, start, requirement)
+            .await?;
         LeafChain::new(self, collection, requirement)
             .collect_through(first, end)
             .await

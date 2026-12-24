@@ -409,8 +409,12 @@ also applies to reconciliation of an earlier in-doubt CAS. An exact historical
 marker of the member's own change can prove that a mutation took effect. A
 staged proposal cannot.
 
-Acquisition still uses the validation barrier to find current scan coverage
-and to resolve transaction dependencies. Point and scan validation after
+Parallel acquisition finds the leaves of a scan from the cache. Serial
+acquisition finds them at the validation barrier, because a leaf that it finds
+late would break its lock order. While both hold the locks, they find the leaves
+again at the validation barrier. Each of them must be a leaf that is locked for
+the scan, because a split can add a leaf. Acquisition also resolves transaction dependencies at the
+validation barrier. Point and scan validation after
 locking keep that barrier. An older seed does not justify the omission of a
 leaf from a scan, or an exact-state shortcut. Validation uses the actual
 observation or CAS receipt, and falls back to logical validation when that

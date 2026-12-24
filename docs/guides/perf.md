@@ -34,6 +34,45 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## Locked commits find the leaves of a scan from the cache
+
+The lock acquisition of a read-write transaction read each leaf of its scans
+again at the validation barrier, and waited for each read before the next one.
+It now finds the leaves from the cache, locks them in parallel, and then checks
+that it locked all of them. The lock CASes make the cached leaves current, so
+the check normally needs no backend read. Serial acquisition still reads the
+leaves at the barrier first, to keep its lock order.
+
+### Setup
+
+- base: `6824b71da`; target: this change.
+- A temporary test on `MemoryBackend` with the s3 delay profile, in real time.
+  The collection has 40 times as many keys as one transaction scans, with
+  values of 300 bytes. Each transaction scans N keys, reads them, and writes
+  one key of another collection. Each value comes from 20 transactions, with
+  the base and the target at the same time.
+- In the cells with a writer, another instance creates keys after the scanned
+  ranges.
+- The reference reads the same number of keys by name, without a scan. The
+  value is from the target.
+
+### Results
+
+Median latency, and backend reads for each transaction in parentheses:
+
+| Keys | Other writer | Base | Target | No scan |
+| ---: | --- | ---: | ---: | ---: |
+| 250 | no | 215 ms (11) | 149 ms (5) | 189 ms |
+| 250 | yes | 229 ms (16) | 182 ms (6) | 137 ms |
+| 1000 | no | 361 ms (44) | 148 ms (25) | 145 ms |
+| 1000 | yes | 372 ms (80) | 148 ms (44) | 144 ms |
+
+- The p90 with 1000 keys is still about 570 ms (was about 790 ms). The slow
+  transactions probably scan leaves that are not in the cache, and the scan of
+  the body loads them one after another.
+- If the cache is smaller than the scan, the check reads the evicted leaves
+  again while the transaction holds its locks. This case was not measured.
+
 ## Cache-only reads and the model cores of an instance
 
 Stale read-only transactions that use cached leaf states only were limited by
