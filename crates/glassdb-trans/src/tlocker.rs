@@ -867,7 +867,7 @@ impl LeafOperation for ReleaseOperation {
                 ..
             }) => Ok(ReleaseOutcome::Wait(holder)),
             Some(CoordinatedOutcome {
-                outcome: MemberOutcome::Conflict,
+                outcome: MemberOutcome::Conflict | MemberOutcome::LeafFull,
                 ..
             }) => Ok(ReleaseOutcome::Contended),
             Some(_) => Err(TransError::other(

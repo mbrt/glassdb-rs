@@ -9,6 +9,38 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-23: a seed left splits for the load of its cells
+
+Status: fixed in perfbench. The seed wrote 64 keys in each transaction, over
+the soft cap of 48 leaf entries. A soft cap split of such a leaf waits while the
+writer is recent, and comes back only at the next write of the leaf (ADR-084).
+So the seed became quiet with leaves over the soft cap, and the load of the cell
+split them. A seed with the default soft cap now writes 48 keys in each
+transaction. A seed that sets its own soft cap still writes 64 keys: with
+batches of 8 keys, the shapes of `stale-reads-shared-leaves-counters` had 9
+different pairs of commit counts in 25 runs, and with batches of 64 keys one
+pair. Batches of 64 keys do not remove the seed race: `writeBytes` still has two
+groups of values, about 685 KB and 827 KB, with the second one in 5 of 50 runs.
+
+All runs used `--backend=memory --delays=s3 --prefix-depth=3 --time=virtual`.
+The table gives the splits of the warm-up and the measurement of
+`writes-without-growth` with 3 workers. Its writes need no split.
+
+| Keys in each seed transaction | `one` | `two` |
+| --: | --: | --: |
+| 64 | 157 | 314 |
+| 48 | 1 | 2 |
+
+An order-entry load had the same cause. It grows pools of orders, order lines,
+and history rows, and changes 130,000 seeded customer and stock keys. A temporary
+experiment had one worker for each of three transaction types. In a measurement
+of 60 s, it had 490 splits with 64 keys and 206 splits with 48 keys. Its new rows
+need about 110 to 210 splits. These splits do not stop, because the pools
+grow, so the warm-up of such a load does not become quiet.
+
+The change moves the seeded tree of the experiments with the default soft cap, so do not compare their
+results with older ones.
+
 ## 2026-12-14: multi-key writers of hot keys collapse under hold-and-wait
 
 Status: accepted

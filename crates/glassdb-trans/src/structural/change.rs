@@ -403,9 +403,18 @@ impl ChangeLifecycle {
         loop {
             match self.reconciler.reconcile(&mut reconciliation).await {
                 Ok(ReconciliationOutcome::Reconciled) => return Ok(()),
-                Ok(ReconciliationOutcome::ParentRequiresSplit(action)) => {
-                    let split = Box::pin(self.split_path(&action.path, &action.reason, topology));
-                    if let Err(error) = split.await {
+                Ok(ReconciliationOutcome::ParentRequiresSplit(first)) => {
+                    let mut failed = None;
+                    let mut next = Some(first);
+                    while let Some(action) = next {
+                        let split =
+                            Box::pin(self.split_path(&action.path, &action.reason, topology));
+                        if let Err(error) = split.await {
+                            failed.get_or_insert(error);
+                        }
+                        next = reconciliation.next_split();
+                    }
+                    if let Some(error) = failed {
                         // A split beneath the participant of another change
                         // can leave its intent to that participant.
                         let keys = match topology {
@@ -578,7 +587,8 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
         }
     }
 
-    /// Gates the source of the change and makes its node writes.
+    /// Gates the source of the change, makes its node writes, and opens the
+    /// gate. After an error, the gate can stay for recovery.
     async fn write_nodes(&self, prepared: PreparedIntent) -> Coordinated {
         let lifecycle = self.lifecycle;
         let collection = self.change.collection();

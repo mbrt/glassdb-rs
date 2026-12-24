@@ -55,13 +55,6 @@ pub(super) enum CandidateCause {
 }
 
 impl CandidateCause {
-    pub(super) fn is_inline_pressure(&self) -> bool {
-        matches!(
-            self,
-            CandidateCause::Split(SplitReason::InlinePressure { .. })
-        )
-    }
-
     fn is_capacity_split(&self) -> bool {
         matches!(self, CandidateCause::Split(SplitReason::Capacity))
     }

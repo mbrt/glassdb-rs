@@ -206,6 +206,12 @@ impl ForkableBackend {
             delays: self.delays,
         }
     }
+
+    /// Returns the storage without the simulated provider delays, for reads
+    /// that are not part of the load.
+    pub(super) fn undelayed(&self) -> &MemoryBackend {
+        &self.memory
+    }
 }
 
 /// Wraps `memory` in its own delay model, so that its rate limits do not

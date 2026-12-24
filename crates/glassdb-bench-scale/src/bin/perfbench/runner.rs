@@ -7,6 +7,7 @@
 
 pub(crate) mod config;
 pub(crate) mod kinds;
+mod leaves;
 pub(crate) mod model;
 pub(crate) mod result;
 mod rows;
@@ -649,6 +650,9 @@ async fn run_cell(
         measure_wall = boundary.wall.duration_since(measure_start);
         cut = Some(boundary);
     }
+    // The snapshots of the measurement are complete, so this read is not in
+    // them.
+    let leaves = storage.leaves().await?;
     // A cell that the next cell does not continue shuts its instances down,
     // and their shutdown work is part of the cell, as the work that it drains
     // belongs to the measured transactions.
@@ -792,6 +796,7 @@ async fn run_cell(
             merge_completed: total.topology.merges.completed,
             worker_drain_ms: drain.as_secs_f64() * 1000.0,
         },
+        leaves,
         backup,
         shapes: shape_results,
         groups,

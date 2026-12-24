@@ -1737,6 +1737,34 @@ async fn inline_pressure_is_discarded_after_authoritative_revalidation() {
     );
 }
 
+// The drop of a collection is final. A candidate that goes back to the queue
+// would write to the backend in each sweep, with no end.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_discards_the_candidates_of_a_dropped_collection() {
+    for reason in [SplitReason::Capacity, SplitReason::SoftCap] {
+        let s = store();
+        let root = Node::leaf(LeafBody::from_entries([
+            live(b"a"),
+            live(b"b"),
+            live(b"c"),
+            live(b"d"),
+        ]));
+        // The drop deleted the collection record, and the root is still there.
+        s.nodes.create_root(&collection(), &root).await.unwrap();
+        let bg = Arc::new(Background::new());
+        let sp = restructurer(&s, &bg, tiny());
+        sp.candidates
+            .push_cause(&root_path(), CandidateCause::Split(reason));
+
+        sp.run_once(&stop_signal(&bg)).await;
+        let first = sp.stats_and_reset().splits;
+        assert_eq!((first.candidates, first.deferred), (1, 0));
+
+        sp.run_once(&stop_signal(&bg)).await;
+        assert_eq!(sp.stats_and_reset(), TopologyStats::default());
+    }
+}
+
 #[tokio::test]
 async fn contended_candidate_is_requeued() {
     let s = store();
@@ -2773,6 +2801,42 @@ async fn a_soft_cap_split_waits_while_it_would_divide_keys_committed_together() 
             b"d".to_vec()
         ]]
     );
+}
+
+// An earlier split can bring a leaf back within its soft cap before a sweep
+// takes the next candidate for it. A gate would only stop the writers of the
+// leaf.
+#[tokio::test(start_paused = true)]
+async fn a_leaf_within_its_soft_cap_takes_no_structural_gate() {
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    seed_child_leaf(&s, b"a", b"b").await;
+    let gated = Arc::new(std::sync::Mutex::new(None));
+    hook.set_before({
+        let gated = gated.clone();
+        move |op| {
+            if let Some(holder) = gated_holder(op, &node_path("L0").to_string()) {
+                *gated.lock().unwrap() = Some(holder);
+            }
+            let future: HookFuture = Box::pin(async { Ok(()) });
+            future
+        }
+    });
+    let policy = NodeSizePolicy::builder()
+        .leaf_max_entries(4)
+        .build()
+        .unwrap();
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, policy);
+    sp.candidates.push_cause(
+        &node_path("L0"),
+        CandidateCause::Split(SplitReason::SoftCap),
+    );
+
+    sp.run_once(&stop_signal(&bg)).await;
+
+    assert_eq!(*gated.lock().unwrap(), None);
+    assert_eq!(leaf_keys(&s).await.len(), 1);
 }
 
 // ADR-084: a root leaf is the whole collection, so its soft cap split stays at

@@ -222,9 +222,9 @@ impl Splitter {
         };
         let Some(key) = reason.key() else {
             return self
-                .soft_cap_split_waits(collection, path, reason)
+                .soft_cap_split_is_actionable(collection, path, reason)
                 .await
-                .map(|waits| (!waits).then(|| path.clone()));
+                .map(|actionable| actionable.then(|| path.clone()));
         };
         // Barrier: fresh state (a missing route discards the split, so a
         // cached absence must not end it).
@@ -396,29 +396,34 @@ impl Splitter {
         }
     }
 
-    /// Reports whether the soft cap split of the non-root node at `path` waits
-    /// in cached state, so that it takes no structural gate (ADR-084). Each
-    /// write of the leaf asks for the split again. A leaf with holder-free
-    /// tombstones does not wait, so that the split reclaims them.
-    async fn soft_cap_split_waits(
+    /// Reports whether the non-root node at `path` has a soft cap split to make
+    /// now in cached state. A split that waits for its write spans (ADR-084),
+    /// or that an earlier split made unnecessary, takes no structural gate.
+    /// Each write of a leaf over its soft cap asks for the split again. A leaf
+    /// with holder-free tombstones stays actionable, so that the split reclaims
+    /// them.
+    async fn soft_cap_split_is_actionable(
         &self,
         collection: &CollectionAddress,
         path: &ObjectPath,
         reason: &SplitReason,
     ) -> Result<bool, TransError> {
         let (SplitReason::SoftCap, ObjectPath::Node { id, .. }) = (reason, path) else {
-            return Ok(false);
+            return Ok(true);
         };
-        // This result is only a hint. A wait only delays the split, so it
-        // needs no proof.
+        // This result is only a hint. A stale node only delays the split, so
+        // it needs no proof.
         let mut node = match self.nodes.load_node(collection, id, Requirement::ANY).await {
             Ok((node, _)) => node,
-            Err(StorageError::NotFound) => return Ok(false),
+            Err(StorageError::NotFound) => return Ok(true),
             Err(error) => return Err(error.into()),
         };
         let reclaimable = !reclaim_holder_free_tombstones(&mut node).is_empty();
-        Ok(!reclaimable
-            && self.decide(SplitTarget::NonRoot(id), &node, reason) == SplitDecision::Wait)
+        Ok(reclaimable
+            || !matches!(
+                self.decide(SplitTarget::NonRoot(id), &node, reason),
+                SplitDecision::Wait | SplitDecision::NotNeeded
+            ))
     }
 
     /// Decides the split of `node`, the node of `target`, for `reason`. The

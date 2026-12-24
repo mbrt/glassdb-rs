@@ -427,7 +427,8 @@ A split cannot divide a leaf with fewer than two entries, so the create limit
 does not apply to such a leaf
 ([ADR-124](adr/124-a-leaf-with-large-keys-keeps-room-for-creates.md)).
 
-A rejected stage gets `LeafFull`. The transaction keeps the holds that landed on
+A stage that adds no entries is admitted up to the hard cap. A rejected lock
+request of either kind gets `LeafFull`. The transaction keeps the holds that landed on
 other leaves and retries, so the restructurer can make room. It retries when its
 backoff ends, or at once when a split lands in its database instance, so that it
 uses the new leaves before a merge can join them again. The first capacity
@@ -779,8 +780,9 @@ The `Monitor` handles a crash or a dropped transaction future:
    shutdown waits for a structural recovery pass that started, and starts no
    new one. A sweep stops in the same way (see
    [Restructurer schedules, StructuralRecovery owns durability](#restructurer-schedules-structuralrecovery-owns-durability)).
-   A collection drop that settles a topology participant runs workers in the
-   future of its caller, which can still cancel them.
+   A collection drop that settles a topology participant waits for clean-shutdown
+   work, so a cancelled drop does not cancel the workers of the settlement.
+   Graceful shutdown stops a settlement between two structural intents.
 
 ## Collections
 
@@ -988,8 +990,9 @@ these splits waits for the split, and then checks again the leaves that the
 split made.
 
 The changes of one batch often have the same parent. A batch makes the node
-writes of its changes first, and then reconciles the parent of each collection
-once for all of them, with one gate and one CAS. The sweep, the deferred
+writes of its changes first, and then reconciles each parent once for all of its
+changes, with one gate and one CAS. Different parents change at the same time,
+because the changes of a bulk load have many parents. The sweep, the deferred
 reconciliations, and structural recovery of one database instance take turns
 for each collection. Without the turns, they lose the gates of the parents to
 each other, and each loss sends changes to recovery. The turns do not cover

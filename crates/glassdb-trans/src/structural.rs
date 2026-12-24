@@ -37,7 +37,7 @@ use glassdb_storage::{
     InlinePolicy, NodeSizePolicy, NodeStore, StructuralIntentStore, Timeline, TreeRouter,
     YieldRequestStore,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::backup_marks::BackupMarks;
 use crate::collections::TopologySettler;
@@ -72,8 +72,10 @@ pub(crate) use topology::TopologyMembership;
 const STRUCTURAL_RECOVERY_IDLE_INTERVAL: Duration = Duration::from_secs(600);
 
 /// The maximum number of splits, or of merges, of different nodes that one
-/// sweep makes at the same time.
-const STRUCTURAL_CHANGE_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+/// sweep makes at the same time. A bulk load makes over-full leaves faster than
+/// 16 splits at a time can follow. A larger limit takes more memory, and more
+/// backend requests from the transactions, while many nodes must change.
+const STRUCTURAL_CHANGE_PARALLELISM: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// Background executor that halves over-full B-link nodes (ADR-031) and merges
 /// underfull nodes into their right sibling (ADR-073). Holds no
@@ -648,25 +650,24 @@ impl Restructurer {
         })
     }
 
-    /// Requeues `candidate` when a transient error deferred its change.
+    /// Requeues `candidate` when an error that can pass deferred its change.
+    /// An invalid change and a dropped collection stay so, so they end the
+    /// candidate.
     fn settle_candidate(&self, candidate: MaintenanceCandidate, result: Result<(), TransError>) {
         let Err(e) = result else {
             return;
         };
-        let pressure = candidate.cause.is_inline_pressure();
         tracing::debug!(
             target: "glassdb::restructurer",
             path = %candidate.path,
             error = %e,
-            "structural candidate deferred"
+            "structural candidate failed"
         );
-        let discard =
-            pressure && matches!(e, TransError::InvalidInput(_) | TransError::StaleCollection);
-        if discard {
+        if matches!(e, TransError::InvalidInput(_) | TransError::StaleCollection) {
             if let CandidateCause::Split(reason) = &candidate.cause {
                 self.stats.count_discarded_split(reason);
             }
-        } else if !matches!(e, TransError::InvalidInput(_)) {
+        } else {
             self.stats.count_deferred(&candidate.cause);
             self.candidates.requeue(candidate);
         }
@@ -674,30 +675,57 @@ impl Restructurer {
 
     /// Runs one durable structural-recovery sweep.
     async fn recover_structural_intents(&self) -> Result<bool, TransError> {
-        let action = self.recovery.begin_sweep();
-        match self.drive_recovery_action(action).await {
-            Ok(active) => Ok(active),
-            Err(error) => {
-                tracing::debug!(
-                    target: "glassdb::restructurer",
-                    error = %error,
-                    "structural recovery action failed"
-                );
-                Err(error)
+        let mut action = self.recovery.begin_sweep();
+        loop {
+            match self.drive_recovery(&mut action).await {
+                Ok(Some(active)) => return Ok(active),
+                // Only a settlement returns between two intents.
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        target: "glassdb::restructurer",
+                        error = %error,
+                        "structural recovery action failed"
+                    );
+                    return Err(error);
+                }
             }
         }
     }
 
-    /// Drives one opaque recovery action, and executes the parent splits that
-    /// it requests.
-    async fn drive_recovery_action(&self, mut action: RecoveryAction) -> Result<bool, TransError> {
+    /// Settles the topology participant of `action`. Stops between two
+    /// structural intents when `stop` is raised, so that shutdown waits for at
+    /// most one intent.
+    async fn settle(
+        &self,
+        mut action: RecoveryAction,
+        stop: &StopSignal,
+    ) -> Result<(), TransError> {
+        while !stop.is_raised() {
+            if self.drive_recovery(&mut action).await?.is_some() {
+                return Ok(());
+            }
+        }
+        Err(TransError::other(
+            "topology settlement stopped: shutdown started",
+        ))
+    }
+
+    /// Drives one opaque recovery action to its end, or to the next point where
+    /// it can stop, and executes the parent splits that it requests. Returns
+    /// whether the action was active, if it ended.
+    async fn drive_recovery(
+        &self,
+        action: &mut RecoveryAction,
+    ) -> Result<Option<bool>, TransError> {
         loop {
-            match self.recovery.advance(&mut action).await? {
+            match self.recovery.advance(action).await? {
+                RecoveryStep::IntentRecovered => return Ok(None),
                 RecoveryStep::Completed { active, failed } => {
                     return if failed {
                         Err(TransError::Retry)
                     } else {
-                        Ok(active)
+                        Ok(Some(active))
                     };
                 }
                 RecoveryStep::SplitParent {
@@ -721,13 +749,34 @@ impl Restructurer {
 #[async_trait]
 impl TopologySettler for Restructurer {
     /// Completes structural recovery before releasing one topology participant with a final status.
+    /// A settlement continues when its caller is cancelled. Graceful shutdown
+    /// stops it between two structural intents, and then no new one starts.
     async fn settle_topology_participant(
         &self,
         collection: &CollectionAddress,
         id: &TxId,
     ) -> Result<(), TransError> {
-        let action = self.recovery.begin_participant_settlement(collection, id);
-        self.drive_recovery_action(action).await.map(|_| ())
+        // The settlement starts workers that gate nodes. If the caller, which
+        // can be cancelled, ran it, a worker record would stay pending and its
+        // gate would stay. Thus it is clean-shutdown work, as a recovery pass
+        // is.
+        let (settled, result) = oneshot::channel();
+        let restructurer = self.clone();
+        self.bg
+            .upgrade()
+            .and_then(|bg| {
+                bg.spawn_waited(|stop| {
+                    let action = self.recovery.begin_participant_settlement(collection, id);
+                    async move {
+                        // The caller drops the receiver when it is cancelled.
+                        let _ = settled.send(restructurer.settle(action, &stop).await);
+                    }
+                })
+            })
+            .ok_or_else(|| TransError::other("topology settlement refused: shutdown started"))?;
+        result
+            .await
+            .map_err(|_| TransError::other("topology settlement ended without a result"))?
     }
 }
 

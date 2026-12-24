@@ -1622,6 +1622,7 @@ dependencies = [
  "glassdb-backend",
  "glassdb-concurr",
  "glassdb-data",
+ "glassdb-storage",
  "indexmap",
  "mimalloc",
  "rand 0.10.1",

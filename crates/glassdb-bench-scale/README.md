@@ -590,6 +590,8 @@ the canonical plots and of the CI comparison reject them. Each entry has the `na
   (`s3Attempts`, as below); `fullGc`: the full GCs after the warm-up;
 - `measure`: wall time, whether its end condition was met, its splits and
   merges, and the worker drain time after it;
+- `leaves`, with `--backend=memory` only: the leaves of all collections after
+  the measurement, and the entries of the largest one (`maxEntries`);
 - `shapes`: for each shape of each group, its commits, whether it converged,
   the throughput windows with their `relCi`, the retries of its transactions
   in the measurement and the drain after the storage was unavailable
@@ -633,6 +635,12 @@ and garbage collection stop for `seed.quiet-period`. If that takes longer than
 `seed.timeout`, the run fails. With `--backend=memory`, the cells with the same
 seed share one seed, and each cell gets its own copy. With other backends, each
 cell writes its keys again.
+
+A seed transaction writes 48 keys, the default soft cap of leaf entries. A larger
+transaction can leave leaves over the soft cap that split only when the load
+writes them (ADR-084). A seed that sets `seed.database.leaf-max-entries` writes 64
+keys in each transaction, because small transactions race the splits of small
+leaves, and the tree then differs between runs.
 
 Each cell then runs its load without measuring it. The warm-up lasts at least
 `cell.warm-up.minimum`, and then until the rate of splits, merges, and S3

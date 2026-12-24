@@ -1,9 +1,10 @@
 //! Parent reconciliation after structural changes (ADR-073).
 
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use glassdb_concurr::shard;
+use glassdb_concurr::{join_all_bounded, shard};
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 use glassdb_storage::{
     CurrentnessBarrier, IndexNode, LeafObservation, Node, NodeSizePolicy, Requirement, RoutedLeaf,
@@ -31,6 +32,16 @@ const COLLECTION_TURNS: usize = 16;
 /// later sweep. Descent works meanwhile through right links.
 const PARENT_RETRIES: usize = 8;
 
+/// The maximum number of parents of one reconciliation that change at the same
+/// time. The changes of a bulk load have many parents. If the parents change one
+/// after the other, they take most of the time of a batch.
+///
+/// It also limits the parent lookups, and the child chains that each parent
+/// walks at the same time. So the requests that compete with transactions are
+/// at most one for each route, and at most the square of this limit. The first
+/// bound is the smaller one for a batch of structural changes.
+const PARENT_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
 /// Safety bound on the child right-link hops walked by a parent
 /// reconciliation, so a malformed or concurrently-mutated chain can never spin
 /// the restructurer. A well-formed chain up to a key is far shorter than this.
@@ -56,6 +67,8 @@ pub(super) struct ParentReconciliation {
     routes: Vec<(Vec<u8>, NodeId)>,
     pub(super) start: CurrentnessBarrier,
     retries_remaining: usize,
+    // The parent splits that no caller took yet.
+    splits: VecDeque<ParentRequiresSplit>,
 }
 
 pub(super) enum ReconciliationOutcome {
@@ -75,6 +88,13 @@ impl ParentReconciliation {
     /// yet.
     pub(super) fn unresolved_keys(&self) -> impl Iterator<Item = &[u8]> {
         self.routes.iter().map(|(key, _)| key.as_slice())
+    }
+
+    /// Takes the next parent split that the reconciliation found necessary.
+    /// A caller that cannot make one parent split still makes the others,
+    /// because a parent that landed does not ask for its split again.
+    pub(super) fn next_split(&mut self) -> Option<ParentRequiresSplit> {
+        self.splits.pop_front()
     }
 }
 
@@ -144,22 +164,27 @@ impl ParentReconciler {
             // that the caller landed or observed).
             start: self.timeline.currentness_barrier(),
             retries_remaining: PARENT_RETRIES,
+            splits: VecDeque::new(),
         }
     }
 
     /// Makes the parents agree with the chains of their children through
     /// the keys, or requests the parent split needed to continue safely.
     ///
-    /// The routes of one parent change it with one gate and one CAS. The
-    /// sibling splits of one sweep have the same parent, and they otherwise
-    /// lose the gate of the parent to each other. The reconciliations of one
-    /// collection in this database instance take turns for the same reason.
+    /// Different parents change at the same time. The routes of one parent
+    /// change it with one gate and one CAS. The sibling splits of one sweep have
+    /// the same parent, and they otherwise lose the gate of the parent to each
+    /// other. The reconciliations of one collection in this database instance
+    /// take turns for the same reason.
     /// A turn ends before the parent split that the outcome can request, so
     /// that the reconciliation of that split can take its own turn.
     pub(super) async fn reconcile(
         &self,
         reconciliation: &mut ParentReconciliation,
     ) -> Result<ReconciliationOutcome, TransError> {
+        if let Some(split) = reconciliation.next_split() {
+            return Ok(ReconciliationOutcome::ParentRequiresSplit(split));
+        }
         let turns = shard::index(
             reconciliation.collection.physical_prefix().as_bytes(),
             COLLECTION_TURNS,
@@ -170,67 +195,39 @@ impl ParentReconciler {
             .map_err(|_| TransError::other("reconciliation turns are closed"))?;
         while !reconciliation.routes.is_empty() && reconciliation.retries_remaining > 0 {
             reconciliation.retries_remaining -= 1;
-            let Some((observed, keys)) = self.next_parent(reconciliation).await? else {
-                continue;
-            };
+            let parents = self.parents_of(reconciliation).await?;
             let collection = &reconciliation.collection;
-            let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-            // The gate guards a write of the parent, and a parent that agrees
-            // gets none. The gate would only block the reconciliations of other
-            // database instances, which then end in recovery.
-            if self
-                .agrees(collection, &observed, &key_refs, reconciliation.start)
-                .await?
-            {
-                reconciliation.routes.retain(|(key, _)| !keys.contains(key));
-                reconciliation.retries_remaining = PARENT_RETRIES;
-                continue;
-            }
-            let parent = observed.path;
-            let parent_id = match &parent {
-                ObjectPath::TreeRoot { .. } => None,
-                ObjectPath::Node { id, .. } => Some(*id),
-                _ => return Err(TransError::other("router returned a non-node parent path")),
-            };
-            let Some((owner, locked_parent, observation)) = self
-                .structure
-                .begin_gated_worker(collection, parent_id.as_ref())
-                .await?
-            else {
-                continue;
-            };
-            let lock_id = *owner.id();
-            let reconciled = self
-                .reconcile_gated_parent(
-                    collection,
-                    &key_refs,
-                    &parent,
-                    &locked_parent,
-                    &observation,
-                    &lock_id,
-                    reconciliation.start,
-                )
-                .await;
-            let released = self
-                .structure
-                .finish_gated_worker(collection, parent_id.as_ref(), owner)
-                .await;
-            let Some(gated) = reconciled? else {
-                let _ = released;
-                continue;
-            };
-            released?;
-            match gated {
-                GatedOutcome::Landed(outcome) => {
-                    reconciliation.routes.retain(|(key, _)| !keys.contains(key));
-                    reconciliation.retries_remaining = PARENT_RETRIES;
-                    if let Some(split) = outcome {
-                        return Ok(ReconciliationOutcome::ParentRequiresSplit(split));
+            let start = reconciliation.start;
+            let updates: Vec<_> = parents
+                .iter()
+                .map(|(observed, keys)| self.reconcile_parent(collection, observed, keys, start))
+                .collect();
+            let updated = join_all_bounded(updates, PARENT_PARALLELISM).await;
+            let mut failed = None;
+            for ((_, keys), updated) in parents.iter().zip(updated) {
+                let split = match updated {
+                    Ok(None) => continue,
+                    Ok(Some(GatedOutcome::Landed(split))) => {
+                        reconciliation.routes.retain(|(key, _)| !keys.contains(key));
+                        reconciliation.retries_remaining = PARENT_RETRIES;
+                        split
                     }
-                }
-                GatedOutcome::SplitFirst(split) => {
-                    return Ok(ReconciliationOutcome::ParentRequiresSplit(split));
-                }
+                    Ok(Some(GatedOutcome::SplitFirst(split))) => Some(split),
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        continue;
+                    }
+                };
+                reconciliation.splits.extend(split);
+            }
+            // A parent that landed does not ask for its split again, so the
+            // splits come before the error. The parent that failed keeps its
+            // routes, and the next call tries it again.
+            if let Some(split) = reconciliation.next_split() {
+                return Ok(ReconciliationOutcome::ParentRequiresSplit(split));
+            }
+            if let Some(error) = failed {
+                return Err(error);
             }
         }
         if reconciliation.routes.is_empty() {
@@ -244,6 +241,59 @@ impl ParentReconciler {
             });
         }
         Err(TransError::Retry)
+    }
+
+    /// Makes the parent `observed` agree with the chains of its children
+    /// through `keys`. `None` reports that the caller must try again.
+    async fn reconcile_parent(
+        &self,
+        collection: &CollectionAddress,
+        observed: &RoutedLeaf,
+        keys: &[Vec<u8>],
+        start: CurrentnessBarrier,
+    ) -> Result<Option<GatedOutcome>, TransError> {
+        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        // The gate guards a write of the parent, and a parent that agrees
+        // gets none. The gate would only block the reconciliations of other
+        // database instances, which then end in recovery.
+        if self.agrees(collection, observed, &key_refs, start).await? {
+            return Ok(Some(GatedOutcome::Landed(None)));
+        }
+        let parent = &observed.path;
+        let parent_id = match parent {
+            ObjectPath::TreeRoot { .. } => None,
+            ObjectPath::Node { id, .. } => Some(*id),
+            _ => return Err(TransError::other("router returned a non-node parent path")),
+        };
+        let Some((owner, locked_parent, observation)) = self
+            .structure
+            .begin_gated_worker(collection, parent_id.as_ref())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let lock_id = *owner.id();
+        let reconciled = self
+            .reconcile_gated_parent(
+                collection,
+                &key_refs,
+                parent,
+                &locked_parent,
+                &observation,
+                &lock_id,
+                start,
+            )
+            .await;
+        let released = self
+            .structure
+            .finish_gated_worker(collection, parent_id.as_ref(), owner)
+            .await;
+        let Some(gated) = reconciled? else {
+            let _ = released;
+            return Ok(None);
+        };
+        released?;
+        Ok(Some(gated))
     }
 
     /// Returns the children on the right-link chain from the one that `index`
@@ -280,36 +330,40 @@ impl ParentReconciler {
         ))
     }
 
-    /// Returns a parent of the routes as observed, and the keys of the routes
-    /// that it is the parent of. Removes the routes that no parent routes to
-    /// their node any more. `None` reports that no route remains.
-    async fn next_parent(
+    /// Returns the parents of the routes as observed, each with the keys of
+    /// the routes that it is the parent of. Removes the routes that no parent
+    /// routes to their node any more.
+    async fn parents_of(
         &self,
         reconciliation: &mut ParentReconciliation,
-    ) -> Result<Option<(RoutedLeaf, Vec<Vec<u8>>)>, TransError> {
+    ) -> Result<Vec<(RoutedLeaf, Vec<Vec<u8>>)>, TransError> {
         let requirement = Requirement::after(reconciliation.start);
-        let mut parents = Vec::with_capacity(reconciliation.routes.len());
-        for (key, target) in &reconciliation.routes {
-            let parent = self
-                .router
-                .parent_of(&reconciliation.collection, key, target, requirement)
-                .await?;
-            parents.push(parent);
-        }
-        let mut parents = parents.into_iter();
-        let mut first: Option<RoutedLeaf> = None;
-        let mut keys = Vec::new();
+        let collection = &reconciliation.collection;
+        let loading: Vec<_> = reconciliation
+            .routes
+            .iter()
+            .map(|(key, target)| self.router.parent_of(collection, key, target, requirement))
+            .collect();
+        let mut found = join_all_bounded(loading, PARENT_PARALLELISM)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let mut parents: Vec<(RoutedLeaf, Vec<Vec<u8>>)> = Vec::new();
         reconciliation.routes.retain(|(key, _)| {
-            let Some(parent) = parents.next().flatten() else {
+            let Some(parent) = found.next().flatten() else {
                 return false;
             };
-            let first = first.get_or_insert_with(|| parent.clone());
-            if first.path == parent.path {
-                keys.push(key.clone());
+            match parents
+                .iter_mut()
+                .find(|(other, _)| other.path == parent.path)
+            {
+                Some((_, keys)) => keys.push(key.clone()),
+                None => parents.push((parent, vec![key.clone()])),
             }
             true
         });
-        Ok(first.map(|first| (first, keys)))
+        Ok(parents)
     }
 
     /// Reports whether `parent`, as observed, already agrees with the chains
@@ -357,8 +411,12 @@ impl ParentReconciler {
         barrier: CurrentnessBarrier,
     ) -> Result<IndexNode, TransError> {
         let mut reconciled = index.clone();
-        for key in keys {
-            let chain = self.child_chain(collection, index, key, barrier).await?;
+        let chains: Vec<_> = keys
+            .iter()
+            .map(|key| self.child_chain(collection, index, key, barrier))
+            .collect();
+        for chain in join_all_bounded(chains, PARENT_PARALLELISM).await {
+            let chain = chain?;
             let path: Vec<(NodeId, &Node)> = chain.iter().map(|(id, node)| (*id, node)).collect();
             reconciled.reconcile(&path);
         }

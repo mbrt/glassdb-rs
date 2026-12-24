@@ -10,6 +10,7 @@ use glassdb_concurr::probe;
 use serde::Serialize;
 
 use super::Window;
+use super::leaves::LeavesResult;
 use super::seed::{Collected, SeedReport};
 use crate::attempts::AttemptCounts;
 
@@ -63,6 +64,9 @@ pub(crate) struct CellResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) full_gc: Option<Collected>,
     pub(crate) measure: MeasureResult,
+    /// The leaves after the measurement, when the storage is in memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) leaves: Option<LeavesResult>,
     /// The backup of the measurement, when the cell has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) backup: Option<BackupResult>,
