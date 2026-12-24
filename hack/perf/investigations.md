@@ -94,7 +94,10 @@ in 30 s, with 200 workers, and the ranges in parentheses:
 | Load of the other instance | 16,664 | 23,226 | 20,097 |
 
 The ranges overlap, so the lower medians are not conclusive. The load commits
-more often, so the probes meet more writers. @FW@
+more often, so the probes meet more writers. In `foreign-writers`, where the
+keys are not hot, the ranges of the probes overlap in each cell over 3 runs. With
+200 workers in `foreign`, the 1-key probe commits 110–143 times for the base and
+121–137 times for the final code, and the 10-key probe 31–37 and 30–33 times.
 
 ## 2026-12-24: a shared floor between stale views saves little memory
 

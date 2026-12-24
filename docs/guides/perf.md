@@ -34,6 +34,48 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## ADR-130: writers of a hot leaf wait in their first pass
+
+Each transaction of a database instance now starts at a different time, so one of
+two transactions that wait for each other always has priority. A transaction
+also takes a lock admission for each hot leaf that it writes, already in its first
+pass ([ADR-130](../adr/130-writers-of-a-hot-leaf-wait-in-their-first-pass.md)).
+
+### Setup
+
+- base: `42471475c`; target: this change.
+- `--backend=memory --delays=s3 --prefix-depth=3`, in virtual time.
+- [`crossed-hot-keys`](../../hack/perf/experiments/crossed-hot-keys.toml): 6 to
+  8 runs.
+- [`hot-cold-keys`](../../hack/perf/experiments/hot-cold-keys.toml) with 200
+  workers: 3 runs of 30 s.
+- The CI comparison of timing.
+
+### Results
+
+| Measurement | Base | Target |
+| --- | ---: | ---: |
+| `crossed-hot-keys`, `writers`, 1 shared key | 11.1–11.2 tx/s | 11.1–11.2 tx/s |
+| `crossed-hot-keys`, `mixed`, 1 shared key | 5.1–6.0 tx/s | 10.8–11.2 tx/s |
+| `crossed-hot-keys`, `writers`, 100 shared keys | 9.8–10.7 tx/s | 11.0–11.3 tx/s |
+| `crossed-hot-keys`, `mixed`, 100 shared keys | 18.1–20.6 tx/s | 18.2–20.4 tx/s |
+| `hot-cold-keys`, `hot-many`, commits | 1,272–1,464 | 2,085–2,151 |
+| `hot-cold-keys`, `hot-many`, p99 | 18.5–21.8 s | 6.2–7.3 s |
+| `hot-cold-keys`, `hot-single`, commits | 27,103–29,806 | 28,273–29,701 |
+| `hot-cold-keys`, `cold-many`, commits | 2,781–2,788 | 2,771–2,783 |
+
+- In the CI comparison, the median latency of the hot shapes of `false-sharing`
+  drops by 12% to 18%, and their throughput rises by 3% to 6%. The five
+  `contention` cells that take locks commit 3.5% to 3.8% more often. No metric is
+  worse.
+- The p90 of the hot shapes of `false-sharing` is lower, but varies more between
+  runs.
+- Most of the shorter tail comes from the different start times. In real time,
+  equal start times are rare, so the gain there is smaller.
+- The probes of another instance in `foreign-hot-keys` have lower medians, but
+  the ranges overlap. [hack/perf/investigations.md](../../hack/perf/investigations.md)
+  (2026-12-24) has these measurements and the other variants.
+
 ## Range scans load their leaves in parallel batches
 
 A range scan found each leaf from the right link of the leaf before, so it
