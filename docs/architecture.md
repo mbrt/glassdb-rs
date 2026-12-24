@@ -498,6 +498,9 @@ at any step. See [formal-model.md](guides/formal-model.md).
    a limit on incomplete leaf operations. Wound-wait resolves conflicts. A
    deadlock timeout changes to serial acquisition only when contention stops
    progress.
+   Parallel acquisition finds the leaves of the scans from the cache, and checks
+   after the lock CASes that it locked all of them. These CASes make the cached leaves current,
+   so with a warm cache and no conflict, the check needs no backend read.
 2. **Validate.** Optimistic validation first checks the retained leaf
    observations, and resolves the logical point reads only if a physical state
    changed. Locked validation always resolves the logical reads, and treats the

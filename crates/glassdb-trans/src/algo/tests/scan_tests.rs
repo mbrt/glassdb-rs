@@ -400,8 +400,6 @@ async fn locked_scan_detects_a_create_in_a_leaf_a_peer_split_produced() {
     use glassdb_storage::Node;
     let (tm, tctx) = new_algo().await;
     let (_, s1_id) = seed_two_leaf_tree(&tctx).await;
-    let s2_id = test_node_id(2);
-    let seed = TxId::with_priority(1, b"seed");
 
     // The write makes commit validate the scan while holding its own locks.
     let (accesses, keys) = scan_accesses_for_range(
@@ -415,41 +413,9 @@ async fn locked_scan_detects_a_create_in_a_leaf_a_peer_split_produced() {
         vec![b"a".to_vec(), b"c".to_vec(), b"m".to_vec(), b"p".to_vec()]
     );
 
-    // A peer splits the covered leaf S1(m,p) into S1(m | high "p") -> S2(p).
     // S1 keeps its path, so it stays in this transaction's lock cover; only
-    // its state changes. The parent separator may lag (ADR-031), because the
-    // right-link carries the scan to S2 either way.
-    let entry =
-        |key: &[u8]| LeafEntry::new(key).with_current(CurrentState::External { writer: seed });
-    tctx.nodes
-        .store_node(
-            &test_collection(),
-            &s2_id,
-            &Node::leaf(LeafBody::from_entries([entry(b"p")])),
-            None,
-        )
-        .await
-        .unwrap();
-    let (_, s1_ver) = tctx
-        .nodes
-        .load_node(
-            &test_collection(),
-            &s1_id,
-            Requirement::after(tctx.timeline.currentness_barrier()),
-        )
-        .await
-        .unwrap();
-    tctx.nodes
-        .store_node(
-            &test_collection(),
-            &s1_id,
-            &Node::leaf(LeafBody::from_entries([entry(b"m")]))
-                .with_high_key(Some(b"p".to_vec()))
-                .with_right_sibling(Some(s2_id)),
-            Some(&s1_ver),
-        )
-        .await
-        .unwrap();
+    // its state changes.
+    let s2_id = split_upper_leaf(&tctx, &s1_id).await;
 
     // A peer then creates `z` in S2. It bumps only S2's membership generation,
     // which no coverage entry of the earlier scan carries.
@@ -480,6 +446,146 @@ async fn locked_scan_detects_a_create_in_a_leaf_a_peer_split_produced() {
         "a create in the split's new leaf is a phantom the scan must not miss"
     );
     tm.end(&mut handle).await.unwrap();
+}
+
+// The lock CASes prove that the cached cover is current, so a commit with a
+// warm cache reads no leaf, for any number of scanned leaves.
+#[tokio::test]
+async fn locked_scan_reads_no_leaf_from_a_warm_cache() {
+    let (tm, tctx, log) = new_recording_algo_big_cache().await;
+    seed_two_leaf_tree(&tctx).await;
+    let (accesses, _) = scan_accesses_for_range(
+        &tctx,
+        ScanRange::all(),
+        vec![wa(&logical_key(b"a"), b"updated")],
+    )
+    .await;
+    assert_eq!(accesses.range_scans()[0].covered().len(), 2);
+
+    log.lock().unwrap().clear();
+    let mut handle = begin_accesses(&tm, accesses);
+    assert_eq!(
+        tm.commit(&mut handle).await.unwrap(),
+        BodyDecision::ReturnOutcome
+    );
+    assert_eq!(leaf_reads(&log), (0, 0));
+    assert_membership_read_locks(&tctx, &handle, &[test_node_id(0), test_node_id(1)]).await;
+    tm.end(&mut handle).await.unwrap();
+}
+
+// The cached cover misses the leaf of a peer split. The commit must still
+// lock that leaf, or a create in it could commit unseen after the validation.
+#[tokio::test]
+async fn locked_scan_locks_a_leaf_that_the_cached_cover_misses() {
+    let (tm, tctx) =
+        new_algo_from_backend_with_cache(Arc::new(MemoryBackend::new()), 1 << 20).await;
+    let (s0_id, s1_id) = seed_two_leaf_tree(&tctx).await;
+    let (accesses, _) = scan_accesses_for_range(
+        &tctx,
+        ScanRange::all(),
+        vec![wa(&logical_key(b"a"), b"updated")],
+    )
+    .await;
+
+    let (_peer, peer_ctx) = new_algo_from_backend(tctx.backend.clone()).await;
+    let s2_id = split_upper_leaf(&peer_ctx, &s1_id).await;
+    let (cached, _) = tctx
+        .nodes
+        .load_node(&test_collection(), &s1_id, Requirement::ANY)
+        .await
+        .unwrap();
+    assert_eq!(cached.right_sibling(), None, "the cache hides the split");
+
+    let mut handle = begin_accesses(&tm, accesses);
+    assert_eq!(
+        tm.commit(&mut handle).await.unwrap(),
+        BodyDecision::ReturnOutcome
+    );
+    assert_membership_read_locks(&tctx, &handle, &[s0_id, s1_id, s2_id]).await;
+    tm.end(&mut handle).await.unwrap();
+}
+
+// The cached index shows a leaf of a peer split, but the cached left leaf does
+// not. A key lock then covers the new leaf, but it does not protect the scan.
+#[tokio::test]
+async fn locked_scan_locks_a_missed_leaf_that_has_a_key_lock() {
+    use glassdb_storage::{IndexNode, Node};
+    let (tm, tctx) =
+        new_algo_from_backend_with_cache(Arc::new(MemoryBackend::new()), 1 << 20).await;
+    let (s0_id, s1_id) = seed_two_leaf_tree(&tctx).await;
+    let (accesses, _) = scan_accesses_for_range(
+        &tctx,
+        ScanRange::all(),
+        vec![wa(&logical_key(b"p"), b"updated")],
+    )
+    .await;
+
+    let (_peer, peer_ctx) = new_algo_from_backend(tctx.backend.clone()).await;
+    let s2_id = split_upper_leaf(&peer_ctx, &s1_id).await;
+    let fresh = Requirement::after(tctx.timeline.currentness_barrier());
+    let (_, root) = tctx
+        .nodes
+        .load_root(&test_collection(), fresh)
+        .await
+        .unwrap();
+    let index = Node::index(IndexNode::from_children([
+        (b"".to_vec(), s0_id),
+        (b"m".to_vec(), s1_id),
+        (b"p".to_vec(), s2_id),
+    ]));
+    let stored = tctx
+        .nodes
+        .store_root(&test_collection(), &index, &root)
+        .await;
+    assert!(stored.unwrap());
+    let (cached, _) = tctx
+        .nodes
+        .load_node(&test_collection(), &s1_id, Requirement::ANY)
+        .await
+        .unwrap();
+    assert_eq!(cached.right_sibling(), None, "the cache hides the split");
+
+    let mut handle = begin_accesses(&tm, accesses);
+    assert_eq!(
+        tm.commit(&mut handle).await.unwrap(),
+        BodyDecision::ReturnOutcome
+    );
+    assert_membership_read_locks(&tctx, &handle, &[s0_id, s1_id, s2_id]).await;
+    tm.end(&mut handle).await.unwrap();
+}
+
+// A leaf that serial acquisition finds after it locked the others would break
+// its lock order (ADR-065). So it must find a leaf of a peer split first.
+#[tokio::test]
+async fn serial_acquisition_finds_a_hidden_leaf_before_it_locks() {
+    let (_tm, tctx) =
+        new_algo_from_backend_with_cache(Arc::new(MemoryBackend::new()), 1 << 20).await;
+    let (_, s1_id) = seed_two_leaf_tree(&tctx).await;
+    let (accesses, _) = scan_accesses(&tctx).await;
+    let (_peer, peer_ctx) = new_algo_from_backend(tctx.backend.clone()).await;
+    let s2_id = split_upper_leaf(&peer_ctx, &s1_id).await;
+
+    let id = TxId::with_priority(3, b"serial");
+    tctx.tmon.begin_tx(&id);
+    let requirement = Requirement::after(tctx.timeline.currentness_barrier());
+    let outcome = tctx
+        .locker
+        .keys()
+        .lock_at(
+            &tctx.locker.admit_outside_limit(&id),
+            &accesses,
+            true,
+            requirement,
+        )
+        .await
+        .unwrap();
+    let LockOutcome::Locked(locked) = outcome else {
+        panic!("one serial pass must lock the whole cover");
+    };
+    assert!(locked.locked_paths().contains(&TxLock::Membership {
+        leaf: LeafRef::node(test_collection(), s2_id),
+        typ: LockType::Read,
+    }));
 }
 
 // ADR-032 boundary protection: on a multi-leaf tree a full scan covers every
@@ -527,6 +633,57 @@ async fn scan_detects_boundary_membership_change() {
         tm.commit(&mut stale).await.unwrap(),
         BodyDecision::ReplayBody
     );
+}
+
+// Asserts that the committed record lists a membership read lock on each node.
+async fn assert_membership_read_locks(tctx: &Tctx, handle: &Handle, nodes: &[NodeId]) {
+    let observed = tctx
+        .tx_records
+        .get_at(handle.id(), Requirement::ANY)
+        .await
+        .unwrap();
+    let record = observed.value().unwrap();
+    for node_id in nodes {
+        assert!(record.locks.contains(&TxLock::Membership {
+            leaf: LeafRef::node(test_collection(), *node_id),
+            typ: LockType::Read,
+        }));
+    }
+}
+
+// Splits the leaf S1(m,p) of `seed_two_leaf_tree` into S1(m | high "p") ->
+// S2(p), and returns the ID of S2. The parent separator lags (ADR-031), so
+// only the right link leads to S2.
+async fn split_upper_leaf(tctx: &Tctx, s1_id: &NodeId) -> NodeId {
+    use glassdb_storage::Node;
+    let s2_id = test_node_id(2);
+    let entry = |key: &[u8]| {
+        LeafEntry::new(key).with_current(CurrentState::External {
+            writer: TxId::with_priority(1, b"seed"),
+        })
+    };
+    let (_, s1_observation) = tctx
+        .nodes
+        .load_node(
+            &test_collection(),
+            s1_id,
+            Requirement::after(tctx.timeline.currentness_barrier()),
+        )
+        .await
+        .unwrap();
+    let s2 = Node::leaf(LeafBody::from_entries([entry(b"p")]));
+    let s1 = Node::leaf(LeafBody::from_entries([entry(b"m")]))
+        .with_high_key(Some(b"p".to_vec()))
+        .with_right_sibling(Some(s2_id));
+    for (id, node, expected) in [(&s2_id, &s2, None), (s1_id, &s1, Some(&s1_observation))] {
+        let stored = tctx
+            .nodes
+            .store_node(&test_collection(), id, node, expected)
+            .await
+            .unwrap();
+        assert!(stored, "the split CAS must win");
+    }
+    s2_id
 }
 
 // Replaces the test collection's root leaf with a two-level tree: an index

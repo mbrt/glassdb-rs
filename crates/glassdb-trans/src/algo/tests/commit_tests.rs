@@ -541,9 +541,9 @@ async fn multi_key_commit() {
     assert!(entry(&tctx, b"k2").await.unwrap().exists());
 }
 
-// Instance `b` caches the absence of four collections, and instance `a`
-// then creates them. A commit, a point read, and a scan on `b` read past
-// the cached absence, so they do not report a dropped collection.
+// Instance `b` caches the absence of five collections, and instance `a`
+// then creates them. A commit, a point read, a scan, and a commit with a scan
+// on `b` read past the cached absence, so they do not report a dropped collection.
 #[tokio::test]
 async fn transaction_path_reads_past_a_cached_absence() {
     let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
@@ -552,7 +552,8 @@ async fn transaction_path_reads_past_a_cached_absence() {
     let collection = |byte| CollectionAddress::new(TEST_DB, CollectionId::from_bytes([byte; 16]));
     let (written, written_twice, read, scanned) =
         (collection(7), collection(8), collection(9), collection(10));
-    let all = [&written, &written_twice, &read, &scanned];
+    let locked = collection(11);
+    let all = [&written, &written_twice, &read, &scanned, &locked];
     for collection in all {
         assert!(matches!(
             b.records.load_record(collection, Requirement::ANY).await,
@@ -573,7 +574,11 @@ async fn transaction_path_reads_past_a_cached_absence() {
         assert!(a.nodes.create_root(collection, &root).await.unwrap());
     }
 
-    commit_writes(&algo, vec![wa(&LogicalKey::new(written, b"k"), b"v")]).await;
+    commit_writes(
+        &algo,
+        vec![wa(&LogicalKey::new(written.clone(), b"k"), b"v")],
+    )
+    .await;
     commit_writes(
         &algo,
         vec![
@@ -592,6 +597,20 @@ async fn transaction_path_reads_past_a_cached_absence() {
     let body =
         crate::reader::BodyReader::new(resolver, b.timeline.clone(), RetrySchedule::default());
     body.scan(&scanned, &ScanRange::all(), &[]).await.unwrap();
+
+    // The scan of `a` leaves the absence in the cache of `b`.
+    let resolver = KeyResolver::new(
+        TreeRouter::new(a.nodes.clone(), std::num::NonZeroUsize::MIN),
+        KeyStateResolver::new(a.tmon.clone()),
+        std::num::NonZeroUsize::MIN,
+    );
+    let scan = resolver
+        .scan_keys(&locked, &ScanRange::all(), &[], None, None)
+        .await
+        .unwrap()
+        .into_access(locked, ScanRange::all(), Vec::new());
+    let write = wa(&LogicalKey::new(written, b"k"), b"v2");
+    commit_access(&algo, AccessSet::new(Vec::new(), vec![write], vec![scan])).await;
 }
 
 // A lock on an existing key can also find no room in its leaf, and a leaf can
