@@ -101,6 +101,8 @@ impl<'a> HolderWait<'a> {
             _ => 0,
         };
         let status = tokio::select! {
+            // A final status answers more than an exit.
+            biased;
             status = self.monitor.await_tx_final(holder) => Some(status?),
             exits = self.monitor.await_holder_exit(holder, seen) => {
                 *self.exits.lock().unwrap() = Some((*holder, exits));

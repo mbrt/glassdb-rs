@@ -61,7 +61,7 @@ impl StructuralNodeAccess {
     }
 
     /// Wakes the local requests that wait for the worker `id`, because its gate
-    /// left the node.
+    /// probably left the node. A gate that stayed costs each of them one read.
     pub(super) fn note_gate_exit(&self, id: &TxId) {
         self.mon.note_holder_exit(id);
     }

@@ -605,6 +605,45 @@ async fn one_reconciliation_changes_its_parents_at_the_same_time() {
     assert_eq!(children_of(&s, "P1").await, 2);
 }
 
+// A parent that landed does not ask for its split again, so the failure of
+// another parent must not hide that split.
+#[tokio::test(start_paused = true)]
+async fn a_failed_parent_does_not_hide_the_split_of_another_parent() {
+    const CAP: usize = 4;
+    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let s = store_with_backend(hook.clone());
+    let routes = seed_two_stale_parents(&s, CAP).await;
+    let policy = NodeSizePolicy::builder()
+        .index_max_children(CAP)
+        .build()
+        .unwrap();
+    let bg = Arc::new(Background::new());
+    let reconciler = restructurer(&s, &bg, policy).reconciler;
+    hook.set_before(|op| {
+        let reject =
+            matches!(op, BackendOp::WriteIf { .. }) && op.path() == node_path("P0").to_string();
+        Box::pin(async move {
+            if reject {
+                return Err(BackendError::other("rejected"));
+            }
+            Ok(())
+        })
+    });
+
+    let mut reconciliation = reconciler.begin(&collection(), routes);
+    let outcome = reconciler.reconcile(&mut reconciliation).await;
+
+    let Ok(ReconciliationOutcome::ParentRequiresSplit(split)) = outcome else {
+        panic!("the reconciliation did not request a split");
+    };
+    assert_eq!(split.path, node_path("P1"));
+    assert_eq!(
+        reconciliation.unresolved_keys().count(),
+        1,
+        "the parent that failed keeps its route"
+    );
+}
+
 // A reconciled parent can be over its soft cap, and it does not ask for its
 // split again. When the split of one parent fails, the reconciliation must
 // still split the other one.

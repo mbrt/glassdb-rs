@@ -1567,8 +1567,9 @@ impl Monitor {
         }
     }
 
-    /// Records that the owned identity `tid` left an object that it held while
-    /// it is still pending, and wakes the local waiters.
+    /// Records that the owned identity `tid` probably left an object that it
+    /// held while it is still pending, and wakes the local waiters. This is only
+    /// a hint: a waiter reads the object again before it goes on.
     pub(crate) fn note_holder_exit(&self, tid: &TxId) {
         if let Some(entry) = self
             .shard_for(tid)
@@ -1584,7 +1585,7 @@ impl Monitor {
 
     /// Waits until the number of exits of `tid` is not `seen`, and returns the
     /// new number. Only an identity that this instance owns has exits, so this
-    /// does not return for a foreign or a final one.
+    /// does not return for a foreign one. It does not look at the status.
     pub(crate) async fn await_holder_exit(&self, tid: &TxId, seen: usize) -> usize {
         loop {
             let changed = match self

@@ -2806,7 +2806,7 @@ async fn a_soft_cap_split_waits_while_it_would_divide_keys_committed_together() 
 // An earlier split can bring a leaf back within its soft cap before a sweep
 // takes the next candidate for it. A gate would only stop the writers of the
 // leaf.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_leaf_within_its_soft_cap_takes_no_structural_gate() {
     let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
     let s = store_with_backend(hook.clone());

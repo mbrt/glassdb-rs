@@ -33,9 +33,13 @@ const COLLECTION_TURNS: usize = 16;
 const PARENT_RETRIES: usize = 8;
 
 /// The maximum number of parents of one reconciliation that change at the same
-/// time, and of the loads that find a parent or its children. The changes of a
-/// bulk load have many parents. If the parents change one after the other, they
-/// take most of the time of a batch.
+/// time. The changes of a bulk load have many parents. If the parents change one
+/// after the other, they take most of the time of a batch.
+///
+/// It also limits the parent lookups, and the child chains that each parent
+/// walks at the same time. So the requests that compete with transactions are
+/// at most one for each route, and at most the square of this limit. The first
+/// bound is the smaller one for a batch of structural changes.
 const PARENT_PARALLELISM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// Safety bound on the child right-link hops walked by a parent
@@ -168,10 +172,10 @@ impl ParentReconciler {
     /// the keys, or requests the parent split needed to continue safely.
     ///
     /// Different parents change at the same time. The routes of one parent
-    /// change it with one gate and one CAS. The
-    /// sibling splits of one sweep have the same parent, and they otherwise
-    /// lose the gate of the parent to each other. The reconciliations of one
-    /// collection in this database instance take turns for the same reason.
+    /// change it with one gate and one CAS. The sibling splits of one sweep have
+    /// the same parent, and they otherwise lose the gate of the parent to each
+    /// other. The reconciliations of one collection in this database instance
+    /// take turns for the same reason.
     /// A turn ends before the parent split that the outcome can request, so
     /// that the reconciliation of that split can take its own turn.
     pub(super) async fn reconcile(
