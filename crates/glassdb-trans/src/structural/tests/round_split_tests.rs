@@ -448,3 +448,100 @@ async fn a_leftover_gate_does_not_expose_a_live_split_to_recovery() {
     expect_leaves(&peer, &HALVES).await;
     expect_nothing_left(&peer, 2).await;
 }
+
+// A writer of another database instance changes the leaf before each source CAS
+// without the gate. A split that only removes a tombstone then also takes the
+// gate, so the writer cannot starve it.
+#[tokio::test]
+async fn a_reclamation_that_loses_its_round_takes_the_gate() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let hooks = HookBackend::new(memory.clone());
+    let s = store_with_backend(hooks.clone());
+    let node = Node::leaf(LeafBody::from_entries([
+        live(b"a"),
+        live(b"b"),
+        tombstone(b"c", tx_id(&[1])),
+    ]));
+    s.store_node(COLL, "L0", &node, None).await.unwrap();
+    s.create_root(COLL, &Node::index(test_index(&[(b"", "L0")])))
+        .await
+        .unwrap();
+    let peer = store_with_backend(memory);
+    let gated = Arc::new(Mutex::new(false));
+    let lost = Arc::new(Mutex::new(0));
+    hooks.set_before({
+        let (gated, lost) = (gated.clone(), lost.clone());
+        move |op| {
+            *gated.lock().unwrap() |= gated_holder(op, &source_path()).is_some();
+            let source = matches!(op, BackendOp::WriteIf { path, .. } if *path == source_path());
+            let interfere = source && !*gated.lock().unwrap();
+            *lost.lock().unwrap() += usize::from(interfere);
+            let peer = peer.clone();
+            Box::pin(async move {
+                if interfere {
+                    let now = Requirement::after(peer.timeline.currentness_barrier());
+                    let (node, observed) = peer.load_node(COLL, "L0", now).await.unwrap();
+                    assert!(
+                        peer.store_node(COLL, "L0", &node, Some(&observed))
+                            .await
+                            .unwrap()
+                    );
+                }
+                Ok(())
+            }) as HookFuture
+        }
+    });
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+
+    split_path(&sp, &node_path("L0"), &SplitReason::SoftCap)
+        .await
+        .unwrap();
+
+    assert_eq!(*lost.lock().unwrap(), 1);
+    assert!(*gated.lock().unwrap());
+    let now = Requirement::after(s.timeline.currentness_barrier());
+    let (node, _) = s.load_node(COLL, "L0", now).await.unwrap();
+    assert_eq!(node.as_leaf().unwrap().entries().count(), 2);
+    assert!(node.locks().structural_gate().holders().is_empty());
+    expect_nothing_left(&s, 1).await;
+}
+
+// The gate of an ended worker can arrive after the split chose the round.
+// Recovery would read it as the gate of the worker of the split.
+#[tokio::test]
+async fn a_leaf_with_a_leftover_gate_is_not_quiet() {
+    let s = store();
+    let bg = Arc::new(Background::new());
+    let (mon, key_state) = {
+        let (_, mon) = restructurer_and_monitor(&s, &bg, tiny());
+        (mon.clone(), KeyStateResolver::new(mon))
+    };
+    let marks = crate::backup_marks::marks_fixture(&mon, &s.objects, &s.timeline);
+    let coord = LeafCoordinator::with_hinter(
+        s.nodes.clone(),
+        s.foundation.yield_requests.clone(),
+        key_state.clone(),
+        mon.clone(),
+        marks,
+        CoordinatorConfig::default(),
+        Arc::new(crate::leaf_coord::NoStructuralHints),
+    );
+    let gates = GateLocker::new(s.nodes.clone(), coord, key_state, mon.clone());
+    let ended = tx_id(b"ended");
+    let mut record = TxRecord::new(ended, TxCommitStatus::Committed);
+    record.timestamp = Some(rt::system_now());
+    s.foundation.tx_records.set(&record).await.unwrap();
+    let mut node = leaf_node(&[b"a", b"b"], None, None);
+    node.locks_mut().set_structural_gate(ended);
+    s.store_node(COLL, "L0", &node, None).await.unwrap();
+    let worker = tx_id(b"worker");
+    mon.begin_tx(&worker);
+
+    let ran = gates
+        .with_quiet_leaf(&node_path("L0"), &worker, |_, _| async {})
+        .await
+        .unwrap();
+
+    assert_eq!(ran, None);
+}

@@ -72,7 +72,7 @@ pub(super) enum StructuralTopology<'a> {
     Joined(&'a TxId),
 }
 
-/// The result of checking a change again while its source is gated.
+/// The result of checking a change again while it has its source for itself.
 // One value exists for each structural change, and only while it runs, so the
 // size of its largest variant costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -80,7 +80,7 @@ pub(super) enum Prepared<P> {
     /// The change is not necessary, or the check failed.
     Cancel(Result<(), TransError>),
     /// Only the removal of holder-free tombstones is necessary. `node` is the
-    /// compacted source, which still holds the gate.
+    /// compacted source, with the gate that `prepare` got.
     ReclaimOnly { node: Node, reclaimed: Vec<TxId> },
     /// The change is necessary. `change` goes into the Ready intent, and
     /// `plan` holds the node writes.
@@ -216,9 +216,9 @@ enum SplitWay {
 #[allow(clippy::large_enum_variant)]
 enum RoundSplit {
     Coordinated(Coordinated),
-    /// Another writer changed the source first. The attempt left no node and
-    /// no intent.
-    Lost,
+    /// Another writer changed the source first. The attempt left no node, and
+    /// its outcome tells whether it has a Preparing intent to discard.
+    Lost(ChangeAttemptOutcome),
 }
 
 /// The result of the writes of a split in its coordinator round.
@@ -232,11 +232,13 @@ enum RoundWrites {
         created: NodeId,
         error: TransError,
     },
-    /// The source CAS lost.
+    /// The source CAS that links the node `created` lost.
     Lost {
         ready: ReadyIntent,
         created: NodeId,
     },
+    /// The source CAS that only removes tombstones lost.
+    ReclamationLost,
 }
 
 /// A change whose node writes landed.
@@ -991,11 +993,7 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
             .await
         {
             RoundSplit::Coordinated(coordinated) => written(coordinated, false),
-            RoundSplit::Lost => {
-                // The next attempt gives the result of the change.
-                let outcome = ChangeAttemptOutcome::completed();
-                written(Coordinated::Ended(outcome), true)
-            }
+            RoundSplit::Lost(outcome) => written(Coordinated::Ended(outcome), true),
         }
     }
 
@@ -1031,11 +1029,17 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
             }
             Ok(Some(RoundWrites::Lost { ready, created })) => {
                 match lifecycle.recovery.undo_split(ready, &created).await {
-                    ReadyIntentCompletion::Completed => return RoundSplit::Lost,
+                    ReadyIntentCompletion::Completed => {
+                        return RoundSplit::Lost(ChangeAttemptOutcome::completed());
+                    }
                     ReadyIntentCompletion::RecoveryRequired(ready, error) => {
                         Coordinated::Ended(ChangeAttemptOutcome::recovery_required(*ready, error))
                     }
                 }
+            }
+            // The next attempt gives the result of the change.
+            Ok(Some(RoundWrites::ReclamationLost)) => {
+                return RoundSplit::Lost(ChangeAttemptOutcome::retry_cleanly(Ok(())));
             }
             Ok(None) => {
                 Coordinated::Ended(ChangeAttemptOutcome::retry_cleanly(Err(TransError::Retry)))
@@ -1082,7 +1086,10 @@ impl StructuralChangeAttempt<'_, OwnerOperation> {
         let (change, split) = match planned {
             Prepared::Cancel(result) => return cancelled(result),
             Prepared::ReclaimOnly { node, reclaimed } => {
-                return cancelled(self.store_reclaimed(node, &observation, &reclaimed).await);
+                return match self.store_reclaimed(node, &observation, &reclaimed).await {
+                    Err(TransError::Retry) => RoundWrites::ReclamationLost,
+                    result => cancelled(result),
+                };
             }
             Prepared::Ready {
                 change,

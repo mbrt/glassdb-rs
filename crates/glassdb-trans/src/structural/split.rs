@@ -36,8 +36,8 @@
 //! in the same batched CAS stream as data mutations on that leaf. Interior
 //! indexes use direct structural CASes. The source shrink (or root rewrite)
 //! releases the structural gate inline, so no unlocked post-split state is
-//! exposed before a separate release CAS. Once a leaf is quiescent behind that
-//! gate, holder-free tombstones are removed before the final reason check. The
+//! exposed before a separate release CAS. Once a split has a leaf for itself,
+//! holder-free tombstones are removed before the final reason check. The
 //! compacted leaf either cancels the split in one CAS or supplies the ordinary
 //! recoverable split outputs (ADR-062).
 //!
@@ -285,7 +285,8 @@ impl Splitter {
         need_of(&self.decide(target, node, reason))
     }
 
-    /// Checks the split of the gated source `node` again, and plans its node
+    /// Checks the split of the source `node` again, which carries the gate of
+    /// the worker, stored or only in memory (ADR-128). Then plans its node
     /// writes into the nodes that `prepared` reserved. Holder-free tombstones
     /// are removed first, and can make the split unnecessary (ADR-062).
     pub(super) fn prepare(
@@ -515,8 +516,7 @@ impl Splitter {
         }
     }
 
-    /// Cancels a split that the check of the gated source no longer calls
-    /// for.
+    /// Cancels a split that the last check of the source no longer calls for.
     fn cancel(&self, reason: &SplitReason, need: SplitNeed) -> Prepared<SplitPlan> {
         let result = match need {
             SplitNeed::NotActionable => {
