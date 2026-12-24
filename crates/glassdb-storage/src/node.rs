@@ -129,6 +129,14 @@ impl IndexNode {
             .map(|(separator, child)| (separator.as_slice(), *child))
     }
 
+    /// Iterates the `(separator, child)` pairs whose separator is `key` or
+    /// after it, in separator order.
+    pub fn children_from(&self, key: &[u8]) -> impl Iterator<Item = (&[u8], NodeId)> {
+        self.children
+            .range::<[u8], _>((Included(key), Unbounded))
+            .map(|(separator, child)| (separator.as_slice(), *child))
+    }
+
     /// Number of children (separators) in the node.
     pub fn len(&self) -> usize {
         self.children.len()

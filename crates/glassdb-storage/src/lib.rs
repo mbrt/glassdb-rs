@@ -74,5 +74,5 @@ pub use structural_intent::{
 };
 pub use structural_intent_store::{StructuralIntentPage, StructuralIntentStore};
 pub use timeline::{CurrentnessBarrier, Requirement, SequencePoint, StalenessCutoff, Timeline};
-pub use tree_router::{RoutedLeaf, RoutedLeafGroup, TreeRouter};
+pub use tree_router::{LeafWalk, RoutedLeaf, RoutedLeafGroup, TreeRouter, WalkExtent};
 pub use yield_request::{YieldRequest, YieldRequestStore, YieldRequests};
