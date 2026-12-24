@@ -152,8 +152,10 @@ its results. To print the summary of a result directory again, run
 
 The counter runs compare the `costs` of each cell over the five runs. A counter
 changes when the ranges of the runs of the two sides do not overlap. A count
-has no margin, and a byte count needs a gap of more than 1%: the size of a
-record with a timestamp changes by a byte with the start time of the process.
+needs a gap of more than 0.1%: a few more transactions in the window change the
+operations of each transaction a little. A byte count needs a gap of more than
+1%: the size of a record with a timestamp changes by a byte with the start time
+of the process.
 The seed of some experiments takes another path in some runs (see
 [investigations.md](investigations.md), 2026-12-01). If the ranges overlap but
 the medians differ, a change smaller than the gap between the paths can hide in
