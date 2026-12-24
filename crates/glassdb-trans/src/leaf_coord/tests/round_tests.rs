@@ -466,3 +466,125 @@ async fn submit_after_close_is_cancelled() {
         "a submit after shutdown is a cancelled no-op"
     );
 }
+
+// ADR-128: an operation on the leaf waits until the caller of `run_alone`
+// ends, also one that could join any other round.
+#[tokio::test(start_paused = true)]
+async fn an_operation_waits_for_the_caller_that_uses_the_leaf_alone() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (coord, _nodes, _timeline, _bg) = coord_over(backend).await;
+    let start = rt::Instant::now();
+    let path = leaf();
+    let alone = coord.run_alone(&path, |_| async {
+        rt::sleep(Duration::from_secs(1)).await;
+        start.elapsed()
+    });
+    let staged = async {
+        // The turn starts first.
+        rt::sleep(Duration::from_millis(10)).await;
+        let landed = coord
+            .coordinate(StageLock {
+                key: b"k".to_vec(),
+                tx: TxId::with_priority(1, b"t"),
+                admission: StageAdmission::ExistingKeys,
+            })
+            .await
+            .unwrap();
+        assert!(landed);
+        start.elapsed()
+    };
+
+    let (alone, staged) = futures::join!(alone, staged);
+
+    assert_eq!(alone.unwrap(), Some(Duration::from_secs(1)));
+    assert!(staged >= Duration::from_secs(1), "{staged:?}");
+    coord.close().await;
+    let refused = coord.run_alone(&path, |_| async {}).await.unwrap();
+    assert_eq!(refused, None);
+}
+
+// A caller of `run_alone` that is dropped lets the next operation go on.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_caller_that_uses_the_leaf_alone_frees_the_leaf() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (coord, _nodes, _timeline, _bg) = coord_over(backend).await;
+    let path = leaf();
+    let alone = coord.run_alone(&path, |_| std::future::pending::<()>());
+    assert!(rt::timeout(Duration::from_millis(10), alone).await.is_err());
+
+    let landed = coord
+        .coordinate(StageLock {
+            key: b"k".to_vec(),
+            tx: TxId::with_priority(1, b"t"),
+            admission: StageAdmission::ExistingKeys,
+        })
+        .await
+        .unwrap();
+
+    assert!(landed);
+    coord.close().await;
+}
+
+// As above, when the caller waited in the queue, so that another task runs its
+// round.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_caller_that_waited_for_the_leaf_frees_the_leaf() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (coord, _nodes, _timeline, _bg) = coord_over(backend).await;
+    let path = leaf();
+    let first = coord.run_alone(&path, |_| rt::sleep(Duration::from_secs(1)));
+    let started = std::cell::Cell::new(false);
+    let second = coord.run_alone(&path, |_| async {
+        started.set(true);
+        std::future::pending::<()>().await;
+    });
+    let (first, second) = futures::join!(first, rt::timeout(Duration::from_secs(2), second));
+    assert!(first.unwrap().is_some());
+    assert!(second.is_err());
+    assert!(started.get());
+
+    let landed = coord
+        .coordinate(StageLock {
+            key: b"k".to_vec(),
+            tx: TxId::with_priority(1, b"t"),
+            admission: StageAdmission::ExistingKeys,
+        })
+        .await
+        .unwrap();
+
+    assert!(landed);
+    coord.close().await;
+}
+
+// ADR-128: another database instance does not wait for the turn, so the CAS of
+// the leaf loses to its write.
+#[tokio::test]
+async fn an_owned_leaf_does_not_overwrite_the_write_of_another_instance() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (coord, _nodes, _timeline, _bg) = coord_over(backend.clone()).await;
+    let (peer, peer_nodes, _timeline, _bg) = coord_over(backend).await;
+    let path = leaf();
+
+    let published = coord
+        .run_alone(&path, |leaf| async {
+            let landed = peer
+                .coordinate(StageLock {
+                    key: b"k".to_vec(),
+                    tx: TxId::with_priority(1, b"t"),
+                    admission: StageAdmission::ExistingKeys,
+                })
+                .await
+                .unwrap();
+            assert!(landed);
+            let node = leaf.node().clone();
+            leaf.publish(&node).await.unwrap()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(published, Some(false));
+    let stored = peer_nodes.load_leaf(&path, Requirement::ANY).await.unwrap();
+    assert_eq!(stored.entries().len(), 1);
+    coord.close().await;
+    peer.close().await;
+}

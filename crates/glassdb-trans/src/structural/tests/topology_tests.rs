@@ -558,8 +558,8 @@ fn check_gate_claims(
     checked
 }
 
-// An owned split of a leaf gates the leaf, and the reconciliation of its
-// parent gates the parent. The record of each worker lists its gate before
+// The split of a root gates the root, and the reconciliation of a parent
+// gates the parent. The record of each worker lists its gate before
 // the gate CAS, so GC removes the gate before it deletes the record.
 #[tokio::test]
 async fn the_record_of_each_gate_holder_lists_the_gate() {
@@ -583,12 +583,15 @@ async fn the_record_of_each_gate_holder_lists_the_gate() {
     split_path(&sp, &node_path("L"), &SplitReason::SoftCap)
         .await
         .unwrap();
+    assert!(checked.lock().unwrap().0 >= 1, "the reconciliation");
+    let gated = checked.lock().unwrap().0;
+    // The root has two children now.
+    split_path(&sp, &root_path(), &SplitReason::Capacity)
+        .await
+        .unwrap();
 
     let (count, violations) = &*checked.lock().unwrap();
-    assert!(
-        *count >= 2,
-        "the split and the reconciliation each take a gate"
-    );
+    assert!(*count > gated, "the split of the root");
     assert!(violations.is_empty(), "{violations:?}");
 }
 

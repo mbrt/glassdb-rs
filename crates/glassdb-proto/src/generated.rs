@@ -432,6 +432,7 @@ pub mod structural_intent {
     pub enum Phase {
         Preparing = 0,
         Ready = 1,
+        Cancelled = 2,
     }
     impl Phase {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -442,6 +443,7 @@ pub mod structural_intent {
             match self {
                 Self::Preparing => "PREPARING",
                 Self::Ready => "READY",
+                Self::Cancelled => "CANCELLED",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -449,6 +451,7 @@ pub mod structural_intent {
             match value {
                 "PREPARING" => Some(Self::Preparing),
                 "READY" => Some(Self::Ready),
+                "CANCELLED" => Some(Self::Cancelled),
                 _ => None,
             }
         }

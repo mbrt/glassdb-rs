@@ -19,11 +19,12 @@
 //! wait-for graph acyclic); two equal-priority transactions that would cycle are
 //! broken by escalating to serial acquisition. Lock acquisition has two modes:
 //! the default **parallel acquisition** locks every leaf concurrently; after a
-//! [`MAX_DEADLOCK_TIMEOUT`] wait, after [`SERIAL_FALLBACK_AFTER`] identity
-//! renewals, or after [`SERIAL_FALLBACK_AFTER`] parallel acquisition passes that
-//! end in a lock conflict, the commit pass ends and the parallel identity is
-//! renewed for **serial acquisition** in sorted order. First-CAS-wins on the
-//! lowest contended leaf then guarantees that one contender makes progress.
+//! [`MAX_DEADLOCK_TIMEOUT`] wait, after [`SERIAL_FALLBACK_AFTER`] parallel
+//! acquisition passes that end in a lock conflict, or after a lock CAS that
+//! stays in doubt, the commit pass ends and the parallel identity is renewed for
+//! **serial acquisition** in sorted order. First-CAS-wins on the lowest
+//! contended leaf then guarantees that one contender makes progress. Renewals
+//! for other reasons, such as a wound, keep parallel acquisition (ADR-129).
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -61,13 +62,11 @@ use handle_state::HandleState;
 pub(crate) use validation::ReadValidator;
 use validation::{ReadCertification, ValidationContext};
 
-/// Threshold for escalating to serial acquisition (ADR-020).
-/// [`Handle::should_acquire_serially`] treats this many [`HandleState::renewals`]
-/// as a serial trigger, and parallel acquisition uses the same count for
-/// acquisition passes that end in a lock conflict. Parallel acquisition is fast
-/// but can *livelock* two equal-priority transactions that each grab a
-/// different leaf first; serial acquisition, where first-CAS-wins on the lowest
-/// contended leaf, guarantees one of them makes progress.
+/// Parallel acquisition passes that end in a lock conflict before the
+/// transaction changes to serial acquisition (ADR-020, ADR-129). Parallel
+/// acquisition is fast but can *livelock* two equal-priority transactions that
+/// each grab a different leaf first; serial acquisition, where first-CAS-wins on
+/// the lowest contended leaf, guarantees one of them makes progress.
 const SERIAL_FALLBACK_AFTER: usize = 3;
 
 /// Failed optimistic validations of the reads of a transaction before its body
@@ -317,7 +316,7 @@ impl Handle {
     }
 
     fn should_acquire_serially(&self) -> bool {
-        self.state.should_acquire_serially() || self.renewals() >= SERIAL_FALLBACK_AFTER
+        self.state.should_acquire_serially()
     }
 
     fn renew(&mut self) {

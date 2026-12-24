@@ -22,6 +22,30 @@ async fn wound_renews_the_identity_before_body_replay() {
     tm.end(&mut h).await.unwrap();
 }
 
+// ADR-129: serial acquisition does not prevent a wound, so the renewals after
+// wounds do not lead to it.
+#[tokio::test]
+async fn repeated_wounds_keep_parallel_acquisition() {
+    let (tm, tctx) = new_algo().await;
+    let keyp = logical_key(b"k");
+    let value = vec![b'x'; InlinePolicy::default().max_value_bytes + 1];
+    let mut h = begin_accesses(
+        &tm,
+        AccessSet::new(Vec::new(), vec![wa(&keyp, &value)], Vec::new()),
+    );
+    for _ in 0..=SERIAL_FALLBACK_AFTER {
+        let id = *h.id();
+        h.engage(tm.locker.admit_outside_limit(&id));
+        tctx.tmon.begin_tx(&id);
+        tctx.tmon.preempt_tx(&id).await.unwrap();
+        assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
+        assert_ne!(*h.id(), id);
+        assert!(!h.should_acquire_serially());
+    }
+
+    tm.end(&mut h).await.unwrap();
+}
+
 // A peer instance wounds the transaction. The replay must not wait for
 // the owner's acknowledgement: the acknowledgement CAS stays blocked until
 // the replay starts, and it lands later in the background.

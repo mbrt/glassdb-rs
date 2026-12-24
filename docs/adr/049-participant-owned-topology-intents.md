@@ -11,6 +11,9 @@ protocol of [ADR-047](047-transactional-collection-management.md).
 [ADR-073](073-merge-nodes-into-right-sibling.md) adds a merge variant of the
 structural intent.
 
+[ADR-128](128-a-leaf-split-lands-in-one-coordinator-round.md) lets a split create
+its node while its intent becomes Ready, and adds a Cancelled phase.
+
 ## Context
 
 A collection root records active topology participants so lifecycle changes can

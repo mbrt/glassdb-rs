@@ -59,6 +59,22 @@ fn root_intent_round_trips() {
 }
 
 #[test]
+fn a_cancelled_intent_round_trips() {
+    let intent = StructuralIntent {
+        collection: collection(),
+        source_node_id: Some(node_id(1)),
+        source_revision: String::new(),
+        change: StructuralChange::Split {
+            created_node_ids: vec![node_id(2)],
+            split_key: Vec::new(),
+        },
+        participant_id: tx_id(b"participant"),
+        phase: StructuralIntentPhase::Cancelled,
+    };
+    assert_eq!(round_trip(&intent), intent);
+}
+
+#[test]
 fn merge_intents_round_trip_in_both_phases() {
     let mut intent = StructuralIntent {
         collection: collection(),

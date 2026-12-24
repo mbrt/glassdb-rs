@@ -28,7 +28,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{AddAssign, Bound, Sub};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +43,7 @@ use glassdb_storage::{
     LeafObservationCheck, LockType, Node, NodeLocks, NodeSizePolicy, NodeStore, Requirement,
     StorageError, YieldRequestStore,
 };
+use tokio::sync::Notify;
 
 use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::error::TransError;
@@ -50,8 +51,10 @@ use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::Monitor;
 use crate::retry_timing::RetryTiming;
 
+mod owned_leaf;
 mod stage;
 mod yield_request;
+pub(crate) use owned_leaf::OwnedLeaf;
 pub(crate) use stage::{StageDraft, StagedLeaf};
 use yield_request::{REJECTIONS_TO_REQUEST, Yielding};
 
@@ -481,10 +484,35 @@ struct CasReq {
     path: ObjectPath,
     members: BTreeMap<TxId, LeafMember>,
     requirement: Requirement,
+    /// Set for a round of [`LeafCoordinator::run_alone`], which has no members.
+    turn: Option<Arc<LeafTurn>>,
+}
+
+/// The round of a caller that uses the leaf alone (ADR-128). The caller does
+/// its own reads and writes while the round runs.
+#[derive(Default)]
+struct LeafTurn {
+    granted: AtomicBool,
+    started: Notify,
+    ended: Notify,
+}
+
+/// Ends its turn on drop. A caller can be dropped while another task runs its
+/// round, and that round must not wait for it.
+struct TurnEnd(Arc<LeafTurn>);
+
+impl Drop for TurnEnd {
+    fn drop(&mut self) {
+        self.0.ended.notify_one();
+    }
 }
 
 impl MergeRequest for CasReq {
     fn merge(&self, other: &Self) -> Option<Self> {
+        // The writes of a turn must not mix with the changes of other members.
+        if self.turn.is_some() || other.turn.is_some() {
+            return None;
+        }
         // One transaction can have several operations in flight on the same leaf
         // at once — e.g. GC releasing a presumed-dead transaction's holds
         // (ADR-029) while that transaction's own acquire is still resolving on
@@ -512,6 +540,7 @@ impl MergeRequest for CasReq {
             path: self.path.clone(),
             members,
             requirement: self.requirement.stricter(other.requirement),
+            turn: None,
         })
     }
 
@@ -520,7 +549,7 @@ impl MergeRequest for CasReq {
         // instead of FIFO-blocking behind an unrelated writer (ADR-026); an
         // exclusive acquire / direct commit keeps FIFO order. A pure scheduling
         // hint — merging itself no longer depends on it.
-        self.members.values().all(|m| m.policy.reorderable())
+        self.turn.is_none() && self.members.values().all(|m| m.policy.reorderable())
     }
 }
 
@@ -1150,6 +1179,28 @@ impl CasWorker {
         result
     }
 
+    /// Runs the round of `turn`: its caller works alone on the leaf until it
+    /// ends the turn. The round yields as other rounds do (ADR-110), but it has
+    /// no batching window, because nothing can join it.
+    async fn run_turn(&self, path: &ObjectPath, turn: &LeafTurn) {
+        let _round = probe::time!("coord.turn");
+        let before = self.core.yielding.before_round(path);
+        if let Some(gap) = before.wait {
+            rt::sleep(gap).await;
+        }
+        turn.granted.store(true, Ordering::Release);
+        turn.started.notify_one();
+        let ended = turn.ended.notified();
+        match before.poll {
+            Some(collection) => {
+                let poll = self.core.yielding.poll(&collection);
+                futures::join!(ended, poll);
+            }
+            None => ended.await,
+        }
+        self.core.yielding.round_ended(path);
+    }
+
     /// Runs the CAS attempts of a round until it delivers the outcomes of its
     /// members.
     async fn run_attempts(
@@ -1624,7 +1675,13 @@ impl Worker<CasReq, TransError> for CasWorker {
         let Some(submitted) = batch.merged() else {
             return Ok(());
         };
-        self.run_leaf(&submitted, batch).await
+        match &submitted.turn {
+            Some(turn) => {
+                self.run_turn(&submitted.path, turn).await;
+                Ok(())
+            }
+            None => self.run_leaf(&submitted, batch).await,
+        }
     }
 }
 
@@ -1701,6 +1758,65 @@ impl LeafCoordinator {
         operation.complete(outcome)
     }
 
+    /// Runs `work` in a round of the leaf at `path` that has no other member.
+    ///
+    /// The other operations on the leaf of this database instance wait until
+    /// `work` ends. Other database instances do not, so `work` changes the
+    /// leaf only with the CAS of its [`OwnedLeaf`]. `work` must not submit an
+    /// operation for the same leaf, because it would wait for itself. The leaf
+    /// can be stale until its CAS lands.
+    ///
+    /// Returns `None`, without a start of `work`, if the coordinator shut down.
+    /// When it shuts down after the start, `work` still runs to its end.
+    pub(crate) async fn run_alone<T, Fut>(
+        &self,
+        path: &ObjectPath,
+        work: impl FnOnce(OwnedLeaf) -> Fut,
+    ) -> Result<Option<T>, TransError>
+    where
+        Fut: Future<Output = T>,
+    {
+        let turn = Arc::new(LeafTurn::default());
+        let request = CasReq {
+            path: path.clone(),
+            members: BTreeMap::new(),
+            requirement: Requirement::ANY,
+            turn: Some(turn.clone()),
+        };
+        let key = path.to_string();
+        let mut round = std::pin::pin!(self.inner.dedup.run(&key, request));
+        let end = TurnEnd(turn.clone());
+        let mut work = std::pin::pin!(async {
+            turn.started.notified().await;
+            // Proof: conditional mutation. The CAS of the leaf rejects a stale
+            // state.
+            let leaf = OwnedLeaf::load(self.inner.core.nodes.clone(), path, Requirement::ANY).await;
+            let result = match leaf {
+                Ok(leaf) => Ok(Some(work(leaf).await)),
+                Err(error) => Err(error.into()),
+            };
+            drop(end);
+            result
+        });
+        // The round can run in this future, so both must make progress.
+        tokio::select! {
+            biased;
+            result = &mut work => {
+                // The caller can be the driver of the queue, so it must finish
+                // the round before the next one can start.
+                let _ = round.await;
+                result
+            }
+            _ = &mut round => {
+                if turn.granted.load(Ordering::Acquire) {
+                    work.await
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     /// Submits one operation's policy through the [`Dedup`] and awaits its
     /// single-round [`CoordinatedOutcome`]. The worker merges it into any
     /// in-flight round for the leaf, evaluates it, retries CAS contention / in-doubt
@@ -1738,6 +1854,7 @@ impl LeafCoordinator {
             path: path.clone(),
             members,
             requirement,
+            turn: None,
         };
         let key = path.to_string();
         // The submission waits for its round, and for the rounds before it.

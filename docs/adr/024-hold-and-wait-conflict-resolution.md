@@ -28,6 +28,9 @@ Refined by [ADR-125](125-locked-commits-take-a-lock-admission.md): each
 database instance limits the transactions that waited for a lock holder and
 can hold locks.
 
+Refined by [ADR-129](129-renewals-do-not-lead-to-serial-acquisition.md):
+the number of renewals does not lead to serial acquisition.
+
 Refined by [ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md):
 a drop wounds a node holder of equal priority instead of waiting for it.
 

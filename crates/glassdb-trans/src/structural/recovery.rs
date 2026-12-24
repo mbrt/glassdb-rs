@@ -72,6 +72,7 @@ pub(super) struct ReadyIntent {
 /// The result of advancing one prepared intent to its recoverable state.
 pub(super) enum ReadyIntentTransition {
     Ready(ReadyIntent),
+    /// The intent never becomes Ready.
     RetryCleanly(TransError),
     RecoveryRequired(ReadyIntent, TransError),
 }
@@ -416,11 +417,11 @@ impl StructuralRecovery {
         PreparedIntent::from_observation(intent_id, observed)
     }
 
-    /// Advances a prepared intent while the source structural gate is held.
+    /// Advances a prepared intent, and records `observation` as the source
+    /// state that the change expects.
     pub(super) async fn mark_ready(
         &self,
         prepared: PreparedIntent,
-        worker: &TxId,
         observation: &LeafObservation,
         change: ReadyChange,
     ) -> ReadyIntentTransition {
@@ -432,8 +433,6 @@ impl StructuralRecovery {
                 ));
             }
         };
-        let collection = prepared.intent.collection.clone();
-        let source_node_id = prepared.intent.source_node_id;
         let mut ready = prepared.into_ready(source_revision, change);
         match self
             .intent_store
@@ -444,26 +443,7 @@ impl StructuralRecovery {
                 Ok(()) => ReadyIntentTransition::Ready(ready),
                 Err(error) => ReadyIntentTransition::RecoveryRequired(ready, error),
             },
-            Ok(None) => {
-                // Proof: shared local knowledge (same cache, one
-                // acquisition). The worker acquired the gate through this
-                // cache.
-                let error = match self
-                    .structural_nodes
-                    .gates()
-                    .release_gate(
-                        &collection,
-                        source_node_id.as_ref(),
-                        worker,
-                        Requirement::ANY,
-                    )
-                    .await
-                {
-                    Ok(_) => TransError::Retry,
-                    Err(error) => error,
-                };
-                ReadyIntentTransition::RetryCleanly(error)
-            }
+            Ok(None) => ReadyIntentTransition::RetryCleanly(TransError::Retry),
             Err(error) => ReadyIntentTransition::RecoveryRequired(ready, error.into()),
         }
     }
@@ -477,6 +457,46 @@ impl StructuralRecovery {
             .delete(&cancellation.observed)
             .await
             .map_err(Into::into)
+    }
+
+    /// Undoes the split of `ready`, whose source CAS lost: deletes its created
+    /// node, and then its intent. The caller proves that the CAS cannot land
+    /// any more.
+    pub(super) async fn undo_split(
+        &self,
+        ready: ReadyIntent,
+        created: &NodeId,
+    ) -> ReadyIntentCompletion {
+        // Proof: shared local knowledge (same cache). The worker created the
+        // node through this cache.
+        let deleted = self
+            .delete_created_nodes(
+                &ready.intent.collection,
+                std::slice::from_ref(created),
+                Requirement::ANY,
+            )
+            .await;
+        match deleted {
+            Ok(()) => self.complete_ready(ready).await,
+            Err(error) => ReadyIntentCompletion::RecoveryRequired(Box::new(ready), error),
+        }
+    }
+
+    /// Deletes the node that a split of `collection` created before its intent
+    /// could become Ready. A failure leaves an orphan node (ADR-043), as a late
+    /// create does.
+    pub(super) async fn discard_created_node(&self, collection: &CollectionAddress, id: &NodeId) {
+        // Proof: shared local knowledge (same cache), as in `undo_split`.
+        if let Err(error) = self
+            .delete_created_nodes(collection, std::slice::from_ref(id), Requirement::ANY)
+            .await
+        {
+            tracing::debug!(
+                target: "glassdb::restructurer",
+                error = %error,
+                "deleting the node of a cancelled split failed"
+            );
+        }
     }
 
     /// Deletes one acknowledged Ready intent after its tree change completes.
@@ -832,7 +852,10 @@ impl StructuralRecovery {
         loop {
             match &mut recovery.phase {
                 IntentRecoveryPhase::Classify(barrier) => {
-                    recovery.phase = self.classify_intent(&recovery.observed, *barrier).await?;
+                    let barrier = *barrier;
+                    recovery.phase = self
+                        .classify_intent(&mut recovery.observed, barrier)
+                        .await?;
                 }
                 IntentRecoveryPhase::Reconcile {
                     reconciliation,
@@ -947,9 +970,11 @@ impl StructuralRecovery {
         }
     }
 
+    /// Decides how to recover the intent `observed`. Replaces `observed` when
+    /// it cancels the intent.
     async fn classify_intent(
         &self,
-        observed: &Observation<StructuralIntent>,
+        observed: &mut Observation<StructuralIntent>,
         barrier: CurrentnessBarrier,
     ) -> Result<IntentRecoveryPhase, TransError> {
         let intent = observed
@@ -966,6 +991,39 @@ impl StructuralRecovery {
             // before this intent, and cancellation only makes the worker's
             // Ready CAS lose. This also reclaims an intent whose transaction
             // tombstone was collected before a late create appeared.
+            let StructuralChange::Split {
+                created_node_ids, ..
+            } = &intent.change
+            else {
+                return Ok(IntentRecoveryPhase::Delete);
+            };
+            // The reserved node can exist before Ready (ADR-128). Without the
+            // Cancelled state, the worker could still make the intent Ready
+            // after the deletion of the node, and then link it.
+            let mut cancelled = intent.as_ref().clone();
+            cancelled.phase = StructuralIntentPhase::Cancelled;
+            let Some(updated) = self.intent_store.update(observed, &cancelled).await? else {
+                return Err(TransError::Retry);
+            };
+            *observed = updated;
+            // Barrier: after the work (the cancellation).
+            let cancelled = Requirement::after(self.timeline.currentness_barrier());
+            self.delete_created_nodes(&intent.collection, created_node_ids, cancelled)
+                .await?;
+            return Ok(IntentRecoveryPhase::Delete);
+        }
+        if intent.phase == StructuralIntentPhase::Cancelled {
+            if let StructuralChange::Split {
+                created_node_ids, ..
+            } = &intent.change
+            {
+                self.delete_created_nodes(
+                    &intent.collection,
+                    created_node_ids,
+                    Requirement::after(barrier),
+                )
+                .await?;
+            }
             return Ok(IntentRecoveryPhase::Delete);
         }
 
@@ -979,13 +1037,14 @@ impl StructuralRecovery {
         }
 
         // The batch barrier follows every Ready observation in this batch.
-        // Each worker made its gated source durable before writing Ready, so
-        // this bound excludes source evidence from before that gate.
+        // Each worker loaded its source before writing Ready, so this bound
+        // excludes source evidence from before the recorded revision.
         if !self
             .fence_source_writer(
                 &intent.collection,
                 intent.source_node_id.as_ref(),
                 &intent.source_revision,
+                &intent.participant_id,
                 barrier,
             )
             .await?
@@ -1059,27 +1118,40 @@ impl StructuralRecovery {
             });
         }
         if !applied {
-            for (id, linked) in created_node_ids.iter().zip(linked) {
-                if !linked {
-                    // Proof: publication and lifecycle (created before seen,
-                    // no reuse). The fenced worker can no longer link the
-                    // node, and no other change links it, so its current
-                    // state is safe to delete. Another writer can still
-                    // change it, but only a bounded number of times. A late
-                    // create can leave an orphan (ADR-043).
-                    let node = self
-                        .nodes
-                        .reads()
-                        .load_node_at_state(
-                            &ObjectPath::tree_node(collection, Some(id)),
-                            Requirement::after(barrier),
-                        )
-                        .await?;
-                    self.nodes.delete_current_node(node).await?;
-                }
-            }
+            let unlinked: Vec<NodeId> = created_node_ids
+                .iter()
+                .zip(linked)
+                .filter_map(|(id, linked)| (!linked).then_some(*id))
+                .collect();
+            self.delete_created_nodes(collection, &unlinked, Requirement::after(barrier))
+                .await?;
         }
         Ok(IntentRecoveryPhase::Delete)
+    }
+
+    /// Deletes the nodes `ids` that a split created, and that it can no longer
+    /// link. A missing node ends the deletion only if its absence satisfies
+    /// `proof`.
+    async fn delete_created_nodes(
+        &self,
+        collection: &CollectionAddress,
+        ids: &[NodeId],
+        proof: Requirement,
+    ) -> Result<(), TransError> {
+        for id in ids {
+            // Proof: publication and lifecycle (created before seen, no
+            // reuse). The worker of the split can no longer link the node, and
+            // no other change links it, so its current state is safe to
+            // delete. Another writer can still change it, but only a bounded
+            // number of times. A late create can leave an orphan (ADR-043).
+            let node = self
+                .nodes
+                .reads()
+                .load_node_at_state(&ObjectPath::tree_node(collection, Some(id)), proof)
+                .await?;
+            self.nodes.delete_current_node(node).await?;
+        }
+        Ok(())
     }
 
     /// Rolls a fenced merge forward if its drain landed, and makes sure that
@@ -1176,6 +1248,7 @@ impl StructuralRecovery {
         collection: &CollectionAddress,
         source_node_id: Option<&NodeId>,
         source_revision: &str,
+        participant: &TxId,
         barrier: CurrentnessBarrier,
     ) -> Result<bool, TransError> {
         let fenced = self
@@ -1183,8 +1256,8 @@ impl StructuralRecovery {
             .converge(
                 &ObjectPath::tree_node(collection, source_node_id),
                 // A cached source past `source_revision` can also be from before
-                // the gate. The barrier follows the Ready observation, so a state
-                // after it is past the gate.
+                // that revision. The barrier follows the Ready observation, so a
+                // state after it is not.
                 Requirement::after(barrier),
                 CasRetries::Bounded(NODE_CAS_ATTEMPTS),
                 |mut node, observed| async move {
@@ -1194,17 +1267,14 @@ impl StructuralRecovery {
                     {
                         return Ok(Decision::Done(true));
                     }
-                    // The worker recorded this revision while it held the gate, so
-                    // a source still at it must still carry that gate.
+                    // A worker that held the gate recorded a revision with that
+                    // gate. A split without a gate is always the change of the
+                    // participant itself (ADR-128).
                     let gate = node.locks().structural_gate();
                     let holder = (gate.lock_type() == LockType::Write)
                         .then(|| gate.holders().first().copied())
                         .flatten()
-                        .ok_or_else(|| {
-                            TransError::other(
-                                "structural source is at its recorded revision without a gate",
-                            )
-                        })?;
+                        .unwrap_or(*participant);
                     // A Pending holder can still land its publish. A cached state
                     // can show the source at the recorded revision after the
                     // publish landed, so this result also needs the proof.
