@@ -30,10 +30,6 @@ pub(crate) struct HolderWait<'a> {
     // The CAS closures that wait give a shared borrow to each future that
     // they return, so the backoff needs interior mutability.
     backoff: Mutex<Backoff>,
-    // The last holder that left an object during this wait, with its number
-    // of exits. An exit before the next step still ends that step, and each
-    // exit ends at most one step.
-    exits: Mutex<Option<(TxId, usize)>>,
     // Set only by `RequesterWait::reporting`.
     report: Option<(&'a WaitReporter, TxId)>,
     mark: OnceLock<WaitMark>,
@@ -45,7 +41,6 @@ impl Monitor {
         HolderWait {
             monitor: self,
             backoff: Mutex::new(self.holder_poll().backoff()),
-            exits: Mutex::new(None),
             report: None,
             mark: OnceLock::new(),
         }
@@ -63,10 +58,8 @@ impl<'a> HolderWait<'a> {
 
     /// Waits for the final status of `holder` for at most the next delay of
     /// the backoff. Returns `None` when the holder has no final status yet:
-    /// the caller then reads the object again at a fresh barrier. The step ends
-    /// early when a local holder leaves an object before its final status, as
-    /// the worker of a split does. The backoff starts again after a final
-    /// status and after an early end.
+    /// the caller then reads the object again at a fresh barrier. The backoff
+    /// starts again after a final status.
     ///
     /// A committed holder that is not written back yet is not a wait for a
     /// lock holder. So the wait of a lock request that did not report yet
@@ -96,21 +89,13 @@ impl<'a> HolderWait<'a> {
 
     async fn step(&self, holder: &TxId) -> Result<Option<TxFinalStatus>, TransError> {
         let delay = self.backoff.lock().unwrap().next_delay();
-        let seen = match *self.exits.lock().unwrap() {
-            Some((last, exits)) if last == *holder => exits,
-            _ => 0,
-        };
         let status = tokio::select! {
-            // A final status answers more than an exit.
-            biased;
             status = self.monitor.await_tx_final(holder) => Some(status?),
-            exits = self.monitor.await_holder_exit(holder, seen) => {
-                *self.exits.lock().unwrap() = Some((*holder, exits));
-                None
-            }
-            _ = glassdb_concurr::rt::sleep(delay) => return Ok(None),
+            _ = glassdb_concurr::rt::sleep(delay) => None,
         };
-        *self.backoff.lock().unwrap() = self.monitor.holder_poll().backoff();
+        if status.is_some() {
+            *self.backoff.lock().unwrap() = self.monitor.holder_poll().backoff();
+        }
         Ok(status)
     }
 }

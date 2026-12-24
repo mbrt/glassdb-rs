@@ -2839,52 +2839,6 @@ async fn a_leaf_within_its_soft_cap_takes_no_structural_gate() {
     assert_eq!(leaf_keys(&s).await.len(), 1);
 }
 
-// The worker of a split stays pending until the parents of its batch agree.
-// The requests that wait for its gate go on when the gate leaves the source.
-#[tokio::test(start_paused = true)]
-async fn a_request_does_not_wait_for_a_split_after_its_gate_opened() {
-    let hook = HookBackend::new(Arc::new(MemoryBackend::new()));
-    let s = store_with_backend(hook.clone());
-    seed_child_leaf(&s, b"a", b"a").await;
-    let gated = Arc::new(std::sync::Mutex::new(None));
-    let parent_reached = Arc::new(tokio::sync::Notify::new());
-    hook.set_before({
-        let (gated, parent_reached) = (gated.clone(), parent_reached.clone());
-        move |op| {
-            if let Some(holder) = gated_holder(op, &node_path("L0").to_string()) {
-                *gated.lock().unwrap() = Some(holder);
-            }
-            let parent =
-                matches!(op, BackendOp::WriteIf { .. }) && op.path() == root_path().to_string();
-            let parent_reached = parent_reached.clone();
-            let future: HookFuture = Box::pin(async move {
-                if parent {
-                    parent_reached.notify_one();
-                    std::future::pending::<()>().await;
-                }
-                Ok(())
-            });
-            future
-        }
-    });
-    let bg = Arc::new(Background::new());
-    let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
-    let split =
-        tokio::spawn(async move { split_path(&sp, &node_path("L0"), &SplitReason::SoftCap).await });
-    parent_reached.notified().await;
-    let worker = gated.lock().unwrap().expect("the split gated its source");
-    assert_eq!(
-        mon.tx_status(&worker).await.unwrap(),
-        TxCommitStatus::Pending
-    );
-
-    let start = rt::Instant::now();
-    assert_eq!(mon.holder_wait().final_status(&worker).await.unwrap(), None);
-
-    assert_eq!(start.elapsed(), Duration::ZERO);
-    split.abort();
-}
-
 // ADR-084: a root leaf is the whole collection, so its soft cap split stays at
 // the median.
 #[tokio::test]

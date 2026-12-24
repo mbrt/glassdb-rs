@@ -588,18 +588,8 @@ impl<W: AttemptWorker> StructuralChangeAttempt<'_, W> {
     }
 
     /// Gates the source of the change, makes its node writes, and opens the
-    /// gate. The worker stays pending until its batch ends, so this wakes the
-    /// requests that wait for the gate. After an error, the gate can stay for
-    /// recovery.
+    /// gate. After an error, the gate can stay for recovery.
     async fn write_nodes(&self, prepared: PreparedIntent) -> Coordinated {
-        let coordinated = self.write_gated_nodes(prepared).await;
-        self.lifecycle
-            .structural_nodes
-            .note_gate_exit(self.worker());
-        coordinated
-    }
-
-    async fn write_gated_nodes(&self, prepared: PreparedIntent) -> Coordinated {
         let lifecycle = self.lifecycle;
         let collection = self.change.collection();
         debug_assert!(prepared.targets(collection, self.change.source_node_id()));

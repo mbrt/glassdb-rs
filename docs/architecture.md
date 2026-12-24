@@ -667,9 +667,7 @@ When a lock request conflicts with a holder
 - A **younger** requester waits and keeps the locks that it has
   (hold-and-wait). The wait has bounded steps, and the requester reads the
   held object again after each step, because the holder can leave the object
-  before the requester learns its final status. In one database instance, a
-  step ends as soon as a structural gate leaves its node: the worker of the
-  gate stays pending until its whole batch ends.
+  before the requester learns its final status.
 
 For key locks, an older transaction never waits for a younger one, so no wait
 cycle can form. A wounded transaction renews its identity and replays its body. The new
