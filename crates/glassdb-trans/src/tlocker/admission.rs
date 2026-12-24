@@ -112,6 +112,14 @@ struct Queued {
     admit: oneshot::Sender<LockAdmission>,
 }
 
+/// One wait for a lock admission within the limit. Dropping it ends the wait,
+/// so a cancelled transaction does not stay in the queue.
+struct Waiter {
+    state: Arc<Mutex<State>>,
+    id: TxId,
+    receiver: oneshot::Receiver<LockAdmission>,
+}
+
 /// The permission of one transaction identity to take locks. Dropping it
 /// gives the lock admission back.
 #[must_use = "dropping a lock admission gives it back at once"]
@@ -160,7 +168,7 @@ impl AdmissionLimit {
     /// limit. The caller must hold no locks, so that no admitted transaction
     /// waits for it. The oldest transaction by priority is admitted first.
     pub(crate) async fn admit(&self, id: TxId) -> LockAdmission {
-        let receiver = {
+        let mut waiter = {
             let mut state = self.state.lock().unwrap();
             if state.queue.is_empty() && state.has_room() {
                 state.add(id, true);
@@ -173,11 +181,15 @@ impl AdmissionLimit {
             }
             let (admit, receiver) = oneshot::channel();
             state.queue.push(Queued { id, admit });
-            receiver
+            Waiter {
+                state: self.state.clone(),
+                id,
+                receiver,
+            }
         };
-        // Only `take_admitted` takes a sender from the queue, and
+        // The queue keeps the sender until `take_admitted` takes it, and then
         // `send_admissions` sends before it drops the sender.
-        receiver
+        (&mut waiter.receiver)
             .await
             .expect("a lock admission waiter gets a lock admission")
     }
@@ -380,6 +392,18 @@ impl Drop for LockAdmission {
     }
 }
 
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.queue.retain(|queued| queued.id != self.id);
+        drop(state);
+        // The lock admission can arrive before the cancellation.
+        if let Ok(mut admission) = self.receiver.try_recv() {
+            admission.fits_limit = false;
+        }
+    }
+}
+
 impl Drop for WaitMark {
     fn drop(&mut self) {
         if !self.within_limit {
@@ -554,5 +578,25 @@ mod tests {
 
         admitted.pop();
         assert!(admission.admit(tx(200)).now_or_never().is_some());
+    }
+
+    // A stall of the admitted transactions can leave many cancelled waiters.
+    // The end of the stall must not use stack for each of them.
+    #[test]
+    fn many_dropped_waiters_leave_the_lock_admission_free() {
+        const WAITERS: u64 = 10_000;
+        let admission = AdmissionLimit::new();
+        let mut admitted = admit_all_free(&admission);
+        let mut gone: Vec<_> = (0..WAITERS)
+            .map(|i| Box::pin(admission.admit(tx(1_000 + i))))
+            .collect();
+        for waiter in &mut gone {
+            assert!(waiter.now_or_never().is_none());
+        }
+        let mut queued = Box::pin(admission.admit(tx(1_000 + WAITERS)));
+        assert!((&mut queued).now_or_never().is_none());
+        drop(gone);
+        admitted.pop();
+        assert!(queued.now_or_never().is_some());
     }
 }
