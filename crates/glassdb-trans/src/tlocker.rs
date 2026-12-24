@@ -60,7 +60,7 @@ use admission::AdmissionLimit;
 // Fixture: the standalone directory locker of the tests has its own limit.
 #[cfg(test)]
 pub(crate) use admission::AdmissionLimit as StandaloneAdmissionLimit;
-pub(crate) use admission::{LockAdmission, WaitMark, WaitReporter};
+pub(crate) use admission::{LeafAdmission, LockAdmission, WaitMark, WaitReporter};
 
 /// Rounds a release absorbs a contended leaf before returning it to its caller.
 const RELEASE_CONTENTION_ROUNDS: usize = 8;
@@ -1194,9 +1194,9 @@ enum LeafOutcome {
 /// policy layer over the shared [`LeafCoordinator`] (ADR-028). The collection
 /// view coordinates collection records independently from B-link nodes.
 /// [`Self::release`] also releases the structural gates that a record lists
-/// (ADR-117). The locker owns the admission limit of the database instance:
+/// (ADR-117). The locker owns the admission limits of the database instance:
 /// both views take locks only for an identity with a lock admission, and they
-/// report its waits (ADR-125).
+/// report its waits (ADR-125, ADR-130).
 #[derive(Clone)]
 pub struct Locker {
     keys: KeyLocker,
@@ -1220,7 +1220,7 @@ pub(crate) struct KeyLocker {
     retry: RetryTiming,
     /// Maximum incomplete leaf operations in one transaction phase.
     parallelism: NonZeroUsize,
-    /// Reports the waits of hold-and-wait to the admission limit.
+    /// Reports the waits of hold-and-wait to the admission limits.
     waits: WaitReporter,
     /// Count of lock-acquisition calls (one per `lock()` attempt). Shared across
     /// clones. The coordinator cannot
@@ -1277,6 +1277,22 @@ impl Locker {
         let coll_released = self.collections.release(id, locks, requirement).await?;
         let gates_released = self.gates.release(id, locks, requirement).await?;
         Ok(keys_released || coll_released || gates_released)
+    }
+
+    /// Waits until the transaction identity `id`, which holds no locks and no
+    /// lock admission, can lock the leaves of the keys that `accesses` writes.
+    /// Only a transaction that writes a hot leaf waits.
+    ///
+    /// The leaves come from the cached routes at this call. A lock on a leaf
+    /// that a later split or body replay adds needs no lock admission of that
+    /// leaf: the identity can already hold locks then, so it must not wait.
+    pub(crate) async fn admit_leaves(
+        &self,
+        id: &TxId,
+        accesses: &AccessSet,
+    ) -> Result<LeafAdmission, TransError> {
+        let leaves = self.keys.written_leaves(accesses).await?;
+        Ok(self.admission.admit_leaves(*id, leaves).await)
     }
 
     /// Waits until the transaction identity `id`, which holds no locks, can
@@ -1344,6 +1360,23 @@ impl KeyLocker {
             return Ok(LockOutcome::Conflict);
         }
         Ok(LockOutcome::Locked(LockedTx::from_proofs(groups, proofs)?))
+    }
+
+    /// Returns the leaves of the keys that `accesses` writes, from cached
+    /// routes.
+    async fn written_leaves(&self, accesses: &AccessSet) -> Result<Vec<ObjectPath>, TransError> {
+        let keys = accesses
+            .final_writes()
+            .iter()
+            .map(|write| (write.key().clone(), ()))
+            .collect::<Vec<_>>();
+        // A stale route only changes for which limits the identity waits, so a
+        // stale result can only delay work.
+        let groups = self
+            .router
+            .route_keys_checking_leaf(keys, Requirement::ANY)
+            .await?;
+        Ok(groups.iter().map(|group| group.path().clone()).collect())
     }
 
     /// Publishes current states and tombstones and releases this
@@ -1706,7 +1739,8 @@ impl KeyLocker {
         // finalizes — real progress. The leaf waits for a lock holder from the
         // first wait until it is locked: a wait for the next holder after a
         // poll is the same wait.
-        let wait = self.tmon.holder_wait().of(id).reporting(&self.waits);
+        let waits = self.waits.on_leaf(&group.path);
+        let wait = self.tmon.holder_wait().of(id).reporting(&waits);
         loop {
             let operation = AcquireOperation {
                 id: *id,

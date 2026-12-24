@@ -1167,21 +1167,32 @@ impl Algo {
     /// keeps its lock admission, also in a locked replay, because admitted
     /// transactions can wait for its locks.
     ///
-    /// Only a transaction that waited for a lock holder before waits for a
-    /// lock admission within the admission limit. Other transactions get one
-    /// at once, so a transaction that does not conflict is not held back by
-    /// hot keys of the same instance.
+    /// Each new identity waits for a lock admission of the leaves that it
+    /// writes, which only hot leaves limit (ADR-130). Then only a transaction
+    /// that waited for a lock holder before waits for a lock admission within
+    /// the admission limit of the instance. Other transactions get one
+    /// at once. So a transaction that writes no hot leaf and does not conflict
+    /// is not held back by hot keys of the same instance.
     async fn engage(&self, tx: &mut Handle) -> bool {
         if tx.needs_abort() {
             return false;
         }
+        let leaves = {
+            let _phase = probe::time!("tx.leaf_admission");
+            self.locker.admit_leaves(&tx.id, &tx.accesses).await
+        };
         let admission = if tx.waited_for_holder {
             let _phase = probe::time!("tx.lock_admission");
             self.locker.admit(&tx.id).await
         } else {
             self.locker.admit_outside_limit(&tx.id)
         };
-        tx.engage(admission);
+        tx.engage(match leaves {
+            Ok(leaves) => admission.with_leaves(leaves),
+            // The lock acquisition routes the keys again, and reports the
+            // error if it remains.
+            Err(_) => admission,
+        });
         true
     }
 

@@ -1,0 +1,48 @@
+# Writers of hot keys and writers of cold keys on one database instance. The hot
+# writers read and write 1 or 10 random keys of a hot subset, so they wait for
+# each other. The cold writers read and write 10 random keys of a large pool, so
+# they seldom conflict, and hot keys must not hold them back.
+tags = ["extra", "area/contention"]
+include = ["../configs/workers.toml"]
+
+# Random keys "0000" to "1999", about 30 leaves.
+[pools.hot]
+keys = 2000
+
+[pools.cold]
+keys = 20000
+
+[shapes.hot-single]
+kind = "read-modify-write"
+pool = "hot"
+source = "pool"
+keys = 1
+
+[shapes.hot-many]
+kind = "read-modify-write"
+pool = "hot"
+source = "pool"
+keys = 10
+
+[shapes.cold-many]
+kind = "read-modify-write"
+pool = "cold"
+source = "pool"
+keys = 10
+
+[workloads.hot-cold.groups.all]
+instances = 1
+shapes = { hot-single = "cell", hot-many = "cell", cold-many = 10 }
+
+[cell]
+workload = "hot-cold"
+databases = 1
+collections = 1
+
+[cell.measure]
+until = "duration"
+duration = "30s"
+
+[[axes]]
+path = "cell.workers"
+values = [50, 200]

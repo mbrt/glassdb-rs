@@ -9,6 +9,93 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-24: the first passes on hot leaves need a limit
+
+Status: accepted
+([ADR-130](../../docs/adr/130-writers-of-a-hot-leaf-wait-in-their-first-pass.md)).
+Under ADR-125, `mixed` of `crossed-hot-keys` with 1 shared key commits half as
+often as `writers`. There were two causes. In virtual time, transactions had
+equal priorities, so two of them that waited for each other stayed blocked until
+the deadlock timeout. In both time modes, the first passes had no admission
+limit. With strictly increasing start times and an admission limit for each hot
+leaf, `mixed` commits as often as `writers`.
+
+### Setup
+
+The base is `4247147`. All runs used the memory backend with
+`--delays=s3 --prefix-depth=3`, in virtual time unless a table says otherwise.
+An environment variable selected the variant in a prototype:
+
+- **Order:** the base, with a different start time for each transaction of an
+  instance.
+- **Every pass:** the order, and the instance limit on every pass.
+- **Leaf only:** the order, and a limit for each hot leaf that a transaction
+  writes, in place of the instance limit.
+- **Leaf, readers too:** the same, but a transaction also counts on the leaves
+  that it only reads.
+
+**Final** is the code of ADR-130, which has both limits. The hot and cold load
+is `hot-cold-keys` with 200 workers.
+
+### Equal priorities
+
+A log of `mixed` with 1 shared key showed 18 workers that started at the same
+virtual instant. One held the hot key and waited for the shared key, and another
+held the shared key and waited for the hot key. Neither had priority, so all 18
+waited until the deadlock timeout of 5 s. Workers that wait for the same commit
+also start their next transactions at the same instant.
+
+In real time, starts at the same nanosecond are rare. One run of `mixed` with 1
+shared key gave 137 commits for the base and 121 for the order, but 205 and 206
+with the limit of each leaf, with and without the order. So measurements of
+lock waits in virtual time before this change show longer tails than real time.
+
+### Results
+
+`crossed-hot-keys`, transactions per second, over 6 to 8 runs:
+
+| Variant | `writers`, 1 | `mixed`, 1 | `writers`, 100 | `mixed`, 100 |
+| --- | --: | --: | --: | --: |
+| Base | 11.1–11.2 | 5.1–6.0 | 9.8–10.7 | 18.1–20.6 |
+| Order | 11.1–11.2 | 6.8–7.5 | 9.5–10.5 | 18.9–20.7 |
+| Leaf only | 11.1–11.2 | 10.9–11.2 | 11.1–11.3 | 19.0–20.6 |
+| Final | 11.1–11.2 | 10.8–11.2 | 11.0–11.3 | 18.2–20.4 |
+
+The limit on readers too, without the order, gave 14 to 16 for `mixed` with 100
+keys. The limit on every pass, with the order, gave 13.6 to 16.6.
+
+`hot-cold-keys`, commits in 30 s:
+
+| Variant | Runs | `hot-single` | `hot-many` | `hot-many` p99 | `cold-many` |
+| --- | --: | --: | --: | --: | --: |
+| Base | 3 | 27,103–29,806 | 1,272–1,464 | 18.5–21.8 s | 2,781–2,788 |
+| Order | 3 | 33,422–35,423 | 1,996–2,114 | 7.0–7.9 s | 2,776 (1 run) |
+| Every pass | 1 | 16,207 | 1,781 | 5.3 s | 93 |
+| Leaf only | 2 | 16,610–16,726 | 1,883–1,886 | 6.0–6.2 s | 2,770–2,787 |
+| Final | 3 | 28,273–29,701 | 2,085–2,151 | 6.2–7.3 s | 2,771–2,783 |
+
+- Most of the shorter tail of `hot-many` comes from the order. The limit of each
+  leaf brings the throughput of the crossed keys.
+- Against the order alone, the limit of each leaf costs `hot-single` about 16% of
+  its commits. Against the base, `hot-single` does not lose.
+- Without the instance limit, more identities hold locks in total. The direct
+  commits of `hot-single` then meet more holders and commit about 40% less often.
+
+### Foreign probes
+
+The probes of `true-contention` in `foreign-hot-keys` run one worker of each
+shape on another instance, so they vary much between runs. Medians of the commits
+in 30 s, with 200 workers, and the ranges in parentheses:
+
+| Shape | Base, 13 runs | Order, 7 runs | Final, 12 runs |
+| --- | --: | --: | --: |
+| 1-key probe | 406 (213–541) | 369 (337–527) | 353 (154–562) |
+| 10-key probe | 246 (15–389) | 184 (109–334) | 223 (117–383) |
+| Load of the other instance | 16,664 | 23,226 | 20,097 |
+
+The ranges overlap, so the lower medians are not conclusive. The load commits
+more often, so the probes meet more writers. @FW@
+
 ## 2026-12-24: a shared floor between stale views saves little memory
 
 Status: rejected. When the floor of a stale view must move, it can move to the
