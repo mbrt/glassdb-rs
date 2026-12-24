@@ -101,11 +101,13 @@ fn each_barrier_capture_names_its_kind() {
     );
 }
 
-/// The files that write nodes outside the leaf coordinator round. Each one
-/// has a proof that it is the only writer: a structural gate, a fenced
-/// revision, a new node, or a reclaimable collection.
+/// The files that write nodes outside the shared CAS of a leaf coordinator
+/// round. Each one has a proof that it is the only writer: a structural gate, a
+/// fenced revision, a new node, a reclaimable collection, or a coordinator
+/// round without other members (ADR-128).
 const DIRECT_NODE_WRITERS: &[&str] = &[
     "crates/glassdb-trans/src/collections/lifecycle.rs",
+    "crates/glassdb-trans/src/leaf_coord/owned_leaf.rs",
     "crates/glassdb-trans/src/structural/merge.rs",
     "crates/glassdb-trans/src/structural/nodes.rs",
     "crates/glassdb-trans/src/structural/recovery.rs",
