@@ -13,10 +13,10 @@
 //! and each identity after one that did not wait, gets a lock admission of the
 //! instance at once, outside the limit. So a transaction that does not
 //! conflict, and that writes no hot leaf, never waits for a lock admission,
-//! also when hot keys of the same instance keep the limit low. A lock admission outside the limit does not count in the limit or in
-//! its waiting share: the waits of first passes on hot keys would keep the
-//! share high, and the limit would then hold back the transactions that need
-//! it.
+//! also when hot keys of the same instance keep the limit low. A lock admission
+//! outside the limit does not count in the limit or in its waiting share: the
+//! waits of first passes on hot keys would keep the share high, and the limit
+//! would then hold back the transactions that need it.
 //!
 //! A limit adapts to the share of admitted transactions within the limit
 //! that wait for a lock, as a congestion window does: it shrinks
@@ -397,7 +397,9 @@ impl Drop for Waiter {
         let mut state = self.state.lock().unwrap();
         state.queue.retain(|queued| queued.id != self.id);
         drop(state);
-        // The lock admission can arrive before the cancellation.
+        // The lock admission can arrive before the cancellation. A later one
+        // must fail, so that the limit does not count it as received.
+        self.receiver.close();
         if let Ok(mut admission) = self.receiver.try_recv() {
             admission.fits_limit = false;
         }
@@ -468,11 +470,7 @@ mod tests {
     #[test]
     fn admits_the_oldest_queued_transaction_first() {
         let admission = AdmissionLimit::new();
-        // Exactly the free lock admissions, so that no dropped waiter stays in the
-        // queue before the two below.
-        let mut admitted: Vec<_> = (0..INITIAL_LIMIT as u64)
-            .map(|i| admission.admit(tx(i)).now_or_never().unwrap())
-            .collect();
+        let mut admitted = admit_all_free(&admission);
         // A share of waits between the two ratios grows the limit by less than
         // one lock admission, so the completion below makes room for one waiter.
         let waits = 2;

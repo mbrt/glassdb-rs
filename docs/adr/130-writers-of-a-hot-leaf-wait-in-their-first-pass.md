@@ -56,8 +56,8 @@ in the first pass of its transaction.
 - The longest latencies stay above those of a limit on every pass, because a
   transaction that waited before still also waits for the instance limit.
 - A transaction body that awaits another transaction of the same instance can
-  block forever, when both write the same hot leaf. Transaction bodies must not
-  do that.
+  block forever, when both need the same limit. Transaction bodies must not do
+  that.
 - A writer of a key with no conflict waits when the key is in a hot leaf.
 - The limit does not see the writers of other instances. It only sees the waits
   that they cause.

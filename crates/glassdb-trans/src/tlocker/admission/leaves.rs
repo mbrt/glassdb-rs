@@ -288,7 +288,9 @@ impl Drop for Waiter {
     fn drop(&mut self) {
         let taken = self.state.lock().unwrap().dequeue(&self.id);
         send_admissions(&self.state, taken);
-        // The leaf admission can arrive before the cancellation.
+        // The leaf admission can arrive before the cancellation. A later one
+        // must fail, so that the limits do not count it as received.
+        self.receiver.close();
         if let Ok(mut admission) = self.receiver.try_recv() {
             admission.received = false;
         }
