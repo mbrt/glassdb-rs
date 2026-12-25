@@ -408,8 +408,8 @@ impl Database {
     /// A full GC lists every transaction record of the database once and checks
     /// each one with the same safety rules as background GC, with at most
     /// `parallelism` checks at the same time. It does not wait for records
-    /// inside their safety horizon: the report counts them as deferred and
-    /// gives the time until the first one becomes eligible. To remove all
+    /// inside their retention period: the report counts them as deferred and
+    /// gives the time after which a check of the first one can succeed. To remove all
     /// garbage of a finished load, call it again until the report has no
     /// deferred records and no records with reclaimed effects.
     ///

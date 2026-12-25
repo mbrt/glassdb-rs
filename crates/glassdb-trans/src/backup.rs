@@ -230,7 +230,7 @@ impl Backups {
         if self.copy_in_progress().await? {
             return Err(TransError::BackupInProgress);
         }
-        let copy = TxId::new_at(rt::system_now());
+        let copy = TxId::new_at(rt::WallTime::now());
         let mut retirement = Retirement {
             backups: self.clone(),
             copy,
@@ -399,7 +399,7 @@ impl Backups {
         copy: &TxId,
         slot: &Mutex<Option<TxId>>,
     ) -> Result<(MarkIds, Duration), TransError> {
-        let instant = TxId::new_at(rt::system_now());
+        let instant = TxId::new_at(rt::WallTime::now());
         *slot.lock().unwrap() = Some(instant);
         let ids = MarkIds {
             instant,

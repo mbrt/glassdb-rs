@@ -290,7 +290,7 @@ async fn a_younger_worker_gets_the_gate_after_an_abandoned_worker_abort_fails() 
         "no write failed while the abort ran"
     );
 
-    let younger = TxId::new_at(rt::system_now());
+    let younger = TxId::new_at(rt::WallTime::now());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let acquired = nodes
@@ -1843,7 +1843,7 @@ async fn split_wounds_a_younger_entry_holder_and_lands() {
     let s = store();
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
-    let younger = TxId::new_at(rt::system_now() + Duration::from_secs(1));
+    let younger = TxId::new_at(rt::WallTime::from_now(Duration::from_secs(1)));
     mon.begin_tx(&younger);
     s.store_node(
         COLL,
@@ -2061,7 +2061,7 @@ async fn split_defers_to_an_older_membership_reader_then_lands() {
     let s = store();
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&s, &bg, tiny());
-    let older = TxId::new_at(rt::system_now() - Duration::from_secs(1));
+    let older = TxId::new_at(rt::WallTime::ago(Duration::from_secs(1)));
     mon.begin_tx(&older);
     s.store_node(
         COLL,

@@ -6,9 +6,9 @@
 
 use std::array::TryFromSliceError;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use glassdb_concurr::entropy::fill_bytes;
+use glassdb_concurr::rt::WallTime;
 
 use crate::base64;
 
@@ -245,22 +245,16 @@ impl TxId {
 
     /// Builds a transaction identity from a random prefix and an explicit instant,
     /// whose UnixNano timestamp determines the wound-wait priority. The caller
-    /// supplies the instant (typically the monitor's clock), so the `data` crate
-    /// never sources time itself. Instants at or before the Unix epoch saturate
-    /// to priority zero (the highest priority).
-    pub fn new_at(t: SystemTime) -> Self {
-        let unix_nanos = t
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        Self::with_random_prefix(unix_nanos)
+    /// supplies the instant, so the `data` crate never sources time itself.
+    pub fn new_at(t: WallTime) -> Self {
+        Self::with_random_prefix(t.unix_nanos())
     }
 
     /// Returns the instant of the wound-wait priority of the identity: the
     /// start of the transaction, which a renewed identity keeps. For an
     /// identity from [`TxId::new_random`], the instant is random.
-    pub fn started_at(&self) -> SystemTime {
-        UNIX_EPOCH + std::time::Duration::from_nanos(self.priority())
+    pub fn started_at(&self) -> WallTime {
+        WallTime::from_unix_nanos(self.priority())
     }
 
     /// Builds a transaction identity from an explicit timestamp and random prefix.
@@ -281,6 +275,14 @@ impl TxId {
     /// partition.
     pub fn renew(&self) -> Self {
         Self::with_random_prefix(self.priority())
+    }
+
+    /// Returns the wound-wait priority (the big-endian UnixNano timestamp
+    /// suffix). A lower number is a higher priority.
+    pub fn priority(&self) -> u64 {
+        let mut ts = [0; ID_BYTES - TX_ID_TS_OFF];
+        ts.copy_from_slice(&self.0[TX_ID_TS_OFF..]);
+        u64::from_be_bytes(ts)
     }
 
     /// Reports whether `self` has strictly higher priority than `other`, i.e. it
@@ -312,14 +314,6 @@ impl TxId {
         fill_bytes(&mut bytes[..TX_ID_TS_OFF]);
         bytes[TX_ID_TS_OFF..].copy_from_slice(&unix_nanos.to_be_bytes());
         Self(bytes)
-    }
-
-    /// Returns the wound-wait priority (the big-endian UnixNano timestamp
-    /// suffix).
-    fn priority(&self) -> u64 {
-        let mut ts = [0; ID_BYTES - TX_ID_TS_OFF];
-        ts.copy_from_slice(&self.0[TX_ID_TS_OFF..]);
-        u64::from_be_bytes(ts)
     }
 }
 
@@ -427,7 +421,7 @@ mod tests {
     #[tokio::test]
     async fn new_at_layout() {
         let nanos = 1_700_000_000_000_000_000u64;
-        let id = TxId::new_at(UNIX_EPOCH + std::time::Duration::from_nanos(nanos));
+        let id = TxId::new_at(WallTime::from_unix_nanos(nanos));
         assert_eq!(id.priority(), nanos);
     }
 
@@ -473,7 +467,7 @@ mod tests {
 
     #[tokio::test]
     async fn renew_preserves_priority() {
-        let orig = TxId::new_at(UNIX_EPOCH + std::time::Duration::from_nanos(123_456_789_000));
+        let orig = TxId::new_at(WallTime::from_unix_nanos(123_456_789_000));
         let renewed = orig.renew();
         assert_eq!(orig.priority(), renewed.priority());
         assert_ne!(orig, renewed);

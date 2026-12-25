@@ -30,7 +30,7 @@ use glassdb_storage::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 struct UnexpectedTopologySettler;
 
@@ -96,10 +96,6 @@ fn root_path() -> ObjectPath {
     ObjectPath::TreeRoot {
         collection: collection(),
     }
-}
-
-fn base() -> SystemTime {
-    rt::system_now()
 }
 
 // Comfortably past the 45s (timeout + skew) safety horizon.
@@ -460,7 +456,7 @@ async fn lookup_entry(ctx: &Ctx, key: &[u8]) -> Option<LeafEntry> {
 fn committed(id: TxId, offset: Duration, writes: &[&[u8]], locks: &[&[u8]]) -> TxRecord {
     TxRecord {
         id,
-        timestamp: Some(base() - offset),
+        timestamp: Some(rt::WallTime::ago(offset)),
         status: TxCommitStatus::Committed,
         writes: writes
             .iter()
@@ -533,6 +529,23 @@ async fn check_candidate(gc: &Gc, tid: &TxId) -> Result<GcOutcome, TransError> {
         GcEligibility::Missing => Ok(GcOutcome::Missing),
         GcEligibility::Checked(outcome) => Ok(outcome),
     }
+}
+
+// A record from a clock that is far ahead must not wait for its own time.
+#[tokio::test(start_paused = true)]
+async fn gc_defers_a_record_from_the_future_by_one_retention_period() {
+    let ctx = new_ctx().await;
+    let id = tx(1);
+    let mut record = committed(id, Duration::ZERO, &[], &[]);
+    record.timestamp = Some(rt::WallTime::from_now(PAST_HORIZON));
+    ctx.tx_records.set(&record).await.unwrap();
+
+    let retention = ctx.mon.protocol_timing().retention_period();
+    assert!(retention < PAST_HORIZON);
+    assert!(matches!(
+        check_candidate(&ctx.gc, &id).await,
+        Ok(GcOutcome::Deferred(delay)) if delay == retention
+    ));
 }
 
 async fn wait_for_hint_deadline(ctx: &Ctx) {
@@ -960,7 +973,7 @@ async fn committed_references_in_a_reclaimed_collection_are_absent() {
     let missing = CollectionAddress::new("db", CollectionId::from_bytes([9; 16]));
     let key = LogicalKey::new(missing, b"k");
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
-    record.timestamp = Some(base() - PAST_HORIZON);
+    record.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     record.writes.push(TxWrite {
         key: key.clone(),
         value: Arc::from(&b"v"[..]),
@@ -3308,7 +3321,7 @@ async fn pending_and_wounded_candidates_only_read_their_records() {
         let ctx = new_ctx_with(Arc::new(backend)).await;
         let id = tx(1);
         let mut record = TxRecord::new(id, status);
-        record.timestamp = Some(base() - age);
+        record.timestamp = Some(rt::WallTime::ago(age));
         record.locks = vec![write_lock(b"k")];
         ctx.tx_records.set(&record).await.unwrap();
         store_entry(&ctx, b"k", locked_entry(b"k", &id)).await;
@@ -3364,7 +3377,7 @@ async fn lock_acquisition_resolves_a_wound_that_gc_leaves_alone() {
     let ctx = new_ctx().await;
     let wounded = tx(1);
     let mut record = TxRecord::new(wounded, TxCommitStatus::BlindWounded);
-    record.timestamp = Some(base() - PAST_HORIZON);
+    record.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     record.locks = vec![write_lock(b"k")];
     ctx.tx_records.set(&record).await.unwrap();
     store_entry(&ctx, b"k", locked_entry(b"k", &wounded)).await;
@@ -3417,7 +3430,7 @@ async fn recent_aborted_tombstone_is_kept() {
     let ctx = new_ctx().await;
     let t = tx(1);
     let mut record = TxRecord::new(t, TxCommitStatus::Aborted);
-    record.timestamp = Some(base());
+    record.timestamp = Some(rt::WallTime::now());
     record.locks = vec![write_lock(b"k")];
     ctx.tx_records.set(&record).await.unwrap();
     store_entry(&ctx, b"k", locked_entry(b"k", &t)).await;
@@ -3437,7 +3450,7 @@ async fn expired_aborted_prunes_locks_and_is_deleted() {
     let ctx = new_ctx().await;
     let t = tx(1);
     let mut record = TxRecord::new(t, TxCommitStatus::Aborted);
-    record.timestamp = Some(base() - PAST_HORIZON);
+    record.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     record.locks = vec![write_lock(b"k")];
     ctx.tx_records.set(&record).await.unwrap();
     store_entry(&ctx, b"k", locked_entry(b"k", &t)).await;
@@ -3498,7 +3511,7 @@ async fn gc_release_merges_into_live_acquire_round() {
     assert!(ctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 
     let mut dead_record = TxRecord::new(dead, TxCommitStatus::Aborted);
-    dead_record.timestamp = Some(base() - PAST_HORIZON);
+    dead_record.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     dead_record.locks = vec![write_lock(&ka)];
     ctx.tx_records.set(&dead_record).await.unwrap();
 
@@ -3915,7 +3928,7 @@ async fn reference_checks_follow_candidate_filtering() {
     record.status = TxCommitStatus::Committed;
     // Native paused time does not advance wall time. The old timestamp stands
     // for a filter delayed until after this commit's safety horizon.
-    record.timestamp = Some(base() - PAST_HORIZON);
+    record.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     let pending = peer.tx_records.get_at(&id, Requirement::ANY).await.unwrap();
     peer.tx_records.set_if(&record, &pending).await.unwrap();
     resume.notify_one();
@@ -4025,7 +4038,7 @@ async fn a_barrier_follows_the_status_read_that_it_serves() {
     edit.set_entries(LeafBody::from_entries(entries.into_values()));
     assert!(peer.nodes.commit_leaf(edit).await.unwrap().is_applied());
     record.status = TxCommitStatus::Committed;
-    record.timestamp = Some(base() - PAST_HORIZON);
+    record.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     let pending = peer
         .tx_records
         .get_at(&late, Requirement::ANY)
@@ -4685,7 +4698,7 @@ async fn gc_releases_the_listed_locks_of_an_expired_wound() {
     // owner holds a fresh lease.
     for (id, age) in [(expired, PAST_HORIZON), (live, Duration::ZERO)] {
         let mut pending = TxRecord::new(id, TxCommitStatus::Pending);
-        pending.timestamp = Some(base() - age);
+        pending.timestamp = Some(rt::WallTime::ago(age));
         pending.locks = vec![write_lock(b"k")];
         ctx.tx_records.set(&pending).await.unwrap();
     }
@@ -4750,7 +4763,7 @@ async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
         .unwrap();
     store_entry(&ctx, b"k", writer_entry(b"k", &new)).await;
     let mut pending = TxRecord::new(copy, TxCommitStatus::Pending);
-    pending.timestamp = Some(base());
+    pending.timestamp = Some(rt::WallTime::now());
     ctx.tx_records.set(&pending).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();
     ctx.registry
@@ -4771,7 +4784,7 @@ async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
         .await
         .unwrap();
     let mut aborted = TxRecord::new(copy, TxCommitStatus::Aborted);
-    aborted.timestamp = Some(base());
+    aborted.timestamp = Some(rt::WallTime::now());
     ctx.tx_records.set_if(&aborted, &observed).await.unwrap();
     check_candidate(&ctx.gc, &old).await.unwrap();
     assert!(
@@ -4800,7 +4813,7 @@ async fn gc_keeps_the_records_of_a_listed_backup() {
     committed_instant.backup_copy = Some(copy);
     ctx.tx_records.set(&committed_instant).await.unwrap();
     let mut aborted_copy = TxRecord::new(copy, TxCommitStatus::Aborted);
-    aborted_copy.timestamp = Some(base() - PAST_HORIZON);
+    aborted_copy.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
     aborted_copy.backup_copy = Some(copy);
     ctx.tx_records.set(&aborted_copy).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();

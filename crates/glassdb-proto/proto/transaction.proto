@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package glassdb;
 
-import "google/protobuf/timestamp.proto";
-
 message TransactionRecord {
     enum Status {
         DEFAULT = 0;
@@ -17,7 +15,8 @@ message TransactionRecord {
         BLIND_WOUNDED = 5;
     }
 
-    google.protobuf.Timestamp timestamp = 1;
+    // The last update of the record, in nanoseconds since the Unix epoch.
+    fixed64 timestamp_unix_nanos = 1;
     Status status = 2;
     repeated CollectionWrites writes = 3;
     repeated CollectionChange collection_changes = 4;
@@ -328,8 +327,9 @@ message YieldRequests {
 message YieldRequest {
     // A random token of the database instance that asks the others to yield.
     fixed64 instance = 1;
-    // The request has no effect after this time.
-    google.protobuf.Timestamp expires_at = 2;
+    // When the instance wrote the request, in nanoseconds since the Unix epoch.
+    // The request lasts for a fixed time after it.
+    fixed64 requested_at_unix_nanos = 2;
     // The time between two coordinator rounds of one leaf that the instance
     // asks for, in microseconds.
     uint64 gap_micros = 3;

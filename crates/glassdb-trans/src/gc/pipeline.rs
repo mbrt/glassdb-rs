@@ -27,8 +27,7 @@ const MAX_EPOCH_WAIT: Duration = Duration::from_secs(1);
 /// epoch. The wait delays the deletion of the record, so it is short compared to
 /// the retention period of `timing`.
 pub(super) fn epoch_wait(timing: ProtocolTiming) -> Duration {
-    let retention_period = timing.pending_timeout() + timing.max_clock_skew();
-    MAX_EPOCH_WAIT.min(retention_period / 16)
+    MAX_EPOCH_WAIT.min(timing.retention_period() / 16)
 }
 
 type StatusRead = BoxFuture<'static, (TxId, Result<GcEligibility, TransError>)>;

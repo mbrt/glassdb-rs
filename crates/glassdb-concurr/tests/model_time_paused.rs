@@ -44,7 +44,7 @@ async fn paused_model_time_gives_each_wall_time_once() {
     install_paused_model_time();
 
     let instant = rt::Instant::now();
-    let times: Vec<_> = (0..3).map(|_| rt::system_now()).collect();
+    let times: Vec<_> = (0..3).map(|_| rt::WallTime::now().unix_nanos()).collect();
 
     assert_eq!(instant.elapsed(), Duration::ZERO);
     assert!(times.is_sorted_by(|a, b| a < b));

@@ -16,15 +16,12 @@ async fn accelerated_time_is_coherent_and_immutable() {
 
     let runtime_start = tokio::time::Instant::now();
     let model_start = rt::Instant::now();
-    let system_start = rt::system_now();
+    let wall_start = rt::WallTime::now();
     rt::sleep(Duration::from_secs(5)).await;
 
     assert_eq!(runtime_start.elapsed(), Duration::from_secs(1));
     assert_eq!(model_start.elapsed(), Duration::from_secs(5));
-    assert_eq!(
-        rt::system_now().duration_since(system_start).unwrap(),
-        Duration::from_secs(5)
-    );
+    assert_eq!(wall_start.likely_age(), Duration::from_secs(5));
 
     let runtime_start = tokio::time::Instant::now();
     assert_eq!(

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use super::*;
 use crate::structural::contention::Contention;
@@ -7,12 +7,7 @@ use crate::structural::contention::Contention;
 // A writer that started `age` before now, told apart from the others by
 // `name`.
 fn writer(name: u8, age: Duration) -> TxId {
-    let started = rt::system_now() - age;
-    let nanos = started
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    TxId::with_priority(nanos, &[name])
+    TxId::with_priority(rt::WallTime::ago(age).unix_nanos(), &[name])
 }
 
 fn recent(name: u8) -> TxId {
@@ -140,10 +135,7 @@ async fn the_split_moves_away_the_side_with_more_keys() {
     let (contention, mon, _bg) = contention();
     let node = leaf(&mon, "FFFLFFFF");
 
-    assert_eq!(
-        contention.split_key(&node, &key(3), rt::system_now()),
-        Some(key(4))
-    );
+    assert_eq!(contention.split_key(&node, &key(3)), Some(key(4)));
 }
 
 // Keys without a live value of a recent writer stay with the contended key, so
@@ -153,10 +145,7 @@ async fn keys_without_a_recent_writer_stay_with_the_contended_key() {
     let (contention, mon, _bg) = contention();
     let node = leaf(&mon, "FLoTFF");
 
-    assert_eq!(
-        contention.split_key(&node, &key(1), rt::system_now()),
-        Some(key(4))
-    );
+    assert_eq!(contention.split_key(&node, &key(1)), Some(key(4)));
 }
 
 // The local writer of k03 wrote k05 too, so a split at k04 divides its write
@@ -166,10 +155,7 @@ async fn the_split_prefers_an_edge_that_divides_no_write_span() {
     let (contention, mon, _bg) = contention();
     let node = leaf(&mon, "FFFSFSFF");
 
-    assert_eq!(
-        contention.split_key(&node, &key(3), rt::system_now()),
-        Some(key(3))
-    );
+    assert_eq!(contention.split_key(&node, &key(3)), Some(key(3)));
 }
 
 // The local writer of k02 wrote k00 and k05 too, so both edges of the run
@@ -180,10 +166,7 @@ async fn a_write_span_does_not_stop_the_split() {
     let (contention, mon, _bg) = contention();
     let node = leaf(&mon, "SFSFFS");
 
-    assert_eq!(
-        contention.split_key(&node, &key(2), rt::system_now()),
-        Some(key(3))
-    );
+    assert_eq!(contention.split_key(&node, &key(2)), Some(key(3)));
 }
 
 // Regression: a database instance that loses every leaf CAS on its key from
@@ -194,10 +177,7 @@ async fn a_contended_key_that_another_database_instance_wrote_last_splits_away()
     let (contention, mon, _bg) = contention();
     let node = leaf(&mon, "FFFF");
 
-    assert_eq!(
-        contention.split_key(&node, &key(1), rt::system_now()),
-        Some(key(2))
-    );
+    assert_eq!(contention.split_key(&node, &key(1)), Some(key(2)));
 }
 
 // When no other database instance wrote the leaf recently, the key is already
@@ -207,7 +187,7 @@ async fn a_leaf_of_local_keys_does_not_split() {
     let (contention, mon, _bg) = contention();
     let node = leaf(&mon, "oLL");
 
-    assert_eq!(contention.split_key(&node, &key(1), rt::system_now()), None);
+    assert_eq!(contention.split_key(&node, &key(1)), None);
 }
 
 // The leaf of a contended key, and its neighbor that another database instance
@@ -217,7 +197,7 @@ async fn a_merge_into_a_leaf_of_another_database_instance_waits() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "L", "F");
 
-    assert!(contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(contention.keeps_apart(&left, &right));
 }
 
 // Regression: a merge request can be stale. This database instance asked for
@@ -229,7 +209,7 @@ async fn a_merge_of_a_leaf_of_another_database_instance_waits() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "F", "L");
 
-    assert!(contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(contention.keeps_apart(&left, &right));
 }
 
 // A database instance that writes neither leaf leaves the merge to their
@@ -239,7 +219,7 @@ async fn a_database_instance_that_writes_neither_leaf_does_not_merge_them() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "F", "F");
 
-    assert!(contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(contention.keeps_apart(&left, &right));
 }
 
 // A database instance that writes both leaves alone merges them.
@@ -248,7 +228,7 @@ async fn a_database_instance_that_writes_both_leaves_alone_merges_them() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "L", "LoL");
 
-    assert!(!contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(!contention.keeps_apart(&left, &right));
 }
 
 // Regression: this database instance writes both leaves, but another database
@@ -260,7 +240,7 @@ async fn a_merge_into_a_leaf_that_another_database_instance_writes_too_waits() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "L", "FL");
 
-    assert!(contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(contention.keeps_apart(&left, &right));
 }
 
 // The foreign writer can be in the left leaf too.
@@ -269,7 +249,7 @@ async fn a_merge_of_a_leaf_that_another_database_instance_writes_too_waits() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "LF", "L");
 
-    assert!(contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(contention.keeps_apart(&left, &right));
 }
 
 // A merge with a leaf that has no live value of a recent writer cannot put the
@@ -280,7 +260,7 @@ async fn a_merge_with_a_leaf_without_recent_writers_goes_ahead() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "F", "o");
 
-    assert!(!contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(!contention.keeps_apart(&left, &right));
 }
 
 // Tombstones hold no key apart, so the leaf of keys that another database
@@ -290,5 +270,5 @@ async fn tombstones_do_not_keep_leaves_apart() {
     let (contention, mon, _bg) = contention();
     let (left, right) = pair(&mon, "F", "TT");
 
-    assert!(!contention.keeps_apart(&left, &right, rt::system_now()));
+    assert!(!contention.keeps_apart(&left, &right));
 }

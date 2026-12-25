@@ -269,7 +269,7 @@ authority. Those facts drive the comparison:
 
 - **Current — Good.** Simulation harnesses call
   `exec::{block_on_with, TapeScheduler, PctScheduler}` to configure runs;
-  engine code calls `rt::{spawn, sleep, Instant, system_now}` for in-run
+  engine code calls `rt::{spawn, sleep, Instant, WallTime}` for in-run
   services, while entropy callers use the separate entropy facade. The runtime
   seam is enforced by a test. Tests run the _real_ engine suite under
   `--cfg sim`; library users see nothing. Faults are ordinary `Backend`

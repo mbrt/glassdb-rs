@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{
     CollectionAddress, CollectionName, ID_BYTES, LeafRef, LogicalKey, ObjectPath, TxId,
 };
@@ -12,7 +13,6 @@ use crate::cached_store::{Codec, NoParts};
 use crate::error::StorageError;
 use crate::lock::{LockType, lock_type_from_proto as parse_lock_type, lock_type_to_proto};
 use crate::wire_id::{decode_id, decode_optional_id};
-use crate::wire_time::{proto_ts_to_system, system_to_proto_ts};
 
 /// Canonical protobuf codec for transaction-record objects.
 pub(crate) struct TxRecordCodec;
@@ -57,7 +57,7 @@ impl TxRecordCodec {
 
         let status = encode_status(record.status);
         let encoded = pb::TransactionRecord {
-            timestamp: Some(system_to_proto_ts(timestamp)),
+            timestamp_unix_nanos: timestamp.unix_nanos(),
             status: status as i32,
             writes: collection_writes.into_values().collect(),
             collection_changes,
@@ -93,7 +93,7 @@ impl TxRecordCodec {
 
         Ok(TxRecord {
             id: *id,
-            timestamp: encoded.timestamp.map(proto_ts_to_system),
+            timestamp: Some(WallTime::from_unix_nanos(encoded.timestamp_unix_nanos)),
             status,
             writes,
             locks,
@@ -518,8 +518,6 @@ fn validate_database_membership(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
     use glassdb_data::{CollectionId, MAX_COLLECTION_NAME_BYTES, NodeId};
 
     use super::*;
@@ -534,7 +532,7 @@ mod tests {
 
     fn record_with_status(status: TxCommitStatus) -> TxRecord {
         let mut record = TxRecord::new(tx_id(&[1, 2, 3, 4]), status);
-        record.timestamp = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        record.timestamp = Some(WallTime::from_unix_nanos(1_700_000_000_000_000_000));
         record
     }
 
@@ -544,7 +542,7 @@ mod tests {
         let dropped = collection(db_prefix, 3);
         TxRecord {
             id: tx_id(&[1, 2, 3, 4]),
-            timestamp: Some(UNIX_EPOCH + Duration::from_secs(42)),
+            timestamp: Some(WallTime::from_unix_nanos(42)),
             status: TxCommitStatus::Pending,
             writes: vec![
                 TxWrite {
@@ -609,10 +607,7 @@ mod tests {
 
     fn encoded_record() -> pb::TransactionRecord {
         pb::TransactionRecord {
-            timestamp: Some(prost_types::Timestamp {
-                seconds: 42,
-                nanos: 0,
-            }),
+            timestamp_unix_nanos: 42,
             status: pb::transaction_record::Status::Committed as i32,
             writes: Vec::new(),
             collection_changes: Vec::new(),

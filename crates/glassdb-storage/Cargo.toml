@@ -19,7 +19,6 @@ futures = "0.3.32"
 foldhash = "0.2.0"
 hashlink = "0.12.0"
 prost = "0.14.3"
-prost-types = "0.14.3"
 sha2 = "0.10.9"
 thiserror = "2.0.18"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
@@ -34,6 +33,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 criterion = "0.8.2"
+glassdb-concurr = { workspace = true, features = ["test-util"] }
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
 

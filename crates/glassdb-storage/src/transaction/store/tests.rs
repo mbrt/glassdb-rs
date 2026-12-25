@@ -1,6 +1,5 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use crate::Timeline;
 use crate::lock::LockType;
@@ -247,7 +246,7 @@ async fn round_trip() {
     let key = LogicalKey::new(collection.clone(), b"hello");
     let record = TxRecord {
         id,
-        timestamp: Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_000)),
+        timestamp: Some(WallTime::from_unix_nanos(1_700_000_000_000)),
         status: TxCommitStatus::Committed,
         writes: vec![TxWrite {
             key: key.clone(),
@@ -408,7 +407,7 @@ async fn get_returns_record_and_revision() {
     let id = tx_id(&[1, 2, 3, 4]);
     let key = LogicalKey::new(test_collection("db", 1), b"hello");
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
-    record.timestamp = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    record.timestamp = Some(WallTime::from_unix_nanos(1_700_000_000));
     record.writes = vec![TxWrite {
         key,
         value: Arc::from(&b"world"[..]),

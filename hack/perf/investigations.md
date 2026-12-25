@@ -1490,8 +1490,8 @@ take the other path: about 0.1% instead of about 2%. The three runs of all
 
 The `rmw-*-counters` experiments also vary by a few bytes of `writeBytes` in
 each run. The likely cause is that model wall time starts at the real time of
-the process (`rt::system_now`), so encoded timestamps change their length.
-This was not traced. The byte threshold of the report already hides it.
+the process, so encoded timestamps change their length. (Later, the encoding
+of timestamps got a fixed length.) This was not traced. The byte threshold of the report already hides it.
 
 ## 2026-11-20: a stale view that keeps its cut point
 

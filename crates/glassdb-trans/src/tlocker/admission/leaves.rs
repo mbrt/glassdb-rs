@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use glassdb_data::{ObjectPath, TxId};
 use tokio::sync::oneshot;
@@ -79,7 +78,7 @@ struct Leaf {
 
 /// The place of an identity in a queue: by priority, and by its bytes when the
 /// priorities are equal.
-type QueuePlace = (SystemTime, TxId);
+type QueuePlace = (u64, TxId);
 
 struct Queued {
     leaves: Vec<ObjectPath>,
@@ -259,7 +258,7 @@ impl Leaf {
 }
 
 fn place(id: &TxId) -> QueuePlace {
-    (id.started_at(), *id)
+    (id.priority(), *id)
 }
 
 /// Sends the leaf admissions of `taken`. A waiter that is gone gives its leaf

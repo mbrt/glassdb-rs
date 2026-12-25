@@ -6,7 +6,7 @@ use std::future::Future;
 use std::ops::Add;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
@@ -47,16 +47,13 @@ impl Add<Duration> for Instant {
     }
 }
 
-/// The current simulated wall-clock time.
+/// The current simulated wall-clock time, in nanoseconds since the Unix epoch.
 ///
 /// This is a fixed epoch plus virtual time, so persisted timestamps are a pure
 /// function of the seed and schedule and replays are byte-identical.
-pub fn system_now() -> SystemTime {
-    use std::time::UNIX_EPOCH;
-    const SIM_WALL_BASE_SECS: u64 = 1_700_000_000;
-    UNIX_EPOCH
-        + Duration::from_secs(SIM_WALL_BASE_SECS)
-        + Duration::from_nanos(executor::now_nanos())
+pub(super) fn wall_nanos() -> u64 {
+    const SIM_WALL_BASE_NANOS: u64 = 1_700_000_000 * 1_000_000_000;
+    SIM_WALL_BASE_NANOS + executor::now_nanos()
 }
 
 /// Returns one in simulation builds so shard geometry is independent of

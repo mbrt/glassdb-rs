@@ -1,8 +1,9 @@
 //! Typed persistence for the yield requests of a collection (ADR-110).
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{CollectionAddress, ObjectPath};
 use glassdb_proto as pb;
 use prost::Message;
@@ -10,19 +11,33 @@ use prost::Message;
 use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, Observation, TypedCachedStore};
 use crate::error::StorageError;
 use crate::timeline::Requirement;
-use crate::wire_time::{proto_ts_to_system, system_to_proto_ts};
 
 /// The request of one database instance that the other instances yield the
 /// leaves of a collection to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YieldRequest {
     /// A random token of the database instance.
     pub instance: u64,
-    /// The request has no effect after this time.
-    pub expires_at: SystemTime,
+    /// When the instance wrote the request.
+    pub requested_at: WallTime,
     /// The time between two coordinator rounds of one leaf that the instance
     /// asks for.
     pub gap: Duration,
+}
+
+impl YieldRequest {
+    /// How long a request lasts after the instance wrote it.
+    pub const LIFETIME: Duration = Duration::from_secs(5);
+
+    /// Returns how long the request still lasts, or zero when it expired.
+    ///
+    /// The clock of the other instance can be wrong. The result is then wrong
+    /// too, but it is never longer than [`Self::LIFETIME`]. A request from a
+    /// clock ahead of this one starts to expire only when this clock reaches
+    /// its time.
+    pub fn time_left(&self) -> Duration {
+        Self::LIFETIME.saturating_sub(self.requested_at.likely_age())
+    }
 }
 
 /// The yield requests of one collection, at most one for each database
@@ -40,13 +55,13 @@ impl YieldRequests {
     }
 
     /// Returns these requests with `request` in place of the earlier request
-    /// of its instance, and without the requests that expired at `now`.
-    pub fn with(&self, request: YieldRequest, now: SystemTime) -> Self {
+    /// of its instance, and without the requests that expired.
+    pub fn with(&self, request: YieldRequest) -> Self {
         let mut requests: Vec<YieldRequest> = self
             .requests
             .iter()
-            .filter(|old| old.instance != request.instance && old.expires_at > now)
-            .cloned()
+            .filter(|old| old.instance != request.instance && !old.time_left().is_zero())
+            .copied()
             .collect();
         let at = requests.partition_point(|old| old.instance < request.instance);
         requests.insert(at, request);
@@ -60,7 +75,7 @@ impl YieldRequests {
                 .iter()
                 .map(|request| pb::YieldRequest {
                     instance: request.instance,
-                    expires_at: Some(system_to_proto_ts(request.expires_at)),
+                    requested_at_unix_nanos: request.requested_at.unix_nanos(),
                     gap_micros: u64::try_from(request.gap.as_micros()).unwrap_or(u64::MAX),
                 })
                 .collect(),
@@ -74,17 +89,12 @@ impl YieldRequests {
         let mut requests = raw
             .requests
             .into_iter()
-            .map(|request| {
-                let expires_at = request
-                    .expires_at
-                    .ok_or_else(|| StorageError::other("yield request without an expiry"))?;
-                Ok(YieldRequest {
-                    instance: request.instance,
-                    expires_at: proto_ts_to_system(expires_at),
-                    gap: Duration::from_micros(request.gap_micros),
-                })
+            .map(|request| YieldRequest {
+                instance: request.instance,
+                requested_at: WallTime::from_unix_nanos(request.requested_at_unix_nanos),
+                gap: Duration::from_micros(request.gap_micros),
             })
-            .collect::<Result<Vec<_>, StorageError>>()?;
+            .collect::<Vec<_>>();
         requests.sort_by_key(|request| request.instance);
         requests.dedup_by_key(|request| request.instance);
         Ok(Self { requests })
@@ -187,9 +197,8 @@ impl YieldRequestStore {
 
 #[cfg(test)]
 mod tests {
-    use std::time::UNIX_EPOCH;
-
     use glassdb_backend::memory::MemoryBackend;
+    use glassdb_concurr::rt;
 
     use super::*;
     use crate::Timeline;
@@ -208,38 +217,47 @@ mod tests {
         CollectionAddress::root("db")
     }
 
-    fn at(secs: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(secs)
-    }
-
-    fn request(instance: u64, expires_secs: u64) -> YieldRequest {
+    fn request(instance: u64) -> YieldRequest {
         YieldRequest {
             instance,
-            expires_at: at(expires_secs),
+            requested_at: WallTime::now(),
             gap: Duration::from_micros(1500),
         }
     }
 
-    #[test]
-    fn a_request_replaces_the_one_of_its_instance_and_drops_expired_ones() {
-        let requests = YieldRequests::default()
-            .with(request(3, 10), at(0))
-            .with(request(1, 5), at(0))
-            .with(request(2, 20), at(0));
-        assert_eq!(
-            requests.requests(),
-            [request(1, 5), request(2, 20), request(3, 10)]
-        );
+    #[tokio::test(start_paused = true)]
+    async fn a_request_replaces_the_one_of_its_instance_and_drops_expired_ones() {
+        let first = [request(3), request(1)];
+        let requests = YieldRequests::default().with(first[0]).with(first[1]);
+        assert_eq!(requests.requests(), [first[1], first[0]]);
 
-        let requests = requests.with(request(3, 30), at(6));
-        assert_eq!(requests.requests(), [request(2, 20), request(3, 30)]);
+        rt::sleep(YieldRequest::LIFETIME / 2).await;
+        let second = request(2);
+        let requests = requests.with(second);
+        assert_eq!(requests.requests(), [first[1], second, first[0]]);
+
+        rt::sleep(YieldRequest::LIFETIME / 2).await;
+        let renewed = request(3);
+        let requests = requests.with(renewed);
+        assert_eq!(requests.requests(), [second, renewed]);
+    }
+
+    // A read of a request from a clock far ahead of this one must not make the
+    // instance yield for longer than any other request.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_from_the_future_has_at_most_one_lifetime_left() {
+        let ahead = YieldRequest {
+            requested_at: WallTime::from_now(Duration::from_secs(3600)),
+            ..request(1)
+        };
+        assert_eq!(ahead.time_left(), YieldRequest::LIFETIME);
     }
 
     #[test]
     fn requests_round_trip() {
         let requests = YieldRequests::default()
-            .with(request(7, 10), at(0))
-            .with(request(u64::MAX, 11), at(0));
+            .with(request(7))
+            .with(request(u64::MAX));
         assert_eq!(YieldRequests::decode(&requests.encode()).unwrap(), requests);
     }
 
@@ -248,14 +266,14 @@ mod tests {
         let store = store();
         let absent = store.read(&collection()).await.unwrap();
         assert!(absent.is_absent());
-        let one = YieldRequests::default().with(request(1, 10), at(0));
+        let one = YieldRequests::default().with(request(1));
         assert!(store.write(&absent, one.clone()).await.unwrap());
         // A write from the stale absence loses.
         assert!(!store.write(&absent, one.clone()).await.unwrap());
 
         let current = store.read(&collection()).await.unwrap();
         assert_eq!(current.value().map(|v| (**v).clone()), Some(one.clone()));
-        let two = one.with(request(2, 10), at(0));
+        let two = one.with(request(2));
         assert!(store.write(&current, two.clone()).await.unwrap());
         // A write from the replaced state loses.
         assert!(!store.write(&current, one).await.unwrap());

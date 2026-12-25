@@ -8,9 +8,10 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::ops::{AddAssign, Sub};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use glassdb_concurr::{Background, Backoff, RetrySchedule, rt, shard::Sharded};
+use glassdb_concurr::rt::{self, WallClock, WallTime, WallTimeObservation};
+use glassdb_concurr::{Background, Backoff, RetrySchedule, shard::Sharded};
 use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, NodeId, TxId};
 use glassdb_storage::transaction::{
     TxCollectionChange, TxCommitStatus, TxLifecycleRelation, TxLock, TxRecord, TxRecordState,
@@ -70,13 +71,10 @@ pub struct MonitorStats {
     pub hits: u64,
     /// Final-status cache lookups that found no status.
     pub misses: u64,
-    /// Pending records whose lease expired by its timestamp, which includes
-    /// the allowed clock skew.
+    /// Pending records whose lease expired: by their timestamp, with the
+    /// allowed clock skew, or because this database instance saw them
+    /// unchanged for one pending timeout.
     pub lease_expiries: u64,
-    /// Pending records whose lease had not expired by its timestamp, but that
-    /// this database instance saw unchanged for one pending timeout on its
-    /// own clock.
-    pub observed_lease_expiries: u64,
     /// Identities that this database instance saw with no transaction record
     /// for one pending timeout on its own clock.
     pub missing_record_expiries: u64,
@@ -89,13 +87,11 @@ impl AddAssign for MonitorStats {
             hits,
             misses,
             lease_expiries,
-            observed_lease_expiries,
             missing_record_expiries,
         } = rhs;
         self.hits += hits;
         self.misses += misses;
         self.lease_expiries += lease_expiries;
-        self.observed_lease_expiries += observed_lease_expiries;
         self.missing_record_expiries += missing_record_expiries;
     }
 }
@@ -108,9 +104,6 @@ impl Sub for MonitorStats {
             hits: self.hits.saturating_sub(rhs.hits),
             misses: self.misses.saturating_sub(rhs.misses),
             lease_expiries: self.lease_expiries.saturating_sub(rhs.lease_expiries),
-            observed_lease_expiries: self
-                .observed_lease_expiries
-                .saturating_sub(rhs.observed_lease_expiries),
             missing_record_expiries: self
                 .missing_record_expiries
                 .saturating_sub(rhs.missing_record_expiries),
@@ -168,28 +161,15 @@ impl ProtocolTiming {
         self.max_clock_skew
     }
 
-    /// Applies the skew-padded absolute lease check used for foreign timestamps
-    /// and GC safety horizons.
-    pub(crate) fn is_expired(self, last_refresh: SystemTime, now: SystemTime) -> bool {
-        // Go: now.Sub(lastRefresh.Add(maxClockSkew)) > pendingTxTimeout
-        match now.duration_since(last_refresh + self.max_clock_skew) {
-            Ok(d) => d > self.pending_timeout,
-            Err(_) => false,
-        }
+    /// Returns how long GC keeps a final transaction record after its last
+    /// update.
+    pub(crate) fn retention_period(self) -> Duration {
+        self.pending_timeout + self.max_clock_skew
     }
 
     fn refresh_interval(self) -> Duration {
         // refreshMultiplier = 0.5
         self.pending_timeout / 2
-    }
-
-    /// Applies the observer-relative check used when both endpoints come from
-    /// the same local clock.
-    fn is_expired_no_skew(self, first_seen: SystemTime, now: SystemTime) -> bool {
-        match now.duration_since(first_seen) {
-            Ok(d) => d > self.pending_timeout,
-            Err(_) => false,
-        }
     }
 }
 
@@ -506,19 +486,6 @@ impl OwnedTxRuntime {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum RemoteLiveness {
-    #[default]
-    Unobserved,
-    MissingSince {
-        since: SystemTime,
-    },
-    PendingUnchanged {
-        last_refresh: SystemTime,
-        since: SystemTime,
-    },
-}
-
 enum RemoteLivenessDecision {
     Live,
     Expired,
@@ -527,7 +494,9 @@ enum RemoteLivenessDecision {
 
 #[derive(Default)]
 struct ForeignTxRuntime {
-    liveness: RemoteLiveness,
+    /// The last refresh in the transaction record, or no time while the record
+    /// is missing. `None` before the first check.
+    last_refresh: Option<WallTimeObservation>,
 }
 
 enum TxRuntimeRole {
@@ -680,6 +649,7 @@ struct Inner {
     background: Weak<Background>,
     retry: RetryTiming,
     timing: ProtocolTiming,
+    clock: WallClock,
     // Reports the wounds whose lock sets GC must release.
     gc_hints: GcHints,
     // Runtime entries are partitioned into independent shards keyed by tid.
@@ -694,7 +664,6 @@ struct Inner {
 #[derive(Default)]
 struct ExpiryCounters {
     lease: AtomicU64,
-    observed_lease: AtomicU64,
     missing_record: AtomicU64,
 }
 
@@ -702,7 +671,6 @@ impl ExpiryCounters {
     fn take(&self) -> MonitorStats {
         MonitorStats {
             lease_expiries: self.lease.swap(0, Ordering::Relaxed),
-            observed_lease_expiries: self.observed_lease.swap(0, Ordering::Relaxed),
             missing_record_expiries: self.missing_record.swap(0, Ordering::Relaxed),
             ..MonitorStats::default()
         }
@@ -978,6 +946,7 @@ impl Monitor {
                 background,
                 retry,
                 timing,
+                clock: WallClock::new(timing.max_clock_skew()),
                 gc_hints,
                 shards: Sharded::new(|_| Mutex::new(State::default())),
                 expiries: ExpiryCounters::default(),
@@ -2162,8 +2131,8 @@ impl Monitor {
             };
             owned.abort_retrying = true;
         }
-        let failed_at = rt::system_now();
-        let deadline = rt::Instant::now() + self.inner.timing.pending_timeout();
+        let failed_at = rt::Instant::now();
+        let deadline = failed_at + self.inner.timing.pending_timeout();
         let retry = || {
             let m = self.clone();
             let tid = *tid;
@@ -2179,7 +2148,7 @@ impl Monitor {
         }
     }
 
-    async fn retry_then_recover(&self, tid: &TxId, deadline: rt::Instant, failed_at: SystemTime) {
+    async fn retry_then_recover(&self, tid: &TxId, deadline: rt::Instant, failed_at: rt::Instant) {
         if self.retry_owner_abort(tid, deadline).await {
             self.inner.gc_hints.schedule(*tid);
             return;
@@ -2217,7 +2186,7 @@ impl Monitor {
     /// The owner saw the record state of `tid` last at `failed_at`, and its
     /// refresh had stopped, so the liveness timers start there. A refresh or
     /// a create that lands later changes the record, which starts them again.
-    async fn recover_as_peer(&self, tid: &TxId, failed_at: SystemTime) {
+    async fn recover_as_peer(&self, tid: &TxId, failed_at: rt::Instant) {
         let locks = {
             let mut st = self.shard_for(tid).lock().unwrap();
             let Some(entry) = st.transactions.get_mut(tid) else {
@@ -2231,21 +2200,14 @@ impl Monitor {
                 .as_ref()
                 .map(|record| record.recovery.locks.clone())
                 .unwrap_or_default();
-            let observed = owned
+            let last_refresh = owned
                 .record
                 .as_ref()
                 .and_then(|record| record.last_observation.clone())
-                .map(TxStatus::from_observation);
-            let liveness = match observed {
-                Some(status) if !status.observation.is_absent() => {
-                    RemoteLiveness::PendingUnchanged {
-                        last_refresh: status.last_update,
-                        since: failed_at,
-                    }
-                }
-                _ => RemoteLiveness::MissingSince { since: failed_at },
-            };
-            entry.role = TxRuntimeRole::Foreign(ForeignTxRuntime { liveness });
+                .and_then(|observation| TxStatus::from_observation(observation).last_update);
+            entry.role = TxRuntimeRole::Foreign(ForeignTxRuntime {
+                last_refresh: Some(WallTimeObservation::new(last_refresh, failed_at)),
+            });
             // Local waiters now resolve `tid` from its record.
             notify_waiters(&mut entry.waiters);
             locks
@@ -2333,7 +2295,7 @@ impl Monitor {
         }
 
         let mut pending_record = TxRecord::new(*tid, TxCommitStatus::Pending);
-        pending_record.timestamp = Some(rt::system_now());
+        pending_record.timestamp = Some(WallTime::now());
         record.recovery.clone().apply_to(&mut pending_record);
         let expected = record.last_observation.clone();
         // The count changes under the same lock as the refresh state, so a
@@ -2699,27 +2661,11 @@ impl Monitor {
         tid: &TxId,
         status: TxStatus,
     ) -> Result<TxStatusEvidence, TransError> {
-        let now = rt::system_now();
-        // Absolute lease check (foreign clock — skew applies) and relative
-        // progress check (one observer clock — no skew) jointly decide whether
-        // the holder must be pinned as wounded.
-        let observation = if self.inner.timing.is_expired(status.last_update, now) {
-            self.inner.expiries.lease.fetch_add(1, Ordering::Relaxed);
-            RemoteLivenessDecision::Expired
-        } else {
-            let observation = self.observe_remote_pending(tid, status.last_update, now)?;
-            if matches!(observation, RemoteLivenessDecision::Expired) {
-                self.inner
-                    .expiries
-                    .observed_lease
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            observation
-        };
-        match observation {
+        match self.check_remote_liveness(tid, status.last_update) {
             RemoteLivenessDecision::Owned(evidence) => Ok(evidence),
             RemoteLivenessDecision::Live => Ok(TxStatusEvidence::observed(status)),
             RemoteLivenessDecision::Expired => {
+                self.inner.expiries.lease.fetch_add(1, Ordering::Relaxed);
                 let (wounded, changed) = self.try_wound_observed(tid, &status.observation).await?;
                 if changed {
                     self.release_expired_locks(tid, &status.observation);
@@ -2729,14 +2675,15 @@ impl Monitor {
         }
     }
 
-    /// Records a foreign pending lease and reports whether it stopped making
-    /// progress for one observer-relative timeout.
-    fn observe_remote_pending(
+    /// Observes the last refresh in the transaction record of `tid`, or `None`
+    /// for a missing record, and reports whether the holder made no progress
+    /// for one pending timeout: it neither refreshed its lease nor created its
+    /// record.
+    fn check_remote_liveness(
         &self,
         tid: &TxId,
-        last_refresh: SystemTime,
-        now: SystemTime,
-    ) -> Result<RemoteLivenessDecision, TransError> {
+        last_refresh: Option<WallTime>,
+    ) -> RemoteLivenessDecision {
         let mut st = self.shard_for(tid).lock().unwrap();
         let entry = st
             .transactions
@@ -2744,30 +2691,21 @@ impl Monitor {
             .or_insert_with(TxRuntimeEntry::foreign);
         let foreign = match &mut entry.role {
             TxRuntimeRole::Owned(owned) => {
-                return Ok(RemoteLivenessDecision::Owned(TxStatusEvidence::local(
+                return RemoteLivenessDecision::Owned(TxStatusEvidence::local(
                     owned.record.as_ref(),
-                )));
+                ));
             }
             TxRuntimeRole::Foreign(foreign) => foreign,
         };
-        let expired = match foreign.liveness {
-            RemoteLiveness::PendingUnchanged {
-                last_refresh: previous,
-                since,
-            } if previous == last_refresh => self.inner.timing.is_expired_no_skew(since, now),
-            _ => {
-                foreign.liveness = RemoteLiveness::PendingUnchanged {
-                    last_refresh,
-                    since: now,
-                };
-                false
-            }
-        };
-        Ok(if expired {
+        let observation = foreign
+            .last_refresh
+            .get_or_insert_with(|| WallTimeObservation::new(last_refresh, rt::Instant::now()));
+        observation.observe(last_refresh);
+        if self.inner.clock.least_age(observation) > self.inner.timing.pending_timeout() {
             RemoteLivenessDecision::Expired
         } else {
             RemoteLivenessDecision::Live
-        })
+        }
     }
 
     async fn resolve_missing_tx(
@@ -2775,7 +2713,7 @@ impl Monitor {
         tid: &TxId,
         status: TxStatus,
     ) -> Result<TxStatusEvidence, TransError> {
-        match self.observe_remote_missing(tid, rt::system_now())? {
+        match self.check_remote_liveness(tid, None) {
             RemoteLivenessDecision::Owned(evidence) => return Ok(evidence),
             RemoteLivenessDecision::Live => return Ok(TxStatusEvidence::observed(status)),
             RemoteLivenessDecision::Expired => {}
@@ -2810,40 +2748,6 @@ impl Monitor {
                 "present transaction read normalized to a missing record",
             )),
         }
-    }
-
-    fn observe_remote_missing(
-        &self,
-        tid: &TxId,
-        now: SystemTime,
-    ) -> Result<RemoteLivenessDecision, TransError> {
-        let mut st = self.shard_for(tid).lock().unwrap();
-        let entry = st
-            .transactions
-            .entry(*tid)
-            .or_insert_with(TxRuntimeEntry::foreign);
-        let foreign = match &mut entry.role {
-            TxRuntimeRole::Owned(owned) => {
-                return Ok(RemoteLivenessDecision::Owned(TxStatusEvidence::local(
-                    owned.record.as_ref(),
-                )));
-            }
-            TxRuntimeRole::Foreign(foreign) => foreign,
-        };
-        let expired = match foreign.liveness {
-            RemoteLiveness::MissingSince { since } => {
-                self.inner.timing.is_expired_no_skew(since, now)
-            }
-            RemoteLiveness::Unobserved | RemoteLiveness::PendingUnchanged { .. } => {
-                foreign.liveness = RemoteLiveness::MissingSince { since: now };
-                false
-            }
-        };
-        Ok(if expired {
-            RemoteLivenessDecision::Expired
-        } else {
-            RemoteLivenessDecision::Live
-        })
     }
 
     /// Polls the remote tx status until it finalizes, a fetch fails, or every
@@ -3441,18 +3345,12 @@ mod tests {
     }
 
     #[test]
-    fn protocol_timing_profiles_preserve_liveness_boundaries() {
+    fn protocol_timing_profiles_refresh_before_expiry() {
         // An owner must refresh its lease before other instances can see it
         // as expired.
         for timing in [ProtocolTiming::default(), ProtocolTiming::simulation()] {
             assert!(timing.refresh_interval() < timing.pending_timeout());
         }
-
-        let simulation = ProtocolTiming::simulation();
-        let refreshed = SystemTime::UNIX_EPOCH;
-        let boundary = refreshed + simulation.pending_timeout() + simulation.max_clock_skew();
-        assert!(!simulation.is_expired(refreshed, boundary));
-        assert!(simulation.is_expired(refreshed, boundary + Duration::from_nanos(1)));
     }
 
     fn logical_key(key: &[u8]) -> LogicalKey {
@@ -3810,11 +3708,11 @@ mod tests {
         );
     }
 
-    // Each check counts the decision that it alone makes. A record timestamp
+    // Each expiry counts as a lease or as a missing record. A record timestamp
     // far in the past expires the lease at once. A record timestamp far in the
     // future leaves the decision to the observer's clock, as a clock skew can.
     #[tokio::test(start_paused = true)]
-    async fn stats_count_each_liveness_decision_by_its_check() {
+    async fn stats_count_each_liveness_decision() {
         let timing = ProtocolTiming::new(Duration::from_millis(1), Duration::from_millis(1));
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
         let (_writer, writer_ctx) = new_test_monitor_with_timing(backend.clone(), timing);
@@ -3822,10 +3720,9 @@ mod tests {
         let stale = tx_id(b"stale");
         let ahead = tx_id(b"ahead");
         let missing = tx_id(b"missing");
-        let now = rt::system_now();
         for (tid, timestamp) in [
-            (stale, SystemTime::UNIX_EPOCH),
-            (ahead, now + Duration::from_secs(60 * 60)),
+            (stale, WallTime::from_unix_nanos(0)),
+            (ahead, WallTime::from_now(Duration::from_secs(60 * 60))),
         ] {
             let mut record = TxRecord::new(tid, TxCommitStatus::Pending);
             record.timestamp = Some(timestamp);
@@ -3854,8 +3751,7 @@ mod tests {
             reader.stats_and_reset(),
             MonitorStats {
                 misses: 5,
-                lease_expiries: 1,
-                observed_lease_expiries: 1,
+                lease_expiries: 2,
                 missing_record_expiries: 1,
                 ..Default::default()
             }
@@ -5014,7 +4910,7 @@ mod tests {
         let mut refreshed = pending.value().unwrap().as_ref().clone();
         // A later refresh, so that the record changes.
         rt::sleep(Duration::from_secs(1)).await;
-        refreshed.timestamp = Some(rt::system_now());
+        refreshed.timestamp = Some(WallTime::now());
 
         let refresh = Arc::new(Mutex::new(Some((
             racer_ctx.tx_records.clone(),
@@ -5268,7 +5164,7 @@ mod tests {
                 Box::pin(async move {
                     let observed = tx_records.get_at(&tx, Requirement::ANY).await.unwrap();
                     let mut record = TxRecord::new(tx, TxCommitStatus::Pending);
-                    record.timestamp = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(n));
+                    record.timestamp = Some(WallTime::from_unix_nanos(n));
                     tx_records.set_if(&record, &observed).await.unwrap();
                     Ok(())
                 }) as HookFuture
@@ -5344,7 +5240,7 @@ mod tests {
             .await
             .unwrap();
         let mut refreshed = TxRecord::new(tx, TxCommitStatus::Pending);
-        refreshed.timestamp = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        refreshed.timestamp = Some(WallTime::from_unix_nanos(1));
         let refresh = Arc::new(Mutex::new(Some((
             owner.tx_records.clone(),
             refreshed,
@@ -6001,6 +5897,32 @@ mod tests {
         mon.abort_owned_tx(&tx).await.unwrap();
     }
 
+    // The clock of this instance can be ahead of the clock of the holder by the
+    // allowed skew, so at first sight a lease expires only after the timeout
+    // and the skew.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_at_first_sight_expires_after_the_timeout_and_the_skew() {
+        let timing = ProtocolTiming::default();
+        let (mon, t) = new_test_monitor_with_timing(Arc::new(MemoryBackend::new()), timing);
+        let expiry = timing.pending_timeout() + timing.max_clock_skew();
+        // (name, age, status)
+        let cases = [
+            ("within", expiry, TxCommitStatus::Pending),
+            (
+                "after",
+                expiry + Duration::from_nanos(1),
+                TxCommitStatus::Wounded,
+            ),
+        ];
+        for (name, age, status) in cases {
+            let tx = tx_id(name.as_bytes());
+            let mut record = TxRecord::new(tx, TxCommitStatus::Pending);
+            record.timestamp = Some(WallTime::ago(age));
+            t.tx_records.set(&record).await.unwrap();
+            assert_eq!(mon.tx_status(&tx).await.unwrap(), status, "{name}");
+        }
+    }
+
     // ADR-024: a peer that repeatedly polls a *live* holder over a span far
     // beyond the pending timeout never reclaims it, because the refresher bumps
     // the lease timestamp halfway through each interval, so the observer always
@@ -6046,7 +5968,7 @@ mod tests {
         // holder). Its absolute lease includes both the pending timeout and
         // skew allowance, so only the relative check can reclaim it sooner.
         let mut record = TxRecord::new(tx, TxCommitStatus::Pending);
-        record.timestamp = Some(rt::system_now());
+        record.timestamp = Some(WallTime::now());
         t.tx_records.set(&record).await.unwrap();
 
         // First sight records the progress baseline; still pending.

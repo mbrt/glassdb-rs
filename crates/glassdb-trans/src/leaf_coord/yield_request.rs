@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use glassdb_concurr::rt::{self, Instant};
+use glassdb_concurr::rt::{Instant, WallTime};
 use glassdb_data::{CollectionAddress, ObjectPath};
 use glassdb_storage::{StorageError, YieldRequest, YieldRequestStore};
 
@@ -34,9 +34,6 @@ pub(super) const REJECTIONS_TO_REQUEST: u32 = 10;
 /// of rejections happens too, but each instance still lands its share
 /// (hack/perf/investigations.md, 2026-11-26, "The CI comparison").
 const LANDED_SHARE: u32 = 8;
-
-/// How long a request lasts after the round that wrote it.
-const REQUEST_LIFETIME: Duration = Duration::from_secs(5);
 
 /// The shortest time between two writes of the request of an instance for
 /// one collection.
@@ -102,7 +99,7 @@ const ROUNDS_LIFETIME: Duration = MAX_GAP;
 /// after the last one, as long as a request. The workers of an instance in a
 /// fair race can wait for the locks of other instances for longer than a
 /// round, and must not forget their share of the landed CASes meanwhile.
-const OUTCOMES_LIFETIME: Duration = REQUEST_LIFETIME;
+const OUTCOMES_LIFETIME: Duration = YieldRequest::LIFETIME;
 
 impl LeafRounds {
     fn new(now: Instant) -> Self {
@@ -268,19 +265,14 @@ impl Yielding {
         let Ok(observed) = self.store.read(collection).await else {
             return;
         };
-        let wall_now = rt::system_now();
         let now = Instant::now();
         let yields = observed
             .value()
             .into_iter()
             .flat_map(|requests| requests.requests())
             .filter(|request| request.instance != self.instance)
-            .filter_map(|request| {
-                let left = request.expires_at.duration_since(wall_now).ok()?;
-                // A clock ahead of this one cannot make a request last
-                // longer than its lifetime.
-                Some((now + left.min(REQUEST_LIFETIME), request.gap))
-            })
+            .filter(|request| !request.time_left().is_zero())
+            .map(|request| (now + request.time_left(), request.gap))
             .reduce(|(a_until, a_gap), (b_until, b_gap)| (a_until.max(b_until), a_gap.max(b_gap)));
         let mut state = self.state.lock().unwrap();
         state
@@ -314,7 +306,7 @@ impl Yielding {
         }
         let request = YieldRequest {
             instance: self.instance,
-            expires_at: rt::system_now() + REQUEST_LIFETIME,
+            requested_at: WallTime::now(),
             gap: (attempt * 3 / 2).clamp(MIN_GAP, MAX_GAP),
         };
         if let Err(error) = self.write(collection, request).await {
@@ -335,7 +327,7 @@ impl Yielding {
                 .value()
                 .map(|requests| (**requests).clone())
                 .unwrap_or_default()
-                .with(request.clone(), rt::system_now());
+                .with(request);
             if self.store.write(&observed, requests).await? {
                 return Ok(());
             }
@@ -362,6 +354,7 @@ mod tests {
     use std::sync::Arc;
 
     use glassdb_backend::memory::MemoryBackend;
+    use glassdb_concurr::rt;
     use glassdb_data::NodeId;
     use glassdb_storage::{CachedStore, Timeline, YieldRequests};
 
@@ -389,14 +382,14 @@ mod tests {
 
     const GAP: Duration = Duration::from_millis(100);
 
-    async fn write_request(store: &YieldRequestStore, instance: u64, lifetime: Duration) {
+    async fn write_request(store: &YieldRequestStore, instance: u64, age: Duration) {
         let observed = store.read(&collection()).await.unwrap();
         let request = YieldRequest {
             instance,
-            expires_at: rt::system_now() + lifetime,
+            requested_at: WallTime::ago(age),
             gap: GAP,
         };
-        let requests = YieldRequests::default().with(request, rt::system_now());
+        let requests = YieldRequests::default().with(request);
         assert!(store.write(&observed, requests).await.unwrap());
     }
 
@@ -440,17 +433,17 @@ mod tests {
     // wait for the requested gap.
     #[tokio::test(start_paused = true)]
     async fn a_round_waits_for_the_gap_only_while_another_instance_requests_it() {
-        // (name, instance of the request, its lifetime, whether rounds wait)
+        // (name, instance of the request, its age, whether rounds wait)
         let cases = [
-            ("other instance", Some(1), REQUEST_LIFETIME, true),
-            ("expired", Some(1), Duration::ZERO, false),
-            ("no request", None, REQUEST_LIFETIME, false),
+            ("other instance", Some(1), Duration::ZERO, true),
+            ("expired", Some(1), YieldRequest::LIFETIME, false),
+            ("no request", None, Duration::ZERO, false),
         ];
-        for (name, instance, lifetime, waits) in cases {
+        for (name, instance, age, waits) in cases {
             let store = store();
             let yielding = Yielding::new(store.clone());
             if let Some(instance) = instance {
-                write_request(&store, instance, lifetime).await;
+                write_request(&store, instance, age).await;
             }
             yielding.poll(&collection()).await;
 
@@ -474,9 +467,31 @@ mod tests {
         other.round_ended(&leaf());
         // The gap is 3/2 of the load and CAS time of the requesting round.
         assert_eq!(other.before_round(&leaf()).wait, Some(GAP * 3 / 2));
-        rt::sleep(REQUEST_LIFETIME).await;
+        rt::sleep(YieldRequest::LIFETIME).await;
         other.round_ended(&leaf());
         assert_eq!(other.before_round(&leaf()).wait, None, "expired");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_request_does_not_change_the_gap_of_another_one() {
+        let store = store();
+        let absent = store.read(&collection()).await.unwrap();
+        let request = |instance, age, gap| YieldRequest {
+            instance,
+            requested_at: WallTime::ago(age),
+            gap,
+        };
+        // `with` keeps the request that it adds, also when it is expired.
+        let requests = YieldRequests::default()
+            .with(request(1, Duration::ZERO, GAP))
+            .with(request(2, YieldRequest::LIFETIME, GAP * 2));
+        assert_eq!(requests.requests().len(), 2);
+        assert!(store.write(&absent, requests).await.unwrap());
+
+        let yielding = Yielding::new(store);
+        yielding.poll(&collection()).await;
+        yielding.round_ended(&leaf());
+        assert_eq!(yielding.before_round(&leaf()).wait, Some(GAP));
     }
 
     // A round whose CASes keep failing writes the request at most once in
@@ -486,18 +501,18 @@ mod tests {
     async fn a_request_is_renewed_at_most_once_in_each_interval() {
         let store = store();
         let yielding = Yielding::new(store.clone());
-        let expiry = async || {
+        let requested_at = async || {
             let observed = store.read(&collection()).await.unwrap();
-            observed.value().unwrap().requests()[0].expires_at
+            observed.value().unwrap().requests()[0].requested_at
         };
         yielding.request(&leaf(), GAP).await;
-        let first = expiry().await;
+        let first = requested_at().await;
         rt::sleep(RENEW_AFTER / 2).await;
         yielding.request(&leaf(), GAP).await;
-        assert_eq!(expiry().await, first);
+        assert_eq!(requested_at().await, first);
         rt::sleep(RENEW_AFTER / 2).await;
         yielding.request(&leaf(), GAP).await;
-        assert!(expiry().await > first);
+        assert_ne!(requested_at().await, first);
     }
 
     // Regression: in a fair race between five instances on the leaves of 50

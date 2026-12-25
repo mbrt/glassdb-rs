@@ -12,11 +12,13 @@
 mod native;
 #[cfg(sim)]
 mod sim;
+mod wall_time;
 
 #[cfg(not(sim))]
 pub use native::*;
 #[cfg(sim)]
 pub use sim::*;
+pub use wall_time::{WallClock, WallTime, WallTimeObservation};
 
 /// Returns the name of the current OS thread, if it has one. The test harness
 /// names each test thread after its test, and a simulation runs all its tasks

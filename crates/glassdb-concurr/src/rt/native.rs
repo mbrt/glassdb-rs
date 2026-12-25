@@ -2,8 +2,9 @@
 
 use std::future::Future;
 use std::ops::Add;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::TimedOut;
 
@@ -46,7 +47,7 @@ const PAUSED_SPEEDUP: f64 = 0.001;
 /// instants of this module. The setting must be installed before any
 /// model-time observation or wait.
 ///
-/// Each call of [`system_now`] then gives a different time. The paused clock
+/// Each reading of the wall time is then different. The paused clock
 /// does not move while tasks run, so tasks that wake at one instant would read
 /// equal wall times, which almost never happens with a live clock.
 pub fn set_paused_model_time() -> Result<(), ModelTimeError> {
@@ -142,11 +143,12 @@ impl Add<Duration> for Instant {
 }
 
 struct WallAnchor {
-    system: SystemTime,
+    unix_nanos: u64,
     instant: tokio::time::Instant,
 }
 
-/// The current wall-clock time in the process's model-time domain.
+/// The current wall-clock time in the process's model-time domain, in
+/// nanoseconds since the Unix epoch.
 ///
 /// With model time or the `test-util` feature, wall time follows the clock of
 /// the ambient runtime from one anchor per process. A paused Tokio clock
@@ -154,25 +156,29 @@ struct WallAnchor {
 /// and then wall time moves only when the runtime clock moves. After
 /// [`set_paused_model_time`], each call gives a later time than the calls
 /// before it.
-pub fn system_now() -> SystemTime {
+pub(super) fn wall_nanos() -> u64 {
     if !cfg!(feature = "test-util") && !model_time().anchored_wall {
-        return SystemTime::now();
+        return host_wall_nanos();
     }
     static ANCHOR: OnceLock<WallAnchor> = OnceLock::new();
     let anchor = ANCHOR.get_or_init(|| WallAnchor {
-        system: SystemTime::now(),
+        unix_nanos: host_wall_nanos(),
         // The real instant, and not the runtime clock, so that the anchor of
         // one paused runtime does not shift the wall time of the next one.
         instant: tokio::time::Instant::from_std(std::time::Instant::now()),
     });
     let now = tokio::time::Instant::now();
     let wall = match now.checked_duration_since(anchor.instant) {
-        Some(ahead) => anchor.system.checked_add(model_elapsed(ahead)),
-        None => anchor
-            .system
-            .checked_sub(model_elapsed(anchor.instant.duration_since(now))),
-    }
-    .expect("model wall time exceeded SystemTime's range");
+        Some(ahead) => anchor
+            .unix_nanos
+            .saturating_add(duration_nanos(model_elapsed(ahead))),
+        None => {
+            let behind = anchor.instant.duration_since(now);
+            anchor
+                .unix_nanos
+                .saturating_sub(duration_nanos(model_elapsed(behind)))
+        }
+    };
     if model_time().distinct_wall {
         after_last_wall(wall)
     } else {
@@ -182,11 +188,25 @@ pub fn system_now() -> SystemTime {
 
 /// Returns `wall`, or the first nanosecond after the last returned time when
 /// `wall` is not later than it.
-fn after_last_wall(wall: SystemTime) -> SystemTime {
-    static LAST: Mutex<SystemTime> = Mutex::new(SystemTime::UNIX_EPOCH);
-    let mut last = LAST.lock().unwrap();
-    *last = wall.max(*last + Duration::from_nanos(1));
-    *last
+fn after_last_wall(wall: u64) -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let next = |last: u64| wall.max(last + 1);
+    let last = LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        Some(next(last))
+    });
+    next(last.expect("the update always gives a value"))
+}
+
+fn host_wall_nanos() -> u64 {
+    // A clock before the epoch is wrong by decades, so its exact time does not
+    // matter.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, duration_nanos)
+}
+
+fn duration_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// The resolution of Tokio timers. On a live clock, the driver parks for a

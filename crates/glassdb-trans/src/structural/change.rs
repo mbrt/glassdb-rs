@@ -468,7 +468,7 @@ impl ChangeLifecycle {
         // reconcile parents after the topology participant has a final
         // status, and a fresh identity prevents help-forward from mistaking
         // this in-flight split for stale work.
-        let worker = TxId::new_at(rt::system_now());
+        let worker = TxId::new_at(rt::WallTime::now());
         self.run(PlannedChange::split(path, reason)?, worker, topology)
             .await
     }

@@ -161,6 +161,13 @@ _Avoid_: Transaction manifest, lock intentions, back-references
 The time during which a pending transaction record shows that its owner is still active. The owner extends it by refreshing the record; after it expires, other transactions can wound the identity.
 _Avoid_: Lock lease, heartbeat
 
+**Wall time**:
+A time that a database instance reads from its own clock and stores for the other instances. The clocks can differ by the allowed clock skew, so its age is only likely, and two wall times have no order.
+_Avoid_: System time
+
+**Wall time observation**:
+The wall time, or its absence, that a database instance saw in one place of the stored state, and since when it saw the same there. It gives a sure lower bound of the age. It is not currentness evidence.
+
 **Transaction status**:
 The state of one transaction identity in its transaction record: pending, committed, wounded, or aborted. Only a pending identity can still commit.
 
@@ -339,7 +346,7 @@ _Avoid_: Indeterminate, ambiguous, or uncertain mutation
 The property that a known state of one stored object is still its latest state in the backend. It is different from the current state of a logical key, which is the committed state in its leaf entry.
 
 **Sequence point**:
-A point on the local timeline of one database instance, which orders currentness evidence within that instance. It is neither wall time nor comparable across database instances.
+A point on the local timeline of one database instance, which orders currentness evidence within that instance. It is neither a wall time nor comparable across database instances.
 _Avoid_: Timestamp, epoch, logical clock
 
 **Invocation point**:

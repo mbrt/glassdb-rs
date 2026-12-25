@@ -25,8 +25,9 @@ probe = []
 # Provides `log::init`, a `tracing` subscriber for tests, simulation runs,
 # and benchmarks.
 log = ["dep:tracing-subscriber"]
-# Anchors `rt::system_now` to the runtime clock, so that wall time follows a
-# paused clock. Production keeps the host clock and its NTP corrections.
+# Anchors `rt::WallTime` to the runtime clock, so that wall time follows a
+# paused clock, and adds its fixtures. Production keeps the host clock and its
+# NTP corrections.
 test-util = []
 
 [dev-dependencies]

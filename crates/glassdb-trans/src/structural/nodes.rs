@@ -121,7 +121,7 @@ impl StructuralNodeAccess {
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
     ) -> Result<Option<(OwnerOperation, Node, LeafObservation)>, TransError> {
-        let id = TxId::new_at(rt::system_now());
+        let id = TxId::new_at(rt::WallTime::now());
         let owner = self.begin_owned_worker(&id, collection, node_id).await?;
         let acquired = self
             .gates

@@ -48,15 +48,16 @@ async fn timeout_prefers_a_future_that_is_ready_at_the_deadline() {
 #[tokio::test(start_paused = true)]
 async fn paused_clock_moves_wall_time() {
     let wait = Duration::from_secs(3600);
-    let wall = rt::system_now();
+    let wall = rt::WallTime::now();
     let clock = tokio::time::Instant::now();
-    assert_eq!(rt::system_now(), wall, "wall time moved without the clock");
+    assert_eq!(
+        rt::WallTime::now(),
+        wall,
+        "wall time moved without the clock"
+    );
     rt::sleep(wait).await;
     assert!(clock.elapsed() >= wait);
-    assert_eq!(
-        rt::system_now().duration_since(wall).unwrap(),
-        clock.elapsed()
-    );
+    assert_eq!(wall.likely_age(), clock.elapsed());
 }
 
 #[tokio::test]

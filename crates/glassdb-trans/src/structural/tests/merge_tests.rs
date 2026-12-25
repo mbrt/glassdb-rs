@@ -120,7 +120,7 @@ async fn merge_now(sp: &Restructurer, name: &str, reason: MergeReason) -> Result
     sp.changes
         .run(
             change,
-            TxId::new_at(rt::system_now()),
+            TxId::new_at(rt::WallTime::now()),
             StructuralTopology::Owned,
         )
         .await
@@ -520,7 +520,7 @@ async fn a_deferred_candidate_waits_for_the_sweep_interval() {
     let s = store();
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&s, &bg, mergeable());
-    let younger = TxId::new_at(rt::system_now() + Duration::from_secs(1));
+    let younger = TxId::new_at(rt::WallTime::from_now(Duration::from_secs(1)));
     mon.begin_tx(&younger);
     seed_leaves(
         &s,
@@ -555,7 +555,7 @@ async fn merge_defers_to_a_younger_entry_holder_then_lands() {
     let s = store();
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&s, &bg, mergeable());
-    let younger = TxId::new_at(rt::system_now() + Duration::from_secs(1));
+    let younger = TxId::new_at(rt::WallTime::from_now(Duration::from_secs(1)));
     mon.begin_tx(&younger);
     seed_leaves(
         &s,
@@ -594,7 +594,7 @@ async fn polite_gate_leaves_a_late_holder_pending() {
     let local = store_with_backend(hook.clone());
     let bg = Arc::new(Background::new());
     let (sp, mon) = restructurer_and_monitor(&local, &bg, mergeable());
-    let younger = TxId::new_at(rt::system_now() + Duration::from_secs(1));
+    let younger = TxId::new_at(rt::WallTime::from_now(Duration::from_secs(1)));
     mon.begin_tx(&younger);
     let prefix = ObjectPath::structural_intents_prefix(&db_prefix("db"));
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));

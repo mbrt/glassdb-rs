@@ -8,8 +8,8 @@
 //!
 //! Runtime time has two representations with distinct purposes. `rt::Instant`
 //! is monotonic and measures elapsed time for deadlines and retry budgets;
-//! `rt::system_now` supplies wall timestamps for comparisons with persisted
-//! state. Both follow the runtime's active model-time domain. Raw clocks bypass
+//! `rt::WallTime` is a time in state that database instances share, which has
+//! no order. Both follow the runtime's active model-time domain. Raw clocks bypass
 //! that domain and can silently escape simulated or accelerated time.
 
 pub mod integration_support;
@@ -49,8 +49,8 @@ const FORBIDDEN: &[&str] = &[
     "std::net",
     "std::process",
     // Wall-clock time must use the clock/runtime seam as well.
-    "SystemTime::now(",
-    "std::time::SystemTime::now(",
+    "SystemTime",
+    "UNIX_EPOCH",
     "std::time::Instant::now(",
 ];
 
@@ -109,6 +109,7 @@ fn sim_controlled_code_uses_only_reviewed_runtime_apis() {
         workspace.join("crates/glassdb-trans/src"),
         workspace.join("crates/glassdb-storage/src"),
         workspace.join("crates/glassdb-concurr/src"),
+        workspace.join("crates/glassdb-data/src"),
     ];
 
     let sources = rust_sources::collect(&workspace, &roots);

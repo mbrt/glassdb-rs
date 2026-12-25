@@ -1,6 +1,6 @@
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
 
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{CollectionAddress, LogicalKey, TxId};
 
 use super::*;
@@ -18,7 +18,7 @@ fn key(key: &[u8]) -> LogicalKey {
 fn committed_record() -> TxRecord {
     TxRecord {
         id: tx_id(&[1, 2, 3, 4]),
-        timestamp: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        timestamp: Some(WallTime::from_unix_nanos(1_700_000_000_000_000_000)),
         status: TxCommitStatus::Committed,
         writes: vec![TxWrite {
             key: key(b"hello"),
@@ -46,7 +46,7 @@ fn committed_round_trip() {
 fn pending_round_trip_carries_lease_and_locks() {
     let record = TxRecord {
         id: tx_id(&[9]),
-        timestamp: Some(UNIX_EPOCH + Duration::from_secs(42)),
+        timestamp: Some(WallTime::from_unix_nanos(42)),
         status: TxCommitStatus::Pending,
         writes: Vec::new(),
         locks: vec![TxLock::Key {
@@ -70,7 +70,7 @@ fn pending_round_trip_carries_lease_and_locks() {
 fn aborted_round_trip() {
     let record = TxRecord {
         id: tx_id(&[7]),
-        timestamp: Some(UNIX_EPOCH + Duration::from_secs(1)),
+        timestamp: Some(WallTime::from_unix_nanos(1)),
         status: TxCommitStatus::Aborted,
         writes: Vec::new(),
         locks: Vec::new(),
@@ -87,7 +87,7 @@ fn aborted_round_trip() {
 fn wounded_round_trip() {
     let record = TxRecord {
         id: tx_id(&[8]),
-        timestamp: Some(UNIX_EPOCH + Duration::from_secs(2)),
+        timestamp: Some(WallTime::from_unix_nanos(2)),
         status: TxCommitStatus::Wounded,
         writes: Vec::new(),
         locks: Vec::new(),
@@ -103,7 +103,7 @@ fn wounded_round_trip() {
 #[test]
 fn blind_wound_round_trip() {
     let mut record = TxRecord::new(tx_id(&[9]), TxCommitStatus::BlindWounded);
-    record.timestamp = Some(UNIX_EPOCH + Duration::from_secs(2));
+    record.timestamp = Some(WallTime::from_unix_nanos(2));
     let decoded = decode("db", &record.id, &encode(&record).unwrap()).unwrap();
     assert_eq!(decoded.status, TxCommitStatus::BlindWounded);
 }
@@ -131,10 +131,10 @@ fn find_write_locates_key() {
 fn golden_encoding() {
     let got = encode(&committed_record()).unwrap();
     let want = [
-        0x0a, 0x06, 0x08, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x10, 0x01, 0x1a, 0x24, 0x0a, 0x10, 0x00,
+        0x09, 0x00, 0x00, 0x2a, 0x36, 0xfe, 0x9c, 0x97, 0x17, 0x10, 0x01, 0x1a, 0x24, 0x0a, 0x10,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x12, 0x0e, 0x0a, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x12, 0x05, 0x77, 0x6f, 0x72, 0x6c,
-        0x64, 0x1a, 0x00,
+        0x00, 0x12, 0x0e, 0x0a, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x12, 0x05, 0x77, 0x6f, 0x72,
+        0x6c, 0x64, 0x1a, 0x00,
     ];
     assert_eq!(got, want, "tx-record encoding drifted: {got:02x?}");
 }
