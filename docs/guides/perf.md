@@ -34,6 +34,37 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## GC does not delay the writers of a busy leaf
+
+GC now uses the state of a leaf that a writer confirmed after the status read of
+the candidate, and reads only the leaves that nobody confirmed
+([ADR-131](../adr/131-gc-reads-a-leaf-only-when-no-writer-confirms-it.md)).
+Before, GC read the leaf, and the writers that waited for a lock on it waited for
+that read too.
+
+### Setup
+
+- base: `42471475c`; target: this change.
+- `--backend=memory --delays=s3 --prefix-depth=3`, in virtual time.
+- [`contention`](../../hack/perf/experiments/contention.toml), 6 runs of 60 s.
+  All keys of a cell are in one leaf. The table shows the cells with more than 16
+  keys of 1 KiB, whose values do not fit inline in the leaf. So their
+  transactions take locks.
+
+### Results
+
+| Cell | Commits | p90 | p99 |
+| --- | ---: | ---: | ---: |
+| `keys5-shared1` | 623–625 → 643–646 | 514–518 → 485–489 ms | 531–540 → 496–506 ms |
+| `keys5-shared2` | 617–625 → 643–647 | 516–521 → 485–489 ms | 535–542 → 501–509 ms |
+| `keys6-shared1` | 618–629 → 642–647 | 513–523 → 485–489 ms | 533–544 → 498–503 ms |
+| `keys6-shared2` | 621–629 → 642–646 | 508–519 → 485–492 ms | 530–547 → 500–505 ms |
+| `keys6-shared3` | 618–627 → 643–647 | 515–524 → 484–488 ms | 535–545 → 499–508 ms |
+
+- These cells send 1,511–1,558 backend reads in a run before, and 886–972 after.
+- The other 16 cells do not change. Their transactions commit directly, and
+  they had almost no backend reads before.
+
 ## Range scans load their leaves in parallel batches
 
 A range scan found each leaf from the right link of the leaf before, so it
