@@ -58,7 +58,9 @@ lock waits in virtual time before this change show longer tails than real time.
 
 ### Results
 
-`crossed-hot-keys`, transactions per second, over 6 to 8 runs:
+`crossed-hot-keys`, commits divided by the 20 s of the window, over 6 to 8 runs.
+The commits include those of the workers that end after the window, so the values
+are about 0.9 higher than the throughput in `docs/guides/perf.md`:
 
 | Variant | `writers`, 1 | `mixed`, 1 | `writers`, 100 | `mixed`, 100 |
 | --- | --: | --: | --: | --: |

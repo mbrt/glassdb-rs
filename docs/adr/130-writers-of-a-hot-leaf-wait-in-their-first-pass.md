@@ -58,8 +58,8 @@ in the first pass of its transaction.
 - A transaction body that awaits another transaction of the same instance can
   block forever, when both need the same limit. Transaction bodies must not do
   that.
-- A writer of a key with no conflict waits when the key is in a hot leaf. So with a
-  moderate number of conflicts, the median latency of multi-key writers rises.
+- A writer of a key with no conflict waits when the key is in a hot leaf. So the
+  median latency of multi-key writers of a large set of hot keys rises.
 - The limit does not see the writers of other instances. It only sees the waits
   that they cause.
 - Each new identity of a locked commit routes its written keys once more, from

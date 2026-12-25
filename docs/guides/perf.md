@@ -65,6 +65,7 @@ The table shows ranges for the first two experiments, and medians for the others
 | `hot-cold-keys`, `hot-single`, commits | 34,046–35,084 | 29,470–30,300 |
 | `hot-cold-keys`, `hot-single`, p99 | 1.1–1.3 s | 1.9–2.0 s |
 | `hot-cold-keys`, `hot-many`, commits | 2,054–2,091 | 2,103–2,141 |
+| `hot-cold-keys`, `hot-many`, p50 | 1.8–2.8 s | 2.9–3.0 s |
 | `hot-cold-keys`, `hot-many`, p99 | 6.8–7.5 s | 6.4–6.6 s |
 | `1/keys4-pool100`, throughput | 25.2 tx/s | 27.4 tx/s |
 | `1/keys4-pool100`, p99 | 1,984 ms | 1,573 ms |
