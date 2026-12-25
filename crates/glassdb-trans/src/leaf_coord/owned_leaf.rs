@@ -43,7 +43,7 @@ impl OwnedLeaf {
 
     /// Returns the entries and the node locks as a leaf to draft changes over.
     pub(crate) fn staged(&self) -> StagedLeaf {
-        StagedLeaf::new(self.edit.entries(), self.edit.locks())
+        StagedLeaf::new(self.edit.node())
     }
 
     /// Applies a draft over [`Self::staged`] in memory.

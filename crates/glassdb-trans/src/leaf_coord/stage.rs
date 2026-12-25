@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use glassdb_storage::{LeafBody, LeafEdit, LeafEntry, NodeLocks};
+use glassdb_storage::{LeafBody, LeafEdit, LeafEntry, LeafSize, Node, NodeLocks};
 
 use super::{MemberOutcome, ProposedStage, StageAdmission, Step};
 
@@ -15,18 +15,23 @@ use super::{MemberOutcome, ProposedStage, StageAdmission, Step};
 pub(crate) struct StagedLeaf {
     entries: BTreeMap<Vec<u8>, LeafEntry>,
     locks: NodeLocks,
+    /// The size of the leaf that the staged entries make.
+    size: LeafSize,
 }
 
 impl StagedLeaf {
-    /// Starts from the loaded entries and node locks of a leaf.
-    pub(crate) fn new(leaf: &LeafBody, locks: &NodeLocks) -> Self {
+    /// Starts from the entries and the node locks of `node`, which must be a
+    /// leaf.
+    pub(crate) fn new(node: &Node) -> Self {
+        let leaf = node.as_leaf().expect("a staged leaf starts from a leaf");
         Self {
             entries: leaf
                 .entries()
                 .cloned()
                 .map(|entry| (entry.key.clone(), entry))
                 .collect(),
-            locks: locks.clone(),
+            locks: node.locks().clone(),
+            size: LeafSize::new(node),
         }
     }
 
@@ -58,6 +63,7 @@ impl StagedLeaf {
     /// Applies an admitted stage: its entries replace the staged entries of
     /// the same keys, and its locks replace the staged locks.
     pub(super) fn apply(&mut self, entries: Vec<(Vec<u8>, LeafEntry)>, locks: NodeLocks) {
+        self.size = self.size_with(&entries);
         self.entries.extend(entries);
         self.locks = locks;
     }
@@ -76,14 +82,18 @@ impl StagedLeaf {
             .any(|(key, entry)| value(self.entries.get(key)) != value(Some(entry)))
     }
 
-    /// Returns the leaf body that the staged entries make. It drops vestigial
-    /// entries: they name no transaction and read as absent (ADR-029).
-    pub(super) fn leaf(&self) -> LeafBody {
-        self.leaf_with(&[])
+    /// Returns the size of the leaf that [`Self::leaf_with`] makes, without a
+    /// pass over the leaf. `changes` has at most one entry for each key.
+    pub(super) fn size_with(&self, changes: &[(Vec<u8>, LeafEntry)]) -> LeafSize {
+        let mut size = self.size.clone();
+        for (key, entry) in changes {
+            size.replace(self.entries.get(key), entry);
+        }
+        size
     }
 
     /// Takes the staged entries out as the leaf body to write, as
-    /// [`Self::leaf`] makes it. The staged leaf has no entries after it.
+    /// [`Self::leaf_with`] makes it. The staged leaf has no entries after it.
     pub(super) fn take_leaf(&mut self) -> LeafBody {
         LeafBody::from_entries(
             std::mem::take(&mut self.entries)
@@ -93,7 +103,8 @@ impl StagedLeaf {
     }
 
     /// Returns the leaf body that the staged entries make with `changes`
-    /// applied, as [`Self::leaf`] does.
+    /// applied. It drops vestigial entries: they name no transaction and read as
+    /// absent (ADR-029).
     pub(super) fn leaf_with(&self, changes: &[(Vec<u8>, LeafEntry)]) -> LeafBody {
         let mut entries: BTreeMap<&[u8], &LeafEntry> = self
             .entries

@@ -9,6 +9,92 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-24: large leaf rounds lose to a foreign writer
+
+Status: partly accepted. When a second database instance writes other keys of the
+same leaf, the rounds of a busy instance with many writers lost their CAS for
+seconds, and the foreign writers starved in turns. Three causes make a round slower
+when it or its leaf is larger, and all three are fixed. A fourth, the backoff after
+a lost CAS, is open.
+
+### Setup
+
+[`round-starvation`](experiments/round-starvation.toml) on the memory backend with
+`--delays=s3 --prefix-depth=3`, for 10 s in real time and 15 s in virtual time. The
+base is `42471475c`. The runs with 1,900 workers change only the worker count.
+
+The first runs used values of 16 bytes. All 2,048 values together did not fit inline
+in the leaf, so the leaf split in the first second. The two halves hid most of the
+effect. The experiment now uses 8 bytes, and its leaf does not split.
+
+### Causes that are fixed
+
+- **Admission encoded the leaf for each member.** The coordinator built and
+  measured the whole leaf to admit one member. In a trace in real time, rounds of
+  more than 1,000 members planned for up to 785 ms, and a foreign CAS landed
+  meanwhile. With a size that follows the changes, they take up to 65 ms.
+- **A batch copied all its members for each new member.** The merge of requests
+  also ran under the lock of the queue shard.
+- **A structural gate resolved one entry after another.** The gate needs the
+  final status of the lock holder of each entry. A foreign instance does not know
+  them, so it read one transaction record after another. The other operations of
+  that instance on the leaf waited. It now resolves 16 entries at a time.
+
+The model of the CPU time in virtual time does not include the first two costs, so
+only real time shows them. Ranges of 3 runs, with all instances in one process on 4
+cores:
+
+| Cell | Measurement | Base | Final |
+| --- | --- | --: | --: |
+| `alone`, 1,024 | busy commits | 6,953–7,918 | 99,643–104,313 |
+| `alone`, 1,900 | busy commits | 6,884–9,055 | 136,527–143,098 |
+| `foreign`, 1,024 | busy commits | 1,024–3,072 | 39,952–47,890 |
+| | busy p99 | 6.6–11.8 s | 0.8–4.5 s |
+| | foreign commits | 148–192 | 202–244 |
+| `foreign`, 1,900 | busy commits | 1,900–3,800 | 36,639–67,307 |
+| | busy p99 | 8.7–14.6 s | 1.7–2.7 s |
+| | foreign commits | 64–150 | 166–264 |
+
+The third cause needs a leaf that splits. With values of 16 bytes, 1,900 workers,
+and 10 s of virtual time, a split attempt of the foreign instance could hold its
+operations on the leaf for 5 to 16 s, and for 20 s in a trace. In 2 of 3 runs without the fix, the 2 foreign
+writers committed 4 times, and in the third run 182 times. In 3 runs with the fix,
+they committed 221 to 332 times. The busy instance then committed 181,749 to 218,388
+times instead of 228,545 to 289,972, because it had a competitor.
+
+### The open cause
+
+An instance that wins a CAS sends its next one from its cache. The loser reads the
+leaf first, and after some losses waits for up to 300 ms. So it tries only about
+4 times in a second, and one instance can win for more than a second. The losses
+are too few to start a yield request (ADR-110). With 2 foreign writers in real time,
+4 to 8 of the 20 windows of 500 ms still have no busy commit.
+
+A lower longest backoff ends most of these windows. Means of 6 runs in virtual time,
+with the three fixes, and 20 windows of 750 ms in each run:
+
+| Longest backoff | Workers | Busy commits | Busy p99 | Foreign commits | Empty windows, busy and foreign |
+| --- | --: | --: | --: | --: | --: |
+| 300 ms (default) | 64 | 11,616 | 0.3–1.7 s | 368 | 16 and 18 |
+| 60 ms | 64 | 12,021 | 0.4–0.9 s | 363 | 5 and 2 |
+| 20 ms | 64 | 12,405 | 0.5–0.6 s | 359 | 0 and 1 |
+| 300 ms (default) | 256 | 47,957 | 0.3–1.2 s | 355 | 17 and 17 |
+| 60 ms | 256 | 48,048 | 0.5–1.3 s | 359 | 2 and 7 |
+| 20 ms | 256 | 48,939 | 0.4–0.7 s | 361 | 0 and 0 |
+
+But the foreign writers of hot keys lose. In 3 runs of `foreign-hot-keys` with 200
+workers, the 10-key probe of `true-contention` commits 224–290 times with 300 ms and
+30–58 times with 20 ms. The 1-key probe goes from 350–460 to 175–367. The reason was
+not measured. `contention`, `split-merge-fight`, and `false-sharing` do not lose. A
+round also makes only 50 attempts, so with 20 ms it gives up after about 1 s of
+delays, and nobody measured the cap with the limits of GCS. So the default stays at
+300 ms.
+
+Regular gaps between the rounds of the winner, and yield requests that start or are
+read earlier, were tried only on the leaf that splits. Together with a longest
+backoff of 20 ms, they cost the busy instance 12% to 29% of its commits against that
+backoff alone.
+
 ## 2026-12-24: a shared floor between stale views saves little memory
 
 Status: rejected. When the floor of a stale view must move, it can move to the
