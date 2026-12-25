@@ -12,7 +12,7 @@ use prost::Message;
 
 use crate::error::Error;
 
-const DB_VERSION: &str = "v5";
+const DB_VERSION: &str = "v6";
 const DB_META_PATH: &str = "glassdb";
 /// The in-place retries of the metadata setup of an open.
 const SETUP_UNAVAILABLE_RETRIES: usize = 5;

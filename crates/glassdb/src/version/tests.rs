@@ -282,8 +282,8 @@ fn golden_encoding() {
         max_clock_skew_nanos: Some(30_000_000_000),
     }
     .encode_to_vec();
-    // field 1 (string), len 2, "v5"; field 2 (bytes), len 16, ID.
-    let mut expected = vec![0x0a, 0x02, 0x76, 0x35, 0x12, 0x10];
+    // field 1 (string), len 2, "v6"; field 2 (bytes), len 16, ID.
+    let mut expected = vec![0x0a, 0x02, 0x76, 0x36, 0x12, 0x10];
     expected.extend(id);
     expected.extend([0x18, 0x80, 0x80, 0x40, 0x20, 0x80, 0x80, 0x04]);
     expected.extend([0x28, 0x80, 0xac, 0xc7, 0xf0, 0x37]);
