@@ -26,10 +26,15 @@ Each database instance keeps an admission limit for each hot leaf. When an
 identity engages, it takes a lock admission of every leaf that it writes, also
 in the first pass of its transaction.
 
-- **A leaf becomes hot through waits.** A leaf has no limit until a high share of
-  its admitted identities waits for a lock holder on that leaf. Then the limit
+- **A leaf becomes hot through waits.** A leaf has no limit until more than half
+  of its admitted identities wait for a lock holder on that leaf. Then the limit
   adapts by the rules of ADR-125. The limit ends when no identity uses the leaf
   or waits for it, so there is no timer and no setting.
+- **The share that makes a leaf hot is higher than the one that shrinks a limit.**
+  A new limit holds back all the writers of the leaf, also those that do not
+  conflict. With the share of one third from ADR-125, leaves with moderate
+  conflicts become hot, and the writers of single hot keys lose about twice as
+  much throughput.
 - **An identity takes all its leaves at once.** It waits with no lock admission
   and no lock until every leaf has room. So the waits cannot form a cycle. The
   oldest transaction by priority keeps its place on each of its leaves, so a

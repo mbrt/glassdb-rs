@@ -18,7 +18,13 @@ use std::time::SystemTime;
 use glassdb_data::{ObjectPath, TxId};
 use tokio::sync::oneshot;
 
-use super::{INITIAL_LIMIT, Limit, SHRINK_ABOVE, waiting_share};
+use super::{INITIAL_LIMIT, Limit, waiting_share};
+
+/// A leaf becomes hot when the waiting share of its admitted identities is above
+/// this ratio. The ratio is higher than the one that shrinks a limit: a first
+/// limit holds back all the writers of the leaf, also those that do not conflict,
+/// so a leaf with a moderate share commits more without one.
+const HOT_ABOVE: f64 = 1.0 / 2.0;
 
 /// Gives the lock admissions of the leaves of one database instance.
 #[derive(Clone, Default)]
@@ -239,13 +245,12 @@ impl Leaf {
     }
 
     /// Fits the limit to the waiting share at the end of one lock admission.
-    /// The leaf becomes hot when the share is so high that a limit would
-    /// shrink.
+    /// A leaf with no limit becomes hot when the share is above [`HOT_ABOVE`].
     fn fit_limit(&mut self) {
         let (admitted, waiting) = (self.admitted.len(), self.waiting.len());
         match &mut self.limit {
             Some(limit) => limit.fit(admitted, waiting),
-            None if waiting_share(admitted, waiting) > SHRINK_ABOVE => {
+            None if waiting_share(admitted, waiting) > HOT_ABOVE => {
                 self.limit = Some(Limit::new(INITIAL_LIMIT.min(admitted as f64)));
             }
             None => {}
@@ -352,6 +357,23 @@ mod tests {
             .collect();
         admitted.pop();
         assert!(admit_now(&limits, 1_000, &[1]).is_some());
+    }
+
+    #[test]
+    fn a_leaf_becomes_hot_when_more_than_half_of_its_identities_wait() {
+        const WRITERS: u64 = 4 * INITIAL_LIMIT as u64;
+        for (waiting, hot) in [(WRITERS / 2, false), (WRITERS / 2 + 1, true)] {
+            let limits = LeafLimits::default();
+            let mut admitted: Vec<_> = (0..WRITERS)
+                .map(|i| admit_now(&limits, i, &[1]).unwrap())
+                .collect();
+            let _marks: Vec<_> = (0..waiting)
+                .map(|i| limits.mark(&tx(i), &leaf(1)))
+                .collect();
+            // The share counts the identity that ends.
+            admitted.pop();
+            assert_eq!(admit_now(&limits, 1_000, &[1]).is_none(), hot);
+        }
     }
 
     #[test]
