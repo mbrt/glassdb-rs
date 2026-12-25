@@ -40,8 +40,10 @@ An environment variable selected the variant in a prototype:
 - **Leaf, readers too:** the same, but a transaction also counts on the leaves
   that it only reads.
 
-**Final** is the order and both limits of ADR-130. The hot and cold load
-is `hot-cold-keys` with 200 workers.
+**Both limits** is the order, the instance limit, and a limit for each hot leaf.
+In these variants, a leaf becomes hot when more than a third of its admitted
+identities wait. ADR-130 uses a half, for the reason under "The share that makes a
+leaf hot". The hot and cold load is `hot-cold-keys` with 200 workers.
 
 ### Equal priorities
 
@@ -67,7 +69,7 @@ are about 0.9 higher than the throughput in `docs/guides/perf.md`:
 | Base | 11.1–11.2 | 5.1–6.0 | 9.8–10.7 | 18.1–20.6 |
 | Order | 11.1–11.2 | 6.8–7.5 | 9.5–10.5 | 18.9–20.7 |
 | Leaf only | 11.1–11.2 | 10.9–11.2 | 11.1–11.3 | 19.0–20.6 |
-| Final | 11.1–11.2 | 10.8–11.2 | 11.0–11.3 | 18.2–20.4 |
+| Both limits | 11.1–11.2 | 10.8–11.2 | 11.0–11.3 | 18.2–20.4 |
 
 The limit on readers too, without the order, gave 14 to 16 for `mixed` with 100
 keys. The limit on every pass, with the order, gave 13.6 to 16.6.
@@ -80,7 +82,7 @@ keys. The limit on every pass, with the order, gave 13.6 to 16.6.
 | Order | 3 | 33,422–35,423 | 1,996–2,114 | 7.0–7.9 s | 2,776 (1 run) |
 | Every pass | 1 | 16,207 | 1,781 | 5.3 s | 93 |
 | Leaf only | 2 | 16,610–16,726 | 1,883–1,886 | 6.0–6.2 s | 2,770–2,787 |
-| Final | 3 | 28,273–29,701 | 2,085–2,151 | 6.2–7.3 s | 2,771–2,783 |
+| Both limits | 3 | 28,273–29,701 | 2,085–2,151 | 6.2–7.3 s | 2,771–2,783 |
 
 - Most of the shorter tail of `hot-many` comes from the order. The limit of each
   leaf brings the throughput of the crossed keys.
@@ -95,7 +97,7 @@ The probes of `true-contention` in `foreign-hot-keys` run one worker of each
 shape on another instance, so they vary much between runs. Medians of the commits
 in 30 s, with 200 workers, and the ranges in parentheses:
 
-| Shape | Base, 13 runs | Order, 7 runs | Final, 12 runs |
+| Shape | Base, 13 runs | Order, 7 runs | Both limits, 12 runs |
 | --- | --: | --: | --: |
 | 1-key probe | 406 (213–541) | 369 (337–527) | 353 (154–562) |
 | 10-key probe | 246 (15–389) | 184 (109–334) | 223 (117–383) |
@@ -105,7 +107,34 @@ The ranges overlap, so the lower medians are not conclusive. The load commits
 more often, so the probes meet more writers. In `foreign-writers`, where the
 keys are not hot, the ranges of the probes overlap in each cell over 3 runs. With
 200 workers in `foreign`, the 1-key probe commits 110–143 times for the base and
-121–137 times for the final code, and the 10-key probe 31–37 and 30–33 times.
+121–137 times with both limits, and the 10-key probe 31–37 and 30–33 times.
+
+### The share that makes a leaf hot
+
+A new limit holds back all the writers of a leaf. At a share of one third, which
+also shrinks a limit, leaves with moderate conflicts become hot. A prototype
+changed only the share that makes a leaf hot. Medians over 12 runs of
+`conflict-sweep` with 4 keys, and over 2 runs of `hot-cold-keys`:
+
+| Share | pool of 100, tx/s | pool of 300, p50 | `hot-single`, tx/s | `hot-single` p99 |
+| --- | --: | --: | --: | --: |
+| No leaf limit | 24.1 | 227 ms | 1,153 | 1.2 s |
+| 1/3 | 27.7 | 246 ms | 965 | 2.1 s |
+| 0.4 | 27.7 | 252 ms | 1,003 | 2.0 s |
+| 1/2 | 27.5 | 237 ms | 1,108 | 1.3 s |
+| 0.6 | 26.1 | 229 ms | 1,142 | 1.2 s |
+| 0.67 | 24.3 | 228 ms | 1,116 | 1.3 s |
+
+- All these shares keep the gain of `mixed` with 1 shared key. A half is the
+  highest of them that also keeps the gain with a pool of 100 keys.
+- Over 6 more runs, `hot-single` still loses about 9% with a half, and its p99
+  rises from 1.2 s to 1.7 s. Over 4 more runs, it lost 13% with a third.
+- With 5 instances and a pool of 300 keys, a third gains 9% throughput over 8 runs.
+  A half has no conclusive gain there.
+- These other rules do not remove the cost for `hot-single`: a leaf becomes hot
+  only with 3 or 5 waiting identities, or the limit stays at 2 or 4 at least. To
+  shrink the limit only above a half loses the gain with a pool of 100 keys.
+- Over 12 runs of `foreign-hot-keys`, neither share changes the probes conclusively.
 
 ## 2026-12-24: large leaf rounds lose to a foreign writer
 

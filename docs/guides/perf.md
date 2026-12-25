@@ -43,40 +43,40 @@ keys that run beside multi-key writers commit less often.
 
 ### Setup
 
-- base: `59c94be0a`; target: this change. In both, virtual time gives each wall
+- base: `df56c2e07`; target: this change. In both, virtual time gives each wall
   time once, so transactions do not start with equal priority. Results from before
   that change are not comparable: equal priorities made their tails longer.
 - `--backend=memory --delays=s3 --prefix-depth=3`, in virtual time.
 - [`crossed-hot-keys`](../../hack/perf/experiments/crossed-hot-keys.toml): 8 runs.
 - [`hot-cold-keys`](../../hack/perf/experiments/hot-cold-keys.toml) with 200
-  workers: 3 runs of 30 s.
-- [`conflict-sweep-short`](../../hack/perf/experiments/conflict-sweep-short.toml): 6
-  runs, and 30 runs of the cell `keys4-pool500` of `conflict-sweep`. `1/` and
-  `5/` are the counts of database instances.
+  workers: 6 runs of 30 s.
+- `conflict-sweep`: 30 runs of the `1/keys4` cells with pools of 100 to 500 keys.
+  `1/` is the count of database instances.
+- `conflict-sweep-short`, `false-sharing`, and `false-sharing-spans`: 10 runs.
 
 ### Results
 
-The table shows ranges for the first two experiments, and medians for the others.
+The table shows medians.
 
 | Measurement | Base | Target |
 | --- | ---: | ---: |
-| `crossed-hot-keys`, `mixed`, 1 shared key | 5.7–6.7 tx/s | 9.8–10.3 tx/s |
-| `crossed-hot-keys`, `writers`, 100 shared keys | 8.9–9.7 tx/s | 10.2–10.4 tx/s |
-| `hot-cold-keys`, `hot-single`, commits | 34,046–35,084 | 29,470–30,300 |
-| `hot-cold-keys`, `hot-single`, p99 | 1.1–1.3 s | 1.9–2.0 s |
-| `hot-cold-keys`, `hot-many`, commits | 2,054–2,091 | 2,103–2,141 |
-| `hot-cold-keys`, `hot-many`, p50 | 1.8–2.8 s | 2.9–3.0 s |
-| `hot-cold-keys`, `hot-many`, p99 | 6.8–7.5 s | 6.4–6.6 s |
-| `1/keys4-pool100`, throughput | 25.2 tx/s | 27.4 tx/s |
-| `1/keys4-pool100`, p99 | 1,984 ms | 1,573 ms |
-| `5/keys4-pool100`, throughput | 10.5 tx/s | 11.3 tx/s |
-| `1/keys4-pool300`, p50 | 227 ms | 251 ms |
-| `1/keys4-pool500`, throughput | 94.0 tx/s | 91.2 tx/s |
+| `crossed-hot-keys`, `mixed`, 1 shared key, throughput | 6.2 tx/s | 10.3 tx/s |
+| `crossed-hot-keys`, `mixed`, 1 shared key, p99 | 3.9 s | 1.8 s |
+| `crossed-hot-keys`, `writers`, 100 shared keys, throughput | 9.3 tx/s | 10.3 tx/s |
+| `crossed-hot-keys`, `writers`, 100 shared keys, p99 | 3.5 s | 1.9 s |
+| `1/keys4-pool100`, throughput | 24.8 tx/s | 27.2 tx/s |
+| `1/keys4-pool100`, p99 | 2,015 ms | 1,677 ms |
+| `hot-cold-keys`, `hot-single`, throughput | 1,154 tx/s | 1,053 tx/s |
+| `hot-cold-keys`, `hot-single`, p99 | 1.2 s | 1.7 s |
+| `hot-cold-keys`, `hot-many`, p50 | 2.2 s | 3.1 s |
 
-- The other two cells of `crossed-hot-keys` and `cold-many` of `hot-cold-keys` do
-  not change.
-- The throughput, the p90, and the p99 of `1/keys4-pool300` have no
-  conclusive change.
+- The throughput and the p99 of `hot-many`, and all metrics of `cold-many`, have
+  no conclusive change.
+- `1/keys4` with pools of 200, 300, and 500 keys has no conclusive change.
+- In `conflict-sweep-short`, only the cells with 4 keys on a pool of 100 change.
+  With 5 instances, their throughput rises by 3%.
+- In `false-sharing-spans`, the p50 of `hot2` and `hot3` falls by 13% to 16%. No
+  metric of the two false-sharing experiments gets worse.
 - The variants and the measurements on another instance are in
   [hack/perf/investigations.md](../../hack/perf/investigations.md) (2026-12-24).
 

@@ -33,8 +33,7 @@ in the first pass of its transaction.
 - **The share that makes a leaf hot is higher than the one that shrinks a limit.**
   A new limit holds back all the writers of the leaf, also those that do not
   conflict. With the share of one third from ADR-125, leaves with moderate
-  conflicts become hot, and the writers of single hot keys lose about twice as
-  much throughput.
+  conflicts become hot, and the writers of single hot keys lose more throughput.
 - **An identity takes all its leaves at once.** It waits with no lock admission
   and no lock until every leaf has room. So the waits cannot form a cycle. The
   oldest transaction by priority keeps its place on each of its leaves, so a
