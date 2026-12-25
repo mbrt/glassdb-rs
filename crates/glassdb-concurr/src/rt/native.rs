@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::ops::Add;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use super::TimedOut;
@@ -29,19 +29,7 @@ pub enum ModelTimeError {
 /// as the `test-util` feature does. Otherwise a process runs at speed `1` and
 /// reads the host wall clock.
 pub fn set_model_time_speedup(speedup: f64) -> Result<(), ModelTimeError> {
-    if !(speedup.is_finite()
-        && speedup > 0.0
-        && Duration::try_from_secs_f64(speedup).is_ok()
-        && Duration::try_from_secs_f64(1.0 / speedup).is_ok())
-    {
-        return Err(ModelTimeError::InvalidSpeedup(speedup));
-    }
-    MODEL_TIME
-        .set(ModelTime {
-            speedup,
-            anchored_wall: true,
-        })
-        .map_err(|_| ModelTimeError::AlreadyInitialized)
+    install_model_time(speedup, false)
 }
 
 /// The model-time speedup of a paused clock. Tokio rounds each timer up to a
@@ -57,14 +45,36 @@ const PAUSED_SPEEDUP: f64 = 0.001;
 /// `tokio::time` waits and instants do not show model time; use the waits and
 /// instants of this module. The setting must be installed before any
 /// model-time observation or wait.
+///
+/// Each call of [`system_now`] then gives a different time. The paused clock
+/// does not move while tasks run, so tasks that wake at one instant would read
+/// equal wall times, which almost never happens with a live clock.
 pub fn set_paused_model_time() -> Result<(), ModelTimeError> {
-    set_model_time_speedup(PAUSED_SPEEDUP)
+    install_model_time(PAUSED_SPEEDUP, true)
+}
+
+fn install_model_time(speedup: f64, distinct_wall: bool) -> Result<(), ModelTimeError> {
+    if !(speedup.is_finite()
+        && speedup > 0.0
+        && Duration::try_from_secs_f64(speedup).is_ok()
+        && Duration::try_from_secs_f64(1.0 / speedup).is_ok())
+    {
+        return Err(ModelTimeError::InvalidSpeedup(speedup));
+    }
+    MODEL_TIME
+        .set(ModelTime {
+            speedup,
+            anchored_wall: true,
+            distinct_wall,
+        })
+        .map_err(|_| ModelTimeError::AlreadyInitialized)
 }
 
 #[derive(Clone, Copy)]
 struct ModelTime {
     speedup: f64,
     anchored_wall: bool,
+    distinct_wall: bool,
 }
 
 static MODEL_TIME: OnceLock<ModelTime> = OnceLock::new();
@@ -73,6 +83,7 @@ fn model_time() -> &'static ModelTime {
     MODEL_TIME.get_or_init(|| ModelTime {
         speedup: 1.0,
         anchored_wall: false,
+        distinct_wall: false,
     })
 }
 
@@ -140,7 +151,9 @@ struct WallAnchor {
 /// With model time or the `test-util` feature, wall time follows the clock of
 /// the ambient runtime from one anchor per process. A paused Tokio clock
 /// starts at the real instant, so each runtime starts near the real wall time,
-/// and then wall time moves only when the runtime clock moves.
+/// and then wall time moves only when the runtime clock moves. After
+/// [`set_paused_model_time`], each call gives a later time than the calls
+/// before it.
 pub fn system_now() -> SystemTime {
     if !cfg!(feature = "test-util") && !model_time().anchored_wall {
         return SystemTime::now();
@@ -153,13 +166,27 @@ pub fn system_now() -> SystemTime {
         instant: tokio::time::Instant::from_std(std::time::Instant::now()),
     });
     let now = tokio::time::Instant::now();
-    match now.checked_duration_since(anchor.instant) {
+    let wall = match now.checked_duration_since(anchor.instant) {
         Some(ahead) => anchor.system.checked_add(model_elapsed(ahead)),
         None => anchor
             .system
             .checked_sub(model_elapsed(anchor.instant.duration_since(now))),
     }
-    .expect("model wall time exceeded SystemTime's range")
+    .expect("model wall time exceeded SystemTime's range");
+    if model_time().distinct_wall {
+        after_last_wall(wall)
+    } else {
+        wall
+    }
+}
+
+/// Returns `wall`, or the first nanosecond after the last returned time when
+/// `wall` is not later than it.
+fn after_last_wall(wall: SystemTime) -> SystemTime {
+    static LAST: Mutex<SystemTime> = Mutex::new(SystemTime::UNIX_EPOCH);
+    let mut last = LAST.lock().unwrap();
+    *last = wall.max(*last + Duration::from_nanos(1));
+    *last
 }
 
 /// The resolution of Tokio timers. On a live clock, the driver parks for a
