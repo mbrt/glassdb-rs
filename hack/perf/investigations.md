@@ -17,8 +17,14 @@ Under ADR-125, `mixed` of `crossed-hot-keys` with 1 shared key commits half as
 often as `writers`. There were two causes. In virtual time, transactions had
 equal priorities, so two of them that waited for each other stayed blocked until
 the deadlock timeout. In both time modes, the first passes had no admission
-limit. With strictly increasing start times and an admission limit for each hot
-leaf, `mixed` commits as often as `writers`.
+limit. With different start times and an admission limit for each hot leaf,
+`mixed` commits as often as `writers`.
+
+Equal start times are an effect of virtual time, whose clock does not move while
+tasks run. So the change does not include the order of these variants: the
+virtual clock now gives each wall time once instead. The **Order** variant below is
+thus the base that the leaf limit must beat, and `docs/guides/perf.md` compares
+against it.
 
 ### Setup
 
@@ -34,7 +40,7 @@ An environment variable selected the variant in a prototype:
 - **Leaf, readers too:** the same, but a transaction also counts on the leaves
   that it only reads.
 
-**Final** is the code of ADR-130, which has both limits. The hot and cold load
+**Final** is the order and both limits of ADR-130. The hot and cold load
 is `hot-cold-keys` with 200 workers.
 
 ### Equal priorities

@@ -36,47 +36,48 @@ and was 5,500 before.
 
 ## ADR-130: writers of a hot leaf wait in their first pass
 
-Each transaction of a database instance now starts at a different time, so one of
-two transactions that wait for each other always has priority. A transaction
-also takes a lock admission for each hot leaf that it writes, already in its first
-pass ([ADR-130](../adr/130-writers-of-a-hot-leaf-wait-in-their-first-pass.md)).
+A transaction takes a lock admission for each hot leaf that it writes, already in
+its first pass ([ADR-130](../adr/130-writers-of-a-hot-leaf-wait-in-their-first-pass.md)).
+Transactions that write a few hot keys commit more often. Writers of single hot
+keys that run beside multi-key writers commit less often.
 
 ### Setup
 
-- base: `42471475c`; target: this change.
+- base: `59c94be0a`; target: this change. In both, virtual time gives each wall
+  time once, so transactions do not start with equal priority. Results from before
+  that change are not comparable: equal priorities made their tails longer.
 - `--backend=memory --delays=s3 --prefix-depth=3`, in virtual time.
-- [`crossed-hot-keys`](../../hack/perf/experiments/crossed-hot-keys.toml): 6 to
-  8 runs.
+- [`crossed-hot-keys`](../../hack/perf/experiments/crossed-hot-keys.toml): 8 runs.
 - [`hot-cold-keys`](../../hack/perf/experiments/hot-cold-keys.toml) with 200
   workers: 3 runs of 30 s.
-- The CI comparison of timing.
+- [`conflict-sweep-short`](../../hack/perf/experiments/conflict-sweep-short.toml): 6
+  runs, and 30 runs of the cell `keys4-pool500` of `conflict-sweep`. `1/` and
+  `5/` are the counts of database instances.
 
 ### Results
 
+The table shows ranges for the first two experiments, and medians for the others.
+
 | Measurement | Base | Target |
 | --- | ---: | ---: |
-| `crossed-hot-keys`, `writers`, 1 shared key | 11.1–11.2 tx/s | 11.1–11.2 tx/s |
-| `crossed-hot-keys`, `mixed`, 1 shared key | 5.1–6.0 tx/s | 10.8–11.2 tx/s |
-| `crossed-hot-keys`, `writers`, 100 shared keys | 9.8–10.7 tx/s | 11.0–11.3 tx/s |
-| `crossed-hot-keys`, `mixed`, 100 shared keys | 18.1–20.6 tx/s | 18.2–20.4 tx/s |
-| `hot-cold-keys`, `hot-many`, commits | 1,272–1,464 | 2,085–2,151 |
-| `hot-cold-keys`, `hot-many`, p99 | 18.5–21.8 s | 6.2–7.3 s |
-| `hot-cold-keys`, `hot-single`, commits | 27,103–29,806 | 28,273–29,701 |
-| `hot-cold-keys`, `cold-many`, commits | 2,781–2,788 | 2,771–2,783 |
+| `crossed-hot-keys`, `mixed`, 1 shared key | 5.7–6.7 tx/s | 9.8–10.3 tx/s |
+| `crossed-hot-keys`, `writers`, 100 shared keys | 8.9–9.7 tx/s | 10.2–10.4 tx/s |
+| `hot-cold-keys`, `hot-single`, commits | 34,046–35,084 | 29,470–30,300 |
+| `hot-cold-keys`, `hot-single`, p99 | 1.1–1.3 s | 1.9–2.0 s |
+| `hot-cold-keys`, `hot-many`, commits | 2,054–2,091 | 2,103–2,141 |
+| `hot-cold-keys`, `hot-many`, p99 | 6.8–7.5 s | 6.4–6.6 s |
+| `1/keys4-pool100`, throughput | 25.2 tx/s | 27.4 tx/s |
+| `1/keys4-pool100`, p99 | 1,984 ms | 1,573 ms |
+| `5/keys4-pool100`, throughput | 10.5 tx/s | 11.3 tx/s |
+| `1/keys4-pool300`, p50 | 227 ms | 251 ms |
+| `1/keys4-pool500`, throughput | 94.0 tx/s | 91.2 tx/s |
 
-- In the CI comparison, the median latency of the hot shapes of `false-sharing`
-  drops by 12% to 18%, and their throughput rises by 3% to 6%. The five
-  `contention` cells that take locks commit 3.5% to 3.8% more often.
-- The leaf limits raise one median latency: `keys4-pool300` of
-  `conflict-sweep-short` with 1 database instance goes from 230 ms to 249 ms (8%,
-  40 runs). Its mean, p90, p99, and throughput have no conclusive change.
-- The p90 of the hot shapes of `false-sharing` is lower, but varies more between
-  runs.
-- Most of the shorter tail comes from the different start times. In real time,
-  equal start times are rare, so the gain there is smaller.
-- The probes of another instance in `foreign-hot-keys` have lower medians, but
-  the ranges overlap. [hack/perf/investigations.md](../../hack/perf/investigations.md)
-  (2026-12-24) has these measurements and the other variants.
+- The other two cells of `crossed-hot-keys` and `cold-many` of `hot-cold-keys` do
+  not change.
+- The throughput, the p90, and the p99 of `1/keys4-pool300` have no
+  conclusive change.
+- The variants and the measurements on another instance are in
+  [hack/perf/investigations.md](../../hack/perf/investigations.md) (2026-12-24).
 
 ## GC does not delay the writers of a busy leaf
 
