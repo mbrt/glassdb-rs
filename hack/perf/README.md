@@ -41,7 +41,9 @@ all of them in virtual time. In virtual time, a model of the CPU time of each
 kind replaces the CPU time, so the absolute values differ from real time. The
 CPU of each database instance saturates at 32 model cores, so `workers` shows
 no CPU saturation below 32 workers of each instance (see `--time=virtual` in
-the crate README).
+the crate README). The virtual clock does not move while tasks run, but each read
+of the wall time gives a later time. So two transactions never start with
+equal priority, which is very rare in real time.
 
 | Experiment | What it measures |
 | --- | --- |
