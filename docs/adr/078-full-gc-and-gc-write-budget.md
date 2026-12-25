@@ -11,6 +11,9 @@ candidate capacities: the hint capacity no longer follows the write budget.
 to retention period, and sets the rule for barriers that several GC checks
 share.
 
+[ADR-131](131-gc-reads-a-leaf-only-when-no-writer-confirms-it.md) gives each check
+its own barrier, and background GC always waits for the epoch.
+
 Refines GC scheduling in
 [ADR-070](070-demand-driven-garbage-collection.md). The reclamation rules of
 [ADR-022](022-garbage-collection-mark-sweep.md),

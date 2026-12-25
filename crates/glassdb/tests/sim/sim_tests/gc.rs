@@ -18,6 +18,11 @@ fn long_retention_timing() -> ProtocolTiming {
 /// [`long_retention_timing`] the horizon tests check the record.
 const HORIZON_MARGIN: Duration = Duration::from_millis(50);
 
+/// How long after [`sleep_until_before_the_horizon`] GC has deleted the record.
+/// The record also waits for its epoch, for 1/16 of the retention period
+/// (ADR-131).
+const UNTIL_DELETED: Duration = Duration::from_millis(200);
+
 /// Waits until just before the retention period of
 /// [`long_retention_timing`] ends.
 async fn sleep_until_before_the_horizon() {
@@ -64,7 +69,7 @@ fn reopening_retains_the_stored_gc_safety_horizon() {
             .unwrap();
         sleep_until_before_the_horizon().await;
         assert!(backend.read(old_path).await.is_ok());
-        rt::sleep(2 * HORIZON_MARGIN).await;
+        rt::sleep(UNTIL_DELETED).await;
         assert!(matches!(
             backend.read(old_path).await,
             Err(BackendError::NotFound)
@@ -210,7 +215,7 @@ fn a_hint_survives_the_safety_horizon_without_successful_gc_scans() {
         assert!(backend.read(&old_path).await.is_ok());
         sleep_until_before_the_horizon().await;
         assert!(backend.read(&old_path).await.is_ok());
-        rt::sleep(2 * HORIZON_MARGIN).await;
+        rt::sleep(UNTIL_DELETED).await;
         assert!(matches!(
             backend.read(&old_path).await,
             Err(BackendError::NotFound)
