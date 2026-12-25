@@ -66,8 +66,10 @@ pass ([ADR-130](../adr/130-writers-of-a-hot-leaf-wait-in-their-first-pass.md)).
 
 - In the CI comparison, the median latency of the hot shapes of `false-sharing`
   drops by 12% to 18%, and their throughput rises by 3% to 6%. The five
-  `contention` cells that take locks commit 3.5% to 3.8% more often. No metric is
-  worse.
+  `contention` cells that take locks commit 3.5% to 3.8% more often.
+- The leaf limits raise one median latency: `keys4-pool300` of
+  `conflict-sweep-short` with 1 database instance goes from 230 ms to 249 ms (8%,
+  40 runs). Its mean, p90, p99, and throughput have no conclusive change.
 - The p90 of the hot shapes of `false-sharing` is lower, but varies more between
   runs.
 - Most of the shorter tail comes from the different start times. In real time,
