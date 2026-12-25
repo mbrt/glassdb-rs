@@ -508,10 +508,10 @@ impl Drop for TurnEnd {
 }
 
 impl MergeRequest for CasReq {
-    fn merge(&self, other: &Self) -> Option<Self> {
+    fn merge(&mut self, other: &Self) -> bool {
         // The writes of a turn must not mix with the changes of other members.
         if self.turn.is_some() || other.turn.is_some() {
-            return None;
+            return false;
         }
         // One transaction can have several operations in flight on the same leaf
         // at once — e.g. GC releasing a presumed-dead transaction's holds
@@ -525,23 +525,18 @@ impl MergeRequest for CasReq {
         // merge on any id overlap so the colliding submission runs in its own
         // subsequent round instead.
         if other.members.keys().any(|tx| self.members.contains_key(tx)) {
-            return None;
+            return false;
         }
         // Otherwise union distinct-id leaf members into one round (ADR-028):
         // even same-key conflicting writers share a single load + CAS. Planning
         // resolves the conflict in-round by wound-wait order — the older member
         // stages its lock and the younger emits `Wait` — so there is no benefit
         // to keeping contenders in separate batches.
-        let mut members = self.members.clone();
         for (tx, m) in &other.members {
-            members.insert(*tx, m.clone());
+            self.members.insert(*tx, m.clone());
         }
-        Some(CasReq {
-            path: self.path.clone(),
-            members,
-            requirement: self.requirement.stricter(other.requirement),
-            turn: None,
-        })
+        self.requirement = self.requirement.stricter(other.requirement);
+        true
     }
 
     fn can_reorder(&self) -> bool {
@@ -789,7 +784,7 @@ impl CasWorker {
         in_doubt: &mut InDoubtMembers,
     ) -> Result<MutationPlan, TransError> {
         let mut plan = MutationPlan {
-            staged: StagedLeaf::new(edit.entries(), edit.locks()),
+            staged: StagedLeaf::new(edit.node()),
             members: Vec::with_capacity(members.len()),
             signals_topology: false,
         };
@@ -955,9 +950,9 @@ impl CasWorker {
         staged: &StagedLeaf,
         proposed: ProposedStage,
     ) -> Result<CapacityDecision, TransError> {
-        let mut candidate_node = edit.node().clone();
-        candidate_node.set_leaf(staged.leaf_with(&proposed.entries))?;
-        candidate_node.set_locks(proposed.locks.clone());
+        // A round can have many members on a large leaf, so the size must not
+        // cost an encoding of all entries for each member.
+        let size = staged.size_with(&proposed.entries);
         let (inline_publication, direct_adds_key, pressure_hint) = match proposed.admission {
             StageAdmission::InlinePublication {
                 adds_key,
@@ -966,9 +961,9 @@ impl CasWorker {
             _ => (false, false, true),
         };
         let create_full = (proposed.admission == StageAdmission::AddsEntries || direct_adds_key)
-            && (candidate_node.content_encoded_len()
+            && (size.content_encoded_len(&proposed.locks)
                 > self.core.config.node_size_policy.content_limit()
-                || self.over_create_limit(edit, staged)?);
+                || self.over_create_limit(edit, staged));
         let inline_entry_full = inline_publication
             && proposed.entries.iter().any(|(_, entry)| {
                 !self
@@ -977,7 +972,7 @@ impl CasWorker {
                     .node_size_policy
                     .entry_fits_split_budget(entry)
             });
-        if candidate_node.encoded_len() <= self.core.config.node_size_policy.node_max_bytes()
+        if size.encoded_len(&proposed.locks) <= self.core.config.node_size_policy.node_max_bytes()
             && !create_full
             && !inline_entry_full
         {
@@ -1009,14 +1004,11 @@ impl CasWorker {
     /// split before it admits new entries (ADR-124). A leaf with fewer than two
     /// entries is never over the create limit, because a split cannot make it
     /// smaller.
-    fn over_create_limit(&self, edit: &LeafEdit, staged: &StagedLeaf) -> Result<bool, TransError> {
-        let leaf = staged.leaf();
-        if leaf.len() < 2 {
-            return Ok(false);
-        }
-        let mut node = edit.node().clone();
-        node.set_leaf(leaf)?;
-        Ok(node.content_encoded_len() > self.core.config.node_size_policy.create_limit())
+    fn over_create_limit(&self, edit: &LeafEdit, staged: &StagedLeaf) -> bool {
+        let size = staged.size_with(&[]);
+        size.entry_count() >= 2
+            && size.content_encoded_len(edit.locks())
+                > self.core.config.node_size_policy.create_limit()
     }
 
     /// Reports whether `proposed` stays over the content limit in every leaf

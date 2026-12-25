@@ -1,0 +1,67 @@
+# A busy instance and a light foreign writer on one leaf.
+#
+# All keys are in one leaf that does not split: the entry limit is above the number
+# of keys, and all values fit inline in the leaf. The `busy` instance runs
+# `cell.workers` blind writers. In `foreign`, a second instance also runs 2
+# blind writers of other keys of the same leaf. Each worker writes its own
+# keys, so no two transactions write the same key.
+#
+# `alone` is the reference. In `foreign`, compare the latency, the throughput, and
+# the commits of the slowest window of both groups.
+#
+# Virtual time does not count the CPU time to plan a round of many members, so also
+# run the experiment with `--time=real`.
+tags = ["extra", "area/contention"]
+
+[pools.leaf]
+keys = 2048
+value-bytes = 8
+
+[shapes.busy]
+kind = "write"
+pool = "leaf"
+source = { stripe = { shared-pct = 0 } }
+
+[shapes.foreign]
+kind = "write"
+pool = "leaf"
+source = { stripe = { shared-pct = 0 } }
+
+[workloads.alone.groups.busy]
+instances = 1
+shapes = { busy = "cell" }
+
+[workloads.foreign.groups.busy]
+instances = 1
+shapes = { busy = "cell" }
+
+[workloads.foreign.groups.foreign]
+instances = 1
+shapes = { foreign = 2 }
+
+[seed]
+quiet-period = "0s"
+
+[seed.database]
+leaf-max-entries = 4096
+
+[cell]
+collections = 1
+
+[cell.database]
+leaf-max-entries = 4096
+
+[cell.warm-up]
+timeout = "0s"
+
+[cell.measure]
+until = "duration"
+duration = "15s"
+
+[[axes]]
+path = "cell.workload"
+values = ["alone", "foreign"]
+
+[[axes]]
+path = "cell.workers"
+values = [64, 256, 1024]
