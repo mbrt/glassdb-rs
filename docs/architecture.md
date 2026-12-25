@@ -736,7 +736,7 @@ instance keeps its own limit
 ([ADR-125](adr/125-locked-commits-take-a-lock-admission.md)).
 
 Each hot leaf also has an admission limit, which holds for the first passes too.
-A leaf gets one when more than half of its admitted identities wait for a lock
+A leaf gets one when a high share of its admitted identities waits for a lock
 holder on it. An identity first takes the lock admissions of all the leaves that
 it writes, all at once, and only then its lock admission of the instance. So a
 hot leaf holds back only its writers, and the two waits cannot form a cycle

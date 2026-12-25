@@ -128,7 +128,8 @@ changed only the share that makes a leaf hot. Medians over 12 runs of
 - All these shares keep the gain of `mixed` with 1 shared key. A half is the
   highest of them that also keeps the gain with a pool of 100 keys.
 - Over 6 more runs, `hot-single` still loses about 9% with a half, and its p99
-  rises from 1.2 s to 1.7 s. Over 4 more runs, it lost 13% with a third.
+  rises from 1.2 s to 1.7 s. In a separate
+  comparison over 4 runs, it lost 13% with a third and 6% with a half.
 - With 5 instances and a pool of 300 keys, a third gains 9% throughput over 8 runs.
   A half has no conclusive gain there.
 - These other rules do not remove the cost for `hot-single`: a leaf becomes hot

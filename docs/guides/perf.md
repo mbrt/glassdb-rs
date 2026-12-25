@@ -70,6 +70,7 @@ The table shows medians.
 | `hot-cold-keys`, `hot-single`, p99 | 1.2 s | 1.7 s |
 | `hot-cold-keys`, `hot-many`, p50 | 2.2 s | 3.1 s |
 
+- The other two cells of `crossed-hot-keys` have no conclusive change.
 - The throughput and the p99 of `hot-many`, and all metrics of `cold-many`, have
   no conclusive change.
 - `1/keys4` with pools of 200, 300, and 500 keys has no conclusive change.

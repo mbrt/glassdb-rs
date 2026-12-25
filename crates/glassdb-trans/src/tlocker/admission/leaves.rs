@@ -21,9 +21,9 @@ use tokio::sync::oneshot;
 use super::{INITIAL_LIMIT, Limit, waiting_share};
 
 /// A leaf becomes hot when the waiting share of its admitted identities is above
-/// this ratio. The ratio is higher than the one that shrinks a limit: a first
-/// limit holds back all the writers of the leaf, also those that do not conflict,
-/// so a leaf with a moderate share commits more without one.
+/// this ratio. A lower ratio also limits leaves with moderate conflicts, which
+/// slows down the writers of single hot keys. A higher one loses the gain of
+/// multi-key writers. `hack/perf/investigations.md` compares the ratios.
 const HOT_ABOVE: f64 = 1.0 / 2.0;
 
 /// Gives the lock admissions of the leaves of one database instance.
@@ -360,9 +360,10 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_becomes_hot_when_more_than_half_of_its_identities_wait() {
+    fn a_leaf_becomes_hot_only_above_the_waiting_share() {
         const WRITERS: u64 = 4 * INITIAL_LIMIT as u64;
-        for (waiting, hot) in [(WRITERS / 2, false), (WRITERS / 2 + 1, true)] {
+        let highest_cold = (HOT_ABOVE * WRITERS as f64) as u64;
+        for (waiting, hot) in [(highest_cold, false), (highest_cold + 1, true)] {
             let limits = LeafLimits::default();
             let mut admitted: Vec<_> = (0..WRITERS)
                 .map(|i| admit_now(&limits, i, &[1]).unwrap())
