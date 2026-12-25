@@ -8,6 +8,10 @@ Refines [ADR-024](024-hold-and-wait-conflict-resolution.md): hold-and-wait
 stays, and each database instance limits how many of its transactions that
 waited for a lock holder can hold locks at the same time.
 
+Refined by [ADR-130](130-writers-of-a-hot-leaf-wait-in-their-first-pass.md):
+each hot leaf also has an admission limit, which holds for the first passes of
+its writers.
+
 ## Context
 
 Under hold-and-wait, a lock requester that cannot wound a holder waits for it

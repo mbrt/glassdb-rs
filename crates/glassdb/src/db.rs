@@ -337,6 +337,9 @@ impl Database {
     /// as `|tx| async move { ... }`. The framework owns body replay and may
     /// invoke `f` multiple times, so `f` must be `FnMut`.
     ///
+    /// `f` must not await another transaction on the same database. The other
+    /// transaction can wait for this one to end, and then both block forever.
+    ///
     /// When `f` only reads, the transaction takes effect at one point after
     /// the start of this call. It sees every transaction that committed before
     /// the call started.

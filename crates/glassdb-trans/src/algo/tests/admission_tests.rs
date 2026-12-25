@@ -1,7 +1,7 @@
 use futures::FutureExt;
 
 use super::*;
-use crate::tlocker::LockAdmission;
+use crate::tlocker::{LeafAdmission, LockAdmission};
 
 /// Longer than any commit pass of these tests that does not wait for a lock
 /// admission. Time is paused, so a pass that waits for one forever ends the
@@ -25,6 +25,22 @@ fn take_free_admissions(tm: &Algo) -> Vec<LockAdmission> {
         taken.push(admission);
     }
     assert!(taken.len() < MAX_ADMISSIONS, "the admission limit binds");
+    taken
+}
+
+/// Takes every lock admission of the leaves that `accesses` writes that has
+/// room now.
+fn take_free_leaf_admissions(tm: &Algo, accesses: &AccessSet) -> Vec<LeafAdmission> {
+    let mut taken = Vec::new();
+    while taken.len() < MAX_ADMISSIONS
+        && let Some(admission) = tm
+            .locker
+            .admit_leaves(&TxId::new_random(), accesses)
+            .now_or_never()
+    {
+        taken.push(admission.unwrap());
+    }
+    assert!(taken.len() < MAX_ADMISSIONS, "the leaf is hot");
     taken
 }
 
@@ -204,6 +220,88 @@ async fn a_locked_validation_with_no_wait_for_a_lock_holder_runs_while_every_loc
     let decision = rt::timeout(NO_ADMISSION_WAIT, tm.validate_reads(&mut h))
         .await
         .expect("a transaction with no wait for a lock holder does not wait for a lock admission")
+        .unwrap();
+    assert_eq!(decision, BodyDecision::ReturnOutcome);
+    tm.end(&mut h).await.unwrap();
+}
+
+// Many writers that wait for a holder make their leaf hot. After that, a
+// transaction that never waited for a lock holder waits for a lock admission
+// of the leaf in its first pass. A transaction that only reads the leaf does
+// not.
+#[tokio::test(start_paused = true)]
+async fn a_first_pass_waits_for_a_lock_admission_of_a_hot_leaf() {
+    let (tm, tctx) = new_algo_from_backend_with_cache_policy_and_retirement(
+        Arc::new(MemoryBackend::new()),
+        1024,
+        NodeSizePolicy::default(),
+        true,
+    )
+    .await;
+    let hot = locked_write(&logical_key(b"hot"), Vec::new());
+    let holder = begin_accesses(&tm, hot.clone());
+    tctx.tmon.begin_tx(holder.id());
+    let outcome = tctx
+        .locker
+        .keys()
+        .lock_at(
+            &tctx.locker.admit_outside_limit(holder.id()),
+            &hot,
+            false,
+            Requirement::ANY,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LockOutcome::Locked(_)));
+
+    // The deadlock timeout ends the wait of each writer, and with it a lock
+    // admission. The writers start one after another, so the others still wait
+    // then.
+    let mut writers: Vec<_> = (0..4).map(|_| begin_accesses(&tm, hot.clone())).collect();
+    let commits = futures::future::join_all(writers.iter_mut().enumerate().map(|(i, h)| {
+        let start = MAX_DEADLOCK_TIMEOUT / 8 * i as u32;
+        let tm = &tm;
+        async move {
+            rt::sleep(start).await;
+            tm.commit(h).await
+        }
+    }));
+    assert!(
+        rt::timeout(2 * MAX_DEADLOCK_TIMEOUT, commits)
+            .await
+            .is_err(),
+        "the holder keeps its lock"
+    );
+
+    // The leaf stays hot only while an identity uses it, so the fillers take
+    // the room of each writer before the next one leaves.
+    let mut taken = take_free_leaf_admissions(&tm, &hot);
+    for writer in writers {
+        drop(writer);
+        taken.extend(take_free_leaf_admissions(&tm, &hot));
+    }
+    drop(holder);
+
+    let read = do_read(&tctx, &logical_key(b"other")).await;
+    let mut reader = begin_accesses(&tm, AccessSet::new(vec![read], Vec::new(), Vec::new()));
+    let decision = rt::timeout(NO_ADMISSION_WAIT, tm.validate_reads(&mut reader))
+        .await
+        .expect("a reader does not wait for a lock admission of the leaf")
+        .unwrap();
+    assert_eq!(decision, BodyDecision::ReturnOutcome);
+
+    let mut h = begin_accesses(&tm, hot);
+    assert!(!h.waited_for_holder);
+    assert!(
+        rt::timeout(NO_ADMISSION_WAIT, tm.commit(&mut h))
+            .await
+            .is_err(),
+        "the first pass waits while the leaf has no room"
+    );
+    taken.clear();
+    let decision = rt::timeout(NO_ADMISSION_WAIT, tm.commit(&mut h))
+        .await
+        .expect("a free lock admission lets the commit run")
         .unwrap();
     assert_eq!(decision, BodyDecision::ReturnOutcome);
     tm.end(&mut h).await.unwrap();

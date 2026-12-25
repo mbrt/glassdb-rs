@@ -5,9 +5,10 @@
 #
 # With `writers`, 18 workers write the hot key, so at most one commits at a
 # time. With `mixed`, 9 of them only read the hot key. The axis `shared` sets
-# the keys of the shared pool. With 1 shared key, `mixed` commits fewer
-# transactions than `writers`, although half of its transactions do not write
-# the hot key. With 100 shared keys, it commits more.
+# the keys of the shared pool. With 1 shared key, `mixed` must commit about as
+# often as `writers`, because all transactions write the shared key. It commits
+# less often when the first passes on hot leaves form chains of waiters
+# (ADR-130). With 100 shared keys, it commits more often.
 tags = ["extra", "area/contention"]
 
 [pools.hot]

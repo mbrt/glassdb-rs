@@ -258,7 +258,10 @@ The permission of one transaction identity to engage and take locks.
 _Avoid_: Admission, permit
 
 **Admission limit**:
-The number of engaged identities of one database instance that can hold a lock admission within the limit at the same time. Lock admissions outside the limit do not count.
+The number of engaged identities of one database instance that can hold a lock admission within the limit at the same time. Lock admissions outside the limit do not count. Each hot leaf also has an admission limit, for the identities that write it.
+
+**Hot leaf**:
+A leaf on which so many identities of one database instance wait for lock holders that the instance limits the identities that can write it at the same time.
 
 **Key lock**:
 A lock on one logical key, recorded in the key's leaf entry. It can lock a key that has no current value.

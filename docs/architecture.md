@@ -176,9 +176,9 @@ not depend on. These limits keep a change to one policy from spreading.
 | `ReadValidator` | whether reads hold at a cut point or at a validation barrier | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
-| `Locker` | the admission limit for key and directory locks | key routing, directory semantics |
-| `Locker::keys` | key-to-leaf grouping, parallel and serial acquisition, hold-and-wait | collection directory semantics, the admission limit |
-| `Locker::collections` | directory locks | key routing, B-link topology, the admission limit |
+| `Locker` | the admission limits for key and directory locks | key routing, directory semantics |
+| `Locker::keys` | key-to-leaf grouping, parallel and serial acquisition, hold-and-wait | collection directory semantics, the admission limits |
+| `Locker::collections` | directory locks | key routing, B-link topology, the admission limits |
 | `CollectionStateResolver` | collection record loads, foreign holder reconciliation | key routing, B-link topology, catalog semantics |
 | `CollectionCatalog` | logical snapshots, read-your-writes, precondition checks | locking, CAS, wound-wait |
 | `LeafCoordinator` | batching, mutation plans, admission, one CAS per attempt, in-doubt recovery, turns for one caller | operation-specific results, commit orchestration, GC selection |
@@ -719,9 +719,9 @@ while it is engaged, also through a locked replay, and gives it back when it
 commits or renews.
 
 Until an identity of a transaction waits for a lock holder, each identity gets
-its lock admission at once, outside the admission limit. After that, each new
-identity of the transaction waits for a lock admission within the limit. The
-oldest waiting transaction by priority goes first. So a transaction that does
+its lock admission at once, outside the instance's admission limit. After that,
+each new identity of the transaction waits for a lock admission within the
+limit. The oldest waiting transaction by priority goes first. So a transaction that does
 not conflict is not held back by hot keys of the same instance.
 
 The admission limit adapts to the share of the admitted transactions within
@@ -730,10 +730,17 @@ holders of other instances.
 It shrinks while that share is high, and grows while the limit binds and the
 share is low. Lock admissions outside the limit do not count. Every identity
 that holds locks has a lock admission, so the wait for one cannot form a cycle
-with lock waits. The `Locker` owns the limit and gives the lock admissions. Key
+with lock waits. The `Locker` owns the limits and gives the lock admissions. Key
 and directory locking take a lock admission and only report their waits. Each
 instance keeps its own limit
 ([ADR-125](adr/125-locked-commits-take-a-lock-admission.md)).
+
+Each hot leaf also has an admission limit, which holds for the first passes too.
+A leaf gets one when a high share of its admitted identities waits for a lock
+holder on it. An identity first takes the lock admissions of all the leaves that
+it writes, all at once, and only then its lock admission of the instance. So a
+hot leaf holds back only its writers, and the two waits cannot form a cycle
+([ADR-130](adr/130-writers-of-a-hot-leaf-wait-in-their-first-pass.md)).
 
 ### Crash recovery
 
