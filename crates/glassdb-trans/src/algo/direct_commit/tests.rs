@@ -36,7 +36,9 @@ async fn resolve_step(
         requirement: Requirement::ANY,
         cause,
     };
-    let staged = StagedLeaf::new(&LeafBody::from_entries(staged.values().cloned()), locks);
+    let mut node = Node::leaf(LeafBody::from_entries(staged.values().cloned()));
+    node.set_locks(locks.clone());
+    let staged = StagedLeaf::new(&node);
     policy.resolve(&ctx, &staged).await.unwrap()
 }
 

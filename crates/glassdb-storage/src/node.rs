@@ -697,6 +697,86 @@ pub struct Node {
     node_sequence: u32,
 }
 
+/// The encoded size of a leaf node while its entries change.
+///
+/// Each encoded entry is independent of the others, so a change costs only the
+/// entries that it replaces, not an encoding of the leaf. Vestigial entries have
+/// no size, because a write of the leaf drops them.
+#[derive(Debug, Clone)]
+pub struct LeafSize {
+    /// The leaf node without its entries and its node locks.
+    frame: Node,
+    entry_count: usize,
+    /// The encoded size of all entries, with their field framing.
+    entries_len: usize,
+}
+
+impl LeafSize {
+    /// Returns the size of `node`, which must be a leaf.
+    pub fn new(node: &Node) -> Self {
+        let leaf = node.as_leaf().expect("only a leaf has a leaf size");
+        let mut size = LeafSize {
+            frame: Node {
+                low_key: node.low_key.clone(),
+                high_key: node.high_key.clone(),
+                right_sibling: node.right_sibling,
+                body: NodeBody::Leaf(LeafBody::new()),
+                locks: NodeLocks::default(),
+                drained: node.drained,
+                node_sequence: node.node_sequence,
+            },
+            entry_count: 0,
+            entries_len: 0,
+        };
+        for entry in leaf.entries() {
+            size.replace(None, entry);
+        }
+        size
+    }
+
+    /// Replaces the entry `before` of the leaf, if any, with `after`.
+    pub fn replace(&mut self, before: Option<&LeafEntry>, after: &LeafEntry) {
+        if let Some(before) = before.filter(|entry| !entry.is_vestigial()) {
+            self.entry_count -= 1;
+            self.entries_len -= Self::entry_len(before);
+        }
+        if !after.is_vestigial() {
+            self.entry_count += 1;
+            self.entries_len += Self::entry_len(after);
+        }
+    }
+
+    /// Returns the number of entries.
+    pub fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+
+    /// Returns [`Node::encoded_len`] of the leaf node with the node locks
+    /// `locks`.
+    pub fn encoded_len(&self, locks: &NodeLocks) -> usize {
+        self.len_with(locks.clone())
+    }
+
+    /// Returns [`Node::content_encoded_len`] of the leaf node with the node
+    /// locks `locks`.
+    pub fn content_encoded_len(&self, locks: &NodeLocks) -> usize {
+        let mut locks = locks.clone();
+        locks.clear_holders();
+        self.len_with(locks)
+    }
+
+    fn len_with(&self, locks: NodeLocks) -> usize {
+        let mut frame = self.frame.clone();
+        frame.set_locks(locks);
+        frame.encoded_len() - length_delimited_field(NODE_LEAF_TAG, 0)
+            + length_delimited_field(NODE_LEAF_TAG, self.entries_len)
+    }
+
+    fn entry_len(entry: &LeafEntry) -> usize {
+        length_delimited_field(LEAF_ENTRIES_TAG, entry.encoded_len())
+    }
+}
+
 impl crate::cached_store::Sequenced for Node {
     fn sequence(&self) -> u32 {
         self.node_sequence
@@ -2128,6 +2208,51 @@ mod tests {
                 actual,
                 "parent separator with {key_len}-byte key"
             );
+        }
+    }
+
+    // The coordinator admits a stage by this size instead of an encoding, so a
+    // difference would admit a leaf over its limit.
+    #[test]
+    fn leaf_size_follows_the_encoding_through_changes() {
+        let writer = TxId::from_bytes([7; ID_BYTES]);
+        let entry = |key: &str| {
+            LeafEntry::new(key.as_bytes().to_vec()).with_current(CurrentState::External { writer })
+        };
+        let mut locked = entry("b");
+        locked.replace_write_lock(writer);
+        let long = "k".repeat(16_384);
+        let mut locks = NodeLocks::default();
+        locks.add_membership_writer(writer);
+        locks.advance_membership_generation();
+
+        // A leaf in the middle of a chain, so that each field of the node has a size.
+        let mut first = Node::leaf(LeafBody::from_entries([entry("0"), entry("a"), entry("b")]));
+        let (mut node, _) = first.split_leaf_at(id("middle"), b"a").unwrap();
+        node.split_leaf_at(id("right"), b"b").unwrap();
+        node.node_sequence = 0x0403_0201;
+        node.drained = true;
+        let mut size = LeafSize::new(&node);
+        let mut entries: BTreeMap<Vec<u8>, LeafEntry> =
+            [(b"a".to_vec(), entry("a"))].into_iter().collect();
+        for after in [
+            entry("b"),
+            locked,
+            entry(&long),
+            LeafEntry::new(b"a".to_vec()),
+            entry("a"),
+            LeafEntry::new(b"never".to_vec()),
+            LeafEntry::new(long.into_bytes()),
+        ] {
+            size.replace(entries.get(&after.key), &after);
+            entries.insert(after.key.clone(), after);
+            let kept = entries.values().filter(|entry| !entry.is_vestigial());
+            let leaf = LeafBody::from_entries(kept.cloned());
+            assert_eq!(size.entry_count(), leaf.len());
+            node.set_leaf(leaf).unwrap();
+            node.set_locks(locks.clone());
+            assert_eq!(size.encoded_len(&locks), node.encoded_len());
+            assert_eq!(size.content_encoded_len(&locks), node.content_encoded_len());
         }
     }
 

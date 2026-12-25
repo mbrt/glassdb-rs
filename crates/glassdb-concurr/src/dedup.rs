@@ -40,8 +40,11 @@ use crate::shard::Sharded;
 
 /// A unit of work that may merge with another request for the same key.
 pub trait MergeRequest: Clone + Send + Sync + 'static {
-    /// Attempts to merge `self` with `other`, returning the combined request.
-    fn merge(&self, other: &Self) -> Option<Self>;
+    /// Merges `other` into `self`, and reports whether the requests are
+    /// compatible. When they are not, `self` does not change. A batch merges
+    /// each member in turn, so the cost must not grow with the requests that
+    /// `self` already holds.
+    fn merge(&mut self, other: &Self) -> bool;
     /// Whether this request may be reordered relative to queued work.
     fn can_reorder(&self) -> bool;
 }
@@ -210,9 +213,8 @@ where
 
         let mut merged = self.batch[0].request.clone();
         for member in &self.batch[1..] {
-            merged = merged
-                .merge(&member.request)
-                .expect("dedup: non-mergeable request inside a batch");
+            let compatible = merged.merge(&member.request);
+            assert!(compatible, "dedup: non-mergeable request inside a batch");
         }
 
         // Each reorderable candidate present on entry gets one chance. Failed
@@ -223,22 +225,19 @@ where
                 .reorderable
                 .pop_front()
                 .expect("dedup: reorderable scan exceeded its bound");
-            match merged.merge(&member.request) {
-                Some(next) => {
-                    merged = next;
-                    self.batch.push(member);
-                }
-                None => self.reorderable.push_back(member),
+            if merged.merge(&member.request) {
+                self.batch.push(member);
+            } else {
+                self.reorderable.push_back(member);
             }
         }
 
         // An incompatible FIFO member is an ordering barrier: work behind it
         // cannot join this batch even if it would otherwise be compatible.
         while let Some(member) = self.fifo.front() {
-            let Some(next) = merged.merge(&member.request) else {
+            if !merged.merge(&member.request) {
                 break;
-            };
-            merged = next;
+            }
             self.batch.push(
                 self.fifo
                     .pop_front()
@@ -1537,11 +1536,12 @@ mod tests {
     }
 
     impl MergeRequest for TestRequest {
-        fn merge(&self, other: &Self) -> Option<Self> {
+        fn merge(&mut self, other: &Self) -> bool {
             if !self.can_merge || !other.can_merge {
-                return None;
+                return false;
             }
-            Some(mergeable(self.counter + other.counter))
+            *self = mergeable(self.counter + other.counter);
+            true
         }
         fn can_reorder(&self) -> bool {
             self.can_reorder

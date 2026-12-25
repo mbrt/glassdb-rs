@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::future::ready;
 
 use async_trait::async_trait;
-use glassdb_concurr::map_all_bounded;
+use glassdb_concurr::{join_all_bounded, map_all_bounded};
 use glassdb_data::{CollectionAddress, LogicalKey, NodeId, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock};
 use glassdb_storage::{
@@ -151,29 +151,40 @@ impl<'a> NodeLockReconciler<'a> {
         requirement: Requirement,
     ) -> Result<QuiescedEntries, TransError> {
         let mut resolved_entries = BTreeMap::new();
-        for (key, entry) in entries {
-            let resolved = self
-                .key_state
-                .resolve_holders(
-                    &LogicalKey::new(collection.clone(), key),
-                    Some(entry),
-                    Some(self.id),
-                    requirement,
-                )
-                .await?;
-            for holder in &resolved.pending {
-                if matches!(self.reclaim(holder).await?, Reclaim::Wait) {
-                    return Ok(QuiescedEntries::Wait(*holder));
+        let entries: Vec<_> = entries.iter().collect();
+        // The other operations on the leaf wait meanwhile, and a leaf can have
+        // a holder on each of its many entries, so the entries resolve in
+        // parallel. A group ends before the next one starts, so that a holder
+        // to wait for stops the work early.
+        for group in entries.chunks(HOLDER_RESOLUTION_PARALLELISM.get()) {
+            let resolving: Vec<_> = group
+                .iter()
+                .map(|(key, entry)| {
+                    let key = LogicalKey::new(collection.clone(), key);
+                    async move {
+                        self.key_state
+                            .resolve_holders(&key, Some(entry), Some(self.id), requirement)
+                            .await
+                    }
+                })
+                .collect();
+            let resolutions = join_all_bounded(resolving, HOLDER_RESOLUTION_PARALLELISM).await;
+            for ((key, entry), resolved) in group.iter().copied().zip(resolutions) {
+                let resolved = resolved?;
+                for holder in &resolved.pending {
+                    if matches!(self.reclaim(holder).await?, Reclaim::Wait) {
+                        return Ok(QuiescedEntries::Wait(*holder));
+                    }
                 }
-            }
-            let mut quiesced = entry.clone();
-            quiesced.current = resolved.resolved_current(Some(entry));
-            for holder in quiesced.lock_holders().to_vec() {
-                if &holder != self.id {
-                    quiesced.release_lock(&holder);
+                let mut quiesced = entry.clone();
+                quiesced.current = resolved.resolved_current(Some(entry));
+                for holder in quiesced.lock_holders().to_vec() {
+                    if &holder != self.id {
+                        quiesced.release_lock(&holder);
+                    }
                 }
+                resolved_entries.insert(key.clone(), quiesced);
             }
-            resolved_entries.insert(key.clone(), quiesced);
         }
         Ok(QuiescedEntries::Ready(resolved_entries))
     }

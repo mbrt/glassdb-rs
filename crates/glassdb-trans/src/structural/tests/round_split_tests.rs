@@ -115,6 +115,65 @@ async fn a_leaf_split_takes_no_gate_and_needs_two_write_latencies() {
     expect_nothing_left(&s, 2).await;
 }
 
+// The writers of the leaf also wait while the split resolves the holders of the
+// entries, so a holder on each entry must not cost one status read after the
+// other.
+#[tokio::test(start_paused = true)]
+async fn a_leaf_split_resolves_the_holders_of_its_entries_in_parallel() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let peer = store_with_backend(memory.clone());
+    let keys: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    let mut entries = Vec::new();
+    for key in keys {
+        let holder = tx_id(key);
+        let mut record = TxRecord::new(holder, TxCommitStatus::Committed);
+        record.timestamp = Some(rt::system_now());
+        record.writes.push(TxWrite {
+            key: LogicalKey::new(collection(), key),
+            value: Arc::from(b"v".as_slice()),
+            deleted: false,
+        });
+        peer.foundation.tx_records.set(&record).await.unwrap();
+        let mut entry = live(key);
+        entry.replace_write_lock(holder);
+        entries.push(entry);
+    }
+    let leaf = Node::leaf(LeafBody::from_entries(entries));
+    peer.store_node(COLL, "L0", &leaf, None).await.unwrap();
+    peer.create_root(COLL, &Node::index(test_index(&[(b"", "L0")])))
+        .await
+        .unwrap();
+    let hooks = HookBackend::new(memory);
+    let s = store_with_backend(hooks.clone());
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let start = rt::Instant::now();
+    hooks.set_before({
+        let reads = reads.clone();
+        move |op| {
+            let resolves = matches!(op, BackendOp::Read { path } if path.contains("/_t/"));
+            let reads = reads.clone();
+            Box::pin(async move {
+                if resolves {
+                    reads.lock().unwrap().push(start.elapsed());
+                    rt::sleep(Duration::from_millis(40)).await;
+                }
+                Ok(())
+            }) as HookFuture
+        }
+    });
+    let bg = Arc::new(Background::new());
+    let sp = restructurer(&s, &bg, tiny());
+
+    split_path(&sp, &node_path("L0"), &SplitReason::SoftCap)
+        .await
+        .unwrap();
+
+    let reads = reads.lock().unwrap().clone();
+    assert_eq!(reads.len(), keys.len());
+    assert!(reads.iter().all(|read| *read == reads[0]), "{reads:?}");
+    expect_leaves(&s, &HALVES).await;
+}
+
 // A writer of another database instance changes the leaf before each source CAS
 // of a split without the gate. The next attempt takes the gate, under a new
 // topology participant, and the lost attempt leaves nothing behind.

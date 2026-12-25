@@ -80,6 +80,42 @@ The table shows ranges for the first two experiments, and medians for the others
 - The variants and the measurements on another instance are in
   [hack/perf/investigations.md](../../hack/perf/investigations.md) (2026-12-24).
 
+## Large leaf rounds cost less
+
+Three costs of a leaf coordinator round grew with its members or with the entries
+of its leaf. Admission encoded the whole leaf for each member, a batch copied all
+its members for each new member, and a structural gate resolved the lock holders of
+one entry after another. Now the encoded size follows the changes, a batch merges in
+place, and a gate resolves 16 entries at a time.
+
+### Setup
+
+- base: `42471475c`; target: this change.
+- [`round-starvation`](../../hack/perf/experiments/round-starvation.toml), 3 runs of
+  10 s with 1,024 busy workers on one leaf of 2,048 entries.
+- `--backend=memory --delays=s3 --prefix-depth=3`, in real time on 4 cores. The model
+  of the CPU time in virtual time does not include these costs.
+
+### Results
+
+| Cell | Measurement | Base | Target |
+| --- | --- | ---: | ---: |
+| `alone` | busy commits | 6,953–7,918 | 99,643–104,313 |
+| `alone` | busy p99 | 2.5–2.8 s | 0.16–0.17 s |
+| `foreign` | busy commits | 1,024–3,072 | 39,952–47,890 |
+| `foreign` | busy p99 | 6.6–11.8 s | 0.8–4.5 s |
+| `foreign` | commits of the 2 foreign writers | 148–192 | 202–244 |
+| `foreign` | p99 of the foreign writers | 1.7–1.9 s | 0.6–1.1 s |
+
+- With 64 and 256 workers in virtual time, the ranges of the busy commits overlap
+  over 6 runs of 15 s: 8,064–17,216 and 7,488–16,320 with 64 workers, and
+  36,096–71,424 and 37,376–62,464 with 256.
+- The leaf of these cells does not split, so the table does not show the change to
+  the gate. The investigations entry below measures it.
+- In `foreign`, one instance can still win every CAS for a second.
+  [hack/perf/investigations.md](../../hack/perf/investigations.md) (2026-12-24)
+  has the cause and the variants.
+
 ## GC does not delay the writers of a busy leaf
 
 GC now uses the state of a leaf that a writer confirmed after the status read of

@@ -61,7 +61,7 @@ pub use instant_body_store::{InstantBody, InstantBodyPage, InstantBodyStore};
 pub use leaf::{CurrentState, LeafBody, LeafEntry};
 pub use lock::{ExclusiveGate, GroupLock, KeyLockState, LockType, SharedExclusiveLock};
 pub use node::{
-    IndexNode, InvalidNodeSizePolicy, Node, NodeBody, NodeLocks, NodeSizePolicy,
+    IndexNode, InvalidNodeSizePolicy, LeafSize, Node, NodeBody, NodeLocks, NodeSizePolicy,
     NodeSizePolicyBuilder,
 };
 pub use node_store::{
