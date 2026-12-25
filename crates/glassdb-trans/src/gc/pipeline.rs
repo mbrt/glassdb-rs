@@ -1,4 +1,4 @@
-//! Pipelined GC checks that share currentness barriers (ADR-078, ADR-079).
+//! Pipelined GC checks that share their leaf reads (ADR-078, ADR-079, ADR-131).
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -13,47 +13,67 @@ use glassdb_storage::{CurrentnessBarrier, Observation, transaction::TxRecord};
 
 use super::{Gc, GcEligibility, GcOutcome, PAGE_SIZE};
 use crate::error::TransError;
+use crate::monitor::ProtocolTiming;
 
 // Records that wait for an epoch hold only their observed record, not a check
 // slot. Leaf reads are shared only when an epoch holds many records compared to
 // the number of leaves they touch, so an epoch can be several LIST pages.
 const MAX_EPOCH: usize = 8 * PAGE_SIZE;
-// A reclaimable candidate waits at most this long for others to join its
-// barrier. This is short compared to the retention period. Tests of GC
-// scheduling advance the clock past it.
-pub(super) const EPOCH_WAIT: Duration = Duration::from_secs(1);
+// The longest wait of a forming epoch. The writers of a busy leaf confirm it many
+// times in this time, so most checks of its records need no read of their own.
+const MAX_EPOCH_WAIT: Duration = Duration::from_secs(1);
+
+/// Returns how long a reclaimable candidate waits at most for others to join its
+/// epoch. The wait delays the deletion of the record, so it is short compared to
+/// the retention period of `timing`.
+pub(super) fn epoch_wait(timing: ProtocolTiming) -> Duration {
+    let retention_period = timing.pending_timeout() + timing.max_clock_skew();
+    MAX_EPOCH_WAIT.min(retention_period / 16)
+}
 
 type StatusRead = BoxFuture<'static, (TxId, Result<GcEligibility, TransError>)>;
 type ReferenceCheck = BoxFuture<'static, (TxId, Result<GcOutcome, TransError>)>;
-type Reclaimable = (TxId, Observation<TxRecord>);
+
+/// A candidate that GC can reclaim if no leaf references it.
+struct Reclaimable {
+    tid: TxId,
+    observation: Observation<TxRecord>,
+    /// The bound of the reads that prove the absence of a reference. It follows
+    /// the status read of this candidate (ADR-079).
+    barrier: CurrentnessBarrier,
+}
 
 /// Runs GC checks with at most `limit` backend operations in flight.
 ///
 /// A check first reads its candidate's status. A candidate that GC can reclaim
-/// then waits for an epoch: one currentness barrier for every candidate whose
-/// status read completed before it. The reference checks of an epoch share
-/// their leaf reads, and each one completes independently of the others.
+/// then waits for an epoch, whose reference checks start together. They share
+/// their leaf reads, because a leaf read of the epoch starts after the barriers
+/// of all its candidates. Each check completes independently of the others.
 ///
-/// The pipeline assumes that more candidates follow, so a forming epoch waits
-/// for them until it is full or [`EPOCH_WAIT`] ends. A caller that has no more
-/// candidates for now calls [`CheckPipeline::flush`]. While status reads stay
-/// in flight, as under continuous GC work, an epoch waits the full
-/// [`EPOCH_WAIT`], which is short compared to the retention period.
+/// A forming epoch waits until it is full or [`epoch_wait`] ends. Meanwhile the
+/// writers of a leaf can confirm its state after the barrier of a candidate. The
+/// check then uses that state, and does not delay these writers with a read of
+/// its own (ADR-131). A caller that waits for the outcomes, and has no more
+/// candidates, calls [`CheckPipeline::flush`].
 pub(super) struct CheckPipeline {
     gc: Gc,
     limit: NonZeroUsize,
+    /// The longest wait of a forming epoch.
+    pub(super) epoch_wait: Duration,
     queued: VecDeque<TxId>,
     flushed: bool,
     status_reads: FuturesUnordered<StatusRead>,
     forming: Vec<Reclaimable>,
     forming_since: Option<rt::Instant>,
-    sealed: Option<(CurrentnessBarrier, VecDeque<Reclaimable>)>,
+    /// The candidates of the sealed epoch whose reference check has not started.
+    sealed: VecDeque<Reclaimable>,
     reference_checks: FuturesUnordered<ReferenceCheck>,
 }
 
 impl CheckPipeline {
     pub(super) fn new(gc: Gc, limit: NonZeroUsize) -> Self {
         Self {
+            epoch_wait: epoch_wait(gc.timing),
             gc,
             limit,
             queued: VecDeque::new(),
@@ -61,7 +81,7 @@ impl CheckPipeline {
             status_reads: FuturesUnordered::new(),
             forming: Vec::new(),
             forming_since: None,
-            sealed: None,
+            sealed: VecDeque::new(),
             reference_checks: FuturesUnordered::new(),
         }
     }
@@ -76,8 +96,8 @@ impl CheckPipeline {
         self.flushed = false;
     }
 
-    /// Tells the pipeline that no more candidates come for now, so that the
-    /// forming epoch can seal as soon as its status reads complete.
+    /// Tells the pipeline that no more candidates come, so that the forming epoch
+    /// can seal as soon as its status reads complete.
     pub(super) fn flush(&mut self) {
         self.flushed = true;
     }
@@ -87,7 +107,7 @@ impl CheckPipeline {
         self.queued.is_empty()
             && self.status_reads.is_empty()
             && self.forming.is_empty()
-            && self.sealed.is_none()
+            && self.sealed.is_empty()
             && self.reference_checks.is_empty()
     }
 
@@ -111,9 +131,7 @@ impl CheckPipeline {
 
     /// Returns the number of candidates that wait for a slot or an epoch.
     pub(super) fn waiting(&self) -> usize {
-        self.queued.len()
-            + self.forming.len()
-            + self.sealed.as_ref().map_or(0, |(_, sealed)| sealed.len())
+        self.queued.len() + self.forming.len() + self.sealed.len()
     }
 
     /// Returns the next completed check, or `None` when no check is left.
@@ -128,8 +146,10 @@ impl CheckPipeline {
             }
             let wait = self
                 .forming_since
-                .filter(|_| self.sealed.is_none())
-                .map(|since| (since + EPOCH_WAIT).saturating_duration_since(rt::Instant::now()));
+                .filter(|_| self.sealed.is_empty())
+                .map(|since| {
+                    (since + self.epoch_wait).saturating_duration_since(rt::Instant::now())
+                });
             tokio::select! {
                 biased;
                 Some((tid, result)) = self.reference_checks.next(), if !self.reference_checks.is_empty() => {
@@ -140,7 +160,11 @@ impl CheckPipeline {
                     let outcome = match result {
                         Ok(GcEligibility::Ready(observation)) => {
                             self.forming_since.get_or_insert_with(rt::Instant::now);
-                            self.forming.push((tid, observation));
+                            // Barrier: after the proving read (the status read).
+                            // A leaf state from after it shows each reference
+                            // of this record (ADR-079).
+                            let barrier = self.gc.timeline.currentness_barrier();
+                            self.forming.push(Reclaimable { tid, observation, barrier });
                             continue;
                         }
                         Ok(GcEligibility::Deferred(delay)) => Ok(GcOutcome::Deferred(delay)),
@@ -176,36 +200,33 @@ impl CheckPipeline {
             && (!self.status_reads.is_empty() || !self.queued.is_empty() || !self.flushed)
     }
 
-    /// Captures the barrier of the forming epoch when no earlier epoch waits
-    /// for a slot, and the epoch is full, has waited long enough, or cannot
-    /// grow.
+    /// Seals the forming epoch when no earlier epoch waits for a slot, and the
+    /// epoch is full, has waited long enough, or cannot grow.
     fn seal_if_due(&mut self) {
         let Some(since) = self.forming_since else {
             return;
         };
-        if self.sealed.is_some() || (self.epoch_can_grow() && since.elapsed() < EPOCH_WAIT) {
+        if !self.sealed.is_empty() || (self.epoch_can_grow() && since.elapsed() < self.epoch_wait) {
             return;
         }
-        // Barrier: after the proving read (the status reads of the epoch).
-        // Leaf reads after it see each reference of these records (ADR-079).
-        let barrier = self.gc.timeline.currentness_barrier();
-        self.sealed = Some((barrier, self.forming.drain(..).collect()));
+        self.sealed.extend(self.forming.drain(..));
         self.forming_since = None;
     }
 
     /// Gives free slots to the reference checks of the sealed epoch first, so
     /// that an epoch drains before the next one grows.
     fn start_reference_checks(&mut self) {
-        let Some((barrier, sealed)) = &mut self.sealed else {
-            return;
-        };
-        let barrier = *barrier;
         while self.status_reads.len() + self.reference_checks.len() < self.limit.get()
-            && let Some((tid, observation)) = sealed.pop_front()
+            && let Some(candidate) = self.sealed.pop_front()
         {
             let gc = self.gc.clone();
             self.reference_checks.push(
                 async move {
+                    let Reclaimable {
+                        tid,
+                        observation,
+                        barrier,
+                    } = candidate;
                     // Yield so concurrent writers can publish observations
                     // that satisfy the barrier; otherwise GC adds backend reads
                     // for leaves those writers are already refreshing.
@@ -216,13 +237,10 @@ impl CheckPipeline {
                 .boxed(),
             );
         }
-        if sealed.is_empty() {
-            self.sealed = None;
-        }
     }
 
     fn start_status_reads(&mut self) {
-        while self.sealed.is_none()
+        while self.sealed.is_empty()
             && self.in_flight() < self.limit.get()
             && self.forming.len() + self.status_reads.len() < MAX_EPOCH
             && let Some(tid) = self.queued.pop_front()

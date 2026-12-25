@@ -1397,11 +1397,13 @@ Concurrency starts at one check. Below 8 it grows while ready work waits. Above
 records that stay live, keep it at 8. `Parallelism::gc` is only a safety limit.
 
 Checks run in a pipeline. Status reads run without pauses. A reclaimable record
-joins an epoch, which gets one currentness barrier when it is full, when it has
-waited one second, or when no more candidates come for now. The reference checks
-of an epoch share their leaf reads and complete independently. A barrier serves
-only records whose status read completed before it
-([ADR-079](adr/079-gc-safety-does-not-depend-on-time.md)).
+gets a currentness barrier when its status read completes
+([ADR-079](adr/079-gc-safety-does-not-depend-on-time.md)), and joins an epoch.
+The reference checks of an epoch start together, when the epoch is full or its
+wait ends, after one second or less. They share their leaf reads and complete
+independently. When a writer confirmed a leaf after the barrier, the check needs
+no read of it, so GC seldom delays the writers of a busy leaf
+([ADR-131](adr/131-gc-reads-a-leaf-only-when-no-writer-confirms-it.md)).
 
 ### Full GC
 
