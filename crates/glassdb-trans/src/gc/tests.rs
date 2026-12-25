@@ -545,6 +545,14 @@ async fn wait_for_hint_deadline(ctx: &Ctx) {
     }
 }
 
+/// Lets the forming epoch of background GC seal, and its checks complete.
+async fn wait_for_epoch(ctx: &Ctx) {
+    tokio::time::advance(pipeline::epoch_wait(ctx.gc.timing)).await;
+    for _ in 0..64 {
+        rt::yield_now().await;
+    }
+}
+
 async fn check_hints_and_scan_page(ctx: &Ctx) {
     let mut candidates = Vec::new();
     loop {
@@ -3701,6 +3709,7 @@ async fn hinted_candidates_wait_without_restarting_the_deadline() {
     for _ in 0..64 {
         rt::yield_now().await;
     }
+    wait_for_epoch(&ctx).await;
     assert!(is_gone(&ctx.tx_records, &id).await);
     let stats = ctx.gc.stats_and_reset();
     assert_eq!(stats.progress, 1);
@@ -3724,6 +3733,7 @@ async fn concurrent_candidates_share_one_leaf_validation() {
     let bg = Background::new();
     ctx.gc.start(&bg);
     wait_for_hint_deadline(&ctx).await;
+    wait_for_epoch(&ctx).await;
     bg.shutdown().await;
 
     assert_eq!(ctx.gc.stats_and_reset().progress, 2);
@@ -3806,6 +3816,38 @@ async fn reference_checks_reuse_a_concurrent_writer_observation() {
     );
 }
 
+// A leaf read of GC delays the writers of that leaf. On a busy leaf, the writers
+// confirm its state while the epoch forms, so GC needs no read.
+#[tokio::test(start_paused = true)]
+async fn background_checks_do_not_read_a_leaf_that_writers_confirm() {
+    let backend = RecordingBackend::new(Arc::new(MemoryBackend::new()));
+    let operations = backend.log();
+    let ctx = new_ctx_with(Arc::new(backend)).await;
+    let id = tx(1);
+    ctx.tx_records
+        .set(&committed(id, PAST_HORIZON, &[b"k"], &[b"k"]))
+        .await
+        .unwrap();
+    store_entry(&ctx, b"k", writer_entry(b"k", &tx(2))).await;
+    ctx.hints.schedule(id);
+    let bg = Background::new();
+    ctx.gc.start(&bg);
+    wait_for_hint_deadline(&ctx).await;
+    assert!(!is_gone(&ctx.tx_records, &id).await);
+
+    store_entry(&ctx, b"k", writer_entry(b"k", &tx(3))).await;
+    operations.lock().unwrap().clear();
+    wait_for_epoch(&ctx).await;
+    bg.shutdown().await;
+
+    assert!(is_gone(&ctx.tx_records, &id).await);
+    let root = root_path().to_string();
+    assert!(
+        operations.lock().unwrap().iter().all(|op| op.path != root),
+        "GC must use the state that the writer confirmed"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn reference_checks_follow_candidate_filtering() {
     let backend = Arc::new(MemoryBackend::new());
@@ -3880,6 +3922,7 @@ async fn reference_checks_follow_candidate_filtering() {
     for _ in 0..64 {
         rt::yield_now().await;
     }
+    wait_for_epoch(&ctx).await;
     bg.shutdown().await;
 
     let stats = ctx.gc.stats_and_reset();
@@ -3893,11 +3936,11 @@ async fn reference_checks_follow_candidate_filtering() {
     assert!(lookup_entry(&ctx, b"k").await.unwrap().is_locked_by(&id));
 }
 
-// One epoch shares one barrier. A barrier captured before a record's status
-// read completes must not serve it: the record can commit after the barrier, so
-// a leaf read at that barrier can miss its lock (ADR-079).
+// A barrier captured before a record's status read completes must not serve it:
+// the record can commit after the barrier, so a leaf state from that barrier can
+// miss its lock (ADR-079).
 #[tokio::test(start_paused = true)]
-async fn an_epoch_barrier_follows_every_status_read_it_serves() {
+async fn a_barrier_follows_the_status_read_that_it_serves() {
     let backend = Arc::new(MemoryBackend::new());
     let hooked = HookBackend::new(backend.clone());
     let ctx = new_ctx_with(hooked.clone()).await;
@@ -3946,8 +3989,8 @@ async fn an_epoch_barrier_follows_every_status_read_it_serves() {
     );
     entered.notified().await;
     // The early record's status read completed, so its epoch seals at the end
-    // of its wait and its barrier serves its check while the late read waits.
-    tokio::time::advance(pipeline::EPOCH_WAIT).await;
+    // of its wait, while the late read waits.
+    tokio::time::advance(pipeline::epoch_wait(ctx.gc.timing)).await;
     for _ in 0..64 {
         rt::yield_now().await;
     }
@@ -4022,6 +4065,7 @@ async fn a_transient_failure_keeps_the_candidate_until_retry() {
     ctx.gc.start(&bg);
     ctx.hints.schedule(id);
     wait_for_hint_deadline(&ctx).await;
+    wait_for_epoch(&ctx).await;
     assert!(!is_gone(&ctx.tx_records, &id).await);
     assert_eq!(ctx.gc.diagnostics().deferred, 1);
     for _ in 0..20 {
@@ -4030,6 +4074,7 @@ async fn a_transient_failure_keeps_the_candidate_until_retry() {
             rt::yield_now().await;
         }
     }
+    wait_for_epoch(&ctx).await;
     assert!(is_gone(&ctx.tx_records, &id).await);
     let stats = ctx.gc.stats_and_reset();
     assert_eq!(stats.failures, 1);
@@ -4072,12 +4117,7 @@ async fn a_ready_hint_queue_does_not_starve_the_scan() {
     for _ in 0..64 {
         rt::yield_now().await;
     }
-    // Hint checks keep status reads in flight, so the scan candidate's epoch
-    // closes when its wait ends.
-    tokio::time::advance(pipeline::EPOCH_WAIT).await;
-    for _ in 0..64 {
-        rt::yield_now().await;
-    }
+    wait_for_epoch(&ctx).await;
     assert!(ctx.gc.stats_and_reset().lists > 0);
     assert!(is_gone(&ctx.tx_records, &id).await);
     assert!(reclaimed_with_ready_hints.load(Ordering::SeqCst));
@@ -4258,7 +4298,10 @@ async fn ready_candidates_wake_gc_within_an_epoch_wait() {
     let now = rt::Instant::now();
     scheduler.candidates.admit(tx(23), true, now);
     assert!(!scheduler.can_list());
-    assert_eq!(scheduler.deadline(now), now + pipeline::EPOCH_WAIT);
+    assert_eq!(
+        scheduler.deadline(now),
+        now + pipeline::epoch_wait(ctx.gc.timing)
+    );
 }
 
 #[test]

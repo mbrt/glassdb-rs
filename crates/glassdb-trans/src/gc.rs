@@ -50,7 +50,7 @@ use crate::monitor::{Monitor, ProtocolTiming};
 use crate::structural::TopologyMembership;
 use crate::tlocker::Locker;
 use budget::WriteBudget;
-use pipeline::{CheckPipeline, EPOCH_WAIT};
+use pipeline::CheckPipeline;
 use scan::{GcScan, PAGE_SIZE};
 
 // The scan capacity when the budget is small. A scan needs room for two pages,
@@ -1174,9 +1174,6 @@ impl Scheduler {
             let tid = self.candidates.take_ready().unwrap();
             self.checks.push(tid);
         }
-        if self.candidates.ready_len() == 0 {
-            self.checks.flush();
-        }
     }
 
     /// Publishes the state of the write budget and the concurrency.
@@ -1208,7 +1205,7 @@ impl Scheduler {
             .flatten();
         // The pipeline does not report when its queued candidates start, so
         // GC gives it more of them after the longest wait of a forming epoch.
-        let feed = ready.then_some(now + EPOCH_WAIT);
+        let feed = ready.then_some(now + self.checks.epoch_wait);
         self.candidates
             .next_due()
             .into_iter()
