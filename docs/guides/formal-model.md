@@ -143,8 +143,12 @@ The `View*` configs have two limits:
 
 - Their bounds are smaller than the bounds of the other configs. After a
   change to a view, raise the bounds one time and run them again.
-- They do not check that the view keeps the data that an invariant reads. The
-  mutants show that for each invariant.
+  `ViewReaderCommitted` starts after a commit, because its bound does not reach
+  the reads after a commit from the initial state.
+- They do not check that the view keeps the data that an invariant reads.
+  `View` in `RecordView.tla` and `BackupView.tla` has the value of `TypeOK`,
+  because `TypeOK` reads data that no step reads. All other properties,
+  `IndInv` included, must read no data that the view resets.
 
 These configs have no view:
 

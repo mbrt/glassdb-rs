@@ -8,7 +8,8 @@
 (*   - Two states with the same View allow the same steps, to states with *)
 (*     the same View. The View* configs check this at small bounds.       *)
 (*   - A property that a config checks reads no data that View resets. A  *)
-(*     config with another property has no VIEW line.                     *)
+(*     config with another property has no VIEW line. TypeOK reads all   *)
+(*     data, so View has its value.                                       *)
 (*   - Each part is a record of the model with some fields reset, so a    *)
 (*     new field stays in the view until someone resets it here. A new    *)
 (*     variable needs a place in View.                                    *)
@@ -157,7 +158,34 @@ View ==
     <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewMsgs, budget,
       [t \in Tx |-> ViewOwn(t)], [t \in Tx |-> ViewRef(t)], [t \in Tx |-> ViewPre(t)],
       ViewPeer, ViewGc, [t \in Tx |-> ViewHist(t)],
-      [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp>>
+      [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp,
+      TypeOK>>
+
+\* The state after the lock CAS and the commit create of t1. It lets
+\* ViewReaderCommitted.cfg check the steps after a commit at small bounds.
+CommittedInit ==
+    LET locked == Bump(AddLocks(InitLeaf, "t1", Slots)) IN
+    /\ leaf = locked
+    /\ node = InitNode
+    /\ rec = [t \in Tx |-> CommittedRec(t)]
+    /\ msgs = {}
+    /\ budget = MaxMsgs
+    /\ own = [t \in Tx |-> [InitOwner EXCEPT
+                !.pc = "wb", !.rep = "ok", !.leaf = locked, !.exp = InitLeaf,
+                !.guarded = TRUE, !.commitWrite = "Finished", !.commitCreate = TRUE,
+                !.outcome = "Committed"]]
+    /\ ref = [t \in Tx |-> [InitRef EXCEPT !.pc = "done", !.stop = TRUE]]
+    /\ pre = [t \in Tx |-> InitPre]
+    /\ peer = [pc |-> "idle", leaf |-> InitLeaf, node |-> InitNode]
+    /\ gc = [pc |-> "idle", t |-> "t1", obs |-> Missing, rep |-> "none", pinDone |-> {}]
+    /\ hist = [t \in Tx |-> [written |-> TRUE, committed |-> TRUE, aborted |-> FALSE,
+                             abortSide |-> FALSE, final |-> TRUE,
+                             pendingAfterFinal |-> FALSE,
+                             pendingAfterCommit |-> FALSE]]
+    /\ env = [n |-> 0, live |-> {}]
+    /\ rd = InitRd
+    /\ hp = InitHp
+CommittedSpec == CommittedInit /\ [][Next]_vars
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print

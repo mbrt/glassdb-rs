@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check the inductive proof in spec/apalache with Apalache. See the proof
-# section of docs/guides/formal-model.md. No regular check runs this script:
-# `make test-formal` runs only the TLC check of the lemmas.
+# section of docs/guides/formal-model.md. CI runs this script when the models
+# change. `make test-formal` runs only the TLC check of the lemmas.
 #
 # Usage:
 #   hack/tla/prove.sh --quick       Type check, Init => IndInv, the vacuity

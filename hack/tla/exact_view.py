@@ -52,6 +52,11 @@ def main():
             else:
                 output.write(line)
 
+        if not any(next_views.values()):
+            output.write("No step to compare: does the config have PrintStep?\n")
+            print(0)
+            return 1
+
         first = {}  # view -> the first state with it
         for state, view in view_of.items():
             other = first.setdefault(view, state)

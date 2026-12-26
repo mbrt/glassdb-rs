@@ -122,7 +122,7 @@ check_view() {
     views=$( (tlc "$cfg" "$spec" /dev/stdout "$name" 1 || true) | hack/tla/exact_view.py "$out") ||
         exact=false
     if ! passed "$out" || [[ "${views:-0}" -eq 0 ]]; then
-        echo "FAIL $name: expected no error (see $out)"
+        echo "FAIL $name: expected no error and steps to compare (see $out)"
     elif $exact; then
         echo "ok   $name: the view is exact, $views views ($((SECONDS - start))s)"
     else
@@ -138,14 +138,15 @@ fi
 
 glob="${1:-*}"
 # The slowest configs start first, so that no long run is left at the end: the
-# configs that pass, because they search every state, and a violation of
-# CopyMatchesInstant, because it needs the end of every transaction.
+# configs that pass and the views, because they search every state, and a
+# violation of CopyMatchesInstant, because it needs the end of every
+# transaction.
 first=()
 last=()
 for cfg in spec/apalache/$glob.cfg spec/tla/$glob.cfg; do
     [[ -f "$cfg" ]] || continue
     case "$(expected "$cfg")" in
-        pass | CopyMatchesInstant) first+=("$cfg") ;;
+        pass | CopyMatchesInstant | "exact view") first+=("$cfg") ;;
         *) last+=("$cfg") ;;
     esac
 done

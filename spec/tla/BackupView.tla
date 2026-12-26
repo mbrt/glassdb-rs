@@ -58,7 +58,7 @@ ViewLeaf(l) ==
 
 View ==
     <<bstat, [l \in Leaves |-> ViewLeaf(l)], copied, cur, wl, rl,
-      [t \in Txs |-> ViewTx(t)], hist>>
+      [t \in Txs |-> ViewTx(t)], hist, TypeOK>>
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print

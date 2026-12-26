@@ -390,23 +390,29 @@ StepsCoverNext == [][Steps]_vars
 (* The view for the TLC check of the lemmas. It follows the rules of       *)
 (* spec/tla/RecordView.tla. It resets much less, because the lemmas read   *)
 (* data that no step reads. ViewLemmas.cfg checks that it is exact.        *)
+(* IndInv must read no data that View resets, or TLC can miss a state that *)
+(* breaks a lemma. If a new lemma reads such data, keep the data in View. *)
 
 View ==
     LET o == OW
         r == ref[T]
-        commits == o.pc \in {"commitWait", "commitRead"}
+        \* I compares the owner and the refresher with their initial states.
+        started == o.pc # "init"
+        ended == o.pc \in PostCommit \ {"commitWait", "commitRead"}
     IN
-    <<leaf, rec, msgs, budget, peer, env,
-      [o EXCEPT !.rep = IF o.pc \in Waiting THEN @ ELSE "none",
+    <<leaf, node, rec, msgs, budget, pre, peer, env, rd, hp,
+      [o EXCEPT !.rep = IF started /\ o.pc \notin Waiting THEN "none" ELSE @,
                 !.knownFinal = o.pc \in {"init"} \cup Lock1 /\ @,
                 !.pendObs = (o.pc \notin PostCommit \/ r.pc = "run") /\ @,
-                !.writeMayLand = commits /\ @,
-                !.commitCreate = commits /\ @],
-      [r EXCEPT !.rep = IF r.pc \in {"wait", "observe"} THEN @ ELSE "none",
-                !.stop = r.pc = "wait" /\ @],
+                !.writeMayLand = ~ended /\ @,
+                !.commitCreate = ~ended /\ @],
+      [r EXCEPT !.rep = IF started /\ r.pc \notin {"wait", "observe"} THEN "none" ELSE @,
+                !.stop = (~started \/ r.pc = "wait") /\ @],
       [gc EXCEPT !.obs = IF gc.pc = "idle" THEN Missing ELSE @,
                  !.rep = IF gc.pc \in {"relWait", "relGateWait"} THEN @ ELSE "none"],
-      [hist[T] EXCEPT !.final = FALSE, !.pendingAfterFinal = FALSE]>>
+      [hist[T] EXCEPT !.final = FALSE, !.pendingAfterFinal = FALSE],
+      \* What TypeInv and R need of the replies and of gc.obs in each state.
+      {o.rep, r.rep, gc.rep} \subseteq Reps /\ gc.obs \in RecShapes>>
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print
