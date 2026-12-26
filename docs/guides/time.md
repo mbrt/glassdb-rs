@@ -78,9 +78,9 @@ wrong.
 
 Two wall times from the same instance have no skew between them, but the host
 can correct its clock between the two readings. Their difference can then be
-wrong, and the later one can have the lower number. To measure its own events,
-an instance keeps an `rt::Instant` in memory. It does not read its own wall time
-back from the stored state.
+wrong, and the later one can have the lower number. To measure its own events
+exactly, an instance keeps an `rt::Instant` in memory. The age of a stored wall
+time is only likely, also when the same instance wrote it.
 
 ### Safety does not depend on wall time
 
@@ -94,8 +94,9 @@ when you add a use of wall time.
 
 The wound-wait priority of a transaction identity comes from the wall time of
 its start. Here the number is only a value that all instances order in the same
-way. Clock skew makes the order less fair, but not wrong. Use `TxId::older` to
-compare two identities, and `TxId::started_at` to get the age of one.
+way. Clock skew makes the order less fair, but not wrong. Use `TxId::older` for
+a wound decision, `TxId::cmp_priority` to sort identities, and
+`TxId::started_at` to get the age of one.
 
 ## Why there is not one clock
 
