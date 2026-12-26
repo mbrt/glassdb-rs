@@ -7,8 +7,8 @@
 #   - an invariant or property name: TLC finds a violation of it. Mutants of
 #     fixed bugs and reachability checks use this. Such a config checks only
 #     that one, so the result does not depend on the order of the search.
-#   - `exact view`: TLC reaches the same views with the VIEW line of the config
-#     and without it. A wrong view fails here, because it hides states.
+#   - `exact view`: all states with the same view have the same next views
+#     (exact_view.py). If not, TLC with this view can miss states.
 #
 # A config checks the module that its `\* module:` line names, else the module
 # with the same name in its directory, or else RecordLifecycle.tla of its
@@ -18,8 +18,12 @@
 #   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
 #   every config.
 #
-# Requires Java 11 or later. The script downloads a pinned tla2tools.jar into
-# target/tla on its first run.
+# Environment:
+#   JOBS   configs that run at the same time (default 4, or the number of cores
+#          if there are fewer). The runs share the cores.
+#
+# Requires Java 11 or later and Python 3. The script downloads a pinned
+# tla2tools.jar into target/tla on its first run.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -37,13 +41,20 @@ if [[ ! -f "$JAR" ]]; then
     mv "$JAR.tmp" "$JAR"
 fi
 
+cores=$(nproc)
+JOBS=${JOBS:-$((cores < 4 ? cores : 4))}
+workers=$((cores > JOBS ? cores / JOBS : 1))
+
 # Runs TLC on a config and returns its exit status.
 #   tlc CONFIG SPEC OUTPUT NAME WORKERS
 tlc() {
-    local status=0
-    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$5" \
+    local status=0 tmp="$TLA_DIR/tmp/$4"
+    # TLC unpacks its standard modules into the temporary directory, so
+    # parallel runs must not share one.
+    mkdir -p "$tmp"
+    java -Xmx3g -XX:+UseParallelGC -Djava.io.tmpdir="$tmp" -cp "$JAR" tlc2.TLC -workers "$5" \
         -metadir "$TLA_DIR/states/$4" -config "$1" "$2" >"$3" 2>&1 || status=$?
-    rm -rf "$TLA_DIR/states/$4"
+    rm -rf "$TLA_DIR/states/$4" "$tmp"
     return "$status"
 }
 
@@ -52,22 +63,18 @@ passed() {
     grep -q '^Model checking completed. No error has been found.' "$1"
 }
 
-# The views that a run printed, each on one line that starts with a quote.
-views() {
-    grep '^"' "$1" | sort -u
+expected() {
+    sed -n 's/^\\\* expect: *//p' "$1"
 }
 
-glob="${1:-*}"
-failed=0
-checked=0
-for cfg in spec/tla/$glob.cfg spec/apalache/$glob.cfg; do
-    [[ -f "$cfg" ]] || continue
+# Checks one config and prints its result.
+check() {
+    local cfg=$1 name expect dir module spec work out start status elapsed violated states
     name=$(basename "$cfg" .cfg)
-    expect=$(sed -n 's/^\\\* expect: *//p' "$cfg")
+    expect=$(expected "$cfg")
     if [[ -z "$expect" ]]; then
         echo "FAIL $name: no '\\* expect:' line"
-        failed=1
-        continue
+        return
     fi
     dir=$(dirname "$cfg")
     # A `\* module:` line names the module of a config with another name.
@@ -82,53 +89,80 @@ for cfg in spec/tla/$glob.cfg spec/apalache/$glob.cfg; do
         rm -rf "$work"
         mkdir -p "$work"
         cp spec/tla/RecordLifecycle.tla "$dir"/*.tla "$work/"
-        spec="$work/$name.tla"
+        spec="$work/${module:-$name}.tla"
     fi
     out="$TLA_DIR/$name.out"
     start=$SECONDS
     if [[ "$expect" == "exact view" ]]; then
-        checked=$((checked + 1))
-        sed '/^VIEW /d' "$cfg" >"$TLA_DIR/$name-full.cfg"
-        full="$TLA_DIR/$name-full.out"
-        # One worker, so that the printed lines do not mix.
-        tlc "$cfg" "$spec" "$out" "$name" 1 &
-        tlc "$TLA_DIR/$name-full.cfg" "$spec" "$full" "$name-full" 1 || true
-        wait $! || true
-        count=$(views "$out" | wc -l)
-        if ! passed "$out" || ! passed "$full" || [[ $count -eq 0 ]]; then
-            echo "FAIL $name: expected no error (see $out and $full)"
-            failed=1
-        elif cmp -s <(views "$out") <(views "$full"); then
-            echo "ok   $name: the view is exact, $count views ($((SECONDS - start))s)"
-        else
-            echo "FAIL $name: the view hides states (see $out and $full)"
-            failed=1
-        fi
-        continue
+        check_view "$cfg" "$name" "$spec" "$out"
+        return
     fi
     status=0
-    tlc "$cfg" "$spec" "$out" "$name" auto || status=$?
+    tlc "$cfg" "$spec" "$out" "$name" "$workers" || status=$?
     elapsed=$((SECONDS - start))
     violated=$(sed -n 's/^Error: \(Invariant\|Action property\) \([A-Za-z0-9_]*\) is violated\.$/\2/p' "$out")
-    checked=$((checked + 1))
     if [[ "$expect" == pass ]]; then
         if [[ $status -eq 0 ]] && passed "$out"; then
             states=$(sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' "$out" | tail -1)
             echo "ok   $name: no error, $states distinct states (${elapsed}s)"
         else
             echo "FAIL $name: expected no error, got ${violated:-an error} (see $out)"
-            failed=1
         fi
     elif [[ "$violated" == "$expect" ]]; then
         echo "ok   $name: $expect is violated, as expected (${elapsed}s)"
     else
         echo "FAIL $name: expected a violation of $expect, got ${violated:-no violation} (see $out)"
-        failed=1
     fi
-done
+}
 
-if [[ $checked -eq 0 ]]; then
+# Checks that the view of a config is exact (exact_view.py).
+check_view() {
+    local cfg=$1 name=$2 spec=$3 out=$4 start=$SECONDS views exact=true
+    # One worker, so that the printed lines do not mix.
+    views=$( (tlc "$cfg" "$spec" /dev/stdout "$name" 1 || true) | hack/tla/exact_view.py "$out") ||
+        exact=false
+    if ! passed "$out" || [[ "${views:-0}" -eq 0 ]]; then
+        echo "FAIL $name: expected no error (see $out)"
+    elif $exact; then
+        echo "ok   $name: the view is exact, $views views ($((SECONDS - start))s)"
+    else
+        echo "FAIL $name: states with the same view have different next views (see $out)"
+    fi
+}
+
+# One job of a parallel run: --job CONFIG.
+if [[ "${1:-}" == --job ]]; then
+    check "$2"
+    exit 0
+fi
+
+glob="${1:-*}"
+# The slowest configs start first, so that no long run is left at the end: the
+# configs that pass, because they search every state, and a violation of
+# CopyMatchesInstant, because it needs the end of every transaction.
+first=()
+last=()
+for cfg in spec/apalache/$glob.cfg spec/tla/$glob.cfg; do
+    [[ -f "$cfg" ]] || continue
+    case "$(expected "$cfg")" in
+        pass | CopyMatchesInstant) first+=("$cfg") ;;
+        *) last+=("$cfg") ;;
+    esac
+done
+configs=("${first[@]}" "${last[@]}")
+if [[ ${#configs[@]} -eq 0 ]]; then
     echo "no config matches $glob.cfg in spec/tla or spec/apalache"
     exit 1
 fi
-exit $failed
+
+# Fewer configs than jobs: each one gets more cores.
+export JOBS=$((${#configs[@]} < JOBS ? ${#configs[@]} : JOBS))
+results="$TLA_DIR/results.txt"
+printf '%s\n' "${configs[@]}" |
+    xargs -P "$JOBS" -I{} hack/tla/check.sh --job {} |
+    tee "$results" || true
+# A job that dies prints no result.
+if [[ $(grep -c '^ok' "$results") -ne ${#configs[@]} ]]; then
+    echo "$(grep -c '^ok' "$results") of ${#configs[@]} configs are ok"
+    exit 1
+fi

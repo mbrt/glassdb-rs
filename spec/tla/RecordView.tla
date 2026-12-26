@@ -60,38 +60,42 @@ ViewExp(o) ==
     THEN IF o.exp.seq + 1 = leaf.seq THEN InitLeaf ELSE OldLeaf
     ELSE NoLeaf
 
+\* TLC copies the record once for each field that an EXCEPT changes, and it
+\* makes the view of each state that it generates. So the fields are in groups,
+\* and a group that keeps its values costs nothing.
 ViewOwn(t) ==
     LET o == own[t]
         pc == o.pc
-        waits == pc \in {"lockWait", "commitWait", "abortWait", "wRecWait", "wGateWait", "wRelWait"}
-        commits == pc \in {"commitWait", "commitRead"}
         \* OwnerClose or PreClose can still read the lifecycle.
         closes == \/ pc \notin OwnerClosed
                   \/ LocalPreempt /\ pre[t].pc = "idle" /\ o.admission = "open"
-        gateInDoubt == pc \in {"wGateReload", "wFenceWait"}
-    IN [o EXCEPT
+        lifecycle ==
+            IF closes THEN o
+            ELSE [o EXCEPT !.admission = "closed", !.guarded = FALSE, !.active = FALSE,
+                           !.unresolved = FALSE, !.commitWrite = "NotStarted",
+                           !.recSt = "Other", !.commitCreateMayLand = FALSE]
+        locks ==
+            IF pc \in Locking
+            THEN [lifecycle EXCEPT !.leaf = IF pc \in {"init", "stage"} THEN SeenLeaf(@) ELSE InitLeaf,
+                                   !.exp = ViewExp(o),
+                                   !.inDoubt = SeenLeaf(@)]
+            ELSE [lifecycle EXCEPT !.leaf = InitLeaf, !.exp = NoLeaf, !.inDoubt = NoLeaf,
+                                   !.stage = 1, !.knownFinal = FALSE]
+        gate ==
+            IF t \notin ClaimTx THEN locks
+            ELSE [locks EXCEPT
+                    !.node = IF pc = "wGate" THEN SeenNode(@) ELSE InitNode,
+                    !.nexp = IF pc = "wGateWait" THEN SeenNode(@) ELSE NoNode,
+                    !.nInDoubt = IF pc \in {"wGateReload", "wFenceWait"} THEN SeenNode(@) ELSE NoNode,
+                    !.mayLand = pc = "wEnd" /\ @]
+        commit ==
+            IF pc \in {"commitWait", "commitRead"} THEN gate
+            ELSE [gate EXCEPT !.sawPending = FALSE, !.createMayLand = FALSE, !.writeMayLand = FALSE]
+        waits == pc \in {"lockWait", "commitWait", "abortWait", "wRecWait", "wGateWait", "wRelWait"}
+    IN [commit EXCEPT
         !.rep = IF waits THEN @ ELSE "none",
-        !.stage = IF pc \in Locking THEN @ ELSE 1,
-        !.leaf = IF pc \in {"init", "stage"} THEN SeenLeaf(@) ELSE InitLeaf,
-        !.node = IF pc = "wGate" THEN SeenNode(@) ELSE InitNode,
-        !.exp = ViewExp(o),
-        !.inDoubt = IF pc \in Locking THEN SeenLeaf(@) ELSE NoLeaf,
-        !.nexp = IF pc = "wGateWait" THEN SeenNode(@) ELSE NoNode,
-        !.nInDoubt = IF gateInDoubt THEN SeenNode(@) ELSE NoNode,
-        !.admission = IF closes THEN @ ELSE "closed",
-        !.guarded = closes /\ @,
-        !.active = closes /\ @,
-        !.unresolved = closes /\ @,
-        !.commitWrite = IF closes THEN @ ELSE "NotStarted",
-        !.recSt = IF closes THEN @ ELSE "Other",
-        !.commitCreateMayLand = closes /\ @,
-        !.mayLand = pc = "wEnd" /\ @,
-        !.pendObs = (pc \notin FromCommit \/ ref[t].pc = "run") /\ @,
         !.commitCreate = pc = "commitWait" /\ @,
-        !.sawPending = commits /\ @,
-        !.createMayLand = commits /\ @,
-        !.writeMayLand = commits /\ @,
-        !.knownFinal = pc \in Locking /\ @,
+        !.pendObs = (pc \notin FromCommit \/ ref[t].pc = "run") /\ @,
         \* GC reads only whether an owner that is done ended with a wound.
         !.trans = IF pc = "done" /\ @ \notin {"EnsureWounded", "WoundIfPresent"} THEN "none" ELSE @]
 
@@ -103,9 +107,10 @@ ViewRef(t) ==
 
 ViewPre(t) ==
     LET p == pre[t] IN
-    [p EXCEPT !.rep = IF p.pc = "wait" THEN @ ELSE "none",
-              !.trans = IF p.pc \in {"step", "wait"} THEN @ ELSE "none",
-              !.new = IF p.pc = "wait" THEN @ ELSE Missing]
+    IF ~LocalPreempt THEN p
+    ELSE [p EXCEPT !.rep = IF p.pc = "wait" THEN @ ELSE "none",
+                   !.trans = IF p.pc \in {"step", "wait"} THEN @ ELSE "none",
+                   !.new = IF p.pc = "wait" THEN @ ELSE Missing]
 
 \* The holders of an old observation still decide what the peer resolves.
 ViewPeer ==
@@ -128,24 +133,25 @@ ViewHist(t) ==
 \* the stored leaf or not (RdObserve).
 Entry(l) == [lk |-> l.lk[WKey], wr |-> l.wr[WKey]]
 ViewRd ==
-    [rd EXCEPT !.req = IF rd.pc \in {"load", "done"} THEN @ ELSE "any",
+    [rd EXCEPT !.req = IF rd.pc = "load" THEN @ ELSE "any",
                !.snap = IF rd.pc = "holder" THEN Entry(@) ELSE Entry(InitLeaf),
                !.afterNva = rd.pc = "holder" /\ @,
                !.cache = [entry |-> Entry(@), current |-> @ = leaf],
-               !.misses = IF rd.pc = "done" \/ ~FixResolveAgain THEN @ ELSE 0,
+               !.misses = IF FixResolveAgain THEN 0 ELSE @,
                !.w = IF rd.pc = "writer" THEN @ ELSE NoWriter,
                !.v = IF rd.pc = "done" THEN @ ELSE NoWriter,
                !.lw = IF rd.pc = "done" THEN @ ELSE NoWriter]
 \* The caches do not matter after the last read.
 ViewReader ==
-    IF rd.pc = "done" /\ rd.reads = 0
+    IF Reads = 0 THEN rd
+    ELSE IF rd.pc = "done" /\ rd.reads = 0
     THEN [ViewRd EXCEPT !.cache = InitLeaf, !.cacheAfterNva = FALSE, !.fst = "none", !.nva = FALSE]
     ELSE ViewRd
 
 ViewHp ==
-    [hp EXCEPT !.node = IF hp.pc # "seen" THEN InitNode
-                        ELSE IF @.seq = node.seq THEN InitNode
-                        ELSE [OldNode EXCEPT !.gate = hp.node.gate]]
+    IF ~Helper THEN hp
+    ELSE [hp EXCEPT !.node = IF hp.pc # "seen" \/ @.seq = node.seq THEN InitNode
+                             ELSE [OldNode EXCEPT !.gate = hp.node.gate]]
 
 View ==
     <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewMsgs, budget,
@@ -153,6 +159,10 @@ View ==
       ViewPeer, ViewGc, [t \in Tx |-> ViewHist(t)],
       [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp>>
 
-\* The View* configs print the view of each state (hack/tla/check.sh).
-PrintView == PrintT(ToString(View))
+\* For the View* configs. hack/tla/exact_view.py reads the lines. The
+\* comparison makes TLC sort the parts of a value, so that equal values print
+\* the same text.
+PrintSorted(v) == LET w == TLCEval(v) IN w = w /\ PrintT(ToString(w))
+PrintState == PrintSorted(<<"state", vars>>) /\ PrintSorted(<<"view", View>>)
+PrintStep == PrintState /\ PrintSorted(<<"next", View'>>)
 =============================================================================

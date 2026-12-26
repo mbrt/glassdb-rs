@@ -6,11 +6,11 @@
 # Usage:
 #   hack/tla/prove.sh --quick       Type check, Init => IndInv, the vacuity
 #                                   probes, and the check that IndInit covers
-#                                   LooseInit. About QUICKTIME.
+#                                   LooseInit. About 2 minutes.
 #   hack/tla/prove.sh               The quick checks, and the step
 #                                   IndInv /\ A => IndInv' for each step
 #                                   operator A_* of RecordLemmas.tla. About
-#                                   FULLTIME on 4 cores.
+#                                   10 minutes on 4 cores.
 #   hack/tla/prove.sh ACTION...     The step check of the step operators given.
 #
 # Environment:

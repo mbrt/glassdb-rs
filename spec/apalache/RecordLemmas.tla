@@ -11,10 +11,9 @@
 (***************************************************************************)
 EXTENDS RecordLifecycle
 
-SliceConstants ==
+SliceModel ==
     /\ KeyTx = {"t1"}
     /\ ClaimTx = {}
-    /\ MaxMsgs = 7
     /\ LockStages = 1
     /\ LocalPreempt = FALSE
     /\ Reads = 0
@@ -34,8 +33,11 @@ SliceConstants ==
     /\ FixResolveAgain = TRUE
     /\ FixHelpReclaimed = TRUE
 
-\* RecordLemmas.cfg must set the constants of the slice.
-ASSUME SliceConstants
+\* MaxMsgs bounds only the runs of TLC: the proof takes any budget.
+SliceConstants == SliceModel /\ MaxMsgs = 7
+
+\* The configs for TLC must set the constants of the slice.
+ASSUME SliceModel
 
 Writers == Tx \cup Others \cup {NoWriter}
 Statuses == {"Missing", "Pending"} \cup FinalStatuses
@@ -383,4 +385,33 @@ A_Disabled ==
 \* slice, so that a new action of Next without a step operator fails.
 Steps == A_LandLeaf \/ A_LandCommitted \/ A_LandAborted \/ A_LandWound \/ A_LandPending \/ A_LandDelete \/ A_OwnerStart \/ A_OwnerLockReply \/ A_OwnerLockInDoubt \/ A_OwnerReload \/ A_OwnerFenceEnd \/ A_OwnerGiveUp \/ A_OwnerCommit \/ A_OwnerCommitReply \/ A_OwnerCommitInDoubt \/ A_OwnerCommitDeadline \/ A_OwnerCommitRead \/ A_OwnerWriteBack \/ A_OwnerWriteBackEnd \/ A_OwnerClose \/ A_OwnerAbortStep \/ A_OwnerAbortEnd \/ A_RefCreate \/ A_RefReply \/ A_RefObserve \/ A_RefInDoubt \/ A_GcRead \/ A_GcReadPinned \/ A_PeerResolveW \/ A_PeerResolveL \/ A_PeerObserve \/ A_OtherWrite \/ A_GcCheck \/ A_GcRelease \/ A_GcReleaseEnd \/ A_GcReleaseGate \/ A_GcReleaseGateEnd \/ A_GcDelete \/ A_Disabled
 StepsCoverNext == [][Steps]_vars
+
+-----------------------------------------------------------------------------
+(* The view for the TLC check of the lemmas. It follows the rules of       *)
+(* spec/tla/RecordView.tla. It resets much less, because the lemmas read   *)
+(* data that no step reads. ViewLemmas.cfg checks that it is exact.        *)
+
+View ==
+    LET o == OW
+        r == ref[T]
+        commits == o.pc \in {"commitWait", "commitRead"}
+    IN
+    <<leaf, rec, msgs, budget, peer, env,
+      [o EXCEPT !.rep = IF o.pc \in Waiting THEN @ ELSE "none",
+                !.knownFinal = o.pc \in {"init"} \cup Lock1 /\ @,
+                !.pendObs = (o.pc \notin PostCommit \/ r.pc = "run") /\ @,
+                !.writeMayLand = commits /\ @,
+                !.commitCreate = commits /\ @],
+      [r EXCEPT !.rep = IF r.pc \in {"wait", "observe"} THEN @ ELSE "none",
+                !.stop = r.pc = "wait" /\ @],
+      [gc EXCEPT !.obs = IF gc.pc = "idle" THEN Missing ELSE @,
+                 !.rep = IF gc.pc \in {"relWait", "relGateWait"} THEN @ ELSE "none"],
+      [hist[T] EXCEPT !.final = FALSE, !.pendingAfterFinal = FALSE]>>
+
+\* For the View* configs. hack/tla/exact_view.py reads the lines. The
+\* comparison makes TLC sort the parts of a value, so that equal values print
+\* the same text.
+PrintSorted(v) == LET w == TLCEval(v) IN w = w /\ PrintT(ToString(w))
+PrintState == PrintSorted(<<"state", vars>>) /\ PrintSorted(<<"view", View>>)
+PrintStep == PrintState /\ PrintSorted(<<"next", View'>>)
 =============================================================================

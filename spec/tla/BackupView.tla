@@ -23,6 +23,10 @@ CanKeepBody(t, l) ==
 \* The instant body of leaf l that the mark names, or can name later.
 BodiesOf(l) == {b.body : b \in {x \in bodies : x.leaf = l /\ x.seq = PathSeq(markSeq[l])}}
 
+\* The copy did not read leaf l yet. It reads only the body that the mark
+\* names, and only once.
+NotCopied(l) == \A k \in KeysOf(l) : copied[k] = NONE
+
 ViewLoaded(t, l) ==
     LET v == loaded[t][l]
         old == [state |-> "old", body |-> <<>>]
@@ -30,7 +34,7 @@ ViewLoaded(t, l) ==
     IF ~CanKeepBody(t, l) THEN old
     ELSE IF v.seq = seq[l] THEN [state |-> "current", body |-> <<>>]
     \* The first body on a path stays, so a later one has no effect.
-    ELSE IF FixBodySequence \/ v.seq = 0 \/ BodiesOf(l) # {} THEN old
+    ELSE IF FixBodySequence \/ v.seq = 0 \/ BodiesOf(l) # {} \/ ~NotCopied(l) THEN old
     ELSE [state |-> "old", body |-> v.body]
 
 ViewTx(t) ==
@@ -47,16 +51,19 @@ ViewTx(t) ==
      loaded |-> [l \in Leaves |-> ViewLoaded(t, l)],
      view |-> {l \in Leaves : CanKeepBody(t, l) /\ view[t][l] = seq[l]}]
 
-\* The copy reads only the body that the mark names, and only once.
 ViewLeaf(l) ==
     [marked |-> l \in marked,
      keptBody |-> markSeq[l] # 0,
-     body |-> IF \A k \in KeysOf(l) : copied[k] = NONE THEN BodiesOf(l) ELSE {}]
+     body |-> IF NotCopied(l) THEN BodiesOf(l) ELSE {}]
 
 View ==
     <<bstat, [l \in Leaves |-> ViewLeaf(l)], copied, cur, wl, rl,
       [t \in Txs |-> ViewTx(t)], hist>>
 
-\* The View* configs print the view of each state (hack/tla/check.sh).
-PrintView == PrintT(ToString(View))
+\* For the View* configs. hack/tla/exact_view.py reads the lines. The
+\* comparison makes TLC sort the parts of a value, so that equal values print
+\* the same text.
+PrintSorted(v) == LET w == TLCEval(v) IN w = w /\ PrintT(ToString(w))
+PrintState == PrintSorted(<<"state", vars>>) /\ PrintSorted(<<"view", View>>)
+PrintStep == PrintState /\ PrintSorted(<<"next", View'>>)
 =============================================================================

@@ -25,16 +25,16 @@ Each config states its expected result in a `\* expect:` line:
 - `expect: pass`: TLC finds no error.
 - `expect: <Name>`: TLC finds a violation of that invariant or action
   property.
-- `expect: exact view`: the view of the config hides no state. See
-  [Views](#views).
+- `expect: exact view`: the view of the model is exact at the bounds of the
+  config. See [Views](#views).
 
 The script fails if a result is different from the expected result. A config
 that expects a violation checks only that invariant or property, so the result
 does not depend on the order of the search. To check only some configs, give a
-glob: `hack/tla/check.sh 'Mutant*'`. The output of
-each run, with the counterexample, is in `target/tla/<config>.out`.
+glob: `hack/tla/check.sh 'Mutant*'`. The output of each run, with the
+counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about SUITETIME on 4 cores.
+The full suite takes about 20 minutes on 4 cores.
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
 workflow `formal.yml` runs `make test-formal` and the
@@ -128,24 +128,34 @@ Every base config checks every invariant and the action property:
 Many states differ only in data that no later step reads, for example the old
 observation of an idle peer, or a CAS from a state that never returns.
 `spec/tla/RecordView.tla` and `spec/tla/BackupView.tla` define a `View` that
-resets this data. A config with the line `VIEW View` makes TLC take two states
-with the same view as one state.
+resets this data. `spec/apalache/RecordLemmas.tla` has its own `View`, which
+resets less, because the lemmas read more. A config with the line `VIEW View`
+makes TLC take two states with the same view as one state.
 
-A wrong view makes TLC miss states, and then a check passes for nothing. The
-rules that keep a view exact are in the header of `RecordView.tla`. The
-`View*` configs run a model at small bounds with its view and without it, and
-they fail if the two runs reach different views. They do not check that the
-view keeps the data that an invariant reads. The mutants show that for each
-invariant.
+A view is exact if all states with the same view have the same next views. If
+a view is not exact, TLC can miss states, and then a check passes for nothing.
+The rules that keep a view exact are in the header of `RecordView.tla`. The
+`View*` configs run the models without the view and compare the next views of
+all states (`hack/tla/exact_view.py`). If a comparison fails, the output shows
+two states with the same view and a next view that only one of them has.
+
+The `View*` configs have two limits:
+
+- Their bounds are smaller than the bounds of the other configs. After a
+  change to a view, raise the bounds one time and run them again.
+- They do not check that the view keeps the data that an invariant reads. The
+  mutants show that for each invariant.
 
 These configs have no view:
 
-- `RecordLemmas`: the lemmas read data that the view resets.
-- `Mutant172NodeSeq`, `Mutant177ClaimSeq`, and
-  `MutantBackupInstantNoBodySequence`: without these fixes, an old state can
-  return.
-- `ReachNotPendingAfterAbort`, `ReachClaimsNotPreemptedInDoubt`, and
+- `Mutant172NodeSeq` and `Mutant177ClaimSeq`: without these fixes, an old
+  state can return.
+- `ReachNotPendingAfterAbort`, `ReachClaimsNotPreemptedInDoubt`,
+  `ReachReaderNotReadRetried`, `ReachReaderNotReadAfterMiss`, and
   `ReachBackupInstantStaleBody`: the property reads data that the view resets.
+
+If two runs of a config that passes find different numbers of distinct states,
+its view is not exact.
 
 ## Mutants
 
@@ -255,11 +265,11 @@ holds after any number of steps on a slice of the model.
 ### What is proved
 
 The proof runs on `spec/tla/RecordLifecycle.tla` itself. `SliceConstants` in
-`spec/apalache/RecordLemmas.tla` chooses the slice. `RecordLemmas.cfg` sets
-the same constants for TLC, and an `ASSUME` fails if they differ: one key identity with one
+`spec/apalache/RecordLemmas.tla` chooses the slice: one key identity with one
 lock stage, two keys and the membership lock, its record, the refresher, a
-peer, one other writer, and GC. There is no claim identity, local
-preemption, reader, or directory locker.
+peer, one other writer, and GC. There is no claim identity, local preemption,
+reader, or directory locker. The configs for TLC set the same constants, and
+an `ASSUME` fails if they differ. Only `MaxMsgs` can differ.
 
 `spec/apalache/RecordLemmas.tla` defines `IndInv`: a type invariant,
 `NoHolderWithoutRecord`, and the lemmas that make it inductive. Apalache 0.62.4
@@ -312,15 +322,15 @@ are the arguments of the protocol:
 
 - `make test-formal` runs `spec/apalache/RecordLemmas.cfg` with TLC. It checks
   that `IndInv` holds in each reachable state of the slice, with
-  `MaxMsgs = 7`, and that the step operators cover `Next`, in about 3
-  minutes. A change that makes a lemma false, or a new action without a step
-  operator, fails here.
+  `MaxMsgs = 7`, and that the step operators cover `Next`. A
+  change that makes a lemma false, or a new action without a step operator,
+  fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
-  the probes, and the check of `Covers`, in about QUICKTIME.
+  the probes, and the check of `Covers`, in about 2 minutes.
 - `hack/tla/prove.sh` runs the quick checks and the step check of every step
-  operator. It takes about FULLTIME on 4 cores, and about one minute for each
-  step. A step with no successor state fails, except `A_Disabled`. To check
-  some steps only, name them:
+  operator. It takes about 10 minutes on 4 cores, and less than one minute
+  for each step. A step with no successor state fails, except `A_Disabled`. To
+  check some steps only, name them:
   `hack/tla/prove.sh A_OwnerClose A_LandWound`.
 
 After a failed step, `hack/tla/cti.sh ACTION` shows the counterexample to

@@ -28,8 +28,8 @@ There are two levels of check:
 
 | Check | Command | Time | When |
 | --- | --- | --- | --- |
-| Bounded | `make test-formal` | about SUITETIME on 4 cores | Each time that you change the model or bring it in sync |
-| Full proof | `hack/tla/prove.sh` | about FULLTIME on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
+| Bounded | `make test-formal` | about 20 minutes on 4 cores | Each time that you change the model or bring it in sync |
+| Full proof | `hack/tla/prove.sh` | about 10 minutes on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
 
 ## 1. Find what changed
 
@@ -88,7 +88,8 @@ guide and the comments in the spec name the code. Check three things:
   a new field in `BackupView.tla`, needs a place in `View`. If an action starts
   to read a field that the view resets, keep the field in the view. If a
   property of a config reads such a field, keep it in the view, or remove the
-  `VIEW` line of the config.
+  `VIEW` line of the config. After a change to a view, run the `View*` configs
+  one time with larger bounds.
 - Do not weaken an invariant to get a pass. If an invariant states more than
   the code promises, show the ADR or the code that says so, and ask the user
   before you change it.
