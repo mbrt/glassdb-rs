@@ -5,6 +5,7 @@
 //! object-path component, so logged IDs match object names in the bucket.
 
 use std::array::TryFromSliceError;
+use std::cmp::Ordering;
 use std::fmt;
 
 use glassdb_concurr::entropy::fill_bytes;
@@ -226,7 +227,8 @@ const TX_ID_TS_OFF: usize = 8;
 /// earlier timestamp means an older, higher-priority transaction.
 ///
 /// [`Ord`] compares the complete identity bytes for identity-keyed collections and is
-/// not wound-wait priority order; use [`TxId::older`] for priority decisions.
+/// not wound-wait priority order; use [`TxId::older`] for priority decisions,
+/// and [`TxId::cmp_priority`] to sort by priority.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TxId([u8; ID_BYTES]);
 
@@ -277,14 +279,6 @@ impl TxId {
         Self::with_random_prefix(self.priority())
     }
 
-    /// Returns the wound-wait priority (the big-endian UnixNano timestamp
-    /// suffix). A lower number is a higher priority.
-    pub fn priority(&self) -> u64 {
-        let mut ts = [0; ID_BYTES - TX_ID_TS_OFF];
-        ts.copy_from_slice(&self.0[TX_ID_TS_OFF..]);
-        u64::from_be_bytes(ts)
-    }
-
     /// Reports whether `self` has strictly higher priority than `other`, i.e. it
     /// carries an earlier timestamp.
     ///
@@ -297,6 +291,17 @@ impl TxId {
     /// other; that rare tie is left to the serial-acquisition deadlock safety net.
     pub fn older(&self, other: &TxId) -> bool {
         self.priority() < other.priority()
+    }
+
+    /// Orders identities for a queue or a round: the highest wound-wait
+    /// priority first, and by the identity bytes when the priorities are equal.
+    ///
+    /// The bytes change when an identity is renewed, so this order must not
+    /// decide a wound. Use [`TxId::older`] for that.
+    pub fn cmp_priority(&self, other: &TxId) -> Ordering {
+        self.priority()
+            .cmp(&other.priority())
+            .then_with(|| self.cmp(other))
     }
 
     /// Builds a transaction identity from its exact 16-byte representation.
@@ -314,6 +319,14 @@ impl TxId {
         fill_bytes(&mut bytes[..TX_ID_TS_OFF]);
         bytes[TX_ID_TS_OFF..].copy_from_slice(&unix_nanos.to_be_bytes());
         Self(bytes)
+    }
+
+    /// Returns the wound-wait priority (the big-endian UnixNano timestamp
+    /// suffix). A lower number is a higher priority.
+    fn priority(&self) -> u64 {
+        let mut ts = [0; ID_BYTES - TX_ID_TS_OFF];
+        ts.copy_from_slice(&self.0[TX_ID_TS_OFF..]);
+        u64::from_be_bytes(ts)
     }
 }
 
@@ -440,6 +453,16 @@ mod tests {
         let younger = TxId::with_priority(2_000_000_000, &[0x00; 8]);
         assert!(older.older(&younger));
         assert!(younger < older, "byte order is intentionally not priority");
+    }
+
+    #[test]
+    fn cmp_priority_puts_the_older_first_and_then_the_lower_bytes() {
+        let oldest = TxId::with_priority(1, b"zzzzzzzz");
+        let low = TxId::with_priority(2, b"aaaaaaaa");
+        let high = TxId::with_priority(2, b"bbbbbbbb");
+        let mut ids = [high, oldest, low];
+        ids.sort_by(TxId::cmp_priority);
+        assert_eq!(ids, [oldest, low, high]);
     }
 
     #[test]
