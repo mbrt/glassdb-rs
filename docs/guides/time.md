@@ -74,6 +74,14 @@ no earlier result, so after a correction of the host clock, the ages that this
 instance computes are correct again. The wall times that it stored before stay
 wrong.
 
+### Wall times of one instance are not exact either
+
+Two wall times from the same instance have no skew between them, but the host
+can correct its clock between the two readings. Their difference can then be
+wrong, and the later one can have the lower number. To measure its own events,
+an instance keeps an `rt::Instant` in memory. It does not read its own wall time
+back from the stored state.
+
 ### Safety does not depend on wall time
 
 A clock can break the allowed skew. An instance can then wound a live
