@@ -88,14 +88,10 @@ another:
 | Is this cache evidence current? | a sequence point |
 | How old is a time in the stored state? | `rt::WallTime` |
 
-They stay separate because their needs conflict. A clock that database instances
-share must take corrections, so it can go back. A local clock must not, and the
-order of evidence must also follow the points of earlier opens. So wall times
-have no order and no subtraction. The wound-wait priority uses the number of a
-wall time, but only as an order that all instances agree on, not as an order in
-time. A wall time alone gives a likely age, for decisions that can be wrong.
-Only `rt::WallClock`, which knows the allowed clock skew, gives a sure age, from
-an observation of the wall time.
+A wall time alone gives a likely age, for decisions that can be wrong. `rt::WallClock`,
+which knows the allowed clock skew, gives a sure age from an observation of the
+wall time. The [time guide](guides/time.md) explains how to choose, and why there
+is not one clock.
 
 ### Database metadata
 
