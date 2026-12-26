@@ -6,7 +6,7 @@
 //! them from the leaves, which every database instance sees alike.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use glassdb_data::{NodeId, ObjectPath, TxId};
 use glassdb_storage::{LeafBody, Node, NodeSizePolicy};
@@ -39,24 +39,20 @@ struct Span<'a> {
     in_right: bool,
 }
 
-/// Returns where the soft cap split of the leaf `node` divides it, at `now`.
+/// Returns where the soft cap split of the leaf `node` divides it now.
 ///
 /// The split moves from the median to the nearest key of the middle half of
 /// the leaf that divides no write span, or waits. A leaf over twice the soft
 /// cap of entries, or over the byte soft cap, does not wait: it splits at the
 /// key of the middle half that divides the fewest write spans.
-pub(super) fn soft_cap_split(
-    node: &Node,
-    policy: &NodeSizePolicy,
-    now: SystemTime,
-) -> SoftCapSplit {
+pub(super) fn soft_cap_split(node: &Node, policy: &NodeSizePolicy) -> SoftCapSplit {
     let Some(leaf) = node.as_leaf() else {
         return SoftCapSplit::Median;
     };
     let Some(median) = leaf.median_key() else {
         return SoftCapSplit::Median;
     };
-    let spans = spans(leaf, None, now);
+    let spans = spans(leaf, None);
     if divided(&spans, median) == 0 {
         return SoftCapSplit::Median;
     }
@@ -83,23 +79,18 @@ pub(super) fn soft_cap_split(
 }
 
 /// Reports whether write spans pay for the merge of the leaf `left` into its
-/// right sibling `right`, at `now`.
+/// right sibling `right` now.
 ///
 /// The write spans over the boundary must be at least half of the write spans
 /// of the two leaves, because a merge for a few of them divides the others
 /// again at the next split. And when the merged leaf is over the soft cap, a
 /// key of its middle half must divide no write span, so that its next split
 /// keeps them.
-pub(super) fn pays_for_merge(
-    left: &Node,
-    right: &Node,
-    policy: &NodeSizePolicy,
-    now: SystemTime,
-) -> bool {
+pub(super) fn pays_for_merge(left: &Node, right: &Node, policy: &NodeSizePolicy) -> bool {
     let (Some(left), Some(right)) = (left.as_leaf(), right.as_leaf()) else {
         return false;
     };
-    let spans = spans(left, Some(right), now);
+    let spans = spans(left, Some(right));
     let crossing = spans
         .iter()
         .filter(|span| span.in_left && span.in_right)
@@ -116,22 +107,19 @@ pub(super) fn pays_for_merge(
         || middle_half(&keys).any(|(_, key)| divided(&spans, key) == 0)
 }
 
-/// Reports whether a split of the leaf `node` at `key` divides no write span,
-/// at `now`.
-pub(super) fn divides_no_span(node: &Node, key: &[u8], now: SystemTime) -> bool {
+/// Reports whether a split of the leaf `node` at `key` divides no write span
+/// now.
+pub(super) fn divides_no_span(node: &Node, key: &[u8]) -> bool {
     node.as_leaf()
-        .is_none_or(|leaf| divided(&spans(leaf, None, now), key) == 0)
+        .is_none_or(|leaf| divided(&spans(leaf, None), key) == 0)
 }
 
-/// Reports whether `writer` started less than [`SPAN_AGE`] before `now`.
+/// Reports whether `writer` started less than [`SPAN_AGE`] ago.
 ///
-/// The clock of another database instance can be ahead of this one, so a
-/// writer that started less than [`SPAN_AGE`] after `now` is recent too.
-pub(super) fn is_recent(writer: &TxId, now: SystemTime) -> bool {
-    match now.duration_since(writer.started_at()) {
-        Ok(age) => age < SPAN_AGE,
-        Err(ahead) => ahead.duration() < SPAN_AGE,
-    }
+/// A writer from a database instance whose clock is ahead of this one is
+/// recent too.
+pub(super) fn is_recent(writer: &TxId) -> bool {
+    writer.started_at().likely_age() < SPAN_AGE
 }
 
 /// Returns the left one of two adjacent leaves, when the written keys of
@@ -161,8 +149,7 @@ pub(super) fn written_pair(accesses: &AccessSet) -> Option<(ObjectPath, usize)> 
 
 /// Returns the write spans of the entries of `left`, and of `right` after it,
 /// whose writers are recent.
-fn spans<'a>(left: &'a LeafBody, right: Option<&'a LeafBody>, now: SystemTime) -> Vec<Span<'a>> {
-    let recent = |writer: &TxId| is_recent(writer, now);
+fn spans<'a>(left: &'a LeafBody, right: Option<&'a LeafBody>) -> Vec<Span<'a>> {
     let mut writers: HashMap<&TxId, (Span<'a>, usize)> = HashMap::new();
     let entries = left.entries().map(|entry| (entry, true)).chain(
         right
@@ -171,7 +158,7 @@ fn spans<'a>(left: &'a LeafBody, right: Option<&'a LeafBody>, now: SystemTime) -
             .map(|entry| (entry, false)),
     );
     for (entry, in_left) in entries {
-        let Some(writer) = entry.current.writer().filter(|writer| recent(writer)) else {
+        let Some(writer) = entry.current.writer().filter(|writer| is_recent(writer)) else {
             continue;
         };
         let key = entry.key.as_slice();

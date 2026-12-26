@@ -77,6 +77,22 @@ and stores, builds the complete component graph, and starts the graph only
 after construction is complete. It dispatches reads, scans, and collection
 snapshots, and it gives the transaction lifecycle to `Algo`.
 
+### Time
+
+Each question about time has one type, and only a duration passes from one to
+another:
+
+| Question | Type |
+| --- | --- |
+| How much time passed in this instance? | `rt::Instant` |
+| Is this cache evidence current? | a sequence point |
+| How old is a time in the stored state? | `rt::WallTime` |
+
+A wall time alone gives a likely age, for decisions that can be wrong. `rt::WallClock`,
+which knows the allowed clock skew, gives a sure age from an observation of the
+wall time. The [time guide](guides/time.md) explains how to choose, and why there
+is not one clock.
+
 ### Database metadata
 
 The database metadata holds the hard coordination limits and the transaction
@@ -747,9 +763,10 @@ hot leaf holds back only its writers, and the two waits cannot form a cycle
 The `Monitor` handles a crash or a dropped transaction future:
 
 1. **Lease.** While a transaction holds locks, it refreshes its record at half
-   the pending-transaction timeout. Other transactions consider the lease
-   expired when the timestamp is older than the timeout plus a bounded clock
-   skew.
+   the pending-transaction timeout. The lease is expired when the last refresh
+   is surely older than the timeout. Two facts can prove it: the timestamp of
+   the record, less the allowed clock skew, or the time since this instance
+   first saw that timestamp, which needs no skew.
 2. **Wound.** A competitor changes the expired record to `Wounded` with a CAS.
    If the record does not exist yet, because the owner writes it lazily, the
    competitor creates it. If the CAS loses to a refresh or a commit, the

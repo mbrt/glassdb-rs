@@ -26,7 +26,6 @@ mod tree_router;
 pub mod txrecord;
 mod wire_id;
 mod wire_size;
-mod wire_time;
 mod yield_request;
 
 /// Persistent-cache media and harnesses for deterministic simulation.

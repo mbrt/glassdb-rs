@@ -93,12 +93,12 @@ async fn previous_version_is_rejected() {
     let b = MemoryBackend::new();
     let p = format!("mydb/{DB_META_PATH}");
     let body = pb::DatabaseMetadata {
-        version: "v4".to_string(),
+        version: "v5".to_string(),
         database_id: DatabaseId::new_random().as_bytes().to_vec(),
-        node_max_bytes: None,
-        split_headroom_bytes: None,
-        pending_timeout_nanos: None,
-        max_clock_skew_nanos: None,
+        node_max_bytes: Some(1024 * 1024),
+        split_headroom_bytes: Some(64 * 1024),
+        pending_timeout_nanos: Some(15_000_000_000),
+        max_clock_skew_nanos: Some(30_000_000_000),
     }
     .encode_to_vec();
     b.write_if_not_exists(&p, body).await.unwrap();
@@ -106,7 +106,7 @@ async fn previous_version_is_rejected() {
     let err = crate::Database::open("mydb", b).await.err().unwrap();
     assert!(
         matches!(&err, Error::Internal { msg, .. }
-            if msg.contains("v4") && msg.contains(DB_VERSION)),
+            if msg.contains("v5") && msg.contains(DB_VERSION)),
         "unexpected error: {err:?}"
     );
 }
@@ -282,8 +282,8 @@ fn golden_encoding() {
         max_clock_skew_nanos: Some(30_000_000_000),
     }
     .encode_to_vec();
-    // field 1 (string), len 2, "v5"; field 2 (bytes), len 16, ID.
-    let mut expected = vec![0x0a, 0x02, 0x76, 0x35, 0x12, 0x10];
+    // field 1 (string), len 2, "v6"; field 2 (bytes), len 16, ID.
+    let mut expected = vec![0x0a, 0x02, 0x76, 0x36, 0x12, 0x10];
     expected.extend(id);
     expected.extend([0x18, 0x80, 0x80, 0x40, 0x20, 0x80, 0x80, 0x04]);
     expected.extend([0x28, 0x80, 0xac, 0xc7, 0xf0, 0x37]);

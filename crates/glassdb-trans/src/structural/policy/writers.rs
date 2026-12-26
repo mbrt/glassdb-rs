@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use glassdb_concurr::rt;
 use glassdb_data::ObjectPath;
 use glassdb_storage::{LeafBody, Node};
 
@@ -54,7 +53,7 @@ impl WritersPolicy {
         if let SplitTarget::Root = target {
             return SplitDecision::median();
         }
-        match write_spans::soft_cap_split(node, &self.base.settings().sizes, rt::system_now()) {
+        match write_spans::soft_cap_split(node, &self.base.settings().sizes) {
             SoftCapSplit::Median => SplitDecision::median(),
             SoftCapSplit::At(key) => SplitDecision::at(key),
             SoftCapSplit::Wait => SplitDecision::Wait,
@@ -67,7 +66,7 @@ impl WritersPolicy {
         if node.as_leaf().is_none() || !node.covers(key) {
             return SplitDecision::Reroute;
         }
-        match self.contention.split_key(node, key, rt::system_now()) {
+        match self.contention.split_key(node, key) {
             Some(at) => SplitDecision::at(at),
             None => SplitDecision::NotNeeded,
         }
@@ -130,12 +129,11 @@ impl TopologyDecisions for WritersPolicy {
     /// the next writes of the merged leaf do not cause inline pressure at once
     /// (ADR-084).
     fn merge(&self, left: &Node, right: &Node, reason: MergeReason) -> MergeDecision {
-        let now = rt::system_now();
         let decision = match reason {
             MergeReason::Underfull => self.base.merge(left, right, reason),
             MergeReason::WriteSpan => {
                 let sizes = &self.base.settings().sizes;
-                if write_spans::pays_for_merge(left, right, sizes, now) {
+                if write_spans::pays_for_merge(left, right, sizes) {
                     MergeDecision::Within {
                         max_entries: sizes.leaf_max_entries().saturating_mul(2),
                         max_inline_bytes: self.base.settings().inline.max_leaf_bytes / 4 * 3,
@@ -146,7 +144,7 @@ impl TopologyDecisions for WritersPolicy {
             }
         };
         match decision {
-            MergeDecision::Within { .. } if self.contention.keeps_apart(left, right, now) => {
+            MergeDecision::Within { .. } if self.contention.keeps_apart(left, right) => {
                 MergeDecision::Veto(MergeVeto::KeptApart)
             }
             decision => decision,

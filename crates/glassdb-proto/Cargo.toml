@@ -12,13 +12,12 @@ workspace = true
 [features]
 # `regen` is an opt-in toggle for the `regen-proto` helper binary that
 # rebuilds `src/generated.rs` from `proto/transaction.proto`. The default
-# build pulls in only `prost`/`prost-types`, so consumers do not need
+# build pulls in only `prost`, so consumers do not need
 # `protoc` on the build host.
 regen = ["dep:prost-build"]
 
 [dependencies]
 prost = "0.14.3"
-prost-types = "0.14.3"
 prost-build = { version = "0.14.3", optional = true }
 
 [[bin]]

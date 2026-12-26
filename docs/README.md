@@ -32,6 +32,8 @@ proposal is retired or work develops on another branch.
   evidence in `CachedStore`.
 - [`guides/storage-consistency.md`](guides/storage-consistency.md) gives the
   correctness rules for timeline and observation types.
+- [`guides/time.md`](guides/time.md) describes the types of time, what each one
+  is for, and why they are separate.
 - [`guides/releasing.md`](guides/releasing.md) describes the release process.
 - [`guides/change-standards.md`](guides/change-standards.md) gives the standards
   that every change must meet, for authors and reviewers.

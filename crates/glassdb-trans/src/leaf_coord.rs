@@ -25,7 +25,6 @@
 //! supplies leaf structural-gate acquisition. Cross-leaf strategy stays with
 //! the `Locker`, not in the engine.
 
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{AddAssign, Bound, Sub};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -790,9 +789,11 @@ impl CasWorker {
         };
 
         // Oldest-first planning prevents backtracking: a later member cannot
-        // wound a member whose stage it has already observed (ADR-028).
+        // wound a member whose stage it has already observed (ADR-028). For
+        // equal priorities, this order only decides who stages first in this
+        // round, and never who wins a wound.
         let mut ordered: Vec<(&TxId, &LeafMember)> = members.iter().collect();
-        ordered.sort_by(|(a, _), (b, _)| compare_member_priority(a, b));
+        ordered.sort_by(|(a, _), (b, _)| a.cmp_priority(b));
         // Marker evidence belongs to the loaded leaf observation, not to the
         // member evaluation order. Give every member a chance to retain it before a
         // preceding publisher can replace the corresponding entry in memory.
@@ -1867,22 +1868,6 @@ impl LeafCoordinator {
             },
             Err(DedupError::Cancelled) => Ok(None),
         }
-    }
-}
-
-/// Member evaluation order: oldest wound-wait priority first, with a
-/// deterministic full-id byte tiebreak for equal-priority members. The tiebreak
-/// is **round-local** — it only fixes who stages first this round, never who
-/// wins a wound ([`should_wound`] ignores it) — so a renewed id (fresh prefix,
-/// same priority) can reorder member evaluation without ever flipping a persistent wound
-/// winner, which is what would let equal-priority peers livelock (ADR-002/028).
-fn compare_member_priority(a: &TxId, b: &TxId) -> CmpOrdering {
-    if a.older(b) {
-        CmpOrdering::Less
-    } else if b.older(a) {
-        CmpOrdering::Greater
-    } else {
-        a.as_bytes().cmp(b.as_bytes())
     }
 }
 

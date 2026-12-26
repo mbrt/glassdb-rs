@@ -127,7 +127,7 @@ async fn a_leaf_split_resolves_the_holders_of_its_entries_in_parallel() {
     for key in keys {
         let holder = tx_id(key);
         let mut record = TxRecord::new(holder, TxCommitStatus::Committed);
-        record.timestamp = Some(rt::system_now());
+        record.timestamp = Some(rt::WallTime::now());
         record.writes.push(TxWrite {
             key: LogicalKey::new(collection(), key),
             value: Arc::from(b"v".as_slice()),
@@ -437,7 +437,7 @@ async fn a_split_that_only_reclaims_tombstones_keeps_the_instant_body() {
         (copy, TxCommitStatus::Pending),
     ] {
         let mut record = TxRecord::new(id, status);
-        record.timestamp = Some(rt::system_now());
+        record.timestamp = Some(rt::WallTime::now());
         s.foundation.tx_records.set(&record).await.unwrap();
     }
     mon.begin_tx(&deleter);
@@ -483,7 +483,7 @@ async fn a_leftover_gate_does_not_expose_a_live_split_to_recovery() {
     let sp = restructurer(&s, &bg, tiny());
     let ended = tx_id(b"ended");
     let mut record = TxRecord::new(ended, TxCommitStatus::Committed);
-    record.timestamp = Some(rt::system_now());
+    record.timestamp = Some(rt::WallTime::now());
     s.foundation.tx_records.set(&record).await.unwrap();
     let mut node = leaf_node(&[b"a", b"b", b"c", b"d"], None, None);
     node.locks_mut().set_structural_gate(ended);
@@ -589,7 +589,7 @@ async fn a_leaf_with_a_leftover_gate_is_not_quiet() {
     let gates = GateLocker::new(s.nodes.clone(), coord, key_state, mon.clone());
     let ended = tx_id(b"ended");
     let mut record = TxRecord::new(ended, TxCommitStatus::Committed);
-    record.timestamp = Some(rt::system_now());
+    record.timestamp = Some(rt::WallTime::now());
     s.foundation.tx_records.set(&record).await.unwrap();
     let mut node = leaf_node(&[b"a", b"b"], None, None);
     node.locks_mut().set_structural_gate(ended);

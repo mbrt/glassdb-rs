@@ -762,7 +762,7 @@ mod tests {
 
     async fn store(ctx: &Ctx, id: TxId, status: TxCommitStatus) {
         let mut record = TxRecord::new(id, status);
-        record.timestamp = Some(rt::system_now());
+        record.timestamp = Some(rt::WallTime::now());
         ctx.tx_records.set(&record).await.unwrap();
     }
 

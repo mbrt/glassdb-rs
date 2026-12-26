@@ -4,10 +4,7 @@ use prost::Message;
 #[test]
 fn transaction_record_round_trip() {
     let record = TransactionRecord {
-        timestamp: Some(prost_types::Timestamp {
-            seconds: 1_700_000_000,
-            nanos: 123_000_000,
-        }),
+        timestamp_unix_nanos: 1_700_000_000_123_000_000,
         status: transaction_record::Status::Committed as i32,
         writes: vec![CollectionWrites {
             collection_id: vec![1; 16],

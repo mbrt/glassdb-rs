@@ -1,6 +1,6 @@
 use std::sync::Arc;
-use std::time::SystemTime;
 
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{CollectionAddress, CollectionName, LeafRef, LogicalKey, NodeId, TxId};
 
 use crate::cached_store::Observation;
@@ -116,7 +116,7 @@ impl TxRecordState {
 pub struct TxRecord {
     pub id: TxId,
     /// `None` means "use the current time when persisting".
-    pub timestamp: Option<SystemTime>,
+    pub timestamp: Option<WallTime>,
     pub status: TxCommitStatus,
     pub writes: Vec<TxWrite>,
     pub locks: Vec<TxLock>,

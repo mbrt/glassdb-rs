@@ -5,10 +5,11 @@
 //! object-path component, so logged IDs match object names in the bucket.
 
 use std::array::TryFromSliceError;
+use std::cmp::Ordering;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use glassdb_concurr::entropy::fill_bytes;
+use glassdb_concurr::rt::WallTime;
 
 use crate::base64;
 
@@ -226,7 +227,8 @@ const TX_ID_TS_OFF: usize = 8;
 /// earlier timestamp means an older, higher-priority transaction.
 ///
 /// [`Ord`] compares the complete identity bytes for identity-keyed collections and is
-/// not wound-wait priority order; use [`TxId::older`] for priority decisions.
+/// not wound-wait priority order; use [`TxId::older`] for priority decisions,
+/// and [`TxId::cmp_priority`] to sort by priority.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TxId([u8; ID_BYTES]);
 
@@ -245,22 +247,16 @@ impl TxId {
 
     /// Builds a transaction identity from a random prefix and an explicit instant,
     /// whose UnixNano timestamp determines the wound-wait priority. The caller
-    /// supplies the instant (typically the monitor's clock), so the `data` crate
-    /// never sources time itself. Instants at or before the Unix epoch saturate
-    /// to priority zero (the highest priority).
-    pub fn new_at(t: SystemTime) -> Self {
-        let unix_nanos = t
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        Self::with_random_prefix(unix_nanos)
+    /// supplies the instant, so the `data` crate never sources time itself.
+    pub fn new_at(t: WallTime) -> Self {
+        Self::with_random_prefix(t.unix_nanos())
     }
 
     /// Returns the instant of the wound-wait priority of the identity: the
     /// start of the transaction, which a renewed identity keeps. For an
     /// identity from [`TxId::new_random`], the instant is random.
-    pub fn started_at(&self) -> SystemTime {
-        UNIX_EPOCH + std::time::Duration::from_nanos(self.priority())
+    pub fn started_at(&self) -> WallTime {
+        WallTime::from_unix_nanos(self.priority())
     }
 
     /// Builds a transaction identity from an explicit timestamp and random prefix.
@@ -297,6 +293,17 @@ impl TxId {
         self.priority() < other.priority()
     }
 
+    /// Orders identities for a queue or a round: the highest wound-wait
+    /// priority first, and by the identity bytes when the priorities are equal.
+    ///
+    /// The bytes change when an identity is renewed, so this order must not
+    /// decide a wound. Use [`TxId::older`] for that.
+    pub fn cmp_priority(&self, other: &TxId) -> Ordering {
+        self.priority()
+            .cmp(&other.priority())
+            .then_with(|| self.cmp(other))
+    }
+
     /// Builds a transaction identity from its exact 16-byte representation.
     pub const fn from_bytes(bytes: [u8; ID_BYTES]) -> Self {
         Self(bytes)
@@ -315,7 +322,7 @@ impl TxId {
     }
 
     /// Returns the wound-wait priority (the big-endian UnixNano timestamp
-    /// suffix).
+    /// suffix). A lower number is a higher priority.
     fn priority(&self) -> u64 {
         let mut ts = [0; ID_BYTES - TX_ID_TS_OFF];
         ts.copy_from_slice(&self.0[TX_ID_TS_OFF..]);
@@ -427,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn new_at_layout() {
         let nanos = 1_700_000_000_000_000_000u64;
-        let id = TxId::new_at(UNIX_EPOCH + std::time::Duration::from_nanos(nanos));
+        let id = TxId::new_at(WallTime::from_unix_nanos(nanos));
         assert_eq!(id.priority(), nanos);
     }
 
@@ -446,6 +453,16 @@ mod tests {
         let younger = TxId::with_priority(2_000_000_000, &[0x00; 8]);
         assert!(older.older(&younger));
         assert!(younger < older, "byte order is intentionally not priority");
+    }
+
+    #[test]
+    fn cmp_priority_puts_the_older_first_and_then_the_lower_bytes() {
+        let oldest = TxId::with_priority(1, b"zzzzzzzz");
+        let low = TxId::with_priority(2, b"aaaaaaaa");
+        let high = TxId::with_priority(2, b"bbbbbbbb");
+        let mut ids = [high, oldest, low];
+        ids.sort_by(TxId::cmp_priority);
+        assert_eq!(ids, [oldest, low, high]);
     }
 
     #[test]
@@ -473,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn renew_preserves_priority() {
-        let orig = TxId::new_at(UNIX_EPOCH + std::time::Duration::from_nanos(123_456_789_000));
+        let orig = TxId::new_at(WallTime::from_unix_nanos(123_456_789_000));
         let renewed = orig.renew();
         assert_eq!(orig.priority(), renewed.priority());
         assert_ne!(orig, renewed);

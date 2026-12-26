@@ -3,10 +3,9 @@
 //! and timestamp live in the body itself (ADR-019/ADR-023), not in object tags.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use glassdb_backend as backend;
-use glassdb_concurr::rt;
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{DbPrefix, ObjectPath, TxId};
 
 use crate::cached_store::{CachedStore, CasResult, ObjectKey, Observation, Requirement};
@@ -20,16 +19,15 @@ const TRANSACTION_PREFIX_COUNT: usize = 64 * 64;
 /// The commit status of a transaction along with its timestamp and revision.
 #[derive(Debug, Clone)]
 pub struct TxStatus {
-    pub last_update: SystemTime,
+    /// `None` for a missing record.
+    pub last_update: Option<WallTime>,
     pub observation: Observation<TxRecord>,
 }
 
 impl TxStatus {
     /// Creates a transaction status view from an observed transaction record.
     pub fn from_observation(observation: Observation<TxRecord>) -> Self {
-        let last_update = observation
-            .value()
-            .map_or(UNIX_EPOCH, |record| record.timestamp.unwrap_or(UNIX_EPOCH));
+        let last_update = observation.value().and_then(|record| record.timestamp);
         Self {
             last_update,
             observation,
@@ -116,7 +114,7 @@ impl TxRecordStore {
     /// identity cannot commit after it.
     pub async fn set(&self, l: &TxRecord) -> Result<Observation<TxRecord>, StorageError> {
         validate_lifecycle_transition(None, Some(l.status))?;
-        let ts = l.timestamp.unwrap_or_else(rt::system_now);
+        let ts = l.timestamp.unwrap_or_else(WallTime::now);
         let mut persisted = l.clone();
         persisted.timestamp = Some(ts);
         let path = ObjectPath::Transaction {
@@ -142,7 +140,7 @@ impl TxRecordStore {
             StorageError::other("transaction record replace requires a present value")
         })?;
         validate_lifecycle_transition(Some(current.status), Some(l.status))?;
-        let ts = l.timestamp.unwrap_or_else(rt::system_now);
+        let ts = l.timestamp.unwrap_or_else(WallTime::now);
         let mut persisted = l.clone();
         persisted.timestamp = Some(ts);
         match self.records.replace(expected, Arc::new(persisted)).await? {

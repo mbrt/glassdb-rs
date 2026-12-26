@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use glassdb_concurr::rt;
 use glassdb_data::CollectionAddress;
@@ -98,8 +98,7 @@ impl Contention {
     }
 
     /// Returns the key at which a split of the leaf `node` separates the
-    /// contended key `key` from the keys of other database instances, at
-    /// `now`.
+    /// contended key `key` from the keys of other database instances.
     ///
     /// The split key is at an edge of the run of keys around `key` that have
     /// no live value of a recent foreign writer. The edge with more keys
@@ -109,9 +108,9 @@ impl Contention {
     /// comes before write spans (ADR-088). `key` is in the run whoever wrote it
     /// last: a database instance that loses every leaf CAS on it has not
     /// written it yet. There is none when the run is the whole leaf.
-    pub(super) fn split_key(&self, node: &Node, key: &[u8], now: SystemTime) -> Option<Vec<u8>> {
+    pub(super) fn split_key(&self, node: &Node, key: &[u8]) -> Option<Vec<u8>> {
         let leaf = node.as_leaf()?;
-        let writers = self.writers(node, now);
+        let writers = self.writers(node);
         let index = writers.iter().position(|(entry, _)| *entry == key)?;
         let in_run = |writer: &Writer| *writer != Writer::Foreign;
         let start = writers[..index]
@@ -137,13 +136,13 @@ impl Contention {
             .collect();
         edges
             .iter()
-            .find(|edge| write_spans::divides_no_span(node, edge, now))
+            .find(|edge| write_spans::divides_no_span(node, edge))
             .or(edges.first())
             .map(|edge| edge.to_vec())
     }
 
     /// Reports whether a merge of the leaf `left` into its right sibling
-    /// `right` must wait, at `now` (ADR-088).
+    /// `right` must wait now (ADR-088).
     ///
     /// It waits when both leaves have live values of recent writers, and one
     /// of these writers is foreign. The merge would then put the keys of a
@@ -153,9 +152,9 @@ impl Contention {
     /// leaves alone, and they merge. When all of them are foreign, the writers
     /// of the leaves decide. A leaf without live values of recent writers
     /// holds no key apart.
-    pub(super) fn keeps_apart(&self, left: &Node, right: &Node, now: SystemTime) -> bool {
+    pub(super) fn keeps_apart(&self, left: &Node, right: &Node) -> bool {
         let writers = |node: &Node| -> (bool, bool) {
-            let writers = self.writers(node, now);
+            let writers = self.writers(node);
             let has = |kind| writers.iter().any(|(_, writer)| *writer == kind);
             (has(Writer::Local), has(Writer::Foreign))
         };
@@ -165,16 +164,15 @@ impl Contention {
         }
     }
 
-    /// Returns the writer of the live value of each entry of the leaf `node`,
-    /// at `now`.
-    fn writers<'a>(&self, node: &'a Node, now: SystemTime) -> Vec<(&'a [u8], Writer)> {
+    /// Returns the writer of the live value of each entry of the leaf `node`.
+    fn writers<'a>(&self, node: &'a Node) -> Vec<(&'a [u8], Writer)> {
         let Some(leaf) = node.as_leaf() else {
             return Vec::new();
         };
         leaf.entries()
             .map(|entry| {
                 let writer = match entry.current.writer() {
-                    Some(writer) if entry.exists() && write_spans::is_recent(writer, now) => {
+                    Some(writer) if entry.exists() && write_spans::is_recent(writer) => {
                         if self.mon.is_recent_local(writer) {
                             Writer::Local
                         } else {

@@ -1,21 +1,13 @@
-use std::time::UNIX_EPOCH;
-
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{NodeId, TxId};
 use glassdb_storage::{CurrentState, LeafBody, LeafEntry};
 
 use super::*;
 
-// The instant of the decisions: 1,000 s after the epoch.
-fn now() -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(1000)
-}
-
-// A writer that started `age` before `now`, told apart from the others by
+// A writer that started `age` ago, told apart from the others by
 // `name`.
 fn writer(name: u8, age: Duration) -> TxId {
-    let started = now() - age;
-    let nanos = started.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
-    TxId::with_priority(nanos, &[name])
+    TxId::with_priority(WallTime::ago(age).unix_nanos(), &[name])
 }
 
 // A recent writer.
@@ -77,7 +69,7 @@ fn policy(max_entries: usize) -> NodeSizePolicy {
 #[test]
 fn a_soft_cap_split_without_recent_write_spans_is_at_the_median() {
     assert_eq!(
-        soft_cap_split(&leaf(0, 10, &[]), &policy(8), now()),
+        soft_cap_split(&leaf(0, 10, &[]), &policy(8)),
         SoftCapSplit::Median
     );
 }
@@ -89,17 +81,14 @@ fn a_soft_cap_split_without_recent_write_spans_is_at_the_median() {
 fn a_soft_cap_split_moves_to_the_nearest_key_that_divides_no_write_span() {
     let leaf = leaf(0, 10, &[(&recent(1), 4, 6)]);
 
-    assert_eq!(
-        soft_cap_split(&leaf, &policy(8), now()),
-        SoftCapSplit::At(key(4))
-    );
+    assert_eq!(soft_cap_split(&leaf, &policy(8)), SoftCapSplit::At(key(4)));
 }
 
 #[test]
 fn a_soft_cap_split_waits_while_each_key_of_the_middle_half_divides_a_write_span() {
     let leaf = leaf(0, 10, &[(&recent(1), 1, 9)]);
 
-    assert_eq!(soft_cap_split(&leaf, &policy(8), now()), SoftCapSplit::Wait);
+    assert_eq!(soft_cap_split(&leaf, &policy(8)), SoftCapSplit::Wait);
 }
 
 // Above twice the soft cap, the split divides the write span of the keys from
@@ -109,10 +98,7 @@ fn a_leaf_over_twice_the_soft_cap_splits_at_the_key_that_divides_the_fewest_writ
     let writers = [(&recent(1), 1, 6), (&recent(2), 7, 9), (&recent(3), 10, 15)];
     let leaf = leaf(0, 17, &writers);
 
-    assert_eq!(
-        soft_cap_split(&leaf, &policy(8), now()),
-        SoftCapSplit::At(key(7))
-    );
+    assert_eq!(soft_cap_split(&leaf, &policy(8)), SoftCapSplit::At(key(7)));
 }
 
 // A transaction that wrote many keys long ago, for example a bulk load, does
@@ -121,24 +107,21 @@ fn a_leaf_over_twice_the_soft_cap_splits_at_the_key_that_divides_the_fewest_writ
 fn the_keys_of_an_old_writer_are_not_a_write_span() {
     let leaf = leaf(0, 10, &[(&old(), 1, 9)]);
 
-    assert_eq!(
-        soft_cap_split(&leaf, &policy(8), now()),
-        SoftCapSplit::Median
-    );
+    assert_eq!(soft_cap_split(&leaf, &policy(8)), SoftCapSplit::Median);
 }
 
 #[test]
 fn a_write_span_over_the_boundary_pays_for_a_merge() {
     let (left, right) = pair(0, 4, 8, &[(&recent(1), 2, 5)]);
 
-    assert!(pays_for_merge(&left, &right, &policy(8), now()));
+    assert!(pays_for_merge(&left, &right, &policy(8)));
 }
 
 #[test]
 fn a_merge_needs_a_write_span_over_the_boundary() {
     let (left, right) = pair(0, 4, 8, &[(&recent(1), 0, 2), (&recent(2), 5, 7)]);
 
-    assert!(!pays_for_merge(&left, &right, &policy(8), now()));
+    assert!(!pays_for_merge(&left, &right, &policy(8)));
 }
 
 // One write span over the boundary against two others in the leaves: a merge
@@ -148,7 +131,7 @@ fn a_merge_does_not_pay_for_a_few_of_the_write_spans_of_the_leaves() {
     let writers = [(&recent(1), 0, 1), (&recent(2), 5, 6), (&recent(3), 10, 11)];
     let (left, right) = pair(0, 6, 12, &writers);
 
-    assert!(!pays_for_merge(&left, &right, &policy(12), now()));
+    assert!(!pays_for_merge(&left, &right, &policy(12)));
 }
 
 // The merged leaf of 8 entries is over the soft cap of 4, so its next split
@@ -158,33 +141,18 @@ fn a_merge_over_the_soft_cap_needs_a_split_key_that_divides_no_write_span() {
     let (wide_left, wide_right) = pair(0, 4, 8, &[(&recent(1), 1, 6)]);
     let (narrow_left, narrow_right) = pair(0, 4, 8, &[(&recent(1), 3, 4)]);
 
-    assert!(!pays_for_merge(&wide_left, &wide_right, &policy(4), now()));
-    assert!(pays_for_merge(
-        &narrow_left,
-        &narrow_right,
-        &policy(4),
-        now()
-    ));
+    assert!(!pays_for_merge(&wide_left, &wide_right, &policy(4)));
+    assert!(pays_for_merge(&narrow_left, &narrow_right, &policy(4)));
 }
 
 // The clock of the instance of a writer can be ahead of this one.
 #[test]
-fn a_writer_that_started_a_little_after_now_is_recent() {
-    let ahead = writer(1, Duration::ZERO);
-    let later = |by: Duration| {
-        let nanos = (now() + by).duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
-        TxId::with_priority(nanos, &[1])
-    };
-    let skewed = leaf(0, 10, &[(&later(Duration::from_secs(5)), 1, 9)]);
-    let far = leaf(0, 10, &[(&later(SPAN_AGE), 1, 9)]);
-
-    assert_eq!(ahead.started_at(), now());
-    assert_eq!(
-        soft_cap_split(&skewed, &policy(8), now()),
-        SoftCapSplit::Wait
-    );
-    assert_eq!(
-        soft_cap_split(&far, &policy(8), now()),
-        SoftCapSplit::Median
-    );
+fn a_writer_from_a_clock_ahead_is_recent() {
+    for ahead in [Duration::from_secs(5), SPAN_AGE * 2] {
+        let writer = TxId::with_priority(WallTime::from_now(ahead).unix_nanos(), &[1]);
+        assert_eq!(
+            soft_cap_split(&leaf(0, 10, &[(&writer, 1, 9)]), &policy(8)),
+            SoftCapSplit::Wait
+        );
+    }
 }

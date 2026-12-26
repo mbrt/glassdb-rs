@@ -11,9 +11,9 @@
 //! leaf, an older queued identity keeps its place before the younger ones, so
 //! an identity that writes many hot leaves does not starve.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use glassdb_data::{ObjectPath, TxId};
 use tokio::sync::oneshot;
@@ -77,9 +77,22 @@ struct Leaf {
     queue: BTreeSet<QueuePlace>,
 }
 
-/// The place of an identity in a queue: by priority, and by its bytes when the
-/// priorities are equal.
-type QueuePlace = (SystemTime, TxId);
+/// The place of an identity in a queue, in the order of
+/// [`TxId::cmp_priority`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QueuePlace(TxId);
+
+impl Ord for QueuePlace {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp_priority(&other.0)
+    }
+}
+
+impl PartialOrd for QueuePlace {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 struct Queued {
     leaves: Vec<ObjectPath>,
@@ -142,7 +155,7 @@ impl State {
                 return true;
             };
             leaf.room()
-                .is_none_or(|room| leaf.queue.range(..place(id)).take(room).count() < room)
+                .is_none_or(|room| leaf.queue.range(..QueuePlace(*id)).take(room).count() < room)
         })
     }
 
@@ -156,7 +169,7 @@ impl State {
     fn enqueue(&mut self, id: TxId, leaves: Vec<ObjectPath>) -> oneshot::Receiver<LeafAdmission> {
         for path in &leaves {
             let leaf = self.leaves.entry(path.clone()).or_default();
-            leaf.queue.insert(place(&id));
+            leaf.queue.insert(QueuePlace(id));
         }
         let (admit, receiver) = oneshot::channel();
         self.queue.insert(id, Queued { leaves, admit });
@@ -190,7 +203,7 @@ impl State {
         };
         for path in &queued.leaves {
             if let Some(leaf) = self.leaves.get_mut(path) {
-                leaf.queue.remove(&place(id));
+                leaf.queue.remove(&QueuePlace(*id));
                 if leaf.is_unused() {
                     self.leaves.remove(path);
                 }
@@ -216,10 +229,10 @@ impl State {
                 candidates.extend(leaf.queue.iter().take(room).copied());
             }
         }
-        candidates.retain(|(_, id)| self.fits(id, &self.queue[id].leaves));
+        candidates.retain(|QueuePlace(id)| self.fits(id, &self.queue[id].leaves));
         let mut taken = Vec::with_capacity(candidates.len());
         for place in candidates {
-            let id = place.1;
+            let id = place.0;
             let queued = self.queue.remove(&id).expect("a candidate is in the queue");
             for path in &queued.leaves {
                 if let Some(leaf) = self.leaves.get_mut(path) {
@@ -256,10 +269,6 @@ impl Leaf {
             None => {}
         }
     }
-}
-
-fn place(id: &TxId) -> QueuePlace {
-    (id.started_at(), *id)
 }
 
 /// Sends the leaf admissions of `taken`. A waiter that is gone gives its leaf

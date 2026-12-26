@@ -199,9 +199,8 @@ impl BackupRegistryStore {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
     use glassdb_backend::memory::MemoryBackend;
+    use glassdb_concurr::rt::WallTime;
 
     use super::*;
     use crate::Timeline;
@@ -217,7 +216,7 @@ mod tests {
     }
 
     fn id(n: u64) -> TxId {
-        TxId::new_at(UNIX_EPOCH + Duration::from_secs(n))
+        TxId::new_at(WallTime::from_unix_nanos(n))
     }
 
     fn db() -> DbPrefix {

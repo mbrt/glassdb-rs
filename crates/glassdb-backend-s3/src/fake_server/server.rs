@@ -192,7 +192,7 @@ struct ModelTimeSource;
 
 impl TimeSource for ModelTimeSource {
     fn now(&self) -> std::time::SystemTime {
-        rt::system_now()
+        std::time::UNIX_EPOCH + Duration::from_nanos(rt::WallTime::now().unix_nanos())
     }
 }
 

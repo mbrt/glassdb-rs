@@ -155,7 +155,7 @@ impl MaintenanceCandidates {
 
     /// Mints an operation id at normal transaction priority.
     pub(super) fn new_id(&self) -> TxId {
-        TxId::new_at(rt::system_now())
+        TxId::new_at(rt::WallTime::now())
     }
 
     /// Adds one candidate while keeping the best-effort feed bounded.

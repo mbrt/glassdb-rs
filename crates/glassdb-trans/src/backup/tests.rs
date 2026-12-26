@@ -28,7 +28,7 @@ async fn an_instant_keeps_the_pending_backups_listed() {
         (current, TxCommitStatus::Pending),
     ] {
         let mut record = TxRecord::new(copy, status);
-        record.timestamp = Some(rt::system_now());
+        record.timestamp = Some(rt::WallTime::now());
         fixture.tx_records.set(&record).await.unwrap();
     }
     let registry = BackupRegistryStore::new(fixture.objects.clone());

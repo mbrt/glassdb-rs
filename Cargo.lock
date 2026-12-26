@@ -1709,7 +1709,6 @@ version = "0.6.0"
 dependencies = [
  "prost",
  "prost-build",
- "prost-types",
 ]
 
 [[package]]
@@ -1726,7 +1725,6 @@ dependencies = [
  "glassdb-proto",
  "hashlink",
  "prost",
- "prost-types",
  "rustix",
  "sha2 0.10.9",
  "tempfile",

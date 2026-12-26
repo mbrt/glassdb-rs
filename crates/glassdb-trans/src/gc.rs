@@ -637,15 +637,17 @@ impl Gc {
             }
             TxRecordState::Committed | TxRecordState::Aborted => {}
         }
-        let now = rt::system_now();
-        if !self.timing.is_expired(status.last_update, now) {
-            let due =
-                status.last_update + self.timing.max_clock_skew() + self.timing.pending_timeout();
-            return Ok(GcEligibility::Deferred(
-                due.duration_since(now).unwrap_or_default() + Duration::from_nanos(1),
-            ));
+        // GC safety does not depend on the retention period (ADR-079), so a
+        // likely age is enough.
+        let age = status
+            .last_update
+            .map_or(Duration::MAX, rt::WallTime::likely_age);
+        let left = self.timing.retention_period().saturating_sub(age);
+        if left.is_zero() {
+            Ok(GcEligibility::Ready(status.observation))
+        } else {
+            Ok(GcEligibility::Deferred(left))
         }
-        Ok(GcEligibility::Ready(status.observation))
     }
 
     /// Releases the lock set that this instance kept when it pinned `tid` as
@@ -1074,7 +1076,7 @@ impl Scheduler {
         let counters = gc.hints.counters.clone();
         Self {
             candidates: Candidates::new(
-                retry_delay + gc.timing.max_clock_skew(),
+                gc.timing.retention_period(),
                 gc.hints.limits,
                 counters.clone(),
             ),

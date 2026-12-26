@@ -519,7 +519,7 @@ impl Algo {
     /// A read-only pass of the transaction can use a cut point that follows
     /// the start of this call (ADR-099).
     pub fn begin(&self, accesses: AccessSet, catalog_accesses: CatalogAccesses) -> Handle {
-        let id = TxId::new_at(rt::system_now());
+        let id = TxId::new_at(rt::WallTime::now());
         Handle {
             accesses,
             collections: CollectionHandleState::new(

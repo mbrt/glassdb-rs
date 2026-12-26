@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use glassdb::backend::{BackendError, memory::MemoryBackend};
 use glassdb::middleware::{BackendOp, HookBackend};
@@ -27,7 +27,7 @@ async fn old_objects(tx_records: &TxRecordStore, count: usize) -> Vec<TxId> {
             &(i as u64).wrapping_mul(0x9e3779b97f4a7c15).to_be_bytes(),
         );
         let mut record = TxRecord::new(id, TxCommitStatus::Aborted);
-        record.timestamp = Some(UNIX_EPOCH);
+        record.timestamp = Some(glassdb_concurr::rt::WallTime::from_unix_nanos(0));
         tx_records.set(&record).await.unwrap();
         ids.push(id);
     }
@@ -203,12 +203,12 @@ async fn full_gc_checks_every_page_and_reports_records_it_keeps() {
     let aborted = old_objects(&tx_records, 1_001).await;
     let pending = TxId::with_priority(1, b"pending");
     let mut record = TxRecord::new(pending, TxCommitStatus::Pending);
-    record.timestamp = Some(UNIX_EPOCH);
+    record.timestamp = Some(glassdb_concurr::rt::WallTime::from_unix_nanos(0));
     tx_records.set(&record).await.unwrap();
     let young = TxId::with_priority(2, b"young");
     let mut record = TxRecord::new(young, TxCommitStatus::Aborted);
     // Young, but old enough that it expires before one horizon passes.
-    record.timestamp = Some(glassdb_concurr::rt::system_now() - Duration::from_secs(1));
+    record.timestamp = Some(glassdb_concurr::rt::WallTime::ago(Duration::from_secs(1)));
     tx_records.set(&record).await.unwrap();
 
     let before = db.stats().gc;
@@ -530,7 +530,7 @@ async fn a_full_gc_does_not_spend_the_background_budget() {
     for i in 0..5_000u64 {
         let id = TxId::with_priority(i, &(i + 1_000_000).to_be_bytes());
         let mut record = TxRecord::new(id, TxCommitStatus::Aborted);
-        record.timestamp = Some(UNIX_EPOCH);
+        record.timestamp = Some(glassdb_concurr::rt::WallTime::from_unix_nanos(0));
         tx_records.set(&record).await.unwrap();
     }
     tokio::time::sleep(Duration::from_secs(20)).await;

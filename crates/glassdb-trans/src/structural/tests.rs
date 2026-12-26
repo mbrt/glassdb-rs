@@ -470,7 +470,7 @@ fn written_by(key: &[u8], writer: &TxId) -> LeafEntry {
 
 // A recent transaction identity.
 fn recent_writer() -> TxId {
-    TxId::new_at(rt::system_now())
+    TxId::new_at(rt::WallTime::now())
 }
 
 // A recent transaction identity that opened an owner operation in the
