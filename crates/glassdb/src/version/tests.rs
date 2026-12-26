@@ -93,12 +93,12 @@ async fn previous_version_is_rejected() {
     let b = MemoryBackend::new();
     let p = format!("mydb/{DB_META_PATH}");
     let body = pb::DatabaseMetadata {
-        version: "v4".to_string(),
+        version: "v5".to_string(),
         database_id: DatabaseId::new_random().as_bytes().to_vec(),
-        node_max_bytes: None,
-        split_headroom_bytes: None,
-        pending_timeout_nanos: None,
-        max_clock_skew_nanos: None,
+        node_max_bytes: Some(1024 * 1024),
+        split_headroom_bytes: Some(64 * 1024),
+        pending_timeout_nanos: Some(15_000_000_000),
+        max_clock_skew_nanos: Some(30_000_000_000),
     }
     .encode_to_vec();
     b.write_if_not_exists(&p, body).await.unwrap();
@@ -106,7 +106,7 @@ async fn previous_version_is_rejected() {
     let err = crate::Database::open("mydb", b).await.err().unwrap();
     assert!(
         matches!(&err, Error::Internal { msg, .. }
-            if msg.contains("v4") && msg.contains(DB_VERSION)),
+            if msg.contains("v5") && msg.contains(DB_VERSION)),
         "unexpected error: {err:?}"
     );
 }

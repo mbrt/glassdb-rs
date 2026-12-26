@@ -191,10 +191,7 @@ pub(super) fn wall_nanos() -> u64 {
 fn after_last_wall(wall: u64) -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let next = |last: u64| wall.max(last + 1);
-    let last = LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-        Some(next(last))
-    });
-    next(last.expect("the update always gives a value"))
+    next(LAST.update(Ordering::Relaxed, Ordering::Relaxed, next))
 }
 
 fn host_wall_nanos() -> u64 {
