@@ -7,6 +7,8 @@
 #   - an invariant or property name: TLC finds a violation of it. Mutants of
 #     fixed bugs and reachability checks use this. Such a config checks only
 #     that one, so the result does not depend on the order of the search.
+#   - `exact view`: TLC reaches the same views with the VIEW line of the config
+#     and without it. A wrong view fails here, because it hides states.
 #
 # A config checks the module that its `\* module:` line names, else the module
 # with the same name in its directory, or else RecordLifecycle.tla of its
@@ -34,6 +36,26 @@ if [[ ! -f "$JAR" ]]; then
     echo "$TLA_SHA256  $JAR.tmp" | sha256sum -c --quiet -
     mv "$JAR.tmp" "$JAR"
 fi
+
+# Runs TLC on a config and returns its exit status.
+#   tlc CONFIG SPEC OUTPUT NAME WORKERS
+tlc() {
+    local status=0
+    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$5" \
+        -metadir "$TLA_DIR/states/$4" -config "$1" "$2" >"$3" 2>&1 || status=$?
+    rm -rf "$TLA_DIR/states/$4"
+    return "$status"
+}
+
+# TLC found no error.
+passed() {
+    grep -q '^Model checking completed. No error has been found.' "$1"
+}
+
+# The views that a run printed, each on one line that starts with a quote.
+views() {
+    grep '^"' "$1" | sort -u
+}
 
 glob="${1:-*}"
 failed=0
@@ -64,15 +86,33 @@ for cfg in spec/tla/$glob.cfg spec/apalache/$glob.cfg; do
     fi
     out="$TLA_DIR/$name.out"
     start=$SECONDS
+    if [[ "$expect" == "exact view" ]]; then
+        checked=$((checked + 1))
+        sed '/^VIEW /d' "$cfg" >"$TLA_DIR/$name-full.cfg"
+        full="$TLA_DIR/$name-full.out"
+        # One worker, so that the printed lines do not mix.
+        tlc "$cfg" "$spec" "$out" "$name" 1 &
+        tlc "$TLA_DIR/$name-full.cfg" "$spec" "$full" "$name-full" 1 || true
+        wait $! || true
+        count=$(views "$out" | wc -l)
+        if ! passed "$out" || ! passed "$full" || [[ $count -eq 0 ]]; then
+            echo "FAIL $name: expected no error (see $out and $full)"
+            failed=1
+        elif cmp -s <(views "$out") <(views "$full"); then
+            echo "ok   $name: the view is exact, $count views ($((SECONDS - start))s)"
+        else
+            echo "FAIL $name: the view hides states (see $out and $full)"
+            failed=1
+        fi
+        continue
+    fi
     status=0
-    java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto \
-        -metadir "$TLA_DIR/states/$name" -config "$cfg" "$spec" >"$out" 2>&1 || status=$?
-    rm -rf "$TLA_DIR/states/$name"
+    tlc "$cfg" "$spec" "$out" "$name" auto || status=$?
     elapsed=$((SECONDS - start))
     violated=$(sed -n 's/^Error: \(Invariant\|Action property\) \([A-Za-z0-9_]*\) is violated\.$/\2/p' "$out")
     checked=$((checked + 1))
     if [[ "$expect" == pass ]]; then
-        if [[ $status -eq 0 ]] && grep -q '^Model checking completed. No error has been found.' "$out"; then
+        if [[ $status -eq 0 ]] && passed "$out"; then
             states=$(sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' "$out" | tail -1)
             echo "ok   $name: no error, $states distinct states (${elapsed}s)"
         else

@@ -16,7 +16,8 @@ change until it passes proves nothing.
 
 ## When to use this skill
 
-The model is an extra check. Ordinary changes do not run it. Use it:
+The model is an extra check. Ordinary changes do not run it. CI runs both
+levels on a pull request that changes `spec/` or `hack/tla/`. Use it:
 
 - when the user asks to check, extend, or debug the model;
 - for a deep change to a rule that the model follows, for example a new wound,
@@ -27,8 +28,8 @@ There are two levels of check:
 
 | Check | Command | Time | When |
 | --- | --- | --- | --- |
-| Bounded | `make test-formal` | about 70 minutes | Each time that you change the model or bring it in sync |
-| Full proof | `hack/tla/prove.sh` | 3 to 4 hours | Before a release, or when the user asks |
+| Bounded | `make test-formal` | about SUITETIME on 4 cores | Each time that you change the model or bring it in sync |
+| Full proof | `hack/tla/prove.sh` | about FULLTIME on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
 
 ## 1. Find what changed
 
@@ -82,6 +83,12 @@ guide and the comments in the spec name the code. Check three things:
 - A new action of `Next` needs a step operator `A_*` in
   `spec/apalache/RecordLemmas.tla`, also when the slice switches it off
   (`A_Disabled`). `make test-formal` fails otherwise.
+- Keep `spec/tla/RecordView.tla` and `spec/tla/BackupView.tla` exact. A new
+  field stays in the view on its own in `RecordView.tla`. A new variable, and
+  a new field in `BackupView.tla`, needs a place in `View`. If an action starts
+  to read a field that the view resets, keep the field in the view. If a
+  property of a config reads such a field, keep it in the view, or remove the
+  `VIEW` line of the config.
 - Do not weaken an invariant to get a pass. If an invariant states more than
   the code promises, show the ADR or the code that says so, and ask the user
   before you change it.
@@ -109,8 +116,8 @@ action that changed before you touch the mutant.
 
 `make test-formal` also checks the lemmas of the proof in each reachable
 state of the proof slice (`RecordLemmas`). If a change makes a lemma false,
-the proof needs repair: tell the user, and repair it as in step 6 when they
-ask for it.
+the proof needs repair, and CI fails until then: tell the user, and repair it
+as in step 6.
 
 ## 5. Move the sync commit
 
@@ -128,8 +135,9 @@ If a rebase drops the sync commit, `drift.sh` exits with status 2. Set
 
 ## 6. Run the full proof
 
-Run the full proof before a release, or when the user asks. It needs a
-commit whose model is in sync with its code.
+Run the full proof after each change to the model or its lemmas, before a
+release, or when the user asks. For a tag, it needs a commit whose model is in
+sync with its code.
 
 1. Run `make test-formal`, and then `hack/tla/prove.sh`. If a step fails,
    repair the lemmas as below.

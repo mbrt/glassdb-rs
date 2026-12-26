@@ -25,6 +25,8 @@ Each config states its expected result in a `\* expect:` line:
 - `expect: pass`: TLC finds no error.
 - `expect: <Name>`: TLC finds a violation of that invariant or action
   property.
+- `expect: exact view`: the view of the config hides no state. See
+  [Views](#views).
 
 The script fails if a result is different from the expected result. A config
 that expects a violation checks only that invariant or property, so the result
@@ -32,8 +34,13 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of
 each run, with the counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 70 minutes on 22 cores. The base configs
-take most of it, and `BackupInstantMixed` alone takes about 30 minutes.
+The full suite takes about SUITETIME on 4 cores.
+
+The result depends only on the files in `spec/` and `hack/tla/`. The CI
+workflow `formal.yml` runs `make test-formal` and the
+[inductive proof](#inductive-proof-of-noholderwithoutrecord) on each pull
+request that changes these files. A change to the Rust code alone does not
+start it: use the [drift check](#drift-check) for that case.
 
 ## What the model contains
 
@@ -80,7 +87,8 @@ stale.
 
 ### Fault model
 
-- Each mutation is a message. It can land at any later step, or never.
+- Each mutation is a message. It can land at any later step, or never. A
+  mutation that never lands stays in flight.
 - A sender can stop waiting at any step and take the result as in doubt. The
   mutation can have landed already, or it can land later.
 - A conditional mutation applies only if the object is equal to the expected
@@ -114,6 +122,30 @@ Every base config checks every invariant and the action property:
 - `Claims`: a worker with local preemption and a directory locker.
 - `Reader`: a key identity, a reader with one point read, and two other
   writers.
+
+## Views
+
+Many states differ only in data that no later step reads, for example the old
+observation of an idle peer, or a CAS from a state that never returns.
+`spec/tla/RecordView.tla` and `spec/tla/BackupView.tla` define a `View` that
+resets this data. A config with the line `VIEW View` makes TLC take two states
+with the same view as one state.
+
+A wrong view makes TLC miss states, and then a check passes for nothing. The
+rules that keep a view exact are in the header of `RecordView.tla`. The
+`View*` configs run a model at small bounds with its view and without it, and
+they fail if the two runs reach different views. They do not check that the
+view keeps the data that an invariant reads. The mutants show that for each
+invariant.
+
+These configs have no view:
+
+- `RecordLemmas`: the lemmas read data that the view resets.
+- `Mutant172NodeSeq`, `Mutant177ClaimSeq`, and
+  `MutantBackupInstantNoBodySequence`: without these fixes, an old state can
+  return.
+- `ReachNotPendingAfterAbort`, `ReachClaimsNotPreemptedInDoubt`, and
+  `ReachBackupInstantStaleBody`: the property reads data that the view resets.
 
 ## Mutants
 
@@ -243,9 +275,18 @@ checks:
   can land, a lock of the identity while such a CAS can land, a deleted
   record, GC before its delete, a pinned wound, and a commit in flight.
 
-The arbitrary state of the step check comes from `Gen`. So the proof covers
-the runs that have at most 3 mutations in flight at any time and sets of at
-most 3 elements, with any number of steps. The identity is the string `"t1"`.
+`IndInit` in `spec/apalache/RecordInd.tla` gives the arbitrary state of the
+step check, with a set of at most 3 mutations. So the proof covers the runs
+that have at most 3 mutations in flight at any time, with any number of steps.
+The proof adds a step that `Next` does not have: a mutation can be lost
+(`Drop`), so that lost mutations do not count for this bound. The identity is
+the string `"t1"`.
+
+`IndInit` builds the state from flat values, such as a status and a flag for
+each lock. A solver finds the states of `LooseInit` much more slowly, because
+there each part is any value of its type. Apalache checks that `IndInit`
+covers `LooseInit`: each part of a state that satisfies `IndInv` is a value
+that `IndInit` builds (`Covers`).
 
 The annotated tags `formal-proof-*` mark the commits where `make test-formal`
 and `hack/tla/prove.sh` both passed.
@@ -275,12 +316,11 @@ are the arguments of the protocol:
   minutes. A change that makes a lemma false, or a new action without a step
   operator, fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
-  and the probes, in about 30 seconds.
+  the probes, and the check of `Covers`, in about QUICKTIME.
 - `hack/tla/prove.sh` runs the quick checks and the step check of every step
-  operator. It takes 3 to 4 hours on 22 cores with `JOBS=10`. A step with no
-  successor state fails, except `A_Disabled`. One step takes 20 minutes to 2
-  hours alone, and more beside other runs, so `STEP_TIMEOUT` is 4 hours by
-  default. To check some steps only, name them:
+  operator. It takes about FULLTIME on 4 cores, and about one minute for each
+  step. A step with no successor state fails, except `A_Disabled`. To check
+  some steps only, name them:
   `hack/tla/prove.sh A_OwnerClose A_LandWound`.
 
 After a failed step, `hack/tla/cti.sh ACTION` shows the counterexample to
@@ -292,6 +332,9 @@ state after the step breaks.
 - `Gen(n)` bounds every nested set and function, not only the top level.
   `Gen(1)` cannot make a leaf with three slots, and the step check then
   passes for nothing. The probes of `--quick` catch this.
+- A `Gen` of a nested set or function is slow for the solver, also when a later
+  condition permits only a few values. Use `Gen` on flat values, and build the
+  nested value from them.
 - If two guards of a `CASE` hold, TLA+ allows either arm. TLC takes the first
   one, but Apalache checks both.
 - A bag of messages with `CHOOSE` and changing function domains made steps
@@ -300,26 +343,6 @@ state after the step breaks.
   `--no-deadlock`.
 - Apalache needs integer ranges with constant bounds, and an explicit value
   for each Boolean constant in the constant initializer.
-- Two Apalache runs at the same time slow each other down. A step that is
-  close to `STEP_TIMEOUT` can then time out.
-
-### Speed
-
-Measured on 22 cores:
-
-- Splitting the landing of record mutations by the status that they write
-  removed the single slowest step, but most steps take 20 to 60 minutes on
-  the full model.
-- The array SMT encoding (`--smt-encoding=arrays`) was much slower: four
-  steps that take 25 to 120 minutes with the default encoding did not finish
-  in 2 hours.
-
-Not tried yet:
-
-- Check each lemma group of `IndInv'` as its own goal, so that one slow step
-  becomes several parallel runs.
-- After a change, check only the steps that read or write what the changed
-  lemmas mention, and run every step once at the end.
 
 ## Model of the backup instant
 

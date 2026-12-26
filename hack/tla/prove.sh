@@ -4,18 +4,19 @@
 # `make test-formal` runs only the TLC check of the lemmas.
 #
 # Usage:
-#   hack/tla/prove.sh --quick       Type check, Init => IndInv, and the vacuity
-#                                   probes. About 30 seconds.
+#   hack/tla/prove.sh --quick       Type check, Init => IndInv, the vacuity
+#                                   probes, and the check that IndInit covers
+#                                   LooseInit. About QUICKTIME.
 #   hack/tla/prove.sh               The quick checks, and the step
 #                                   IndInv /\ A => IndInv' for each step
-#                                   operator A_* of RecordLemmas.tla. About 3 to
-#                                   4 hours on 22 cores with JOBS=10.
+#                                   operator A_* of RecordLemmas.tla. About
+#                                   FULLTIME on 4 cores.
 #   hack/tla/prove.sh ACTION...     The step check of the step operators given.
 #
 # Environment:
-#   JOBS            parallel Apalache runs (default 8)
-#   STEP_TIMEOUT    seconds for one run (default 14400)
-#   APALACHE_HEAP   Java heap of one run (default 4g)
+#   JOBS            parallel Apalache runs (default: the number of cores minus 1)
+#   STEP_TIMEOUT    seconds for one run (default 1200)
+#   APALACHE_HEAP   Java heap of one run (default 3g)
 #
 # Each run writes into target/apalache/runs/<NAME>. After a failed step, run
 # hack/tla/cti.sh <ACTION> to see the counterexample to induction.
@@ -59,8 +60,8 @@ check() {
     rm -rf "$work"
     mkdir -p "$work"
     cp spec/tla/RecordLifecycle.tla spec/apalache/*.tla "$work/"
-    (cd "$work" && JVM_ARGS="-Xmx${APALACHE_HEAP:-4g}" \
-        timeout "${STEP_TIMEOUT:-14400}" "$bin" "$@" >out.txt 2>&1) || status=$?
+    (cd "$work" && JVM_ARGS="-Xmx${APALACHE_HEAP:-3g}" \
+        timeout "${STEP_TIMEOUT:-1200}" "$bin" "$@" >out.txt 2>&1) || status=$?
     local took="$((SECONDS - start))s"
     # A step with no successor state passes for nothing. Only A_Disabled must
     # have none.
@@ -84,6 +85,7 @@ if [[ "${1:-}" == --job ]]; then
     case $name in
         typecheck) check typecheck $OK typecheck RecordInd.tla ;;
         init) check init $OK check --cinit=SliceConstInit --init=Init --inv=IndInv --length=0 RecordInd.tla ;;
+        covers) check covers $OK check --cinit=SliceConstInit --init=LooseInit --inv=Covers --length=0 RecordInd.tla ;;
         # Each probe must fail: IndInit admits such a state.
         probe-*) check "$name" $VIOLATION check --cinit=SliceConstInit --no-deadlock --init=IndInit \
             --inv="${name#probe-}" --length=0 RecordInd.tla ;;
@@ -94,7 +96,7 @@ if [[ "${1:-}" == --job ]]; then
     exit 0
 fi
 
-quick=(typecheck init)
+quick=(typecheck init covers)
 for probe in NoState NotLiveAdding NotDeleted NotGcDeleting NotPinnedWound \
     NotCommitInFlight NotHolderWithLiveAdd; do
     quick+=("probe-$probe")
@@ -108,8 +110,9 @@ else
     jobs=("${quick[@]}" "${steps[@]}")
 fi
 
+cores=$(nproc)
 mkdir -p "$dir/runs"
 printf '%s\n' "${jobs[@]}" |
-    xargs -P "${JOBS:-8}" -I{} "$0" --job {} |
+    xargs -P "${JOBS:-$((cores > 1 ? cores - 1 : 1))}" -I{} "$0" --job {} |
     tee "$dir/runs/results.txt"
 ! grep -q '^FAIL' "$dir/runs/results.txt"

@@ -323,6 +323,13 @@ NotHolderWithLiveAdd == ~(LiveAdding /\ TLocks(leaf) # {} /\ rec[T].st = "Pendin
 
 \* The mutations: a leaf mutation, and a record mutation by the status that
 \* it writes, so that each check stays small.
+\* Next has no step that loses a mutation. The proof adds one: it bounds the
+\* mutations in flight at one time, and without Drop each lost mutation would
+\* use a part of that bound for the rest of the run.
+\* @type: ($msg) => Bool;
+Drop(m) ==
+    /\ msgs' = msgs \ {m}
+    /\ UNCHANGED <<leaf, node, rec, budget, own, ref, pre, peer, gc, hist, env, rd, hp>>
 \* @type: ($msg) => Bool;
 LandOrDrop(m) == Top(m) /\ (Land(m) \/ Drop(m))
 A_LandLeaf == \E m \in msgs : m.obj = "leaf" /\ LandOrDrop(m)
