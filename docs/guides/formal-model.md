@@ -39,9 +39,12 @@ The full suite takes about 30 minutes on 4 cores. The configs with a
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
 workflow `formal.yml` runs `make test-formal` and the
-[inductive proof](#inductive-proof-of-noholderwithoutrecord) on each pull
-request that changes these files. A change to the Rust code alone does not
-start it: use the [drift check](#drift-check) for that case.
+[inductive proofs](#inductive-proofs) on each pull request that changes these
+files. A change to the Rust code alone does not start it: use the
+[drift check](#drift-check) for that case.
+
+`make test-formal-proof` runs the inductive proofs. `make test-formal-all` runs
+`make test-formal`, and then the proofs.
 
 ## What the model contains
 
@@ -269,42 +272,50 @@ reached, and it expects a violation:
 - A bounded check is not a proof. A bug that needs more than `MaxMsgs`
   mutations is out of reach.
 
-## Inductive proof of NoHolderWithoutRecord
+## Inductive proofs
 
-TLC checks every interleaving up to `MaxMsgs` mutations. For one property, an
-inductive invariant removes that bound on the history: `NoHolderWithoutRecord`
-holds after any number of steps on a slice of the model.
+TLC checks every interleaving up to `MaxMsgs` mutations. For some properties,
+an inductive invariant removes that bound on the history: the property holds
+after any number of steps on a slice of the model.
 
 ### What is proved
 
-The proof runs on `spec/tla/RecordLifecycle.tla` itself. `SliceConstants` in
-`spec/apalache/RecordLemmas.tla` chooses the slice: one key identity with one
-lock stage, two keys and the membership lock, its record, the refresher, a
-peer, one other writer, and GC. The identity runs any number of commit passes.
-There is no claim identity, local preemption, reader, or directory locker. The
-configs for TLC set the same constants, and an `ASSUME` fails if they differ.
-Only `MaxMsgs` can differ.
+There are two proofs, one for each kind of owner. Both run on
+`spec/tla/RecordLifecycle.tla` itself. `SliceConstants` in the lemma module
+chooses the slice:
 
-`spec/apalache/RecordLemmas.tla` defines `IndInv`: a type invariant,
-`NoHolderWithoutRecord`, and the lemmas that make it inductive. Apalache 0.62.4
-checks:
+| Proof | Modules in `spec/apalache` | Slice |
+| --- | --- | --- |
+| `record` | `RecordLemmas.tla`, `RecordInd.tla` | A key identity with one lock stage, two keys and the membership lock, its record, the refresher, a peer, one other writer, and GC. The identity runs any number of commit passes. |
+| `worker` | `WorkerLemmas.tla`, `WorkerInd.tla` | A gated worker, its record, local preemption, a peer, and GC. |
+
+Both prove `NoHolderWithoutRecord`, `OutcomeAgreesWithHistory`,
+`FinalStatusStable`, and `NoPendingAfterCommit`. The `record` proof also proves
+`MembershipLeavesWithKeyLocks`. A worker holds no membership lock.
+
+No proof has a reader, a directory locker, two lock stages, or a key identity
+with local preemption. The configs for TLC set the same constants as the
+proofs, and an `ASSUME` fails if they differ. Only `MaxMsgs` can differ.
+
+Each lemma module defines `IndInv`: a type invariant, the properties, and the
+lemmas that make them inductive. Apalache 0.62.4 checks:
 
 - `Init => IndInv`;
-- `IndInv /\ A => IndInv'` for each step operator `A_*` in
-  `spec/apalache/RecordLemmas.tla`. One operator covers one action, or the
-  landing of one kind of mutation. `A_Disabled` covers the actions that the
-  constants switch off. TLC checks the action property `StepsCoverNext`: each
-  step of `Next` on the slice is a step of one operator;
-- that `IndInv` admits each probed state (7 probes): an adding lock CAS that
-  can land, a lock of the identity while such a CAS can land, a deleted
-  record, GC before its delete, a pinned wound, and a commit in flight.
+- `IndInv /\ A => IndInv'` for each step operator `A_*` of the lemma module.
+  One operator covers one action, or the landing of one kind of mutation.
+  `A_Disabled` covers the actions that the constants switch off. TLC checks the
+  action property `StepsCoverNext`: each step of `Next` on the slice is a step
+  of one operator;
+- `IndInv /\ Next => MembershipStep`, for the `record` proof;
+- that `IndInv` admits the state of each probe (`No*` in the lemma module), for
+  example an adding lock CAS that can land, a deleted record, a pinned wound,
+  or a commit that landed with the outcome `InDoubt`.
 
-`IndInit` in `spec/apalache/RecordInd.tla` gives the arbitrary state of the
-step check, with a set of at most 3 mutations. So the proof covers the runs
-that have at most 3 mutations in flight at any time, with any number of steps.
-The proof adds a step that `Next` does not have: a mutation can be lost
-(`Drop`), so that lost mutations do not count for this bound. The identity is
-the string `"t1"`.
+`IndInit` gives the arbitrary state of the step check, with a set of at most 3
+mutations. So the proofs cover the runs that have at most 3 mutations in flight
+at any time, with any number of steps. The proofs add a step that `Next` does
+not have: a mutation can be lost (`Drop`), so that lost mutations do not count
+for this bound.
 
 `IndInit` builds the state from flat values, such as a status and a flag for
 each lock. A solver finds the states of `LooseInit` much more slowly, because
@@ -315,7 +326,9 @@ that `IndInit` builds (`Covers`).
 ### The lemmas
 
 About half of the lemmas give the shapes of states and messages. The others
-are the arguments of the protocol:
+are the arguments of the protocol. A group has the same name in both proofs if
+it states the same argument. In the `worker` proof, the gate takes the place of
+the leaf locks:
 
 | Group | Statement | Source |
 | --- | --- | --- |
@@ -326,25 +339,29 @@ are the arguments of the protocol:
 | `P` | The count of pending creates that can land covers each create in flight. After the commit write starts, no pending create can land, and the record does not become `Pending` again. | ADR-111 |
 | `M` | Each record mutation applies one transition that `relation_to` allows. | ADR-104 |
 | `Q` | After a commit, the owner never reports `Lost` or acknowledges. An acknowledgement after a commit write needs a fenced create. A lost commit with a create that can land keeps a pinned wound. A wound that the owner saw during the commit write shows that the commit did not land. | #172, ADR-059, ADR-080 |
+| `W` | Only an acknowledgement replaces a wound. If a pending record that the owner wrote or saw is gone, a commit or an acknowledgement landed. | #172, ADR-104 |
+| `L` (`record`) | A CAS that removes the identity from the membership lock removes each of its key locks. | ADR-077 |
+| `A` (`worker`) | The owner or a preemption acknowledges a wound only when the commit write is fenced, and never while the write is in flight. | ADR-059, ADR-080, ADR-104 |
+| `K` (`worker`) | A local preemption closes admission before its transition. | ADR-104 |
 | `D` | The parts that the slice switches off keep their initial values. | |
 | `S6`, `S7`, `I`, `O`, `R` | The state machines of the owner and the refresher, and the shapes of records, leaves, and tagged messages. | |
 
 ### Run the checks
 
-- `make test-formal` runs `spec/apalache/RecordLemmas.cfg` with TLC. It checks
-  that `IndInv` holds in each reachable state of the slice, with
-  `MaxMsgs = 5`, and that the step operators cover `Next`. A
-  change that makes a lemma false, or a new action without a step operator,
-  fails here.
+- `make test-formal` runs `RecordLemmas.cfg` and `WorkerLemmas.cfg` of
+  `spec/apalache` with TLC. They check that `IndInv` holds in each reachable
+  state of the slice, with `MaxMsgs` 5 and 6, and that the step operators cover
+  `Next`. A change that makes a lemma false, or a new action without a step
+  operator, fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
-  the probes, and the check of `Covers`, in about 2 minutes.
-- `hack/tla/prove.sh` runs the quick checks and the step check of every step
-  operator. It takes about 10 minutes on 4 cores, and less than one minute
-  for each step. A step with no successor state fails, except `A_Disabled`. To
-  check some steps only, name them:
-  `hack/tla/prove.sh A_OwnerClose A_LandWound`.
+  the probes, and the check of `Covers`, in about 5 minutes.
+- `make test-formal-proof` runs `hack/tla/prove.sh`: the quick checks, the check
+  of `MembershipStep`, and the step check of every step operator. It takes
+  about 20 minutes on 4 cores, and about one minute for each step. A step with
+  no successor state fails, except `A_Disabled`. To run some checks only, name
+  them: `hack/tla/prove.sh record/A_OwnerClose worker/A_PreClose`.
 
-After a failed step, `hack/tla/cti.sh ACTION` shows the counterexample to
+After a failed step, `hack/tla/cti.sh PROOF/ACTION` shows the counterexample to
 induction: the variables that the step changes, and the lemma groups that the
 state after the step breaks.
 

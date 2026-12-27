@@ -29,7 +29,9 @@ There are two levels of check:
 | Check | Command | Time | When |
 | --- | --- | --- | --- |
 | Bounded | `make test-formal` | about 30 minutes on 4 cores | Each time that you change the model or bring it in sync |
-| Full proof | `hack/tla/prove.sh` | about 10 minutes on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
+| Full proof | `make test-formal-proof` | about 20 minutes on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
+
+`make test-formal-all` runs both.
 
 ## 1. Find what changed
 
@@ -81,7 +83,8 @@ guide and the comments in the spec name the code. Check three things:
 - Keep the model typed for Apalache: run `hack/tla/prove.sh --quick` after a
   change to its variables or messages.
 - A new action of `Next` needs a step operator `A_*` in
-  `spec/apalache/RecordLemmas.tla`, also when the slice switches it off
+  `RecordLemmas.tla` or `WorkerLemmas.tla` of `spec/apalache`, or in both if
+  both kinds of owner take it, also when the slice switches it off
   (`A_Disabled`). `make test-formal` fails otherwise.
 - Keep `spec/tla/RecordView.tla` and `spec/tla/BackupView.tla` exact. A new
   field stays in the view on its own in `RecordView.tla`. A new variable, and
@@ -115,10 +118,10 @@ decide:
 If a mutant stops failing, the model no longer reaches its bug. Find the
 action that changed before you touch the mutant.
 
-`make test-formal` also checks the lemmas of the proof in each reachable
-state of the proof slice (`RecordLemmas`). If a change makes a lemma false,
-the proof needs repair, and CI fails until then: tell the user, and repair it
-as in step 6.
+`make test-formal` also checks the lemmas of each proof in each reachable
+state of its slice (`RecordLemmas` and `WorkerLemmas`). If a change makes a
+lemma false, the proof needs repair, and CI fails until then: tell the user,
+and repair it as in step 6.
 
 ## 5. Move the sync commit
 
@@ -136,19 +139,18 @@ If a rebase drops the sync commit, `drift.sh` exits with status 2. Set
 
 ## 6. Run the full proof
 
-Run `make test-formal`, and then `hack/tla/prove.sh`, after each change to the
-model or its lemmas, before a release, or when the user asks. If a step fails,
-repair the lemmas as below.
+Run `make test-formal-all` after each change to the model or its lemmas, before
+a release, or when the user asks. If a step fails, repair the lemmas as below.
 
 ### Repair a broken lemma
 
-`hack/tla/cti.sh ACTION` shows the counterexample to induction of a failed
-step. It starts from a state that satisfies `IndInv`, but that the protocol
+`hack/tla/cti.sh PROOF/ACTION` shows the counterexample to induction of a
+failed step. It starts from a state that satisfies `IndInv`, but that the protocol
 does not always reach. Decide which case it is:
 
 - **The state is unreachable.** A lemma is missing. Add the fact that excludes
-  the state to `spec/apalache/RecordLemmas.tla`, and state it from the code or
-  an ADR. Most facts are shapes, for example "in `commitWait` the tracked
+  the state to the lemma module of the proof, and state it from the code or an
+  ADR. Most facts are shapes, for example "in `commitWait` the tracked
   message is the commit".
 - **The state is reachable.** The step breaks a property of the protocol.
   Check the same scenario with TLC on the model before you change a lemma,

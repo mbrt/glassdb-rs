@@ -3,23 +3,31 @@
 # section of docs/guides/formal-model.md. CI runs this script when the models
 # change. `make test-formal` runs only the TLC check of the lemmas.
 #
+# There are two proofs: `record` for a key owner (RecordLemmas.tla and
+# RecordInd.tla), and `worker` for a gated worker (WorkerLemmas.tla and
+# WorkerInd.tla). A check has the name PROOF/CHECK.
+#
 # Usage:
 #   hack/tla/prove.sh --quick       Type check, Init => IndInv, the vacuity
 #                                   probes, and the check that IndInit covers
-#                                   LooseInit. About 2 minutes.
-#   hack/tla/prove.sh               The quick checks, and the step
+#                                   LooseInit, for both proofs. About
+#                                   5 minutes on 4 cores.
+#   hack/tla/prove.sh               The quick checks, the action property
+#                                   MembershipStep, and the step
 #                                   IndInv /\ A => IndInv' for each step
-#                                   operator A_* of RecordLemmas.tla. About
-#                                   10 minutes on 4 cores.
-#   hack/tla/prove.sh ACTION...     The step check of the step operators given.
+#                                   operator A_* of the lemmas. About 20
+#                                   minutes on 4 cores.
+#   hack/tla/prove.sh CHECK...      The given checks, for example
+#                                   worker/A_PreClose.
 #
 # Environment:
 #   JOBS            parallel Apalache runs (default: the number of cores minus 1)
 #   STEP_TIMEOUT    seconds for one run (default 1200)
 #   APALACHE_HEAP   Java heap of one run (default 3g)
 #
-# Each run writes into target/apalache/runs/<NAME>. After a failed step, run
-# hack/tla/cti.sh <ACTION> to see the counterexample to induction.
+# Each run writes into target/apalache/runs/<PROOF>/<CHECK>. After a failed
+# step, run hack/tla/cti.sh <PROOF>/<ACTION> to see the counterexample to
+# induction.
 #
 # Exit status: 0 if every check gives its expected result, 1 otherwise.
 #
@@ -65,7 +73,7 @@ check() {
     local took="$((SECONDS - start))s"
     # A step with no successor state passes for nothing. Only A_Disabled must
     # have none.
-    if [[ $status -eq $expected && $name == A_* && $name != A_Disabled ]] &&
+    if [[ $status -eq $expected && $name == */A_* && $name != */A_Disabled ]] &&
         grep -q 'The outcome is: ExecutionsTooShort' "$work/out.txt"; then
         echo "FAIL $name: the step has no successor state (see $work/out.txt)"
     elif [[ $status -eq $expected ]]; then
@@ -79,34 +87,42 @@ check() {
     fi
 }
 
-# One job of a parallel run: --job NAME.
+# One job of a parallel run: --job PROOF/CHECK.
 if [[ "${1:-}" == --job ]]; then
     name=$2
+    proof=${name%%/*}
+    spec=${proof^}Ind.tla
+    consts=--cinit=SliceConstInit
+    from_ind=("$consts" --no-deadlock --init=IndInit)
     case $name in
-        typecheck) check typecheck $OK typecheck RecordInd.tla ;;
-        init) check init $OK check --cinit=SliceConstInit --init=Init --inv=IndInv --length=0 RecordInd.tla ;;
-        covers) check covers $OK check --cinit=SliceConstInit --init=LooseInit --inv=Covers --length=0 RecordInd.tla ;;
+        */typecheck) check "$name" $OK typecheck "$spec" ;;
+        */init) check "$name" $OK check $consts --init=Init --inv=IndInv --length=0 "$spec" ;;
+        */covers) check "$name" $OK check $consts --init=LooseInit --inv=Covers --length=0 "$spec" ;;
         # Each probe must fail: IndInit admits such a state.
-        probe-*) check "$name" $VIOLATION check --cinit=SliceConstInit --no-deadlock --init=IndInit \
-            --inv="${name#probe-}" --length=0 RecordInd.tla ;;
-        A_*) check "$name" $OK check --cinit=SliceConstInit --no-deadlock --init=IndInit --next="$name" \
-            --inv=IndInv --length=1 RecordInd.tla ;;
-        *) echo "FAIL $name: unknown job" ;;
+        */probe-*) check "$name" $VIOLATION check "${from_ind[@]}" --inv="${name#*/probe-}" --length=0 "$spec" ;;
+        */membership) check "$name" $OK check "${from_ind[@]}" --next=Next --inv=MembershipStep --length=1 "$spec" ;;
+        */A_*) check "$name" $OK check "${from_ind[@]}" --next="${name#*/}" --inv=IndInv --length=1 "$spec" ;;
+        *) echo "FAIL $name: unknown check" ;;
     esac
     exit 0
 fi
 
-quick=(typecheck init covers)
-for probe in NoState NotLiveAdding NotDeleted NotGcDeleting NotPinnedWound \
-    NotCommitInFlight NotHolderWithLiveAdd; do
-    quick+=("probe-$probe")
+quick=()
+# A worker holds no membership lock.
+steps=(record/membership)
+for proof in record worker; do
+    lemmas=spec/apalache/${proof^}Lemmas.tla
+    quick+=("$proof/typecheck" "$proof/init" "$proof/covers")
+    mapfile -t -O "${#quick[@]}" quick < <(sed -n "s|^\(No[A-Za-z0-9_]*\) ==.*|$proof/probe-\1|p" "$lemmas")
+    # TLC checks that the operators of Steps cover Next, so the proof must
+    # check the same operators.
+    mapfile -t -O "${#steps[@]}" steps < <(sed -n '/^Steps ==/,/^StepsCoverNext ==/p' "$lemmas" | grep -o 'A_[A-Za-z0-9_]*' | sed "s|^|$proof/|")
 done
 if [[ "${1:-}" == --quick ]]; then
     jobs=("${quick[@]}")
 elif [[ $# -gt 0 ]]; then
     jobs=("$@")
 else
-    mapfile -t steps < <(grep -o '^A_[A-Za-z]*' spec/apalache/RecordLemmas.tla)
     jobs=("${quick[@]}" "${steps[@]}")
 fi
 

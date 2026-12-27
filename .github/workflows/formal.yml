@@ -45,7 +45,7 @@ jobs:
         name: tlc-output
         path: target/tla/*.out
 
-  # Check the inductive proof with Apalache.
+  # Check the inductive proofs with Apalache.
   proof:
     runs-on: ubuntu-latest
     steps:
@@ -59,13 +59,13 @@ jobs:
         distribution: temurin
         java-version: 21
 
-    - name: Inductive proof
+    - name: Inductive proofs
       timeout-minutes: 90
-      run: hack/tla/prove.sh
+      run: make test-formal-proof
 
     - name: Upload the output of Apalache
       if: failure()
       uses: actions/upload-artifact@v4
       with:
         name: apalache-output
-        path: target/apalache/runs/*/out.txt
+        path: target/apalache/runs/*/*/out.txt
