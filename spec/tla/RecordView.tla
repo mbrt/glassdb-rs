@@ -30,13 +30,8 @@ OldNode == [NoNode EXCEPT !.seq = -2]
 SeenLeaf(l) == IF l = NoLeaf THEN NoLeaf ELSE IF l.seq = leaf.seq THEN InitLeaf ELSE OldLeaf
 SeenNode(n) == IF n = NoNode THEN NoNode ELSE IF n.seq = node.seq THEN InitNode ELSE OldNode
 
-\* A CAS that expects an old state cannot apply. From an orphan, it has no
-\* effect at all. Two copies of a CAS on one state act as one, because the
-\* first one that applies makes the other one old.
-NoEffect(m) ==
-    /\ m.from = Orphan
-    /\ \/ m.obj = "leaf" /\ m.lexp.seq # leaf.seq
-       \/ m.obj = "node" /\ m.nexp.seq # node.seq
+\* A CAS that expects an old state has no effect, and copies of a CAS on one
+\* state act as one (InFlight).
 ViewMsg(m) ==
     CASE m.obj = "leaf" ->
             [m EXCEPT !.lexp = SeenLeaf(@), !.copy = 1,
@@ -104,7 +99,11 @@ ViewOwn(t) ==
 ViewRef(t) ==
     LET r == ref[t] IN
     [r EXCEPT !.rep = IF r.pc \in {"wait", "observe"} THEN @ ELSE "none",
-              !.creates = IF own[t].pc \in FromCommit THEN 0 ELSE @,
+              \* The steps read only whether a create can land. A create that a
+              \* sender waits for leaves the count with its reply. A create in
+              \* doubt never leaves it.
+              !.creates = LET waited == IF r.pc = "wait" \/ own[t].pc = "wRecWait" THEN 1 ELSE 0 IN
+                          IF own[t].pc \in FromCommit \/ @ <= waited THEN 0 ELSE 1,
               !.stop = r.pc = "wait" /\ @]
 
 ViewPre(t) ==
@@ -126,10 +125,10 @@ ViewGc ==
                !.obs = IF gc.pc = "idle" THEN Missing ELSE @,
                !.rep = IF gc.pc \in {"relWait", "relGateWait"} THEN @ ELSE "none"]
 
-\* `aborted` serves only the lemmas of the proof, and `final` and
-\* `pendingAfterFinal` only NotPendingAfterAbort.
+\* `aborted` serves only the lemmas of the proof and ObservedNext, and `final`
+\* and `pendingAfterFinal` only NotPendingAfterAbort.
 ViewHist(t) ==
-    [hist[t] EXCEPT !.aborted = FALSE, !.final = FALSE, !.pendingAfterFinal = FALSE]
+    [hist[t] EXCEPT !.aborted = KeyTx # {} /\ @, !.final = FALSE, !.pendingAfterFinal = FALSE]
 
 \* A read uses only the entry of WKey. A cached leaf also counts as equal to
 \* the stored leaf or not (RdObserve).
@@ -162,32 +161,6 @@ View ==
       ViewPeer, ViewGc, [t \in Tx |-> ViewHist(t)],
       [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp,
       TypeOK>>
-
-\* The state after the lock CAS and the commit create of t1. It lets a config
-\* with a reader check the steps after a commit at small bounds.
-CommittedInit ==
-    LET locked == Bump(AddLocks(InitLeaf, "t1", Slots)) IN
-    /\ leaf = locked
-    /\ node = InitNode
-    /\ rec = [t \in Tx |-> CommittedRec(t)]
-    /\ msgs = {}
-    /\ budget = MaxMsgs
-    /\ own = [t \in Tx |-> [InitOwner EXCEPT
-                !.pc = "wb", !.rep = "ok", !.leaf = locked, !.exp = InitLeaf,
-                !.guarded = TRUE, !.commitWrite = "Finished", !.commitCreate = TRUE,
-                !.outcome = "Committed"]]
-    /\ ref = [t \in Tx |-> [InitRef EXCEPT !.pc = "done", !.stop = TRUE]]
-    /\ pre = [t \in Tx |-> InitPre]
-    /\ peer = [pc |-> "idle", leaf |-> InitLeaf, node |-> InitNode]
-    /\ gc = [pc |-> "idle", t |-> "t1", obs |-> Missing, rep |-> "none", pinDone |-> {}]
-    /\ hist = [t \in Tx |-> [written |-> TRUE, committed |-> TRUE, aborted |-> FALSE,
-                             abortSide |-> FALSE, final |-> TRUE,
-                             pendingAfterFinal |-> FALSE,
-                             pendingAfterCommit |-> FALSE]]
-    /\ env = [n |-> 0, live |-> {}]
-    /\ rd = InitRd
-    /\ hp = InitHp
-CommittedSpec == CommittedInit /\ [][Next]_vars
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print

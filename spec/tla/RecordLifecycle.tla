@@ -30,7 +30,9 @@ CONSTANTS
     \* @type: Set(Str);
     ClaimTx,               \* The identities that take the gate of the node.
     \* @type: Int;
-    MaxMsgs,               \* The bound on the mutations that the run sends.
+    MaxMsgs,               \* The bound on the mutations that the run sends. 0 is no bound.
+    \* @type: Int;
+    MaxInFlight,           \* The bound on the mutations in flight at one time. 0 is no bound.
     \* @type: Int;
     LockStages,            \* 1: one lock CAS. 2: the lock of LKey is a second member.
     \* @type: Bool;
@@ -194,7 +196,7 @@ VARIABLES
     \* @type: Set($msg);
     msgs,   \* The mutations in flight (see Copies).
     \* @type: Int;
-    budget, \* The number of mutations that the run can still send.
+    budget, \* The number of mutations that the run can still send (MaxMsgs).
     \* @type: Str -> $own;
     own,    \* own[t]: the owner state of t on its database instance.
     \* @type: Str -> $ref;
@@ -310,11 +312,30 @@ Copies(c) == Cardinality({x \in msgs : Content(x) = c})
 \* @type: ($msg) => Bool;
 Top(m) == m.copy = Copies(Content(m))
 
+\* A CAS that expects an old state cannot apply, because a leaf or node state
+\* never repeats (FixNodeSeq, FixClaimSeq). From an orphan, it has no effect at
+\* all.
+\* @type: ($msg) => Bool;
+NoEffect(m) ==
+    /\ m.from = Orphan
+    /\ \/ m.obj = "leaf" /\ m.lexp.seq # leaf.seq
+       \/ m.obj = "node" /\ m.nexp.seq # node.seq
+\* The mutations that count for MaxInFlight. Two copies of a CAS on one leaf or
+\* node state act as one, because the first one that applies makes the other one
+\* old.
+InFlight ==
+    {IF m.obj \in {"leaf", "node"} THEN Content(m) ELSE m : m \in {x \in msgs : ~NoEffect(x)}}
+
+\* A step uses one unit of the budget.
+Spend ==
+    IF MaxMsgs = 0 THEN UNCHANGED budget
+    ELSE budget > 0 /\ budget' = budget - 1
+
 \* @type: ($msg) => Bool;
 SendMsg(c) ==
-    /\ budget > 0
+    /\ MaxInFlight = 0 \/ Cardinality(InFlight) < MaxInFlight
+    /\ Spend
     /\ msgs' = msgs \cup {[c EXCEPT !.copy = Copies(c) + 1]}
-    /\ budget' = budget - 1
 \* The sender from sends a mutation that expects exp and writes new.
 \* @type: (<<Str, Str>>, $leaf, $leaf) => Bool;
 SendL(from, exp, new) ==
@@ -999,7 +1020,6 @@ OtherWrite(k) ==
 
 \* GC deletes the record of another writer that no leaf names (ADR-079).
 OtherReclaim(u) ==
-    /\ Reads > 0
     /\ u \in env.live
     /\ \A k \in Keys : leaf.wr[k] # u
     /\ env' = [env EXCEPT !.live = @ \ {u}]
@@ -1167,6 +1187,66 @@ RdWriter ==
         ELSE miss(r)
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
 
+\* The reader only reads. Of the steps of Next, it sees only the lock and the
+\* writer of WKey, the status of the record, and the history of the final
+\* records. ReaderSpec replaces Next with the changes of this view that
+\* ObservedNext allows, so TLC does not search each state of the owner, the
+\* peer, and GC for each state of the reader. ObservedByReader checks in the
+\* base configs that Next makes no other change. ObservedNext can allow more
+\* than Next does.
+\* @typeAlias: observed = { held: Bool, wr: Str, st: Str, committed: Bool, aborted: Bool };
+Observed ==
+    [held |-> RT \in leaf.lk[WKey], wr |-> leaf.wr[WKey], st |-> rec[RT].st,
+     committed |-> hist[RT].committed, aborted |-> hist[RT].aborted]
+
+\* @type: (Bool, $observed) => Set($observed);
+If(cond, o) == IF cond THEN {o} ELSE {}
+
+\* @type: ($observed) => Set($observed);
+ObservedNext(o) ==
+    LET final == o.committed \/ o.aborted IN
+    \* The leaf: no lock lands after a final record. A committed holder leaves
+    \* with its write, and another holder leaves only with an abort-side record.
+    If(~o.held /\ ~final, [o EXCEPT !.held = TRUE])
+    \cup If(o.held /\ o.committed, [o EXCEPT !.held = FALSE, !.wr = RT])
+    \cup If(o.held /\ ~o.committed /\ o.st \in AbortSide, [o EXCEPT !.held = FALSE])
+    \* The record. A commit needs the lock. A late create of the commit can land
+    \* again after GC deleted the record.
+    \cup If(o.st = "Missing" /\ ~o.committed, [o EXCEPT !.st = "Pending"])
+    \cup If(o.st \in {"Missing", "Pending"} /\ ~final /\ o.held,
+            [o EXCEPT !.st = "Committed", !.committed = TRUE])
+    \cup If(o.st = "Missing" /\ o.committed, [o EXCEPT !.st = "Committed"])
+    \cup If(o.st = "Pending", [o EXCEPT !.st = "Wounded"])
+    \cup If(o.st = "Missing", [o EXCEPT !.st = "BlindWounded"])
+    \cup If(o.st # "Committed" /\ ~o.committed, [o EXCEPT !.st = "Aborted", !.aborted = TRUE])
+    \* GC deletes a final record that the leaf does not name.
+    \cup If(o.st = "Committed" /\ ~o.held /\ o.wr # RT, [o EXCEPT !.st = "Missing"])
+    \cup If(o.st = "Aborted" /\ ~o.held, [o EXCEPT !.st = "Missing"])
+
+\* OtherWrite is a step of ReaderSpec too, so it needs no rule.
+ObservedStep ==
+    \/ UNCHANGED Observed
+    \/ \E k \in Keys : OtherWrite(k)
+    \/ Observed' \in ObservedNext(Observed)
+ObservedByReader == [][ObservedStep]_vars
+
+ProtocolStep ==
+    \E o \in ObservedNext(Observed) :
+        /\ leaf' = IF o.held = Observed.held /\ o.wr = Observed.wr THEN leaf
+                   ELSE Bump([leaf EXCEPT !.lk[WKey] = IF o.held THEN {RT} ELSE {},
+                                          !.wr[WKey] = o.wr])
+        /\ rec' = [rec EXCEPT ![RT].st = o.st]
+        /\ hist' = [hist EXCEPT ![RT].committed = o.committed, ![RT].aborted = o.aborted]
+        /\ Spend
+        /\ UNCHANGED <<node, msgs, own, ref, pre, peer, gc, env, rd, hp>>
+
+ReaderNext ==
+    \/ ProtocolStep
+    \/ OtherWrite(WKey)
+    \/ \E u \in Others : OtherReclaim(u)
+    \/ RdObserve \/ RdEvict \/ RdLateMiss \/ RdLateRead \/ RdLateInsert
+    \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
+
 -----------------------------------------------------------------------------
 (* Helper: a directory locker on another instance that knows the claim    *)
 (* holder as Committed, and helps its write-back from a cached object      *)
@@ -1333,14 +1413,12 @@ Next ==
         \/ GcRead(t) \/ GcReadPinned(t)
     \/ PeerObserve
     \/ \E k \in Keys : OtherWrite(k)
-    \/ \E u \in Others : OtherReclaim(u)
-    \/ RdObserve \/ RdEvict \/ RdLateMiss \/ RdLateRead \/ RdLateInsert
-    \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
     \/ HpObserve \/ HpLearn \/ HpHelp
     \/ GcCheck \/ GcRelease \/ GcReleaseEnd \/ GcReleaseGate \/ GcReleaseGateEnd
     \/ GcDelete
 
 Spec == Init /\ [][Next]_vars
+ReaderSpec == Init /\ [][ReaderNext]_vars
 
 -----------------------------------------------------------------------------
 (* Invariants *)

@@ -15,6 +15,7 @@ EXTENDS RecordLifecycle
 SliceModel ==
     /\ KeyTx = {"t1"}
     /\ ClaimTx = {}
+    /\ MaxInFlight = 0
     /\ LockStages = 1
     /\ LocalPreempt = FALSE
     /\ Replay = TRUE
@@ -415,9 +416,6 @@ A_GcDelete == GcDelete
 A_Disabled ==
     \/ OwnerStage(T) \/ OwnerStageMerged(T)
     \/ PreClose(T) \/ PreStep(T) \/ PreEnd(T)
-    \/ \E u \in Others : OtherReclaim(u)
-    \/ RdObserve \/ RdEvict \/ RdLateMiss \/ RdLateRead \/ RdLateInsert
-    \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
     \/ HpObserve \/ HpLearn \/ HpHelp
 
 \* The step operators cover Next: TLC checks this action property on the
