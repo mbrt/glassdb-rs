@@ -1192,8 +1192,11 @@ RdWriter ==
 \* records. ReaderSpec replaces Next with the changes of this view that
 \* ObservedNext allows, so TLC does not search each state of the owner, the
 \* peer, and GC for each state of the reader. ObservedByReader checks in the
-\* base configs that Next makes no other change. ObservedNext can allow more
-\* than Next does.
+\* base configs that Next makes no other change of this view. ObservedNext can
+\* allow more than Next does.
+\*
+\* The reader also sees that the leaf is not the one in its cache. A leaf write
+\* that keeps the view, for example a fence, is the step LeafRewrite.
 \* @typeAlias: observed = { held: Bool, wr: Str, st: Str, committed: Bool, aborted: Bool };
 Observed ==
     [held |-> RT \in leaf.lk[WKey], wr |-> leaf.wr[WKey], st |-> rec[RT].st,
@@ -1240,8 +1243,13 @@ ProtocolStep ==
         /\ Spend
         /\ UNCHANGED <<node, msgs, own, ref, pre, peer, gc, env, rd, hp>>
 
+LeafRewrite ==
+    /\ leaf' = Bump(leaf)
+    /\ Spend
+    /\ UNCHANGED <<node, msgs, rec, hist, own, ref, pre, peer, gc, env, rd, hp>>
+
 ReaderNext ==
-    \/ ProtocolStep
+    \/ ProtocolStep \/ LeafRewrite
     \/ OtherWrite(WKey)
     \/ \E u \in Others : OtherReclaim(u)
     \/ RdObserve \/ RdEvict \/ RdLateMiss \/ RdLateRead \/ RdLateInsert

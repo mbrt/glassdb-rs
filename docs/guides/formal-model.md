@@ -127,7 +127,8 @@ the protocol can make. The check has two halves:
 - The base configs of a key identity check that each step of `Next` obeys
   `ObservedNext` (`ObservedByReader`).
 - The reader configs use `ReaderSpec`, which replaces the protocol with
-  `ObservedNext`.
+  `ObservedNext` and with leaf writes that change nothing else that the reader
+  sees (`LeafRewrite`).
 
 So TLC does not search each state of the protocol for each state of the reader.
 `ObservedNext` can allow a step that the protocol does not make. Then a reader

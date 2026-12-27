@@ -11,12 +11,12 @@
 #   hack/tla/prove.sh --quick       Init => IndInv, the check that IndInit
 #                                   covers LooseInit, the vacuity probes, and
 #                                   the check that each step has a successor
-#                                   state, for both proofs. @QUICK@
+#                                   state, for both proofs. About one minute.
 #   hack/tla/prove.sh               The quick checks, and the step
 #                                   IndInv /\ A => IndInv' for each step
 #                                   operator A_* of Steps. For `record`, the
 #                                   steps also keep MembershipStep.
-#                                   @FULL@
+#                                   About 3 minutes on 4 cores.
 #   hack/tla/prove.sh CHECK...      The given checks. A step operator is a
 #                                   check too, for example worker/A_PreClose.
 #
@@ -148,7 +148,8 @@ check() {
             run_module "$proof" "${names[@]}" A_Disabled >"$work/Run.tla"
             apalache "$work" --no-deadlock --init=RunInit --next=RunNext --inv=NoStep --length=1 \
                 --max-error=1000 --view=StepView Run.tla || status=$?
-            if [[ $status -eq $VIOLATION ]]; then
+            # With no error, IndInit has no state or no step is enabled.
+            if [[ $status -eq $VIOLATION || $status -eq $OK ]]; then
                 status=0
                 missing=$(diff <(printf '%s\n' "${names[@]}" | sort) <(taken "$work") | grep '^[<>]' || true)
                 [[ -z "$missing" ]] ||
@@ -166,6 +167,11 @@ check() {
                 --inv="IndInv${step_properties[$proof]}" --length=1 Run.tla || status=$?
             [[ $status -ne $VIOLATION ]] ||
                 result="violation by $(taken "$work") (run hack/tla/cti.sh $check)"
+            # `reached` checks this for the steps of a group.
+            if [[ $status -eq $OK && $name == A_* && $name != A_Disabled ]] &&
+                grep -q ExecutionsTooShort "$work/out.txt"; then
+                result="the step has no successor state"
+            fi
             ;;
         *) result="unknown check" ;;
     esac
