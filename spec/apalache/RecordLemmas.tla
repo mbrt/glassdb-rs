@@ -1,9 +1,10 @@
 ---------------------------- MODULE RecordLemmas ----------------------------
 (***************************************************************************)
-(* The inductive invariant IndInv of NoHolderWithoutRecord on a slice of  *)
+(* The inductive invariant IndInv of Safety on a slice of                  *)
 (* spec/tla/RecordLifecycle.tla (SliceConstants): one key identity, one    *)
 (* lock stage, and no preemption, reader, helper, or claim. IndInv is a    *)
-(* type invariant, the property, and the lemmas that make it inductive.    *)
+(* type invariant, the properties, and the lemmas that make it inductive.  *)
+(* IndInv also implies MembershipStep in each step.                        *)
 (* hack/tla/prove.sh checks with Apalache that Init implies IndInv and     *)
 (* that each step operator A_x keeps it (RecordInd.tla). TLC checks that   *)
 (* IndInv holds in each reachable state of the slice, and that the step    *)
@@ -103,7 +104,7 @@ TypeInv ==
     \* The copies of one content are numbered 1..k (Copies).
     /\ \A m \in msgs : m.copy > 1 => [m EXCEPT !.copy = m.copy - 1] \in msgs
 
-Safety == NoHolderWithoutRecord
+Safety == NoHolderWithoutRecord /\ OutcomeAgreesWithHistory /\ FinalStatusStable /\ NoPendingAfterCommit
 
 T == "t1"
 LMsgs == {m \in msgs : m.obj = "leaf"}
@@ -303,6 +304,21 @@ Q == /\ (OW.commitWrite = "Finished" => OW.outcome \in {"Committed", "InDoubt"})
      /\ (OW.commitWrite = "Lost" /\ OW.createMayLand =>
             rec[T].st = "Wounded" /\ OW.recSt = "Wounded")
 
+\* W: only the acknowledgement of the owner replaces a wound. A pending record
+\* that the owner or the refresher wrote or saw goes only to a final record.
+\* If it is gone without an acknowledgement, the commit landed.
+W == /\ (hist[T].abortSide /\ ~hist[T].aborted /\ ~hist[T].committed =>
+            rec[T].st \in {"Wounded", "BlindWounded"})
+     /\ (OW.pendObs \/ OW.sawPending \/ (ref[T].pc \in {"wait", "observe"} /\ ref[T].rep = "ok") =>
+            /\ hist[T].written
+            /\ (OW.trans # "Acknowledge" /\ rec[T].st \in {"Missing", "BlindWounded"} =>
+                  hist[T].committed))
+
+\* L: ADR-077. A CAS that removes T from the membership lock removes each of
+\* its key locks.
+L == \A m \in LMsgs :
+       (T \in m.lexp.lk[Mem] /\ T \notin m.lnew.lk[Mem]) => TLocks(m.lnew) = {}
+
 \* D: the parts of the model that the constants of the slice switch off
 \* keep their initial values, and the new fields of the owner follow its
 \* commit pass.
@@ -316,7 +332,7 @@ D == /\ node = InitNode /\ peer.node = InitNode
      /\ (OW.pc = "init" => ~OW.guarded /\ OW.admission = "open")
      /\ (OW.pc \in AbortPCs \ {"done"} => OW.admission = "closed")
 
-Strengthen == S1 /\ S2 /\ S3 /\ S4 /\ S5 /\ S6 /\ S7 /\ H /\ G /\ N /\ R /\ I /\ O /\ P /\ M /\ Q /\ D
+Strengthen == S1 /\ S2 /\ S3 /\ S4 /\ S5 /\ S6 /\ S7 /\ H /\ G /\ N /\ R /\ I /\ O /\ P /\ M /\ Q /\ W /\ L /\ D
 
 IndInv == TypeInv /\ Safety /\ Strengthen
 
@@ -332,6 +348,10 @@ NotGcDeleting == ~(gc.pc = "delete")
 NotPinnedWound == ~(OW.unresolved /\ rec[T].st = "Wounded")
 NotCommitInFlight == ~(\E m \in RMsgs : m.rnew.st = "Committed")
 NotHolderWithLiveAdd == ~(LiveAdding /\ TLocks(leaf) # {} /\ rec[T].st = "Pending")
+NotLostCommit == ~(OW.outcome = "Lost")
+NotCommittedInDoubt == ~(OW.outcome = "InDoubt" /\ hist[T].committed)
+NotReadBackOfReclaimed == ~(OW.pc = "commitRead" /\ hist[T].committed /\ rec[T].st = "BlindWounded")
+NotMembershipRelease == ~(\E m \in LMsgs : Live(m) /\ T \in m.lexp.lk[Mem] /\ T \notin m.lnew.lk[Mem])
 
 -----------------------------------------------------------------------------
 (* Step operators of the proof                                             *)

@@ -1,4 +1,4 @@
-.PHONY: test test-unit test-sim test-bench test-formal lint format build clean bench bench-all flamegraph interface-diff
+.PHONY: test test-unit test-sim test-bench test-formal test-formal-proof test-formal-all lint format build clean bench bench-all flamegraph interface-diff
 
 # Flags for every build under the in-repo deterministic simulation executor:
 # `--cfg sim` routes spawn/time/randomness through it, and `--cfg tokio_unstable`
@@ -32,6 +32,16 @@ test-bench:
 # (docs/guides/formal-model.md). Needs Java. It is not part of `make test`.
 test-formal:
 	hack/tla/check.sh
+
+# Check the inductive proofs in spec/apalache with Apalache. Needs Java 17.
+test-formal-proof:
+	hack/tla/prove.sh
+
+# Run every formal check. Each part uses most of the cores, so they run one
+# after the other, also with `make -j`.
+test-formal-all:
+	$(MAKE) test-formal
+	$(MAKE) test-formal-proof
 
 lint:
 	cargo fmt --all -- --check

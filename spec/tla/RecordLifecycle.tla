@@ -1369,10 +1369,11 @@ NoPendingAfterCommit ==
 \* I4, an action property: a holder leaves the membership lock of the leaf
 \* only in a CAS that also removes each of its key locks (ADR-077,
 \* no_key_lock_outlives_membership in glassdb-storage/src/node_store.rs).
-MembershipLeavesWithKeyLocks ==
-    [][\A t \in KeyTx :
-         (t \in leaf.lk[Mem] /\ t \notin leaf'.lk[Mem]) =>
-             \A k \in Keys : t \notin leaf'.lk[k]]_leaf
+MembershipStep ==
+    \A t \in KeyTx :
+        (t \in leaf.lk[Mem] /\ t \notin leaf'.lk[Mem]) =>
+            \A k \in Keys : t \notin leaf'.lk[k]
+MembershipLeavesWithKeyLocks == [][MembershipStep]_leaf
 
 \* I6: a read never decides from a final status to drop a committed holder
 \* of a key that the holder wrote. It would lose the committed value
