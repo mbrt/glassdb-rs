@@ -14,8 +14,8 @@
 # with the same name in its directory, or else RecordLifecycle.tla of its
 # directory.
 #
-# A `\* slow:` line marks a config that takes several minutes. The script
-# starts these configs first.
+# A `\* slow:` line marks one of the slowest configs. The script starts these
+# configs first.
 #
 # Usage: hack/tla/check.sh [CONFIG_GLOB]
 #   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
