@@ -34,7 +34,8 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of each run, with the
 counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 20 minutes on 4 cores.
+The full suite takes about 30 minutes on 4 cores. The configs with a
+`\* slow:` line start first.
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
 workflow `formal.yml` runs `make test-formal` and the
@@ -47,32 +48,36 @@ start it: use the [drift check](#drift-check) for that case.
 The model has one leaf with two keys and the membership lock `mem`, and one
 node with a structural gate. Each config picks the identities that run:
 
-- A key identity (`KeyTx`) creates `kw`, so it takes the membership lock with
-  the lock of `kw` (ADR-077). It also locks `kl`, but it writes only `kw`.
-  With `LockStages = 2`, the lock of `kl` is a second round member.
+- A key identity (`KeyTx`) puts `kw`. While `kw` does not exist, it takes the
+  membership lock with the lock of `kw` (ADR-077). It also locks `kl`, but it
+  writes only `kw`. With `LockStages = 2`, the lock of `kl` is a second round
+  member. With `Replay`, its validation can fail, and then it runs its commit
+  pass again under the same identity and keeps its locks.
 - A claim identity (`ClaimTx`) is a gated worker. Its record lists the gate
   before the gate CAS (ADR-117). The node store and the collection store share
   one convergence, so the gate also stands for a topology participant in a
   collection record (ADR-106). For the directory locker, the gate stands for
   a directory lock of a collection record.
 
-`LocalPreempt` lets an older transaction on the owner's instance wound the
-identity while its owner runs. `Reads` is the number of point reads of `kw`
-by a reader on another instance. `Helper` adds a directory locker on another
-instance that knows the claim identity as committed. `MaxOthers` is the number
-of other identities that write `kw`. With a reader, GC deletes the record of
-each other writer that no leaf names.
+`LocalPreempt` lets older transactions on the owner's instance wound the
+identity while its owner runs. `Reads` is the number of point reads of `kw` by
+a reader on another instance. With `LateStatus`, a slow status read of another
+task fills the final-status cache of the reader late. `Helper` adds a directory
+locker on another instance that knows the claim identity as committed.
+`MaxOthers` is the number of other identities that write `kw`. With a reader,
+GC deletes the record of each other writer that no leaf names.
 
 | Actor | Steps | Code |
 | --- | --- | --- |
 | Key owner | Lock the keys in one or two round members. Reload, fence an in-doubt CAS, or end the pass. A round skips a member of an identity that the instance knows as final. | `LeafCoordinator` round, `fence`, and `fences` in `glassdb-trans/src/leaf_coord.rs` |
+| Key owner | Replay: settle the owner operation after a failed validation, and start the next commit pass. | `commit_pass`, `begin_owner_operation` in `algo.rs` and `monitor.rs` |
 | Key owner | Write back: one CAS that makes the identity the writer of `kw` and releases every lock. | `Algo::write_back` in `glassdb-trans/src/algo.rs` |
 | Worker | Create the `Pending` record, open the owner operation, take the gate, release it, and settle the owner operation. | `begin_owned_worker`, `begin_gated_worker`, `end_worker` in `glassdb-trans/src/structural/nodes.rs`; `acquire_gate`, `release_gate` in `node_locking.rs` |
 | Both owners | Commit: create the record as `Committed`, or replace the seen `Pending` record. Classify the read-back. | `Monitor::commit_tx`, `persist_committed_record`, `classify_commit_observation` in `glassdb-trans/src/monitor.rs` |
 | Both owners | Abort: choose the transition, then write `Aborted`, `Wounded`, or `BlindWounded`. A close before the commit write makes the instance know the identity as final. | `OwnerLifecycle::close`, `close_and_abort_owned_tx`, `advance_abort_transition`, `classify_abort_observation` in `monitor.rs` |
-| Local preemption | Close owner admission, choose the transition, and write it. A close before the commit write makes the instance know the identity as final. | `preempt_tx`, `preemption_plan`, `OwnerLifecycle::close`, `OwnedTxRuntime::cannot_commit` in `monitor.rs` |
+| Local preemption | Close owner admission, choose the transition, and write it. A close before the commit write makes the instance know the identity as final. A close during the commit write does not acknowledge. Preemptions can follow one after the other, also during the owner abort. | `preempt_tx`, `preemption_plan`, `OwnerLifecycle::close`, `OwnedTxRuntime::cannot_commit` in `monitor.rs` |
 | Refresher | Create the `Pending` record of a key owner lazily. Count the creates that can still land. | `refresh_pending`, `pending_write_snapshot`, `write_pending` in `monitor.rs` |
-| Peer | Observe the leaf and the node, and later resolve one holder from that observation: wound, blind-wound, help-forward, or remove. | `resolve_and_lock`, `sweep_aborted_holders` in `glassdb-trans/src/tlocker.rs`; `gate_locks`, `admit_non_structural` in `node_locking.rs` |
+| Peer | Observe the leaf and the node, and later resolve one holder from that observation: wound, blind-wound, help-forward, or remove. It removes the lock of one key, all key locks, or all locks. If it changes the key membership, one CAS resolves every lock of a final holder. | `resolve_and_lock`, `sweep_aborted_holders` in `glassdb-trans/src/tlocker.rs`; `remove_membership_writers`, `gate_locks`, `admit_non_structural` in `node_locking.rs` |
 | Reader | Load `kw` from the leaf cache or at a fresh barrier. Resolve the holder, then the writer, through the final-status cache. Load again at a fresh barrier after `ValidateRetry`, or after a writer that GC reclaimed. The cache entry can be evicted. | `Reader::resolve_value` in `glassdb-trans/src/reader.rs`; `KeyResolver::resolve_key` in `key_resolver.rs`; `resolve_effective`, `require_no_value` in `key_state_resolver.rs`; `committed_value`, `final_record` in `monitor.rs`; `FinalStatusCache` in `monitor/final_status.rs` |
 | Directory locker | Observe the node, learn the holder as committed in a separate step, and help it: read the record, and remove the holder, or load again if the record is reclaimed. | `help_committed_write_back` in `glassdb-trans/src/collection_coordination.rs` |
 | Other writer | Write `kw` when it is free. | (environment) |
@@ -122,6 +127,9 @@ Every base config checks every invariant and the action property:
 - `Claims`: a worker with local preemption and a directory locker.
 - `Reader`: a key identity, a reader with one point read, and two other
   writers.
+- `ReaderLateStatus`: `Reader` with one other writer and `LateStatus`.
+- `ReaderLateCommitted`: `ReaderLateStatus` from the state after the commit, so
+  that the bound reaches a late blind wound.
 
 ## Views
 
@@ -154,9 +162,11 @@ These configs have no view:
 
 - `Mutant172NodeSeq` and `Mutant177ClaimSeq`: without these fixes, an old
   state can return.
-- `ReachNotPendingAfterAbort`, `ReachClaimsNotPreemptedInDoubt`,
-  `ReachReaderNotReadRetried`, `ReachReaderNotReadAfterMiss`, and
-  `ReachBackupInstantStaleBody`: the property reads data that the view resets.
+- `ReachNotPendingAfterAbort`, `ReachNotWoundedInReplay`,
+  `ReachClaimsNotPreemptedInDoubt`, `ReachReaderNotReadRetried`,
+  `ReachReaderNotReadAfterMiss`, `ReachReaderNotLateWound`,
+  `ReachReaderNotLateBlindWound`, and `ReachBackupInstantStaleBody`: the
+  property reads data that the view resets.
 
 If two runs of a config that passes find different numbers of distinct states,
 its view is not exact.
@@ -180,6 +190,7 @@ off, and it expects the invariant or property that the bug breaks.
 | `Mutant172NoValueRule` | #172, ADR-104: a read drops a blind-wounded or reclaimed holder only from an observation that reaches the no-value requirement. Before the fix, a blind wound was a wound. | `NoCommittedValueDropped` |
 | `Mutant172FinalRecordReclaimed` | #172: a known commit whose record has another status is reclaimed, not an error. | `NoErrorToUser` |
 | `Mutant173ResolveAgain` | #173: a read resolves again after each writer that it finds reclaimed. Before the fix, the second miss returned no value. | `ReadValueMatchesWriter` |
+| `MutantAckDuringCommit` | ADR-104: a preemption does not acknowledge a wound while commit recovery can read the record. | `OutcomeAgreesWithHistory` |
 | `Mutant177HelpReclaimed` | #177: a directory locker that finds a blind wound of a holder that it knows as committed takes the record as reclaimed. | `NoErrorToUser` |
 
 ## Reachability checks
@@ -200,6 +211,7 @@ reached, and it expects a violation:
   storage, and nothing commits with it.
 - `ReachStagedNotFinalBeforeStage`: the instance knows the identity as final
   while it holds the membership lock and has a round member to send.
+- `ReachNotWoundedInReplay`: a wound closes the owner between two commit passes.
 - `ReachClaimsNotPreemptedInDoubt`: a local wound lands while the gate CAS is
   in doubt.
 - `ReachClaimsNotReclaimedCommit` and `ReachClaimsNotReclaimedAbort`: GC
@@ -213,13 +225,17 @@ reached, and it expects a violation:
   identity.
 - `ReachReaderNotReadAfterMiss`: a read finds a reclaimed writer, loads again,
   and returns a value.
+- `ReachReaderNotLateWound` and `ReachReaderNotLateBlindWound`: a late wound
+  meets an `Aborted` entry of the final-status cache, and a late blind wound
+  meets a `Committed` one.
 
 ## Bounds and limits
 
 - One identity in each config, one leaf with two keys, and one node. The
   `MaxMsgs` of the base configs: 7 for `RecordLifecycle`, 6 for `KeysPreempt`
-  and `KeysStaged`, 8 for `Claims`, and 5 for `Reader`. Mutants and
-  reachability configs use 6, or 5 for the reader.
+  and `KeysStaged`, 8 for `Claims`, 5 for `Reader`, and 4 for
+  `ReaderLateStatus` and `ReaderLateCommitted`. Mutants and reachability
+  configs use 8 or less.
 - The reader does one point read. It does not run range scans, it does not
   validate, and it does not wound. The invariants state what each read
   returns, not what validation accepts at a cut point.
@@ -228,35 +244,28 @@ reached, and it expects a violation:
   meets a holder with a `Committed` cache entry and a no-value requirement:
   `Mutant172NoValueRule` shows only the blind-wound half of the rule, and the
   stray-holder retry of ADR-104 is out of reach.
-- The configs of a key identity have two other writers of `kw`. Without a
-  reader, their records always exist.
+- The configs of a key identity have one or two other writers of `kw`.
+  Without a reader, their records always exist.
 - The model does not have a timestamp refresh of the `Pending` record,
   cancellation of an owner operation, a topology participant with its
   structural intent, or a worker that changes the node.
 - Without cancellation, the owner never closes with `WoundIfPresent`. The
   model has the transition, but no run reaches it.
-- Local preemption runs at most once for each identity, and only while
-  admission is open. In the code, `preempt_tx` can run again, also during the
-  owner abort.
+- Two local preemptions of one identity do not run at the same time. In the
+  code, their reads and writes can mix. Then a preemption can write a wound
+  that it planned before another one acknowledged. A stale peer can write the
+  same wound, and the model has that peer.
+- A replayed body writes the same keys again. The reader configs have no
+  replay.
+- A leaf split without a gate (ADR-128) is not in the model. For a holder,
+  the split is a peer that resolves all locks of the holder in one CAS on the
+  observed leaf. The peer of the model does this for an abort-side holder and
+  for a committed holder of the membership lock. It helps any other committed
+  holder one key at a time.
 - GC acknowledges a wound for an identity that retired without a record
   (`acknowledge_retired_wound`). Every identity of the model lists locks or a
   gate, so it never retires without a record, and the model has no such
   path.
-- A peer has no final-status cache. When it removes the holds of an
-  abort-side holder, it always removes the membership lock too; the code
-  removes it only when its own CAS changes the key membership.
-- Each identity has one commit pass. The code can replay the body under the
-  same identity after a validation retry.
-- Stage 1 always takes the membership lock, also after another writer created
-  `kw`.
-- A lock round checks `Holds` before the known-final skip, and its give-up
-  path is less conservative than `ever_in_doubt` and the lock timeout of the
-  code.
-- GC releases the locks of a committed identity on the keys that it did not
-  write. `release_changes` in the code removes every hold of the identity on
-  the leaf.
-- The reader's cache keeps the first final status that it reads, so the keep
-  rules of `FinalStatusCache::insert` never apply.
 - A bounded check is not a proof. A bug that needs more than `MaxMsgs`
   mutations is out of reach.
 
@@ -271,9 +280,10 @@ holds after any number of steps on a slice of the model.
 The proof runs on `spec/tla/RecordLifecycle.tla` itself. `SliceConstants` in
 `spec/apalache/RecordLemmas.tla` chooses the slice: one key identity with one
 lock stage, two keys and the membership lock, its record, the refresher, a
-peer, one other writer, and GC. There is no claim identity, local preemption,
-reader, or directory locker. The configs for TLC set the same constants, and
-an `ASSUME` fails if they differ. Only `MaxMsgs` can differ.
+peer, one other writer, and GC. The identity runs any number of commit passes.
+There is no claim identity, local preemption, reader, or directory locker. The
+configs for TLC set the same constants, and an `ASSUME` fails if they differ.
+Only `MaxMsgs` can differ.
 
 `spec/apalache/RecordLemmas.tla` defines `IndInv`: a type invariant,
 `NoHolderWithoutRecord`, and the lemmas that make it inductive. Apalache 0.62.4
@@ -315,7 +325,7 @@ are the arguments of the protocol:
 | `G`, `H` | GC deletes only after it released every lock of the identity, and no lock comes back after a final record. A record is gone only after a final record. | ADR-079 |
 | `P` | The count of pending creates that can land covers each create in flight. After the commit write starts, no pending create can land, and the record does not become `Pending` again. | ADR-111 |
 | `M` | Each record mutation applies one transition that `relation_to` allows. | ADR-104 |
-| `Q` | After a commit, the owner never reports `Lost` or acknowledges. An acknowledgement after a commit write needs a fenced create. A lost commit with a create that can land keeps a pinned wound. | #172, ADR-059, ADR-080 |
+| `Q` | After a commit, the owner never reports `Lost` or acknowledges. An acknowledgement after a commit write needs a fenced create. A lost commit with a create that can land keeps a pinned wound. A wound that the owner saw during the commit write shows that the commit did not land. | #172, ADR-059, ADR-080 |
 | `D` | The parts that the slice switches off keep their initial values. | |
 | `S6`, `S7`, `I`, `O`, `R` | The state machines of the owner and the refresher, and the shapes of records, leaves, and tagged messages. | |
 
@@ -323,7 +333,7 @@ are the arguments of the protocol:
 
 - `make test-formal` runs `spec/apalache/RecordLemmas.cfg` with TLC. It checks
   that `IndInv` holds in each reachable state of the slice, with
-  `MaxMsgs = 7`, and that the step operators cover `Next`. A
+  `MaxMsgs = 5`, and that the step operators cover `Next`. A
   change that makes a lemma false, or a new action without a step operator,
   fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
@@ -387,12 +397,11 @@ stale revision, on a leaf whose mark names another body.
 
 A writer creates the instant body as its own object, from a revision of the
 leaf that it loaded (`Load`, `CreateBody`), and then its CAS expects that
-revision and puts its sequence on the mark (`KeepBody`). The CAS keeps the body when its
-instance knows that the instant committed, also for a writer before the
-instant. A load can come from
-any time after the mark, as a cached load in the code does. A leaf mark is one
-CAS in a round of the leaf coordinator, so `Mark` is one atomic change of the
-leaf.
+revision and puts its sequence on the mark (`KeepBody`). The CAS keeps the body
+when its instance knows that the instant committed, also for a writer before
+the instant. A load can come from any time after the mark, as a cached load in
+the code does. A leaf mark is one CAS in a round of the leaf coordinator, so
+`Mark` is one atomic change of the leaf.
 
 Each backend call is atomic and its reply arrives. A failed transaction does
 not replay, and locks are taken in key order, so the model has no wound-wait.

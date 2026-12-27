@@ -48,6 +48,7 @@ ViewMsg(m) ==
 ViewMsgs == {ViewMsg(m) : m \in {x \in msgs : ~NoEffect(x)}}
 
 Locking == {"init", "lockWait", "reload", "fenceWait", "stage"}
+           \cup (IF Replay THEN {"locked", "replay"} ELSE {})
 FromCommit == {"commitWait", "commitRead", "wb", "wbWait", "abort", "abortStep", "abortWait", "done"}
 \* The owner does not close its lifecycle again from here.
 OwnerClosed == {"wb", "wbWait", "abortStep", "abortWait", "done"}
@@ -69,7 +70,7 @@ ViewOwn(t) ==
         pc == o.pc
         \* OwnerClose or PreClose can still read the lifecycle.
         closes == \/ pc \notin OwnerClosed
-                  \/ LocalPreempt /\ pre[t].pc = "idle" /\ o.admission = "open"
+                  \/ LocalPreempt /\ pc # "done"
         lifecycle ==
             IF closes THEN o
             ELSE [o EXCEPT !.admission = "closed", !.guarded = FALSE, !.active = FALSE,
@@ -146,7 +147,8 @@ ViewRd ==
 ViewReader ==
     IF Reads = 0 THEN rd
     ELSE IF rd.pc = "done" /\ rd.reads = 0
-    THEN [ViewRd EXCEPT !.cache = InitLeaf, !.cacheAfterNva = FALSE, !.fst = "none", !.nva = FALSE]
+    THEN [ViewRd EXCEPT !.cache = InitLeaf, !.cacheAfterNva = FALSE, !.fst = "none", !.nva = FALSE,
+                            !.late = "none"]
     ELSE ViewRd
 
 ViewHp ==
@@ -161,8 +163,8 @@ View ==
       [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp,
       TypeOK>>
 
-\* The state after the lock CAS and the commit create of t1. It lets
-\* ViewReaderCommitted.cfg check the steps after a commit at small bounds.
+\* The state after the lock CAS and the commit create of t1. It lets a config
+\* with a reader check the steps after a commit at small bounds.
 CommittedInit ==
     LET locked == Bump(AddLocks(InitLeaf, "t1", Slots)) IN
     /\ leaf = locked

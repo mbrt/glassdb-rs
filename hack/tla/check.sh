@@ -14,6 +14,9 @@
 # with the same name in its directory, or else RecordLifecycle.tla of its
 # directory.
 #
+# A `\* slow:` line marks one of the slowest configs. The script starts these
+# configs first.
+#
 # Usage: hack/tla/check.sh [CONFIG_GLOB]
 #   CONFIG_GLOB selects configs by name, for example 'Mutant*'. The default is
 #   every config.
@@ -138,19 +141,24 @@ fi
 
 glob="${1:-*}"
 # The slowest configs start first, so that no long run is left at the end: the
-# configs that pass and the views, because they search every state, and a
-# violation of CopyMatchesInstant, because it needs the end of every
-# transaction.
+# configs marked as slow, then the configs that pass and the views, because
+# they search every state, and a violation of CopyMatchesInstant, because it
+# needs the end of every transaction.
+slow=()
 first=()
 last=()
 for cfg in spec/apalache/$glob.cfg spec/tla/$glob.cfg; do
     [[ -f "$cfg" ]] || continue
+    if grep -q '^\\\* slow:' "$cfg"; then
+        slow+=("$cfg")
+        continue
+    fi
     case "$(expected "$cfg")" in
         pass | CopyMatchesInstant | "exact view") first+=("$cfg") ;;
         *) last+=("$cfg") ;;
     esac
 done
-configs=("${first[@]}" "${last[@]}")
+configs=("${slow[@]}" "${first[@]}" "${last[@]}")
 if [[ ${#configs[@]} -eq 0 ]]; then
     echo "no config matches $glob.cfg in spec/tla or spec/apalache"
     exit 1
