@@ -358,6 +358,11 @@ impl OwnerLifecycle {
                 if record != OwnerRecordState::NotEngaged
                     && retirement == OwnerRetirementProof::Guarded
                     && commit_write_fenced
+                    // Commit recovery can still read the record. If GC deletes
+                    // an acknowledged abort first, a blind wound follows, and
+                    // recovery takes it for a reclaimed commit (ADR-104). The
+                    // owner acknowledges after the recovery ends.
+                    && self.commit_write != CommitWrite::InFlight
                 {
                     OwnerClosePlan::Transition(AbortTransition::Acknowledge)
                 } else {
@@ -3289,15 +3294,6 @@ mod tests {
             OwnerClosePlan::Transition(AbortTransition::WoundIfPresent)
         );
 
-        let mut observed_wound = OwnerLifecycle::default();
-        observed_wound.begin_operation().unwrap();
-        observed_wound.finish_operation(false);
-        observed_wound.begin_commit_write().unwrap();
-        assert_eq!(
-            observed_wound.close(OwnerCloseReason::OwnerAbort, OwnerRecordState::Wounded),
-            OwnerClosePlan::Transition(AbortTransition::Acknowledge)
-        );
-
         // A blind wound after a commit write proves a lost commit only when
         // commit recovery proved it (ADR-104).
         for (lost, plan) in [
@@ -3322,6 +3318,22 @@ mod tests {
                     "lost: {lost}, {reason:?}"
                 );
             }
+        }
+
+        // Commit recovery can still read the record during a preemption. An
+        // owner abort during the write means that the recovery was dropped.
+        for (reason, transition) in [
+            (OwnerCloseReason::OwnerAbort, AbortTransition::Acknowledge),
+            (OwnerCloseReason::Preemption, AbortTransition::EnsureWounded),
+        ] {
+            let mut in_flight = OwnerLifecycle::default();
+            in_flight.begin_operation().unwrap();
+            in_flight.finish_operation(false);
+            in_flight.begin_commit_write().unwrap();
+            assert_eq!(
+                in_flight.close(reason, OwnerRecordState::Wounded),
+                OwnerClosePlan::Transition(transition)
+            );
         }
 
         // A delayed create can land after GC deletes an acknowledged abort.
@@ -4753,6 +4765,94 @@ mod tests {
                 .status(),
             Some(TxCommitStatus::BlindWounded)
         );
+    }
+
+    // Regression (GLA-113): the commit write of a worker did not land and was in
+    // doubt. Before the worker read the record back, two local preemptions
+    // wounded it, and the second one acknowledged the wound. GC deleted the
+    // aborted record, and the worker took the blind wound of a peer for its own
+    // reclaimed commit.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_preemption_during_commit_recovery_does_not_report_a_commit() {
+        let memory = Arc::new(MemoryBackend::new());
+        let backend = HookBackend::new(memory.clone());
+        // The cache keeps no record. A cached abort would hide the late read.
+        let (owner, _owner_ctx) = new_test_monitor_with_cache(
+            backend.clone(),
+            1,
+            RetryTiming::uniform(RetrySchedule::default()),
+            ProtocolTiming::default(),
+        );
+        let (_collector, collector_ctx) = new_test_monitor(memory.clone());
+        let (wounder, _wounder_ctx) = new_test_monitor(memory);
+        let tx = tx_id(b"worker");
+        let recovery = TxRecoveryManifest {
+            locks: vec![TxLock::TopologyParticipant {
+                collection: CollectionAddress::root("test"),
+            }],
+            ..TxRecoveryManifest::default()
+        };
+        // A worker settles its operation before it writes its final record.
+        let operation = owner.begin_owner_operation(&tx).unwrap();
+        owner.begin_persisted_tx(&tx, recovery).await.unwrap();
+        operation.complete();
+
+        // The first commit write is lost and the first read-back is
+        // unavailable, so the owner waits before the next read-back.
+        let commit_failed = Arc::new(AtomicBool::new(false));
+        let read_failed = Arc::new(AtomicBool::new(false));
+        backend.set_before({
+            let read_failed = read_failed.clone();
+            move |operation| {
+                let fail = match operation {
+                    BackendOp::WriteIf { value, .. } => {
+                        glassdb_storage::txrecord::status(value)
+                            .is_ok_and(|status| status == TxCommitStatus::Committed)
+                            && !commit_failed.swap(true, Ordering::SeqCst)
+                    }
+                    BackendOp::Read { .. } | BackendOp::ReadIfModified { .. } => {
+                        commit_failed.load(Ordering::SeqCst)
+                            && !read_failed.swap(true, Ordering::SeqCst)
+                    }
+                    _ => false,
+                };
+                Box::pin(async move {
+                    if fail {
+                        return Err(BackendError::Unavailable("injected".into()));
+                    }
+                    Ok(())
+                })
+            }
+        });
+        // The owner is not polled again until the record was reclaimed.
+        let mut finish = std::pin::pin!(owner.finish_persisted_tx(&tx));
+        tokio::select! {
+            biased;
+            result = &mut finish => panic!("the owner did not wait: {result:?}"),
+            _ = async {
+                while !read_failed.load(Ordering::SeqCst) {
+                    rt::yield_now().await;
+                }
+            } => {}
+        }
+
+        for _ in 0..2 {
+            assert_eq!(owner.preempt_tx(&tx).await.unwrap(), TxFinalStatus::Aborted);
+        }
+        let stored = collector_ctx
+            .tx_records
+            .get_at(&tx, Requirement::ANY)
+            .await
+            .unwrap();
+        // GC deletes only an acknowledged abort.
+        if stored.value().unwrap().status == TxCommitStatus::Aborted {
+            collector_ctx.tx_records.delete(&stored).await.unwrap();
+            wounder.preempt_tx(&tx).await.unwrap();
+        }
+
+        assert_eq!(finish.await.unwrap(), TxFinalStatus::Aborted);
+        // The owner acknowledged the wound after its recovery ended.
+        assert_eq!(owner.tx_status(&tx).await.unwrap(), TxCommitStatus::Aborted);
     }
 
     // Regression (ADR-104): the owner created its committed record, and the
