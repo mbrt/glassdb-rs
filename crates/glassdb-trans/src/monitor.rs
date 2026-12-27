@@ -3012,9 +3012,9 @@ impl CommitAttempts {
 /// A missing record is in doubt even after a clean rejection: GC deleted a
 /// final record, and during a commit the only final record that GC can delete
 /// is this owner's own `Committed` record from an earlier attempt that was in
-/// doubt. A peer writes a wound, which GC keeps. An acknowledgement as
-/// `Aborted` needs proof that no owner operation is active, and a commit runs
-/// inside one.
+/// doubt. A peer writes a wound, which GC keeps. No acknowledgement as `Aborted`
+/// lands during the commit write: [`OwnerLifecycle::close`] refuses it to a
+/// preemption, and the owner aborts only after its commit recovery ends.
 ///
 /// A blind wound landed at an empty path (ADR-104). If the owner saw its own
 /// pending record, only the reclaimed `Committed` record of this owner can have
@@ -4767,7 +4767,7 @@ mod tests {
         );
     }
 
-    // Regression (GLA-113): the commit write of a worker did not land and was in
+    // Regression (ADR-104): the commit write of a worker did not land and was in
     // doubt. Before the worker read the record back, two local preemptions
     // wounded it, and the second one acknowledged the wound. GC deleted the
     // aborted record, and the worker took the blind wound of a peer for its own
