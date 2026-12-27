@@ -162,9 +162,11 @@ These configs have no view:
 
 - `Mutant172NodeSeq` and `Mutant177ClaimSeq`: without these fixes, an old
   state can return.
-- `ReachNotPendingAfterAbort`, `ReachClaimsNotPreemptedInDoubt`,
-  `ReachReaderNotReadRetried`, `ReachReaderNotReadAfterMiss`, and
-  `ReachBackupInstantStaleBody`: the property reads data that the view resets.
+- `ReachNotPendingAfterAbort`, `ReachNotWoundedInReplay`,
+  `ReachClaimsNotPreemptedInDoubt`, `ReachReaderNotReadRetried`,
+  `ReachReaderNotReadAfterMiss`, `ReachReaderNotLateWound`,
+  `ReachReaderNotLateBlindWound`, and `ReachBackupInstantStaleBody`: the
+  property reads data that the view resets.
 
 If two runs of a config that passes find different numbers of distinct states,
 its view is not exact.
@@ -242,8 +244,8 @@ reached, and it expects a violation:
   meets a holder with a `Committed` cache entry and a no-value requirement:
   `Mutant172NoValueRule` shows only the blind-wound half of the rule, and the
   stray-holder retry of ADR-104 is out of reach.
-- The configs of a key identity have two other writers of `kw`. Without a
-  reader, their records always exist.
+- The configs of a key identity have one or two other writers of `kw`.
+  Without a reader, their records always exist.
 - The model does not have a timestamp refresh of the `Pending` record,
   cancellation of an owner operation, a topology participant with its
   structural intent, or a worker that changes the node.
@@ -256,8 +258,10 @@ reached, and it expects a violation:
 - A replayed body writes the same keys again. The reader configs have no
   replay.
 - A leaf split without a gate (ADR-128) is not in the model. For a holder,
-  the split is a peer that changes the key membership: it resolves all locks
-  of the holder in one CAS on the observed leaf.
+  the split is a peer that resolves all locks of the holder in one CAS on the
+  observed leaf. The peer of the model does this for an abort-side holder and
+  for a committed holder of the membership lock. It helps any other committed
+  holder one key at a time.
 - GC acknowledges a wound for an identity that retired without a record
   (`acknowledge_retired_wound`). Every identity of the model lists locks or a
   gate, so it never retires without a record, and the model has no such

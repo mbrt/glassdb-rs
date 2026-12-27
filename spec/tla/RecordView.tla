@@ -163,8 +163,8 @@ View ==
       [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp,
       TypeOK>>
 
-\* The state after the lock CAS and the commit create of t1. It lets
-\* ViewReaderCommitted.cfg check the steps after a commit at small bounds.
+\* The state after the lock CAS and the commit create of t1. It lets a config
+\* with a reader check the steps after a commit at small bounds.
 CommittedInit ==
     LET locked == Bump(AddLocks(InitLeaf, "t1", Slots)) IN
     /\ leaf = locked
