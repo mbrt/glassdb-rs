@@ -34,7 +34,9 @@ CONSTANTS
     \* @type: Int;
     LockStages,            \* 1: one lock CAS. 2: the lock of LKey is a second member.
     \* @type: Bool;
-    LocalPreempt,          \* An older transaction on the owner's instance can wound the identity.
+    LocalPreempt,          \* Older transactions on the owner's instance can wound the identity.
+    \* @type: Bool;
+    Replay,                \* A key identity can run its commit pass again after a failed validation.
     \* Each flag turns on the fix of a bug. A mutant config turns one off.
     \* @type: Bool;
     FixBlindReadBack,      \* #172: a blind wound after a seen pending record is a reclaimed commit.
@@ -57,6 +59,8 @@ CONSTANTS
     \* @type: Int;
     Reads,                 \* The number of point reads of WKey by a reader on another instance.
     \* @type: Bool;
+    LateStatus,            \* A slow status read of another task fills the final-status cache of the reader late.
+    \* @type: Bool;
     Helper,                \* A directory locker on another instance helps a committed claim holder.
     \* @type: Int;
     MaxOthers,             \* The number of other identities that write WKey.
@@ -67,16 +71,20 @@ CONSTANTS
     \* @type: Bool;
     FixResolveAgain,       \* #173: a read resolves again after each writer that it finds reclaimed.
     \* @type: Bool;
-    FixHelpReclaimed       \* #177: a blind wound of a holder known as committed is reclaimed.
+    FixHelpReclaimed,      \* #177: a blind wound of a holder known as committed is reclaimed.
+    \* @type: Bool;
+    FixNoAckDuringCommit   \* A preemption does not acknowledge while the commit write is in flight.
 
 ASSUME LockStages \in {1, 2}
 ASSUME MaxOthers \in {1, 2}
 ASSUME Reads \in Nat
+ASSUME LateStatus => Reads > 0
 
 Tx == KeyTx \cup ClaimTx
 
-\* The keys of the leaf. A key identity creates WKey and overwrites LKey. The
-\* create takes the membership lock Mem of the leaf (ADR-077).
+\* The keys of the leaf. A key identity puts WKey and overwrites LKey. While
+\* WKey does not exist, its lock also takes the membership lock Mem of the leaf
+\* (ADR-077).
 WKey == "kw"
 LKey == "kl"
 Mem == "mem"
@@ -84,7 +92,8 @@ Keys == {WKey, LKey}
 Slots == Keys \cup {Mem}
 WriteKeys == {WKey}
 
-\* The lock slots of each round member of a key identity.
+\* The lock slots of each round member of a key identity, if WKey does not
+\* exist.
 StageSlots(n) ==
     IF LockStages = 1 THEN Slots
     ELSE IF n = 1 THEN {WKey, Mem} ELSE {LKey}
@@ -148,6 +157,11 @@ WriteBack(l, t, writes) ==
 \* @type: ($leaf, Str, Str, Set(Str)) => $leaf;
 HelpForward(l, t, k, writes) ==
     [l EXCEPT !.lk[k] = @ \ {t}, !.wr[k] = IF k \in writes THEN t ELSE @]
+\* The slots that a round member locks on the leaf l: a put of a key that
+\* exists does not change the key membership (changes_membership in
+\* resolve_and_lock).
+\* @type: ($leaf, Int) => Set(Str);
+PlanSlots(l, n) == StageSlots(n) \ (IF l.wr[WKey] = NoWriter THEN {} ELSE {Mem})
 \* @type: ($leaf, Str, Set(Str)) => Bool;
 Holds(l, t, ss) == \A s \in ss : t \in l.lk[s]
 \* @type: ($leaf, Str) => Bool;
@@ -167,7 +181,7 @@ RemoveGate(n, t) == [n EXCEPT !.gate = @ \ {t}]
 \* @typeAlias: ref = { pc: Str, rep: Str, creates: Int, stop: Bool };
 \* @typeAlias: pre = { pc: Str, rep: Str, trans: Str, new: $rec };
 \* @typeAlias: hist = { written: Bool, committed: Bool, aborted: Bool, abortSide: Bool, final: Bool, pendingAfterFinal: Bool, pendingAfterCommit: Bool };
-\* @typeAlias: rd = { pc: Str, reads: Int, req: Str, snap: $leaf, afterNva: Bool, cache: $leaf, cacheAfterNva: Bool, fst: Str, nva: Bool, misses: Int, w: Str, v: Str, lw: Str, dropped: Bool };
+\* @typeAlias: rd = { pc: Str, reads: Int, req: Str, snap: $leaf, afterNva: Bool, cache: $leaf, cacheAfterNva: Bool, fst: Str, nva: Bool, misses: Int, w: Str, v: Str, lw: Str, dropped: Bool, late: Str };
 RecordLifecycle_aliases == TRUE
 
 VARIABLES
@@ -256,6 +270,7 @@ InitRd ==
      w |-> NoWriter,            \* The effective writer of the loaded entry.
      v |-> NoWriter,            \* The value that the read returns, as the identity that wrote it.
      lw |-> NoWriter,           \* The writer that the read reports for validation.
+     late |-> "none",           \* The final status that a slow task read before the cache had one.
      dropped |-> FALSE]         \* The read dropped a committed holder of WKey.
 
 InitHp == [pc |-> "idle", known |-> FALSE, node |-> InitNode]
@@ -422,7 +437,7 @@ EndPass(o) ==
 SendLock(t, o, l) ==
     IF FixNoStageForFinal /\ o.knownFinal
     THEN SetOwn(t, EndPass(o)) /\ UNCHANGED <<msgs, budget>>
-    ELSE /\ SendL(OwnTag(t), l, Bump(AddLocks(l, t, StageSlots(o.stage))))
+    ELSE /\ SendL(OwnTag(t), l, Bump(AddLocks(l, t, PlanSlots(l, o.stage))))
          /\ SetOwn(t, [o EXCEPT !.pc = "lockWait", !.rep = "none", !.leaf = l, !.exp = l])
 
 \* The round member of the current stage holds its slots.
@@ -459,7 +474,7 @@ OwnerStageMerged(t) ==
     /\ o.knownFinal
     /\ ~FixNoStageForFinal
     /\ t \in leaf.lk[Mem]
-    /\ SendL(OwnTag(t), leaf, Bump(AddLocks(swept, t, StageSlots(o.stage))))
+    /\ SendL(OwnTag(t), leaf, Bump(AddLocks(swept, t, PlanSlots(swept, o.stage))))
     /\ SetOwn(t, [o EXCEPT !.pc = "lockWait", !.rep = "none", !.leaf = leaf, !.exp = leaf])
     /\ UNCHANGED <<leaf, node, rec, ref, pre, peer, gc, hist, env, rd, hp>>
 
@@ -468,7 +483,7 @@ OwnerLockReply(t) ==
     /\ o.pc = "lockWait"
     /\ o.rep # "none"
     /\ SetOwn(t, IF o.rep = "ok"
-                 THEN Locked(o, Bump(AddLocks(o.exp, t, StageSlots(o.stage))))
+                 THEN Locked(o, Bump(AddLocks(o.exp, t, PlanSlots(o.exp, o.stage))))
                  ELSE [o EXCEPT !.pc = "reload"])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
@@ -481,13 +496,17 @@ OwnerLockInDoubt(t) ==
 
 \* The round loads the leaf again. It plans only on a leaf that fences each
 \* in-doubt CAS (ADR-105): while the leaf is in the state that the CAS
-\* expected, the round writes the loaded state again.
+\* expected, the round writes the loaded state again. It skips a member of an
+\* identity that the instance knows as final before it looks at the locks
+\* (plan_mutation).
 OwnerReload(t) ==
     LET o == own[t]
         l == leaf
     IN
     /\ o.pc = "reload"
-    /\ IF Holds(l, t, StageSlots(o.stage))
+    /\ IF FixNoStageForFinal /\ o.knownFinal
+       THEN SetOwn(t, EndPass(o)) /\ UNCHANGED <<msgs, budget>>
+       ELSE IF Holds(l, t, PlanSlots(l, o.stage))
        THEN SetOwn(t, Locked(o, l)) /\ UNCHANGED <<msgs, budget>>
        ELSE IF FixNodeSeq /\ o.inDoubt = l
        THEN /\ SendL(OwnTag(t), l, Bump(l))
@@ -503,10 +522,32 @@ OwnerFenceEnd(t) ==
     /\ UNCHANGED <<leaf, node, rec, budget, ref, pre, peer, gc, hist, env, rd, hp>>
     /\ StopWaiting(OwnTag(t))
 
-\* The commit pass ends with an error.
+\* The commit pass ends with an error. It can be in doubt also when the leaf
+\* fenced each lock CAS: a round that ends with an error reports each member
+\* that was in doubt once (ever_in_doubt), and a lock timeout does not know
+\* what the round did.
 OwnerGiveUp(t) ==
     /\ own[t].pc = "reload"
-    /\ SetOwn(t, EndPass(own[t]))
+    /\ \E doubt \in {FALSE, FixInDoubtUnresolved} :
+         SetOwn(t, [EndPass(own[t]) EXCEPT !.unresolved = @ \/ doubt])
+    /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
+
+\* The validation under the locks fails (TransError::Retry). The pass settles
+\* its owner operation, and the body runs again under the same identity, which
+\* keeps its locks.
+OwnerReplay(t) ==
+    /\ Replay
+    /\ t \in KeyTx
+    /\ own[t].pc = "locked"
+    /\ SetOwn(t, [own[t] EXCEPT !.pc = "replay", !.active = FALSE])
+    /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
+
+\* The next commit pass. begin_owner_operation fails when admission is closed.
+\* The body writes the same keys again.
+OwnerNextPass(t) ==
+    /\ own[t].pc = "replay"
+    /\ SetOwn(t, IF own[t].admission = "closed" THEN [own[t] EXCEPT !.pc = "abort"]
+                 ELSE [own[t] EXCEPT !.pc = "reload", !.active = TRUE, !.stage = 1])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
 \* Algo::write_back, from the current leaf.
@@ -803,18 +844,23 @@ OwnerAbortEnd(t) ==
 -----------------------------------------------------------------------------
 (* Local preemption: preempt_tx and preemption_plan in monitor.rs. An      *)
 (* older transaction on the owner's instance wounds t, while the owner of  *)
-(* t keeps running.                                                        *)
+(* t keeps running. More preemptions can follow, one after the other, also *)
+(* during the owner abort. When the owner is done, a wound from its        *)
+(* instance is the same as the wound of a peer.                            *)
 
-\* OwnerLifecycle::close with OwnerCloseReason::Preemption.
+\* OwnerLifecycle::close with OwnerCloseReason::Preemption. While the commit
+\* write is in flight, commit recovery can still read the record, so it does
+\* not acknowledge.
 PreClose(t) ==
     LET o == own[t]
-        trans == IF Engaged(o) /\ Retirement(o) = "Guarded" /\ CommitFenced(o)
+        trans == IF /\ Engaged(o) /\ Retirement(o) = "Guarded" /\ CommitFenced(o)
+                    /\ ~(FixNoAckDuringCommit /\ o.commitWrite = "InFlight")
                  THEN "Acknowledge" ELSE "EnsureWounded"
     IN
     /\ LocalPreempt
     /\ pre[t].pc = "idle"
     /\ Engaged(o)
-    /\ o.admission = "open"
+    /\ o.pc # "done"
     /\ SetOwn(t, CloseKnown(o))
     /\ pre' = [pre EXCEPT ![t].pc = "step", ![t].trans = trans]
     /\ StopRefresh(t)
@@ -824,7 +870,7 @@ PreStep(t) ==
     LET new == AbortTarget(pre[t].trans, rec[t], t) IN
     /\ pre[t].pc = "step"
     /\ IF new = rec[t]
-       THEN /\ pre' = [pre EXCEPT ![t].pc = "done"]
+       THEN /\ pre' = [pre EXCEPT ![t].pc = "idle"]
             /\ SetOwn(t, KnowFinal(own[t], rec[t]))
             /\ UNCHANGED <<msgs, budget>>
        ELSE /\ SendR(PreTag(t), t, rec[t], new)
@@ -835,7 +881,7 @@ PreStep(t) ==
 PreEnd(t) ==
     /\ pre[t].pc = "wait"
     /\ IF pre[t].rep = "ok"
-       THEN /\ pre' = [pre EXCEPT ![t].pc = "done"]
+       THEN /\ pre' = [pre EXCEPT ![t].pc = "idle"]
             /\ SetOwn(t, KnowFinal(own[t], pre[t].new))
        ELSE /\ pre' = [pre EXCEPT ![t].pc = "step"]
             /\ UNCHANGED own
@@ -909,9 +955,13 @@ PeerResolve(t, k) ==
     /\ t \in l.lk[k]
     /\ CASE r.st \in {"Missing", "Pending"} -> PeerWound(t, r)
          [] r.st = "Committed" -> SendL(Orphan, l, Bump(HelpForward(l, t, k, r.writes)))
-         \* Remove every lock of a holder with an abort-side status
-         \* (sweep_aborted_holders).
-         [] OTHER -> SendL(Orphan, l, Bump(RemoveLocks(l, t, Slots)))
+         \* An abort-side status. The peer removes the lock of its key. It
+         \* removes the other key locks if its cache still has the status
+         \* (sweep_aborted_holders), and the membership lock only with all key
+         \* locks, if its own CAS changes the key membership
+         \* (remove_membership_writers).
+         [] OTHER -> \E gone \in {{k}, Keys, Slots} :
+                       SendL(Orphan, l, Bump(RemoveLocks(l, t, gone)))
     /\ peer' = [peer EXCEPT !.pc = "idle"]
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, gc, hist, env, rd, hp>>
 
@@ -1010,6 +1060,22 @@ RdObserve ==
 RdEvict ==
     /\ rd.fst # "none"
     /\ rd' = [rd EXCEPT !.fst = "none", !.nva = FALSE]
+    /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
+
+\* Another task of the instance resolves t. It found no map entry, and it
+\* reads the final record. The insert into the map is a later step, and then the
+\* map can have another entry.
+RdLateRead ==
+    /\ LateStatus
+    /\ rd.late = "none"
+    /\ rd.fst = "none"
+    /\ rec[RT].st \in FinalStatuses
+    /\ rd' = [rd EXCEPT !.late = rec[RT].st]
+    /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
+
+RdLateInsert ==
+    /\ rd.late # "none"
+    /\ rd' = [Remember(rd, rd.late) EXCEPT !.late = "none"]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
 
 RdStart ==
@@ -1176,12 +1242,11 @@ GcCheck ==
     /\ gc' = [gc EXCEPT !.pc = IF r.st = "Committed" /\ referenced THEN "idle" ELSE "release"]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, hist, env, rd, hp>>
 
-\* Locker::release: remove each listed leaf lock that the leaf still shows.
+\* Locker::release: remove each listed leaf lock that the leaf still shows
+\* (release_changes).
 GcRelease ==
     LET t == gc.t
-        r == gc.obs
-        listed == (GcListed \cap Slots) \ (IF r.st = "Committed" THEN r.writes ELSE {})
-        held == {s \in listed : t \in leaf.lk[s]}
+        held == {s \in GcListed \cap Slots : t \in leaf.lk[s]}
     IN
     /\ gc.pc = "release"
     /\ IF held = {}
@@ -1236,6 +1301,7 @@ Next ==
         \/ OwnerStart(t) \/ OwnerStage(t) \/ OwnerStageMerged(t)
         \/ OwnerLockReply(t) \/ OwnerLockInDoubt(t)
         \/ OwnerReload(t) \/ OwnerFenceEnd(t) \/ OwnerGiveUp(t)
+        \/ OwnerReplay(t) \/ OwnerNextPass(t)
         \/ OwnerWriteBack(t) \/ OwnerWriteBackEnd(t)
         \/ RefCreate(t) \/ RefReply(t) \/ RefObserve(t) \/ RefInDoubt(t)
         \/ \E k \in Keys : PeerResolve(t, k)
@@ -1255,7 +1321,8 @@ Next ==
     \/ PeerObserve
     \/ \E k \in Keys : OtherWrite(k)
     \/ \E u \in Others : OtherReclaim(u)
-    \/ RdObserve \/ RdEvict \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
+    \/ RdObserve \/ RdEvict \/ RdLateRead \/ RdLateInsert
+    \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
     \/ HpObserve \/ HpLearn \/ HpHelp
     \/ GcCheck \/ GcRelease \/ GcReleaseEnd \/ GcReleaseGate \/ GcReleaseGateEnd
     \/ GcDelete
@@ -1331,11 +1398,16 @@ NotPendingAfterAbort == \A t \in Tx : ~(hist[t].pendingAfterFinal /\ ~hist[t].co
 NotPinned == \A t \in Tx : ~(own[t].trans = "EnsureWounded" /\ rec[t].st \in {"Wounded", "BlindWounded"})
 \* A local preemption wounds the identity while its claim CAS is in doubt.
 NotPreemptedInDoubt ==
-    \A t \in Tx : ~(pre[t].pc = "done" /\ own[t].nInDoubt # NoNode /\ rec[t].st = "Wounded")
+    \A t \in Tx : ~(pre[t].pc = "idle" /\ pre[t].trans # "none" /\ own[t].nInDoubt # NoNode /\ rec[t].st = "Wounded")
 \* The instance knows the identity as final while the identity holds the
 \* membership lock and has a round member to send.
 NotFinalBeforeStage ==
     \A t \in KeyTx : ~(own[t].knownFinal /\ own[t].pc = "stage" /\ t \in leaf.lk[Mem])
+
+\* A wound closes the owner between two commit passes.
+NotWoundedInReplay == \A t \in Tx : ~(own[t].pc = "replay" /\ own[t].admission = "closed")
+\* A late status read meets another entry of the final-status cache.
+NotLateStatusDiffers == rd.late \in {"none", rd.fst} \/ rd.fst = "none"
 
 \* A read loads again at a fresh barrier, and returns.
 NotReadRetried == ~(rd.pc = "done" /\ rd.req = "fresh")
@@ -1351,6 +1423,7 @@ TypeOK ==
     /\ \A t \in Tx : rec[t].st \in {"Missing", "Pending"} \cup FinalStatuses
     /\ rd.pc \in {"idle", "load", "holder", "writer", "done", "error"}
     /\ rd.fst \in {"none"} \cup FinalStatuses
+    /\ rd.late \in {"none"} \cup FinalStatuses
     /\ rd.req \in {"any", "fresh"}
     /\ {rd.w, rd.v, rd.lw} \subseteq Tx \cup Others \cup {NoWriter}
     /\ hp.pc \in {"idle", "seen", "error"}

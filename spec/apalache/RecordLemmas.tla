@@ -16,6 +16,8 @@ SliceModel ==
     /\ ClaimTx = {}
     /\ LockStages = 1
     /\ LocalPreempt = FALSE
+    /\ Replay = TRUE
+    /\ LateStatus = FALSE
     /\ Reads = 0
     /\ Helper = FALSE
     /\ MaxOthers = 1
@@ -32,6 +34,7 @@ SliceModel ==
     /\ FixFinalRecordReclaimed = TRUE
     /\ FixResolveAgain = TRUE
     /\ FixHelpReclaimed = TRUE
+    /\ FixNoAckDuringCommit = TRUE
 
 \* MaxMsgs bounds only the runs of TLC: the proof takes any budget.
 SliceConstants == SliceModel /\ MaxMsgs = 7
@@ -68,7 +71,7 @@ MsgOK(m) ==
        THEN LeafOK(m.lexp) /\ LeafOK(m.lnew) /\ m.rexp = Missing /\ m.rnew = Missing
        ELSE m.lexp = NoLeaf /\ m.lnew = NoLeaf /\ RecOK(m.rexp) /\ RecOK(m.rnew)
 
-OwnPCs == {"init", "lockWait", "reload", "fenceWait", "locked", "commitWait", "commitRead",
+OwnPCs == {"init", "lockWait", "reload", "fenceWait", "locked", "replay", "commitWait", "commitRead",
            "wb", "wbWait", "abort", "abortStep", "abortWait", "done"}
 Reps == {"none", "ok", "rej"}
 
@@ -131,9 +134,9 @@ S2 == /\ Past(OW.leaf) /\ Past(peer.leaf)
       \* A reply "ok" to the lock CAS means that the leaf passed through the
       \* state that the CAS wrote.
       /\ (OW.pc = "lockWait" /\ OW.rep = "ok" =>
-            Past(Bump(AddLocks(OW.exp, T, StageSlots(OW.stage)))))
+            Past(Bump(AddLocks(OW.exp, T, PlanSlots(OW.exp, 1)))))
 \* S3: only a lock CAS of the owner adds locks of T.
-S3 == \A m \in LMsgs : Adding(m) => m.lnew = Bump(AddLocks(m.lexp, T, Slots))
+S3 == \A m \in LMsgs : Adding(m) => m.lnew = Bump(AddLocks(m.lexp, T, PlanSlots(m.lexp, 1)))
 \* S4: the owner knows each adding CAS that can land, or it is unresolved.
 S4 == \A m \in LMsgs : (Live(m) /\ Adding(m)) =>
         \/ OW.unresolved
@@ -153,13 +156,13 @@ S6 == /\ (OW.pc = "lockWait" => OW.inDoubt = NoLeaf)
       /\ (OW.pc = "init" => ~OW.active /\ ~OW.unresolved /\ OW.trans = "none")
       /\ (OW.pc \notin {"init"} \cup Lock1 => ~OW.active \/ OW.pc \in {"locked", "commitWait", "commitRead"})
       /\ (OW.trans = "Acknowledge" => ~OW.unresolved)
-      /\ (OW.pc \in {"locked", "commitWait", "commitRead", "wb", "wbWait"} => ~OW.unresolved)
+      /\ (OW.pc \in {"locked", "replay", "commitWait", "commitRead", "wb", "wbWait"} => ~OW.unresolved)
 \* S7: at most one mutation under each sender tag, and only while it waits.
 S7 == /\ \A m1, m2 \in msgs :
            (m1.from = m2.from /\ m1.from # Orphan) => m1 = m2
       /\ \A m \in msgs : m.from = OwnTag(T) =>
            (/\ OW.pc \in Waiting /\ OW.rep = "none"
-            /\ (OW.pc = "lockWait" => m.obj = "leaf" /\ m.lexp = OW.exp /\ m.lnew = Bump(AddLocks(OW.exp, T, Slots)))
+            /\ (OW.pc = "lockWait" => m.obj = "leaf" /\ m.lexp = OW.exp /\ m.lnew = Bump(AddLocks(OW.exp, T, PlanSlots(OW.exp, 1))))
             /\ (OW.pc = "fenceWait" => m.obj = "leaf" /\ m.lnew = Bump(m.lexp))
             /\ (OW.pc \in {"commitWait", "abortWait"} => m.obj = T)
             /\ (OW.pc = "commitWait" => m.rnew = CommittedRec(T))
@@ -223,7 +226,7 @@ I == /\ OW.pc = "init" => /\ OW = [InitOwner EXCEPT !.leaf = OW.leaf]
 PostCommit == {"commitWait", "commitRead", "wb", "wbWait", "abort", "abortStep", "abortWait", "done"}
 AbortPCs == {"abortStep", "abortWait", "done"}
 \* O: the progress of the owner, and who writes a final record.
-O == /\ (OW.pc \in Lock1 \cup {"init", "locked"} =>
+O == /\ (OW.pc \in Lock1 \cup {"init", "locked", "replay"} =>
             /\ OW.commitWrite = "NotStarted" /\ OW.outcome = "none" /\ OW.trans = "none"
             /\ ~OW.commitCreate /\ ~OW.sawPending /\ ~OW.createMayLand
             /\ ~OW.writeMayLand /\ ~OW.commitCreateMayLand)
@@ -351,6 +354,8 @@ A_OwnerCommitReply == OwnerCommitReply(T)
 A_OwnerCommitInDoubt == OwnerCommitInDoubt(T)
 A_OwnerCommitDeadline == OwnerCommitDeadline(T)
 A_OwnerCommitRead == OwnerCommitRead(T)
+A_OwnerReplay == OwnerReplay(T)
+A_OwnerNextPass == OwnerNextPass(T)
 A_OwnerWriteBack == OwnerWriteBack(T)
 A_OwnerWriteBackEnd == OwnerWriteBackEnd(T)
 A_OwnerClose == OwnerClose(T)
@@ -378,12 +383,13 @@ A_Disabled ==
     \/ OwnerStage(T) \/ OwnerStageMerged(T)
     \/ PreClose(T) \/ PreStep(T) \/ PreEnd(T)
     \/ \E u \in Others : OtherReclaim(u)
-    \/ RdObserve \/ RdEvict \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
+    \/ RdObserve \/ RdEvict \/ RdLateRead \/ RdLateInsert
+    \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
     \/ HpObserve \/ HpLearn \/ HpHelp
 
 \* The step operators cover Next: TLC checks this action property on the
 \* slice, so that a new action of Next without a step operator fails.
-Steps == A_LandLeaf \/ A_LandCommitted \/ A_LandAborted \/ A_LandWound \/ A_LandPending \/ A_LandDelete \/ A_OwnerStart \/ A_OwnerLockReply \/ A_OwnerLockInDoubt \/ A_OwnerReload \/ A_OwnerFenceEnd \/ A_OwnerGiveUp \/ A_OwnerCommit \/ A_OwnerCommitReply \/ A_OwnerCommitInDoubt \/ A_OwnerCommitDeadline \/ A_OwnerCommitRead \/ A_OwnerWriteBack \/ A_OwnerWriteBackEnd \/ A_OwnerClose \/ A_OwnerAbortStep \/ A_OwnerAbortEnd \/ A_RefCreate \/ A_RefReply \/ A_RefObserve \/ A_RefInDoubt \/ A_GcRead \/ A_GcReadPinned \/ A_PeerResolveW \/ A_PeerResolveL \/ A_PeerObserve \/ A_OtherWrite \/ A_GcCheck \/ A_GcRelease \/ A_GcReleaseEnd \/ A_GcReleaseGate \/ A_GcReleaseGateEnd \/ A_GcDelete \/ A_Disabled
+Steps == A_LandLeaf \/ A_LandCommitted \/ A_LandAborted \/ A_LandWound \/ A_LandPending \/ A_LandDelete \/ A_OwnerStart \/ A_OwnerLockReply \/ A_OwnerLockInDoubt \/ A_OwnerReload \/ A_OwnerFenceEnd \/ A_OwnerGiveUp \/ A_OwnerCommit \/ A_OwnerCommitReply \/ A_OwnerCommitInDoubt \/ A_OwnerCommitDeadline \/ A_OwnerCommitRead \/ A_OwnerReplay \/ A_OwnerNextPass \/ A_OwnerWriteBack \/ A_OwnerWriteBackEnd \/ A_OwnerClose \/ A_OwnerAbortStep \/ A_OwnerAbortEnd \/ A_RefCreate \/ A_RefReply \/ A_RefObserve \/ A_RefInDoubt \/ A_GcRead \/ A_GcReadPinned \/ A_PeerResolveW \/ A_PeerResolveL \/ A_PeerObserve \/ A_OtherWrite \/ A_GcCheck \/ A_GcRelease \/ A_GcReleaseEnd \/ A_GcReleaseGate \/ A_GcReleaseGateEnd \/ A_GcDelete \/ A_Disabled
 StepsCoverNext == [][Steps]_vars
 
 -----------------------------------------------------------------------------
@@ -402,7 +408,7 @@ View ==
     IN
     <<leaf, node, rec, msgs, budget, pre, peer, env, rd, hp,
       [o EXCEPT !.rep = IF started /\ o.pc \notin Waiting THEN "none" ELSE @,
-                !.knownFinal = o.pc \in {"init"} \cup Lock1 /\ @,
+                !.knownFinal = o.pc \in {"init", "locked", "replay"} \cup Lock1 /\ @,
                 !.pendObs = (o.pc \notin PostCommit \/ r.pc = "run") /\ @,
                 !.writeMayLand = ~ended /\ @,
                 !.commitCreate = ~ended /\ @],
