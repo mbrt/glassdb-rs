@@ -53,6 +53,8 @@ P(kind, reads, writes) == [kind |-> kind, reads |-> reads, writes |-> writes]
 \* overwrites what U read. X -> U -> T.
 \* "anti": U reads k1 and writes k2, and T overwrites k1. U -> T.
 \* "mixed": two locked writers and a direct one on the same leaf.
+\* "pair": one locked writer and a direct one on the same leaf. It is small, for
+\* the check of BackupView.tla.
 Plans ==
     CASE Scenario = "chain" ->
             [x |-> P("locked", {}, {"k2"}),
@@ -66,6 +68,9 @@ Plans ==
             [a |-> P("locked", {"k1"}, {"k3"}),
              b |-> P("direct", {"k1", "k3"}, {"k1"}),
              c |-> P("locked", {"k3"}, {"k2"})]
+      [] Scenario = "pair" ->
+            [a |-> P("locked", {"k1"}, {"k3"}),
+             b |-> P("direct", {"k1", "k3"}, {"k1"})]
 
 Txs == DOMAIN Plans
 KeysOfTx(t) == Plans[t].reads \cup Plans[t].writes

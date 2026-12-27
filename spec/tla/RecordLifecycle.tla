@@ -11,7 +11,9 @@
 (* the scope, the bounds, and the map from each action to the code.       *)
 (*                                                                         *)
 (* Fault model:                                                            *)
-(*   - Each mutation is a message. It lands at any later step, or never.  *)
+(*   - Each mutation is a message. It lands at any later step, or never:  *)
+(*     then it stays in flight. No guard needs an empty network, so the   *)
+(*     model needs no step that loses a mutation.                          *)
 (*   - A sender can stop waiting at any time and take the result as in    *)
 (*     doubt, also after the mutation landed (lost reply).                 *)
 (*   - There is no clock. A lease expiry and the missing-record grace can *)
@@ -285,7 +287,7 @@ Init ==
 \* its object (leaf, node, or record), and dummy values in the other parts.
 \* Equal mutations in flight are copies 1..k of one content, so the set is a
 \* bag of contents: a new copy takes the next number, and only the top copy
-\* lands or drops.
+\* lands.
 \* @type: ($msg) => $msg;
 Content(m) == [m EXCEPT !.copy = 0]
 \* @type: ($msg) => Int;
@@ -355,12 +357,6 @@ Land(m) ==
     /\ pre' = [t \in Tx |-> IF m.from = PreTag(t) THEN [pre[t] EXCEPT !.rep = rep] ELSE pre[t]]
     /\ gc' = IF m.from = GcTag THEN [gc EXCEPT !.rep = rep] ELSE gc
     /\ UNCHANGED <<budget, peer, env, rd, hp>>
-
-\* A mutation never lands.
-\* @type: ($msg) => Bool;
-Drop(m) ==
-    /\ msgs' = msgs \ {m}
-    /\ UNCHANGED <<leaf, node, rec, budget, own, ref, pre, peer, gc, hist, env, rd, hp>>
 
 -----------------------------------------------------------------------------
 (* The owner lifecycle: OwnerLifecycle in glassdb-trans/src/monitor.rs.    *)
@@ -1235,7 +1231,7 @@ GcDelete ==
 
 -----------------------------------------------------------------------------
 Next ==
-    \/ \E m \in msgs : Top(m) /\ (Land(m) \/ Drop(m))
+    \/ \E m \in msgs : Top(m) /\ Land(m)
     \/ \E t \in KeyTx :
         \/ OwnerStart(t) \/ OwnerStage(t) \/ OwnerStageMerged(t)
         \/ OwnerLockReply(t) \/ OwnerLockInDoubt(t)

@@ -1,0 +1,71 @@
+name: Formal
+
+# The result of these checks depends only on the files below, so a change to
+# the Rust code alone does not run them (docs/guides/formal-model.md).
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - spec/**
+      - hack/tla/**
+      - .github/workflows/formal.yml
+  workflow_dispatch:        # allow manual runs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Check the models with TLC.
+  bounded:
+    runs-on: ubuntu-latest
+    steps:
+
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 21
+
+    - name: Bounded checks
+      timeout-minutes: 60
+      run: make test-formal
+
+    - name: Upload the output of TLC
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: tlc-output
+        path: target/tla/*.out
+
+  # Check the inductive proof with Apalache.
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 21
+
+    - name: Inductive proof
+      timeout-minutes: 90
+      run: hack/tla/prove.sh
+
+    - name: Upload the output of Apalache
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: apalache-output
+        path: target/apalache/runs/*/out.txt
