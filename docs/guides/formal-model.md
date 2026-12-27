@@ -34,7 +34,8 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of each run, with the
 counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 20 minutes on 4 cores.
+The full suite takes about 30 minutes on 4 cores. The configs with a
+`\* slow:` line start first.
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
 workflow `formal.yml` runs `make test-formal` and the
@@ -328,7 +329,7 @@ are the arguments of the protocol:
 
 - `make test-formal` runs `spec/apalache/RecordLemmas.cfg` with TLC. It checks
   that `IndInv` holds in each reachable state of the slice, with
-  `MaxMsgs = 7`, and that the step operators cover `Next`. A
+  `MaxMsgs = 5`, and that the step operators cover `Next`. A
   change that makes a lemma false, or a new action without a step operator,
   fails here.
 - `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
