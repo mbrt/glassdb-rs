@@ -113,8 +113,10 @@ steps=(record/membership)
 for proof in record worker; do
     lemmas=spec/apalache/${proof^}Lemmas.tla
     quick+=("$proof/typecheck" "$proof/init" "$proof/covers")
-    mapfile -t -O "${#quick[@]}" quick < <(sed -n "s|^\(No[A-Za-z]*\) ==.*|$proof/probe-\1|p" "$lemmas")
-    mapfile -t -O "${#steps[@]}" steps < <(sed -n "s|^\(A_[A-Za-z]*\) ==.*|$proof/\1|p" "$lemmas")
+    mapfile -t -O "${#quick[@]}" quick < <(sed -n "s|^\(No[A-Za-z0-9_]*\) ==.*|$proof/probe-\1|p" "$lemmas")
+    # TLC checks that the operators of Steps cover Next, so the proof must
+    # check the same operators.
+    mapfile -t -O "${#steps[@]}" steps < <(sed -n '/^Steps ==/,/^StepsCoverNext ==/p' "$lemmas" | grep -o 'A_[A-Za-z0-9_]*' | sed "s|^|$proof/|")
 done
 if [[ "${1:-}" == --quick ]]; then
     jobs=("${quick[@]}")

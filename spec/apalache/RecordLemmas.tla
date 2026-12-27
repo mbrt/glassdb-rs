@@ -349,6 +349,8 @@ NotPinnedWound == ~(OW.unresolved /\ rec[T].st = "Wounded")
 NotCommitInFlight == ~(\E m \in RMsgs : m.rnew.st = "Committed")
 NotHolderWithLiveAdd == ~(LiveAdding /\ TLocks(leaf) # {} /\ rec[T].st = "Pending")
 NotLostCommit == ~(OW.outcome = "Lost")
+NotReportedCommit == ~(OW.outcome = "Committed")
+NotLivePendingCreate == ~(\E m \in RMsgs : PendingCreate(m) /\ m.rexp = rec[T])
 NotCommittedInDoubt == ~(OW.outcome = "InDoubt" /\ hist[T].committed)
 NotReadBackOfReclaimed == ~(OW.pc = "commitRead" /\ hist[T].committed /\ rec[T].st = "BlindWounded")
 NotMembershipRelease == ~(\E m \in LMsgs : Live(m) /\ T \in m.lexp.lk[Mem] /\ T \notin m.lnew.lk[Mem])
@@ -440,7 +442,6 @@ View ==
     <<leaf, node, rec, msgs, budget, pre, peer, env, rd, hp,
       [o EXCEPT !.rep = IF started /\ o.pc \notin Waiting THEN "none" ELSE @,
                 !.knownFinal = o.pc \in {"init", "locked", "replay"} \cup Lock1 /\ @,
-                !.pendObs = (o.pc \notin PostCommit \/ r.pc = "run") /\ @,
                 !.writeMayLand = ~ended /\ @,
                 !.commitCreate = ~ended /\ @],
       [r EXCEPT !.rep = IF started /\ r.pc \notin {"wait", "observe"} THEN "none" ELSE @,
