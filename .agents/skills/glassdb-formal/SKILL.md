@@ -136,27 +136,9 @@ If a rebase drops the sync commit, `drift.sh` exits with status 2. Set
 
 ## 6. Run the full proof
 
-Run the full proof after each change to the model or its lemmas, before a
-release, or when the user asks. For a tag, it needs a commit whose model is in
-sync with its code.
-
-1. Run `make test-formal`, and then `hack/tla/prove.sh`. If a step fails,
-   repair the lemmas as below.
-2. When both pass, tag the commit with an annotated tag
-   `formal-proof-YYYY-MM-DD`. The message names the property, the slice, the
-   bounds, and the time of the run, for example:
-
-   ```sh
-   git tag -a formal-proof-2026-12-13 -m "NoHolderWithoutRecord is inductive
-   on the slice of SliceConstants, for runs with at most 3 mutations in
-   flight. make test-formal and hack/tla/prove.sh pass."
-   ```
-
-   Tag a commit on `main`: a rebase changes the commits of a branch. Do not
-   push the tag. Tell the user, who decides when to push it.
-
-`git describe --match 'formal-proof-*'` names the newest proved commit before
-the current one.
+Run `make test-formal`, and then `hack/tla/prove.sh`, after each change to the
+model or its lemmas, before a release, or when the user asks. If a step fails,
+repair the lemmas as below.
 
 ### Repair a broken lemma
 

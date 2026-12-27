@@ -302,9 +302,6 @@ there each part is any value of its type. Apalache checks that `IndInit`
 covers `LooseInit`: each part of a state that satisfies `IndInv` is a value
 that `IndInit` builds (`Covers`).
 
-The annotated tags `formal-proof-*` mark the commits where `make test-formal`
-and `hack/tla/prove.sh` both passed.
-
 ### The lemmas
 
 About half of the lemmas give the shapes of states and messages. The others
