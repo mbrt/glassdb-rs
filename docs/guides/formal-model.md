@@ -34,7 +34,7 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of each run, with the
 counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 11 minutes on 4 cores. The configs with a
+The full suite takes about 12 minutes on 4 cores. The configs with a
 `\* slow:` line start first.
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
