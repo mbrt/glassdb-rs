@@ -171,9 +171,10 @@ resets less, because the lemmas read more. A config with the line `VIEW View`
 makes TLC take two states with the same view as one state.
 
 With `MaxMsgs`, most states of a search are at the limit: the run cannot send a
-mutation any more. In such a state, only the landing of the mutations in flight
-and the end of a commit can change what a property reads. So the view resets the
-rest (`Spent` in `RecordView.tla`).
+mutation any more. Then most steps of the owner, the peer, and GC change nothing
+that a property reads, and the view resets their data (`Spent` in
+`RecordView.tla`). The `View*` configs with `View <- FullView` compare the view
+without these resets.
 
 A view is exact if all states with the same view have the same next views. If
 a view is not exact, TLC can miss states, and then a check passes for nothing.

@@ -12,7 +12,9 @@
 (*     data, so View has its value.                                       *)
 (*   - Each part is a record of the model with some fields reset, so a    *)
 (*     new field stays in the view until someone resets it here. A new    *)
-(*     variable needs a place in View.                                    *)
+(*     variable needs a place in View. The exception is a state with no   *)
+(*     budget left (Spent): a new step that sends no mutation, and that   *)
+(*     changes data of a property, needs its fields there.                *)
 (*                                                                         *)
 (* An observation of the leaf holds only its relation to the stored leaf. *)
 (* With FixNodeSeq, a leaf state never repeats, so an observation is      *)
@@ -155,16 +157,19 @@ ViewHp ==
     ELSE [hp EXCEPT !.node = IF hp.pc # "seen" \/ @.seq = node.seq THEN InitNode
                              ELSE [OldNode EXCEPT !.gate = hp.node.gate]]
 
-\* With no budget left, no step sends a mutation. The mutations in flight can
-\* still land, and an owner in its commit can still learn its outcome. All
-\* other steps of the owner, the refresher, the preemption, the peer, and GC
-\* change nothing that a property reads.
+\* With MaxMsgs, most states of a search have no budget left. Then no step
+\* sends a mutation. The mutations in flight can still land, and an owner in its
+\* commit can still learn its outcome. All other steps of the owner, the
+\* refresher, the preemption, the peer, and GC change nothing that a property
+\* reads.
 Spent == MaxMsgs > 0 /\ budget = 0
 ViewSpentOwn(t) ==
     LET o == ViewOwn(t) IN
     IF o.pc \in {"commitWait", "commitRead"}
-    THEN <<o.outcome, o.pc, o.rep, o.commitCreate, o.sawPending, o.createMayLand, o.writeMayLand>>
-    ELSE <<o.outcome>>
+    THEN [o EXCEPT !.admission = "closed", !.guarded = FALSE, !.active = FALSE,
+                   !.unresolved = FALSE, !.commitWrite = "NotStarted", !.recSt = "Other",
+                   !.commitCreateMayLand = FALSE, !.pendObs = FALSE]
+    ELSE [InitOwner EXCEPT !.outcome = o.outcome]
 \* Only a sender in its commit reads the reply. For the others, the number of
 \* mutations with the same effect is enough.
 ViewSpentMsgs ==
@@ -177,17 +182,19 @@ ViewSpentMsgs ==
                     ELSE Cardinality({m \in live : effect(m) = e})
     IN {<<e, count(e)>> : e \in {effect(m) : m \in live}}
 
-View ==
-    IF Spent
-    THEN <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewSpentMsgs,
-           [t \in Tx |-> ViewSpentOwn(t)], [t \in Tx |-> ViewHist(t)],
-           [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp, TypeOK>>
-    ELSE
+FullView ==
     <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewMsgs, budget,
       [t \in Tx |-> ViewOwn(t)], [t \in Tx |-> ViewRef(t)], [t \in Tx |-> ViewPre(t)],
       ViewPeer, ViewGc, [t \in Tx |-> ViewHist(t)],
       [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp,
       TypeOK>>
+
+View ==
+    IF Spent
+    THEN <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewSpentMsgs,
+           [t \in Tx |-> ViewSpentOwn(t)], [t \in Tx |-> ViewHist(t)],
+           [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp, TypeOK>>
+    ELSE FullView
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print
