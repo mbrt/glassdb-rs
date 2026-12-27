@@ -270,7 +270,7 @@ InitRd ==
      w |-> NoWriter,            \* The effective writer of the loaded entry.
      v |-> NoWriter,            \* The value that the read returns, as the identity that wrote it.
      lw |-> NoWriter,           \* The writer that the read reports for validation.
-     late |-> "none",           \* The final status that a slow task read before the cache had one.
+     late |-> "none",           \* The status read of a slow task that missed the map.
      dropped |-> FALSE]         \* The read dropped a committed holder of WKey.
 
 InitHp == [pc |-> "idle", known |-> FALSE, node |-> InitNode]
@@ -457,10 +457,14 @@ OwnerStart(t) ==
             /\ ref' = [ref EXCEPT ![t].pc = "run"]
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
-\* The next round member, from the leaf that the last CAS wrote.
+\* The next round member, from the leaf that the last CAS wrote. After a
+\* replay, the identity can hold the locks already, and the round sends no CAS.
 OwnerStage(t) ==
-    /\ own[t].pc = "stage"
-    /\ SendLock(t, own[t], own[t].leaf)
+    LET o == own[t] IN
+    /\ o.pc = "stage"
+    /\ IF ~(FixNoStageForFinal /\ o.knownFinal) /\ Holds(leaf, t, PlanSlots(leaf, o.stage))
+       THEN SetOwn(t, Locked(o, leaf)) /\ UNCHANGED <<msgs, budget>>
+       ELSE SendLock(t, o, o.leaf)
     /\ UNCHANGED <<leaf, node, rec, ref, pre, peer, gc, hist, env, rd, hp>>
 
 \* In one round of the owner's instance, an older member removes every lock
@@ -733,12 +737,9 @@ OwnerCommit(t) ==
                                    !.sawPending = o.pendObs])
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
-\* After a commit that ends in doubt, a worker hands its identity to the owner
-\* abort (finalize_worker). A key owner ends.
-\* @type: (Str) => Str;
-InDoubtNext(t) == IF t \in ClaimTx THEN "abort" ELSE "done"
-
-\* The end of persist_committed_record, and of the commit pass.
+\* The end of persist_committed_record, and of the commit pass. After a commit
+\* that ends in doubt, the owner aborts (Algo::end, finalize_worker), which
+\* keeps a commit that can have landed.
 \* @type: ($own, Str, Str, Str) => $own;
 CommitEnd(o, outcome, write, next) ==
     [o EXCEPT !.pc = next, !.outcome = outcome, !.commitWrite = write,
@@ -765,7 +766,7 @@ OwnerCommitInDoubt(t) ==
 OwnerCommitDeadline(t) ==
     /\ own[t].pc = "commitRead"
     /\ own[t].writeMayLand
-    /\ SetOwn(t, CommitEnd(own[t], "InDoubt", "Finished", InDoubtNext(t)))
+    /\ SetOwn(t, CommitEnd(own[t], "InDoubt", "Finished", "abort"))
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
 \* classify_commit_observation on a fresh read of the record.
@@ -785,11 +786,11 @@ OwnerCommitRead(t) ==
               /\ SetOwn(t, IF o.sawPending /\ FixBlindReadBack
                            THEN CommitEnd(o, "Committed", "Finished", "done")
                            ELSE IF o.createMayLand /\ FixBlindReadBack
-                           THEN CommitEnd(o, "InDoubt", "Finished", InDoubtNext(t))
+                           THEN CommitEnd(o, "InDoubt", "Finished", "abort")
                            ELSE KnowFinal(CommitEnd(o, "Lost", "Lost", "abort"), rec[t]))
               /\ UNCHANGED <<msgs, budget>>
          [] st = "Missing" ->
-              SetOwn(t, CommitEnd(o, "InDoubt", "Finished", InDoubtNext(t))) /\ UNCHANGED <<msgs, budget>>
+              SetOwn(t, CommitEnd(o, "InDoubt", "Finished", "abort")) /\ UNCHANGED <<msgs, budget>>
          [] st = "Pending" ->
               /\ SendR(OwnTag(t), t, PendingRec(t), CommittedRec(t))
               /\ SetOwn(t, [o EXCEPT !.pc = "commitWait", !.rep = "none",
@@ -946,7 +947,8 @@ PeerObserve ==
     /\ peer' = [pc |-> "seen", leaf |-> leaf, node |-> node]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, gc, hist, env, rd, hp>>
 
-\* resolve_and_lock in tlocker.rs, for a key that t holds.
+\* resolve_and_lock in tlocker.rs, for a key that t holds, and
+\* remove_membership_writers in node_locking.rs, for the membership lock.
 PeerResolve(t, k) ==
     LET l == peer.leaf
         r == rec[t]
@@ -954,7 +956,11 @@ PeerResolve(t, k) ==
     /\ peer.pc = "seen"
     /\ t \in l.lk[k]
     /\ CASE r.st \in {"Missing", "Pending"} -> PeerWound(t, r)
-         [] r.st = "Committed" -> SendL(Orphan, l, Bump(HelpForward(l, t, k, r.writes)))
+         \* The peer changes the key membership: one CAS resolves every lock of a
+         \* final holder, and removes the holder from the membership lock.
+         [] r.st \in FinalStatuses /\ k = Mem ->
+              SendL(Orphan, l, Bump(WriteBack(l, t, r.writes)))
+         [] r.st = "Committed" /\ k # Mem -> SendL(Orphan, l, Bump(HelpForward(l, t, k, r.writes)))
          \* An abort-side status. The peer removes the lock of its key. It
          \* removes the other key locks if its cache still has the status
          \* (sweep_aborted_holders), and the membership lock only with all key
@@ -1062,19 +1068,26 @@ RdEvict ==
     /\ rd' = [rd EXCEPT !.fst = "none", !.nva = FALSE]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
 
-\* Another task of the instance resolves t. It found no map entry, and it
-\* reads the final record. The insert into the map is a later step, and then the
-\* map can have another entry.
-RdLateRead ==
+\* Another task of the instance resolves t: it finds no map entry, reads the
+\* final record, and inserts its status. Between two of these steps, the map
+\* can get another entry. An earlier miss is the same as a miss after the
+\* record is final, because the map gets no entry before.
+RdLateMiss ==
     /\ LateStatus
     /\ rd.late = "none"
     /\ rd.fst = "none"
+    /\ rec[RT].st \in FinalStatuses
+    /\ rd' = [rd EXCEPT !.late = "missed"]
+    /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
+
+RdLateRead ==
+    /\ rd.late = "missed"
     /\ rec[RT].st \in FinalStatuses
     /\ rd' = [rd EXCEPT !.late = rec[RT].st]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
 
 RdLateInsert ==
-    /\ rd.late # "none"
+    /\ rd.late \in FinalStatuses
     /\ rd' = [Remember(rd, rd.late) EXCEPT !.late = "none"]
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, gc, hist, env, hp>>
 
@@ -1304,7 +1317,7 @@ Next ==
         \/ OwnerReplay(t) \/ OwnerNextPass(t)
         \/ OwnerWriteBack(t) \/ OwnerWriteBackEnd(t)
         \/ RefCreate(t) \/ RefReply(t) \/ RefObserve(t) \/ RefInDoubt(t)
-        \/ \E k \in Keys : PeerResolve(t, k)
+        \/ \E k \in Slots : PeerResolve(t, k)
     \/ \E t \in ClaimTx :
         \/ WorkerRecord(t) \/ WorkerRecordReply(t) \/ WorkerRecordInDoubt(t)
         \/ WorkerOp(t) \/ WorkerGate(t) \/ WorkerGateReply(t) \/ WorkerGateInDoubt(t)
@@ -1321,7 +1334,7 @@ Next ==
     \/ PeerObserve
     \/ \E k \in Keys : OtherWrite(k)
     \/ \E u \in Others : OtherReclaim(u)
-    \/ RdObserve \/ RdEvict \/ RdLateRead \/ RdLateInsert
+    \/ RdObserve \/ RdEvict \/ RdLateMiss \/ RdLateRead \/ RdLateInsert
     \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
     \/ HpObserve \/ HpLearn \/ HpHelp
     \/ GcCheck \/ GcRelease \/ GcReleaseEnd \/ GcReleaseGate \/ GcReleaseGateEnd
@@ -1406,8 +1419,10 @@ NotFinalBeforeStage ==
 
 \* A wound closes the owner between two commit passes.
 NotWoundedInReplay == \A t \in Tx : ~(own[t].pc = "replay" /\ own[t].admission = "closed")
-\* A late status read meets another entry of the final-status cache.
-NotLateStatusDiffers == rd.late \in {"none", rd.fst} \/ rd.fst = "none"
+\* A late status read brings a wound to an entry of the final-status cache that
+\* stays (Remember).
+NotLateBlindWound == ~(rd.fst = "Committed" /\ rd.late = "BlindWounded")
+NotLateWound == ~(rd.fst = "Aborted" /\ rd.late = "Wounded")
 
 \* A read loads again at a fresh barrier, and returns.
 NotReadRetried == ~(rd.pc = "done" /\ rd.req = "fresh")
@@ -1423,7 +1438,7 @@ TypeOK ==
     /\ \A t \in Tx : rec[t].st \in {"Missing", "Pending"} \cup FinalStatuses
     /\ rd.pc \in {"idle", "load", "holder", "writer", "done", "error"}
     /\ rd.fst \in {"none"} \cup FinalStatuses
-    /\ rd.late \in {"none"} \cup FinalStatuses
+    /\ rd.late \in {"none", "missed"} \cup FinalStatuses
     /\ rd.req \in {"any", "fresh"}
     /\ {rd.w, rd.v, rd.lw} \subseteq Tx \cup Others \cup {NoWriter}
     /\ hp.pc \in {"idle", "seen", "error"}

@@ -234,11 +234,12 @@ O == /\ (OW.pc \in Lock1 \cup {"init", "locked", "replay"} =>
             OW.commitWrite = "InFlight" /\ OW.outcome = "none" /\ OW.trans = "none")
      /\ (OW.pc \in {"wb", "wbWait"} =>
             OW.outcome = "Committed" /\ hist[T].committed /\ OW.trans = "none")
-     /\ (OW.pc = "abort" => OW.trans = "none" /\ OW.commitWrite \in {"NotStarted", "Lost"})
+     /\ (OW.pc = "abort" => OW.trans = "none")
      /\ (OW.pc \in {"commitWait", "commitRead"} => OW.commitCreate \/ OW.sawPending)
      /\ (OW.trans # "none" => OW.pc \in AbortPCs)
      /\ (OW.trans = "PreserveCommit" => OW.pc = "done")
-     /\ (OW.trans # "none" => OW.commitWrite \in {"NotStarted", "Lost"})
+     /\ (OW.pc \in {"abort"} \cup AbortPCs /\ OW.commitWrite = "Finished" =>
+            OW.outcome = "InDoubt" \/ OW.pc = "done")
      /\ (OW.pc \in {"abortStep", "abortWait"} => OW.trans \notin {"none", "PreserveCommit"})
      /\ (OW.commitWrite = "InFlight" => OW.pc \in {"commitWait", "commitRead"})
      /\ (OW.outcome = "Lost" => OW.commitWrite = "Lost")
@@ -288,6 +289,15 @@ Q == /\ (OW.commitWrite = "Finished" => OW.outcome \in {"Committed", "InDoubt"})
      \* ADR-111: after the commit write starts, the record never becomes Pending
      \* again, so a late set_if of the commit cannot land after an abort.
      /\ (OW.commitWrite = "Lost" => rec[T].st # "Pending")
+     \* The same for a wound that the owner saw during the commit write. It
+     \* replaced the pending record, so the commit did not land before.
+     /\ (OW.commitWrite # "NotStarted" /\ OW.recSt = "Wounded" =>
+            ~hist[T].committed /\ hist[T].abortSide /\ rec[T].st # "Pending")
+     /\ (OW.trans = "Acknowledge" /\ OW.commitWrite = "Finished" => rec[T].st # "Pending")
+     \* A seen wound closes admission, and only the owner replaces it.
+     /\ (OW.recSt = "Wounded" =>
+            /\ OW.admission = "closed"
+            /\ OW.trans # "Acknowledge" => rec[T].st = "Wounded")
      \* A lost commit with a create that can land reads back a wound that stays
      \* pinned (ADR-059, ADR-080), so the create never lands.
      /\ (OW.commitWrite = "Lost" /\ OW.createMayLand =>
@@ -369,6 +379,7 @@ A_GcRead == GcRead(T)
 A_GcReadPinned == GcReadPinned(T)
 A_PeerResolveW == PeerResolve(T, WKey)
 A_PeerResolveL == PeerResolve(T, LKey)
+A_PeerResolveM == PeerResolve(T, Mem)
 A_PeerObserve == PeerObserve
 A_OtherWrite == \E k \in Keys : OtherWrite(k)
 A_GcCheck == GcCheck
@@ -383,13 +394,13 @@ A_Disabled ==
     \/ OwnerStage(T) \/ OwnerStageMerged(T)
     \/ PreClose(T) \/ PreStep(T) \/ PreEnd(T)
     \/ \E u \in Others : OtherReclaim(u)
-    \/ RdObserve \/ RdEvict \/ RdLateRead \/ RdLateInsert
+    \/ RdObserve \/ RdEvict \/ RdLateMiss \/ RdLateRead \/ RdLateInsert
     \/ RdStart \/ RdLoad \/ RdHolder \/ RdWriter
     \/ HpObserve \/ HpLearn \/ HpHelp
 
 \* The step operators cover Next: TLC checks this action property on the
 \* slice, so that a new action of Next without a step operator fails.
-Steps == A_LandLeaf \/ A_LandCommitted \/ A_LandAborted \/ A_LandWound \/ A_LandPending \/ A_LandDelete \/ A_OwnerStart \/ A_OwnerLockReply \/ A_OwnerLockInDoubt \/ A_OwnerReload \/ A_OwnerFenceEnd \/ A_OwnerGiveUp \/ A_OwnerCommit \/ A_OwnerCommitReply \/ A_OwnerCommitInDoubt \/ A_OwnerCommitDeadline \/ A_OwnerCommitRead \/ A_OwnerReplay \/ A_OwnerNextPass \/ A_OwnerWriteBack \/ A_OwnerWriteBackEnd \/ A_OwnerClose \/ A_OwnerAbortStep \/ A_OwnerAbortEnd \/ A_RefCreate \/ A_RefReply \/ A_RefObserve \/ A_RefInDoubt \/ A_GcRead \/ A_GcReadPinned \/ A_PeerResolveW \/ A_PeerResolveL \/ A_PeerObserve \/ A_OtherWrite \/ A_GcCheck \/ A_GcRelease \/ A_GcReleaseEnd \/ A_GcReleaseGate \/ A_GcReleaseGateEnd \/ A_GcDelete \/ A_Disabled
+Steps == A_LandLeaf \/ A_LandCommitted \/ A_LandAborted \/ A_LandWound \/ A_LandPending \/ A_LandDelete \/ A_OwnerStart \/ A_OwnerLockReply \/ A_OwnerLockInDoubt \/ A_OwnerReload \/ A_OwnerFenceEnd \/ A_OwnerGiveUp \/ A_OwnerCommit \/ A_OwnerCommitReply \/ A_OwnerCommitInDoubt \/ A_OwnerCommitDeadline \/ A_OwnerCommitRead \/ A_OwnerReplay \/ A_OwnerNextPass \/ A_OwnerWriteBack \/ A_OwnerWriteBackEnd \/ A_OwnerClose \/ A_OwnerAbortStep \/ A_OwnerAbortEnd \/ A_RefCreate \/ A_RefReply \/ A_RefObserve \/ A_RefInDoubt \/ A_GcRead \/ A_GcReadPinned \/ A_PeerResolveW \/ A_PeerResolveL \/ A_PeerResolveM \/ A_PeerObserve \/ A_OtherWrite \/ A_GcCheck \/ A_GcRelease \/ A_GcReleaseEnd \/ A_GcReleaseGate \/ A_GcReleaseGateEnd \/ A_GcDelete \/ A_Disabled
 StepsCoverNext == [][Steps]_vars
 
 -----------------------------------------------------------------------------
