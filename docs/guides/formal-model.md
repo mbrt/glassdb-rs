@@ -34,7 +34,7 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of each run, with the
 counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 12 minutes on 4 cores. The configs with a
+The full suite takes about 8 minutes on 4 cores. The configs with a
 `\* slow:` line start first.
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
@@ -169,6 +169,11 @@ observation of an idle peer, or a CAS from a state that never returns.
 resets this data. `spec/apalache/RecordLemmas.tla` has its own `View`, which
 resets less, because the lemmas read more. A config with the line `VIEW View`
 makes TLC take two states with the same view as one state.
+
+With `MaxMsgs`, most states of a search are at the limit: the run cannot send a
+mutation any more. In such a state, only the landing of the mutations in flight
+and the end of a commit can change what a property reads. So the view resets the
+rest (`Spent` in `RecordView.tla`).
 
 A view is exact if all states with the same view have the same next views. If
 a view is not exact, TLC can miss states, and then a check passes for nothing.

@@ -20,8 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Check the models with TLC, and then the inductive proofs with Apalache.
-  formal:
+  # Check the models with TLC.
+  bounded:
     runs-on: ubuntu-latest
     steps:
 
@@ -38,17 +38,34 @@ jobs:
       timeout-minutes: 45
       run: make test-formal
 
-    # A failure of TLC does not hide a failure of the proofs.
-    - name: Inductive proofs
-      if: ${{ !cancelled() }}
-      timeout-minutes: 30
-      run: make test-formal-proof
-
-    - name: Upload the output of TLC and Apalache
+    - name: Upload the output of TLC
       if: failure()
       uses: actions/upload-artifact@v4
       with:
-        name: formal-output
-        path: |
-          target/tla/*.out
-          target/apalache/runs/*/*/out.txt
+        name: tlc-output
+        path: target/tla/*.out
+
+  # Check the inductive proofs with Apalache.
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 21
+
+    - name: Inductive proofs
+      timeout-minutes: 30
+      run: make test-formal-proof
+
+    - name: Upload the output of Apalache
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: apalache-output
+        path: target/apalache/runs/*/*/out.txt

@@ -316,10 +316,11 @@ Top(m) == m.copy = Copies(Content(m))
 \* never repeats (FixNodeSeq, FixClaimSeq). From an orphan, it has no effect at
 \* all.
 \* @type: ($msg) => Bool;
-NoEffect(m) ==
-    /\ m.from = Orphan
-    /\ \/ m.obj = "leaf" /\ m.lexp.seq # leaf.seq
-       \/ m.obj = "node" /\ m.nexp.seq # node.seq
+ExpectsOld(m) ==
+    \/ m.obj = "leaf" /\ m.lexp.seq # leaf.seq
+    \/ m.obj = "node" /\ m.nexp.seq # node.seq
+\* @type: ($msg) => Bool;
+NoEffect(m) == m.from = Orphan /\ ExpectsOld(m)
 \* The mutations that count for MaxInFlight. Two copies of a CAS on one leaf or
 \* node state act as one, because the first one that applies makes the other one
 \* old.
