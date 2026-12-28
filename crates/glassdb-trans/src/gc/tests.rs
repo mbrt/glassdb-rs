@@ -4767,7 +4767,7 @@ async fn a_pending_copy_identity_keeps_committed_records_with_writes() {
     ctx.tx_records.set(&pending).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();
     ctx.registry
-        .change(&db, |registry| Some(registry.with(copy)))
+        .change(&db, |registry| registry.add(copy))
         .await
         .unwrap();
 
@@ -4818,7 +4818,7 @@ async fn gc_keeps_the_records_of_a_listed_backup() {
     ctx.tx_records.set(&aborted_copy).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();
     ctx.registry
-        .change(&db, |registry| Some(registry.with(copy)))
+        .change(&db, |registry| registry.add(copy))
         .await
         .unwrap();
 
@@ -4832,7 +4832,7 @@ async fn gc_keeps_the_records_of_a_listed_backup() {
 
     // The instant of a later backup removes the ended backup.
     ctx.registry
-        .change(&db, |registry| Some(registry.without(|id| *id == copy)))
+        .change(&db, |registry| registry.remove(|id| *id == copy))
         .await
         .unwrap();
     for id in [instant, copy] {

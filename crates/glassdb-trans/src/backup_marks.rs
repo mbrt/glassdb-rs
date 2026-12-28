@@ -6,8 +6,9 @@
 //!
 //! - A locked commit that locked a marked object reads the status after its
 //!   last lock. A committed instant identity puts it after the instant.
-//! - A direct commit lands on a marked leaf only after it knows that the
-//!   instant identity committed.
+//! - A direct commit lands on a marked leaf before the instant only with a
+//!   permit of a backup participant (ADR-132), and else only after it knows that
+//!   the instant identity committed.
 //! - A change of a value on a marked object after the instant creates the
 //!   instant body of the object, and its CAS names the body in the mark.
 
@@ -18,8 +19,9 @@ use glassdb_concurr::{RetrySchedule, probe, rt};
 use glassdb_data::{CollectionAddress, DbPrefix, InstantObject, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    BackupMark, BackupRegistryStore, CollectionRecord, InstantBody, InstantBodyStore,
-    LeafObservation, Node, NodeLocks, NodeStore, Requirement, StorageError, Timeline,
+    BackupMark, BackupRegistry, BackupRegistryStore, CollectionRecord, InstantBody,
+    InstantBodyStore, LeafObservation, Node, NodeLocks, NodeStore, Requirement, StorageError,
+    Timeline,
 };
 
 use crate::error::TransError;
@@ -151,15 +153,40 @@ impl BackupMarks {
     /// identity `copy`: the registry lists the backup from before its first
     /// mark until the instant of a later backup replaces its marks.
     pub(crate) async fn listed(&self, copy: &TxId) -> Result<bool, TransError> {
+        Ok(self.read_registry().await?.lists(copy))
+    }
+
+    /// Reports whether a backup participant can join the instant identity of
+    /// `ids` (ADR-132).
+    pub(crate) async fn accepts_participants(&self, ids: &MarkIds) -> Result<bool, TransError> {
+        Ok(self.read_registry().await?.is_open(&ids.copy, &ids.instant))
+    }
+
+    /// Adds the backup participant `participant` to the instant identity of
+    /// `ids`. Returns `false` if the backup accepts no participant for it. The
+    /// participant can be listed after an error.
+    pub(crate) async fn add_participant(
+        &self,
+        ids: &MarkIds,
+        participant: TxId,
+    ) -> Result<bool, TransError> {
+        let registry = self
+            .registry
+            .change(&self.db_prefix, |registry| {
+                registry.join(&ids.copy, &ids.instant, participant)
+            })
+            .await?;
+        Ok(registry.is_open(&ids.copy, &ids.instant))
+    }
+
+    async fn read_registry(&self) -> Result<BackupRegistry, TransError> {
         // Barrier: fresh state. The registry lists a backup before its first
         // mark, and a stale state can miss the entry.
         let requirement = Requirement::after(self.timeline.currentness_barrier());
         // The box hides the type of the registry read. Without it, the futures
         // of a commit nest too deep for the compiler to prove that they are
         // `Send`.
-        let registry =
-            futures::FutureExt::boxed(self.registry.read(&self.db_prefix, requirement)).await?;
-        Ok(registry.lists(copy))
+        Ok(futures::FutureExt::boxed(self.registry.read(&self.db_prefix, requirement)).await?)
     }
 
     /// Returns the state of the mark `ids`. It reads at a fresh barrier the
@@ -750,7 +777,7 @@ mod tests {
     async fn list(ctx: &Ctx, copy: TxId) {
         ctx.registry
             .change(&DbPrefix::try_from("db").unwrap(), |registry| {
-                Some(registry.with(copy))
+                registry.add(copy);
             })
             .await
             .unwrap();

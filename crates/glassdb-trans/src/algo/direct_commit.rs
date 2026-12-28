@@ -11,7 +11,8 @@ use glassdb_storage::{
 
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
-use crate::backup_marks::MarkState;
+use crate::backup_marks::{KnownSide, MarkIds, MarkState};
+use crate::backup_participants::{BackupParticipants, DirectPermit};
 use crate::error::TransError;
 use crate::gc::GcHints;
 use crate::key_state_resolver::HolderResolution;
@@ -68,6 +69,7 @@ pub(super) struct DirectCommit {
     inline_policy: InlinePolicy,
     structural_hints: StructuralHintSink,
     gc_hints: GcHints,
+    participants: BackupParticipants,
     counters: Arc<DirectCommitCounters>,
 }
 
@@ -79,6 +81,7 @@ impl DirectCommit {
         inline_policy: InlinePolicy,
         structural_hints: StructuralHintSink,
         gc_hints: GcHints,
+        participants: BackupParticipants,
     ) -> Self {
         DirectCommit {
             router,
@@ -86,6 +89,7 @@ impl DirectCommit {
             inline_policy,
             structural_hints,
             gc_hints,
+            participants,
             counters: Arc::new(DirectCommitCounters::default()),
         }
     }
@@ -142,6 +146,7 @@ impl DirectCommit {
                 member.clone(),
                 self.inline_policy,
                 self.structural_hints.clone(),
+                self.participants.clone(),
             );
             // `route_member` found the leaf in the same cache, so a missing
             // leaf here is a later read, for example after a reclamation. The
@@ -250,6 +255,10 @@ struct DirectCommitOperation {
     /// Once any exact output marker is observed, the leaf CAS atomically proves
     /// the whole member landed even if a later planned change or CAS replaces it.
     landed_proven: AtomicBool,
+    participants: BackupParticipants,
+    /// Lets the member land on a leaf that a backup marked, before the backup
+    /// instant (ADR-132).
+    permit: Mutex<Option<DirectPermit>>,
 }
 
 impl DirectCommitOperation {
@@ -259,6 +268,7 @@ impl DirectCommitOperation {
         member: DirectMember,
         inline: InlinePolicy,
         structural_hints: StructuralHintSink,
+        participants: BackupParticipants,
     ) -> Self {
         Self {
             id,
@@ -268,6 +278,8 @@ impl DirectCommitOperation {
             structural_hints,
             staged_over: Mutex::new(None),
             landed_proven: AtomicBool::new(false),
+            participants,
+            permit: Mutex::new(None),
         }
     }
 
@@ -328,10 +340,12 @@ impl DirectCommitOperation {
             return Ok(true);
         }
         // A direct commit has no record that keeps a backup side. So on a
-        // marked leaf, it commits only after the backup instant, and else it
-        // takes the locked commit (ADR-126). The draft drops a mark that has
-        // ended.
-        if let Some((_, MarkState::Unknown)) = ctx.marks.prune_leaf(draft.locks_mut()) {
+        // marked leaf, it needs a permit until it knows that the instant
+        // committed, and else it takes the locked commit (ADR-132). The draft
+        // drops a mark that has ended.
+        if let Some((ids, MarkState::Unknown)) = ctx.marks.prune_leaf(draft.locks_mut())
+            && !self.hold_permit(&ids)
+        {
             return Ok(true);
         }
         Ok(reconciler
@@ -343,6 +357,26 @@ impl DirectCommitOperation {
             )
             .await?
             .is_some())
+    }
+
+    /// Reports whether the member holds a permit for the mark `ids`, and gets
+    /// one if it can.
+    fn hold_permit(&self, ids: &MarkIds) -> bool {
+        let mut permit = self.permit.lock().unwrap();
+        if permit
+            .as_ref()
+            .is_some_and(|permit| *permit.instant() == ids.instant)
+        {
+            return true;
+        }
+        let next = self.participants.permit(ids, &self.leaf_path);
+        let held = next.is_some();
+        // A round plans only on a leaf that fences its earlier CASes, so the
+        // permit of an earlier mark can end (ADR-105).
+        if let Some(previous) = std::mem::replace(&mut *permit, next) {
+            previous.settle();
+        }
+        held
     }
 
     /// Produces the ordinary policy decision after an in-doubt CAS, if any, has
@@ -616,6 +650,16 @@ impl MemberPolicy for DirectCommitOperation {
         false
     }
 
+    fn backup_side(&self) -> KnownSide {
+        // The backup instant comes after the end of the permit.
+        match self.permit.lock().unwrap().as_ref() {
+            Some(_) => KnownSide::Known {
+                after_instant: None,
+            },
+            None => KnownSide::Unknown,
+        }
+    }
+
     fn exhausted_outcome(&self, in_doubt: bool) -> MemberOutcome {
         self.known_or(in_doubt, MemberOutcome::Moved)
     }
@@ -663,6 +707,14 @@ impl LeafOperation for DirectCommitOperation {
     }
 
     fn complete(&self, outcome: Option<CoordinatedOutcome>) -> Result<Self::Output, TransError> {
+        // The CAS of an in-doubt outcome can still land, and so can the CAS of
+        // a round that the shutdown of the coordinator stopped.
+        let definitive = outcome
+            .as_ref()
+            .is_some_and(|outcome| !matches!(outcome.outcome, MemberOutcome::InDoubt(_)));
+        if definitive && let Some(permit) = self.permit.lock().unwrap().take() {
+            permit.settle();
+        }
         match outcome {
             Some(CoordinatedOutcome {
                 outcome: MemberOutcome::Landed,

@@ -18,7 +18,7 @@ use glassdb_concurr::{Tape, rt};
 use glassdb_storage::{InlinePolicy, NodeSizePolicy};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Database, Error, PersistentCacheConfig, ProtocolTiming};
+use crate::{Database, DatabaseBuilder, Error, PersistentCacheConfig, ProtocolTiming};
 
 use self::client::{ClientProgress, ClientRunner};
 use self::nemesis::{FaultTransports, NemesisRunner};
@@ -32,7 +32,7 @@ pub use self::scheduling::{
 use super::slow_backend;
 use super::{CLIENT_COUNT, CLIENTS_PER_INSTANCE, MAX_INSTANCES, MediaFaultProfile, SimMedia};
 
-const DB_NAME: &str = "fuzz";
+pub(super) const DB_NAME: &str = "fuzz";
 const SLOW_MUTATION_SEED: u64 = 0x510A_7E00_5EED_BA5E;
 const CACHE_CAPACITY_BYTES: u64 = 2 * 1024 * 1024;
 const CACHE_MEDIA_SEED: u64 = 0xCA43_5EED_D15C_0048;
@@ -165,6 +165,18 @@ pub(crate) async fn open_det_db(
     inline_policy: InlinePolicy,
     caches: SimCaches,
 ) -> Result<Database, Error> {
+    det_db_builder(backend, node_size_policy, inline_policy, caches)
+        .open()
+        .await
+}
+
+/// Returns the builder of [`open_det_db`], for a workload that sets more options.
+pub(super) fn det_db_builder(
+    backend: &Arc<dyn Backend>,
+    node_size_policy: NodeSizePolicy,
+    inline_policy: InlinePolicy,
+    caches: SimCaches,
+) -> DatabaseBuilder {
     let builder = Database::builder(DB_NAME, backend.clone())
         .node_size_policy(node_size_policy)
         .inline_policy(inline_policy)
@@ -173,7 +185,7 @@ pub(crate) async fn open_det_db(
         Some(bytes) => builder.cache_size(bytes),
         None => builder,
     };
-    let builder = if let Some(media) = caches.media {
+    if let Some(media) = caches.media {
         builder.simulated_persistent_cache(
             PersistentCacheConfig {
                 directory: PathBuf::from("simulated-fuzz-cache"),
@@ -185,8 +197,7 @@ pub(crate) async fn open_det_db(
         )
     } else {
         builder
-    };
-    builder.open().await
+    }
 }
 /// Deinterleaves a fault tape into `N` independent byte streams (byte `i` goes to
 /// stream `i % N`). The streams are disjoint, so one byte of the tape sets

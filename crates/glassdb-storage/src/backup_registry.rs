@@ -1,6 +1,6 @@
 //! Typed persistence for the backup registry of a database (ADR-122).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use glassdb_data::{DbPrefix, ObjectPath, TxId};
@@ -10,56 +10,107 @@ use prost::Message;
 use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, Observation, TypedCachedStore};
 use crate::error::StorageError;
 use crate::timeline::Requirement;
-use crate::wire_id::decode_id;
+use crate::wire_id::{decode_id, decode_optional_id};
 
-/// The copy identities of the backups of one database whose marks can exist
-/// (ADR-126).
+/// The backups of one database whose marks can exist, by their copy
+/// identities, with the backup participants of each one (ADR-126, ADR-132).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackupRegistry {
-    copy_identities: BTreeSet<TxId>,
+    backups: BTreeMap<TxId, ListedBackup>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ListedBackup {
+    /// The instant identity that participants can join.
+    open_instant: Option<TxId>,
+    /// The participants of the last instant identity that was open.
+    participants: BTreeSet<TxId>,
 }
 
 impl BackupRegistry {
     /// Returns the listed copy identities.
     pub fn copy_identities(&self) -> impl Iterator<Item = &TxId> {
-        self.copy_identities.iter()
+        self.backups.keys()
     }
 
     /// Returns whether the registry lists the copy identity `copy`.
     pub fn lists(&self, copy: &TxId) -> bool {
-        self.copy_identities.contains(copy)
+        self.backups.contains_key(copy)
     }
 
-    /// Returns whether the registry lists no copy identity.
-    pub fn is_empty(&self) -> bool {
-        self.copy_identities.is_empty()
+    /// Lists the copy identity `copy`.
+    pub fn add(&mut self, copy: TxId) {
+        self.backups.entry(copy).or_default();
     }
 
-    /// Returns the registry with `id` added.
-    pub fn with(&self, id: TxId) -> Self {
-        let mut copy_identities = self.copy_identities.clone();
-        copy_identities.insert(id);
-        Self { copy_identities }
+    /// Removes the copy identities that `select` selects.
+    pub fn remove(&mut self, select: impl Fn(&TxId) -> bool) {
+        self.backups.retain(|copy, _| !select(copy));
     }
 
-    /// Returns the registry without the identities that `remove` selects.
-    pub fn without(&self, remove: impl Fn(&TxId) -> bool) -> Self {
-        Self {
-            copy_identities: self
-                .copy_identities
-                .iter()
-                .filter(|id| !remove(id))
-                .copied()
-                .collect(),
+    /// Returns whether participants can join the instant identity `instant` of
+    /// the backup of `copy`.
+    pub fn is_open(&self, copy: &TxId, instant: &TxId) -> bool {
+        self.backups
+            .get(copy)
+            .is_some_and(|backup| backup.open_instant.as_ref() == Some(instant))
+    }
+
+    /// Returns the participants of the last instant identity of the backup of
+    /// `copy` that was open.
+    pub fn participants(&self, copy: &TxId) -> impl Iterator<Item = &TxId> {
+        self.backups
+            .get(copy)
+            .into_iter()
+            .flat_map(|backup| &backup.participants)
+    }
+
+    /// Lets participants join `instant` of the backup of `copy`, and drops the
+    /// participants of its last instant identity. Does nothing if `instant` is
+    /// already open or the backup is not listed.
+    pub fn open(&mut self, copy: &TxId, instant: TxId) {
+        if let Some(backup) = self.backups.get_mut(copy)
+            && backup.open_instant != Some(instant)
+        {
+            *backup = ListedBackup {
+                open_instant: Some(instant),
+                participants: BTreeSet::new(),
+            };
         }
     }
 
+    /// Lets no further participant join the backup of `copy`. Its participants
+    /// stay listed.
+    pub fn close(&mut self, copy: &TxId) {
+        if let Some(backup) = self.backups.get_mut(copy) {
+            backup.open_instant = None;
+        }
+    }
+
+    /// Adds `participant` to the backup of `copy` if `instant` is open.
+    pub fn join(&mut self, copy: &TxId, instant: &TxId, participant: TxId) {
+        if let Some(backup) = self.backups.get_mut(copy)
+            && backup.open_instant.as_ref() == Some(instant)
+        {
+            backup.participants.insert(participant);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.backups.is_empty()
+    }
+
     fn encode(&self) -> Vec<u8> {
+        let bytes = |id: &TxId| id.as_bytes().to_vec();
         pb::BackupRegistry {
-            copy_identities: self
-                .copy_identities
+            backups: self
+                .backups
                 .iter()
-                .map(|id| id.as_bytes().to_vec())
+                .map(|(copy, backup)| pb::ListedBackup {
+                    copy_identity: bytes(copy),
+                    open_instant: backup.open_instant.as_ref().map(bytes).unwrap_or_default(),
+                    participants: backup.participants.iter().map(bytes).collect(),
+                })
                 .collect(),
         }
         .encode_to_vec()
@@ -68,12 +119,30 @@ impl BackupRegistry {
     fn decode(body: &[u8]) -> Result<Self, StorageError> {
         let raw = pb::BackupRegistry::decode(body)
             .map_err(|e| StorageError::with_source("unmarshalling the backup registry", e))?;
-        let copy_identities = raw
-            .copy_identities
-            .iter()
-            .map(|id| decode_id(id, "backup registry has an invalid copy identity"))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { copy_identities })
+        let mut backups = BTreeMap::new();
+        for backup in &raw.backups {
+            let copy = decode_id(
+                &backup.copy_identity,
+                "backup registry has an invalid copy identity",
+            )?;
+            let open_instant = decode_optional_id(
+                &backup.open_instant,
+                "backup registry has an invalid instant identity",
+            )?;
+            let participants = backup
+                .participants
+                .iter()
+                .map(|id| decode_id(id, "backup registry has an invalid participant"))
+                .collect::<Result<_, _>>()?;
+            backups.insert(
+                copy,
+                ListedBackup {
+                    open_instant,
+                    participants,
+                },
+            );
+        }
+        Ok(Self { backups })
     }
 }
 
@@ -91,7 +160,14 @@ impl Codec for BackupRegistry {
 
     fn size(value: &Self::Value) -> usize {
         std::mem::size_of::<Self::Value>()
-            + value.copy_identities.len() * std::mem::size_of::<TxId>()
+            + value
+                .backups
+                .values()
+                .map(|backup| {
+                    std::mem::size_of::<(TxId, ListedBackup)>()
+                        + backup.participants.len() * std::mem::size_of::<TxId>()
+                })
+                .sum::<usize>()
     }
 
     fn accepts(path: &ObjectPath) -> bool {
@@ -134,15 +210,14 @@ impl BackupRegistryStore {
             .unwrap_or_default())
     }
 
-    /// Replaces the registry with the result of `change` on its current
-    /// state, until a write lands. `change` returns `None` when the registry
-    /// already has the wanted state. An in-doubt write is an error: the
-    /// caller decides whether its effect can stay.
+    /// Applies `change` to the current registry, until a write lands or `change`
+    /// has no effect. Returns the resulting registry. An in-doubt write is an
+    /// error: the caller decides whether its effect can stay.
     pub async fn change(
         &self,
         db_prefix: &DbPrefix,
-        change: impl Fn(&BackupRegistry) -> Option<BackupRegistry>,
-    ) -> Result<(), StorageError> {
+        change: impl Fn(&mut BackupRegistry),
+    ) -> Result<BackupRegistry, StorageError> {
         loop {
             // Barrier: fresh state (any instance can change the registry, so
             // a write from a cached state can lose for nothing).
@@ -155,11 +230,10 @@ impl BackupRegistryStore {
                 .value()
                 .map(|registry| (**registry).clone())
                 .unwrap_or_default();
-            let Some(next) = change(&current) else {
-                return Ok(());
-            };
-            if self.write(&observed, next).await? {
-                return Ok(());
+            let mut next = current.clone();
+            change(&mut next);
+            if next == current || self.write(&observed, next.clone()).await? {
+                return Ok(next);
             }
         }
     }
@@ -199,20 +273,20 @@ impl BackupRegistryStore {
 
 #[cfg(test)]
 mod tests {
+    use glassdb_backend::Backend;
     use glassdb_backend::memory::MemoryBackend;
+    use glassdb_backend::middleware::RecordingBackend;
     use glassdb_concurr::rt::WallTime;
 
     use super::*;
     use crate::Timeline;
 
     fn store() -> BackupRegistryStore {
-        let objects = CachedStore::new(
-            Arc::new(MemoryBackend::new()),
-            1 << 20,
-            Timeline::new(),
-            None,
-        );
-        BackupRegistryStore::new(objects)
+        store_over(Arc::new(MemoryBackend::new()))
+    }
+
+    fn store_over(backend: Arc<dyn Backend>) -> BackupRegistryStore {
+        BackupRegistryStore::new(CachedStore::new(backend, 1 << 20, Timeline::new(), None))
     }
 
     fn id(n: u64) -> TxId {
@@ -223,13 +297,85 @@ mod tests {
         DbPrefix::try_from("db").unwrap()
     }
 
+    /// Returns `registry` after `change`.
+    fn after(registry: &BackupRegistry, change: impl Fn(&mut BackupRegistry)) -> BackupRegistry {
+        let mut next = registry.clone();
+        change(&mut next);
+        next
+    }
+
     #[test]
     fn registry_round_trips() {
-        let registry = BackupRegistry::default().with(id(2)).with(id(1));
+        let mut registry = BackupRegistry::default();
+        registry.add(id(2));
+        registry.add(id(1));
         assert_eq!(
             BackupRegistry::decode(&registry.encode()).unwrap(),
             registry
         );
+    }
+
+    #[test]
+    fn participants_round_trip() {
+        let (copy, instant) = (id(1), id(2));
+        let mut open = BackupRegistry::default();
+        open.add(copy);
+        open.open(&copy, instant);
+        open.join(&copy, &instant, id(3));
+        let closed = after(&open, |registry| registry.close(&copy));
+        assert_ne!(open, closed);
+        for registry in [open, closed] {
+            assert_eq!(registry.participants(&copy).count(), 1);
+            assert_eq!(
+                BackupRegistry::decode(&registry.encode()).unwrap(),
+                registry
+            );
+        }
+    }
+
+    #[test]
+    fn participants_join_only_the_open_instant() {
+        let (copy, first, second) = (id(1), id(2), id(3));
+        let (participant, late) = (id(4), id(5));
+        let listed = after(&BackupRegistry::default(), |r| r.add(copy));
+        assert_eq!(
+            after(&listed, |r| r.join(&copy, &first, participant)),
+            listed
+        );
+
+        let joined = after(&listed, |r| {
+            r.open(&copy, first);
+            r.join(&copy, &first, participant);
+        });
+        assert!(joined.is_open(&copy, &first));
+        assert!(joined.participants(&copy).eq([&participant]));
+        // Each change is idempotent, so a caller can repeat it when it is in
+        // doubt.
+        assert_eq!(after(&joined, |r| r.add(copy)), joined);
+        assert_eq!(after(&joined, |r| r.open(&copy, first)), joined);
+        assert_eq!(
+            after(&joined, |r| r.join(&copy, &first, participant)),
+            joined
+        );
+
+        let closed = after(&joined, |r| r.close(&copy));
+        assert!(!closed.is_open(&copy, &first));
+        assert!(closed.participants(&copy).eq([&participant]));
+        assert_eq!(after(&closed, |r| r.close(&copy)), closed);
+        assert_eq!(after(&closed, |r| r.join(&copy, &first, late)), closed);
+
+        let next = after(&closed, |r| r.open(&copy, second));
+        assert!(next.is_open(&copy, &second));
+        assert_eq!(next.participants(&copy).count(), 0);
+        assert_eq!(after(&next, |r| r.join(&copy, &first, late)), next);
+        let rejoined = after(&next, |r| r.join(&copy, &second, late));
+        assert!(rejoined.participants(&copy).eq([&late]));
+    }
+
+    #[test]
+    fn participants_need_a_listed_backup() {
+        let empty = BackupRegistry::default();
+        assert_eq!(after(&empty, |r| r.open(&id(1), id(2))), empty);
     }
 
     #[tokio::test]
@@ -240,11 +386,11 @@ mod tests {
 
         let (a, b) = (id(1), id(2));
         store
-            .change(&db(), |registry| Some(registry.with(a)))
+            .change(&db(), |registry| registry.add(a))
             .await
             .unwrap();
         store
-            .change(&db(), |registry| Some(registry.with(b)))
+            .change(&db(), |registry| registry.add(b))
             .await
             .unwrap();
         let listed: Vec<TxId> = store
@@ -257,13 +403,35 @@ mod tests {
         assert_eq!(listed.len(), 2);
 
         store
-            .change(&db(), |registry| Some(registry.without(|id| *id == a)))
+            .change(&db(), |registry| registry.remove(|id| *id == a))
             .await
             .unwrap();
         store
-            .change(&db(), |registry| Some(registry.without(|id| *id == b)))
+            .change(&db(), |registry| registry.remove(|id| *id == b))
             .await
             .unwrap();
         assert!(store.read(&db(), any).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_change_without_effect_writes_nothing() {
+        let recording = Arc::new(RecordingBackend::new(Arc::new(MemoryBackend::new())));
+        let log = recording.log();
+        let store = store_over(recording);
+        let writes = || {
+            let ops = log.lock().unwrap();
+            ops.iter().filter(|op| !op.op.starts_with("read")).count()
+        };
+
+        let (db, copy) = (db(), id(1));
+        let absent = store.change(&db, |registry| registry.close(&copy));
+        assert_eq!(absent.await.unwrap(), BackupRegistry::default());
+        assert_eq!(writes(), 0);
+
+        for _ in 0..2 {
+            let listed = store.change(&db, |registry| registry.add(copy));
+            assert!(listed.await.unwrap().lists(&copy));
+            assert_eq!(writes(), 1);
+        }
     }
 }

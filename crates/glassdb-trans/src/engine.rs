@@ -19,6 +19,7 @@ use crate::access::AccessSet;
 use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
+use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
@@ -754,6 +755,16 @@ impl DormantEngine {
             monitor.clone(),
             timeline.clone(),
         );
+        let background_weak = managed_retirement.then_some(background_weak);
+        let participants = BackupParticipants::new(
+            marks.clone(),
+            coord.clone(),
+            monitor.clone(),
+            timeline.clone(),
+            background_weak.clone(),
+            retry.contention,
+            parallelism.transaction_leaf,
+        );
         let algo = Algo::new(
             validator,
             timeline,
@@ -763,7 +774,7 @@ impl DormantEngine {
             monitor.clone(),
             collection_commit,
             gc_hints,
-            managed_retirement.then_some(background_weak),
+            background_weak,
             router,
             node_size_policy,
             collection_reservation_limit,
@@ -772,6 +783,7 @@ impl DormantEngine {
             restructurer.landed_splits(),
             marker,
             marks,
+            participants,
         );
         let engine = Engine {
             backend,

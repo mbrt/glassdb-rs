@@ -428,7 +428,7 @@ async fn a_split_that_only_reclaims_tombstones_keeps_the_instant_body() {
     let copy = TxId::with_priority(4, b"backup-copy");
     BackupRegistryStore::new(s.objects.clone())
         .change(&db_prefix("db"), |registry| {
-            (!registry.lists(&copy)).then(|| registry.with(copy))
+            registry.add(copy);
         })
         .await
         .unwrap();

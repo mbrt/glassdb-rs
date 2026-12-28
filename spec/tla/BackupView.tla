@@ -7,7 +7,8 @@
 (* repeats. A revision that a writer created a body from holds only        *)
 (* whether it is the current one, because a CAS from an old one fails. A   *)
 (* loaded revision that is old matters only without FixBodySequence: then  *)
-(* a body from it can get the path that a mark names later.                *)
+(* a body from it can get the path that a mark names later. The CAS in    *)
+(* flight of a participant holds only whether it can still land.           *)
 (***************************************************************************)
 EXTENDS BackupInstant
 
@@ -37,12 +38,19 @@ ViewLoaded(t, l) ==
     ELSE IF FixBodySequence \/ v.seq = 0 \/ BodiesOf(l) # {} \/ ~NotCopied(l) THEN old
     ELSE [state |-> "old", body |-> v.body]
 
+\* After the instant, only a direct transaction that can still commit uses its
+\* participant.
+ViewPart(t) ==
+    IF bstat = "committed" /\ pc[t] \notin {"idle", "body", "direct", "sent"} THEN "none" ELSE part[t]
+
 ViewTx(t) ==
     [pc |-> pc[t],
      kind |-> IF pc[t] \in {"idle", "body"} THEN kind[t] ELSE NONE,
      rec |-> rec[t],
      side |-> IF Failed(t) THEN NONE ELSE side[t],
-     obs |-> IF pc[t] = "direct" THEN obs[t] ELSE NONE,
+     obs |-> IF pc[t] \in {"direct", "sent"} THEN obs[t] ELSE NONE,
+     part |-> ViewPart(t),
+     inFlight |-> InFlight(t),
      readVer |-> IF Failed(t) THEN [k \in Keys |-> NONE] ELSE readVer[t],
      toLock |-> IF pc[t] = "lock" THEN toLock[t] ELSE <<>>,
      wb |-> IF pc[t] \in {"wb", "release"} THEN wb[t] ELSE {},
@@ -58,7 +66,8 @@ ViewLeaf(l) ==
 
 View ==
     <<bstat, [l \in Leaves |-> ViewLeaf(l)], copied, cur, wl, rl,
-      [t \in Txs |-> ViewTx(t)], hist, TypeOK>>
+      [t \in Txs |-> ViewTx(t)], joinable,
+      IF bstat = "pending" THEN attempt ELSE 0, hist, TypeOK>>
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print

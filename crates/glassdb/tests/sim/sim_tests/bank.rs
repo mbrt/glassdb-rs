@@ -91,6 +91,24 @@ fn contended_bank() -> BankWorkload {
     }
 }
 
+/// Backups while three clients write their marks with direct commits (ADR-132).
+/// Some transfers between the stamps are locked commits on the same leaves, so
+/// that both commit paths meet each backup instant.
+fn stamped_bank() -> BankWorkload {
+    let stamps = |client: usize| {
+        (0..80)
+            .map(|i| match i % 8 {
+                7 => transfer(client, client, client + 1, 5),
+                _ => BankOp::Stamp { client },
+            })
+            .collect()
+    };
+    BankWorkload {
+        clients: vec![vec![BankOp::Backup; 5], stamps(1), stamps(2), stamps(3)],
+        ..BankWorkload::default()
+    }
+}
+
 /// The contended bank, which must split and merge leaves.
 fn covered_bank() -> Covered<BankWorkload> {
     Covered::new(
@@ -119,6 +137,51 @@ fn backups_keep_the_total() {
             "seed {seed}: no backup completed after the first phase"
         );
     }
+}
+
+/// Asserts that an instance joined a backup in at least one run of `workload`
+/// (ADR-132). This does not show that a direct commit got a permit: the tests in
+/// `tests/backup_participants.rs` check that.
+fn assert_an_instance_joined(workload: &BankWorkload) {
+    assert!(
+        workload.joined_runs.load(Ordering::SeqCst) > 0,
+        "no instance joined a backup as a participant"
+    );
+}
+
+#[test]
+fn backups_keep_the_order_of_direct_commits() {
+    let workload = stamped_bank();
+    for seed in 0..16u64 {
+        let w = workload.clone();
+        let before = workload.verified_backups.load(Ordering::SeqCst);
+        block_on_with(TapeScheduler::new(tape(seed)), seed, async move {
+            run_and_assert(w).await
+        });
+        assert!(
+            workload.verified_backups.load(Ordering::SeqCst) > before,
+            "seed {seed}: no backup completed"
+        );
+    }
+    assert_an_instance_joined(&workload);
+}
+
+#[test]
+fn backups_keep_the_order_of_direct_commits_under_crash_restart_and_outages() {
+    let workload = stamped_bank();
+    for seed in 0..16u64 {
+        let w = workload.clone();
+        let ft = fault_tape(seed);
+        let faults = FaultConfig::failures(if seed % 2 == 0 { 40 } else { 200 });
+        block_on_with(TapeScheduler::new(tape(seed)), seed, async move {
+            run_and_assert_with_faults(w, faults, seed, ft).await
+        });
+    }
+    assert!(
+        workload.verified_backups.load(Ordering::SeqCst) > 0,
+        "no backup completed"
+    );
+    assert_an_instance_joined(&workload);
 }
 
 #[test]

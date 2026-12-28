@@ -14,24 +14,27 @@
 //! latency can delay a lease refresh past the pending timeout.
 //!
 //! A shared clock numbers the start and the end of each transfer. Each
-//! transfer also writes its start into the mark of its client. A restored
+//! transfer also writes its start into the mark of its client. A stamp writes
+//! only the mark, and counts as a transfer of nothing. A restored
 //! backup must hold each transfer that ended before the backup started or
 //! before a restored transfer started, and no transfer that started after the
 //! backup returned. So a backup that holds a transfer, but not a transfer that
 //! ended before it started, fails.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arbitrary::{Arbitrary, Unstructured};
 use glassdb_backend::Backend;
 use glassdb_backend::memory::MemoryBackend;
 use glassdb_concurr::rt;
-use glassdb_storage::NodeSizePolicy;
+use glassdb_data::DbPrefix;
+use glassdb_storage::{BackupRegistryStore, CachedStore, NodeSizePolicy, Requirement, Timeline};
 
-use crate::{CollectionPath, Database, Error, KeyScan};
+use crate::{CollectionPath, Database, Error, KeyScan, Parallelism};
 
-use super::harness::{InstanceId, SimCaches, SimWorkload, open_det_db};
+use super::harness::{DB_NAME, InstanceId, SimCaches, SimWorkload, det_db_builder};
 use super::{
     CLIENT_COUNT, MAX_OPS_PER_CLIENT, PAUSE, assert_valid_listing, key_name, read_int,
     try_read_int, write_int,
@@ -47,8 +50,10 @@ const BANK_COLLECTION: &[u8] = b"bank";
 /// The name of each backup in its own destination.
 const BACKUP_NAME: &str = "backup";
 /// The collection of the transfer marks: for each client, the start of its
-/// last transfer that committed.
-const MARK_COLLECTION: &[u8] = b"marks";
+/// last transfer that committed. A backup marks its leaves before the leaves of
+/// the bank, because of its name. So an instance that meets a mark there can join
+/// the backup before the marks end (ADR-132).
+const MARK_COLLECTION: &[u8] = b"a-marks";
 
 /// One operation of a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +66,9 @@ pub enum BankOp {
         to: usize,
         amount: i64,
     },
+    /// Sets the mark of `client`, the client that runs it, and moves no money.
+    /// It writes one key, so it is a direct commit (ADR-132).
+    Stamp { client: usize },
     /// Takes a backup.
     Backup,
     /// Waits, so that background structural changes can land. The generator
@@ -76,6 +84,9 @@ pub struct BankWorkload {
     /// The number of backups that the runs of this workload and its clones
     /// restored and checked.
     pub verified_backups: Arc<AtomicUsize>,
+    /// The number of runs of this workload and its clones where a database
+    /// instance joined the last backup as a participant (ADR-132).
+    pub joined_runs: Arc<AtomicUsize>,
 }
 
 impl Default for BankWorkload {
@@ -83,6 +94,7 @@ impl Default for BankWorkload {
         Self {
             clients: vec![Vec::new(); CLIENT_COUNT],
             verified_backups: Arc::default(),
+            joined_runs: Arc::default(),
         }
     }
 }
@@ -94,15 +106,15 @@ impl<'a> Arbitrary<'a> for BankWorkload {
             let count = u.arbitrary::<u8>()? as usize % (MAX_OPS_PER_CLIENT + 1);
             let mut ops = Vec::with_capacity(count);
             for _ in 0..count {
-                ops.push(if u.arbitrary::<u8>()? % 4 == 0 {
-                    BankOp::Backup
-                } else {
-                    BankOp::Transfer {
+                ops.push(match u.arbitrary::<u8>()? % 4 {
+                    0 => BankOp::Backup,
+                    1 => BankOp::Stamp { client },
+                    _ => BankOp::Transfer {
                         client,
                         from: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
                         to: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
                         amount: 1 + i64::from(u.arbitrary::<u8>()?),
-                    }
+                    },
                 });
             }
             clients.push(ops);
@@ -110,6 +122,7 @@ impl<'a> Arbitrary<'a> for BankWorkload {
         Ok(Self {
             clients,
             verified_backups: Arc::default(),
+            joined_runs: Arc::default(),
         })
     }
 }
@@ -136,6 +149,8 @@ pub struct BankState {
     clock: AtomicI64,
     completed: Mutex<Vec<Vec<Completed>>>,
     backups: Mutex<Vec<TakenBackup>>,
+    /// The store of the run, without the faults of the instances.
+    backbone: OnceLock<Arc<dyn Backend>>,
 }
 
 impl BankState {
@@ -198,6 +213,25 @@ async fn transfer(
         tx.write(bank, &key_name(to), &write_int(to_balance + amount))
     })
     .await
+}
+
+async fn stamp(db: &Database, client: usize, start: i64) -> Result<(), Error> {
+    db.open_collection(&CollectionPath::new(MARK_COLLECTION)?)
+        .await?
+        .write(&key_name(client), &write_int(start))
+        .await
+}
+
+/// Returns whether the backup registry in `backend` lists a participant.
+async fn has_participants(backend: &Arc<dyn Backend>) -> bool {
+    let objects = CachedStore::new(backend.clone(), 1 << 20, Timeline::new(), None);
+    let registry = BackupRegistryStore::new(objects)
+        .read(&DbPrefix::try_from(DB_NAME).unwrap(), Requirement::ANY)
+        .await
+        .expect("read the backup registry");
+    registry
+        .copy_identities()
+        .any(|copy| registry.participants(copy).next().is_some())
 }
 
 /// Asserts that the accounts of `db` hold the starting total.
@@ -285,16 +319,24 @@ impl SimWorkload for BankWorkload {
             clock: AtomicI64::new(0),
             completed: Mutex::new(vec![Vec::new(); self.clients.len()]),
             backups: Mutex::new(Vec::new()),
+            backbone: OnceLock::new(),
         }
     }
 
     async fn open_db(backend: &Arc<dyn Backend>, caches: SimCaches) -> Result<Database, Error> {
-        open_det_db(
+        // The marks of a backup take longer than an instance needs to join it.
+        let parallelism = Parallelism {
+            backup: NonZeroUsize::MIN,
+            ..Parallelism::default()
+        };
+        det_db_builder(
             backend,
             bank_node_size_policy(),
             glassdb_storage::InlinePolicy::default(),
             caches,
         )
+        .parallelism(parallelism)
+        .open()
         .await
     }
 
@@ -336,6 +378,13 @@ impl SimWorkload for BankWorkload {
             } => {
                 let start = state.tick();
                 transfer(db, *client, start, *from, *to, *amount).await?;
+                let end = state.tick();
+                state.completed.lock().unwrap()[*client].push(Completed { start, end });
+                Ok(())
+            }
+            BankOp::Stamp { client } => {
+                let start = state.tick();
+                stamp(db, *client, start).await?;
                 let end = state.tick();
                 state.completed.lock().unwrap()[*client].push(Completed { start, end });
                 Ok(())
@@ -384,5 +433,20 @@ impl SimWorkload for BankWorkload {
             restored.shutdown().await;
             self.verified_backups.fetch_add(1, Ordering::SeqCst);
         }
+        let backbone = state.backbone.get().expect("the run started");
+        if has_participants(backbone).await {
+            self.joined_runs.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Keeps the store for [`Self::verify`]. The bank has no observer.
+    fn spawn_observer(
+        &self,
+        backbone: &Arc<dyn Backend>,
+        state: &Arc<BankState>,
+        _caches: SimCaches,
+    ) -> Option<rt::JoinHandle<()>> {
+        state.backbone.get_or_init(|| backbone.clone());
+        None
     }
 }

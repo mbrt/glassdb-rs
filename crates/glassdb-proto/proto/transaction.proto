@@ -340,7 +340,18 @@ message YieldRequest {
 // keeps the records of the identities of a listed backup. While a listed
 // identity is pending, GC also keeps the committed records that hold writes.
 message BackupRegistry {
-    repeated bytes copy_identities = 1;
+    repeated ListedBackup backups = 1;
+}
+
+// One listed backup.
+message ListedBackup {
+    bytes copy_identity = 1;
+    // The instant identity that backup participants can join. Empty means that
+    // no participant can join.
+    bytes open_instant = 2;
+    // The backup participants of the last instant identity that was open,
+    // sorted.
+    repeated bytes participants = 3;
 }
 
 // The manifest of a backup, written after every other object of the backup
