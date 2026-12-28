@@ -742,16 +742,13 @@ impl DormantEngine {
             retry.wait,
             backups.clone(),
         );
-        let collection_commit = CollectionCommit::new(
-            collection_catalog.clone(),
-            collection_lifecycle,
-            monitor.clone(),
-            node_size_policy,
-        );
+        let collection_commit = CollectionCommit::new(collection_lifecycle, monitor.clone());
         let validator = ReadValidator::new(
             nodes,
             records,
             resolver.clone(),
+            collection_catalog.clone(),
+            node_size_policy,
             monitor.clone(),
             timeline.clone(),
         );

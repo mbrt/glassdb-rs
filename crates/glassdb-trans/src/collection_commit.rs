@@ -4,11 +4,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use glassdb_data::{CollectionAddress, CollectionId, CollectionName, TxId};
+use glassdb_storage::Requirement;
 use glassdb_storage::transaction::{TxCollectionChange, TxCollectionOp, TxLock};
-use glassdb_storage::{CurrentnessBarrier, NodeSizePolicy, Requirement};
 
 use crate::backup_marks::MarkIds;
-use crate::collection_catalog::CollectionCatalog;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
 use crate::monitor::{Monitor, TxRecoveryManifest};
@@ -93,10 +92,8 @@ impl ObsoleteCollections {
 /// commit point.
 #[derive(Clone)]
 pub(crate) struct CollectionCommit {
-    catalog: CollectionCatalog,
     lifecycle: CollectionLifecycle,
     monitor: Monitor,
-    node_size_policy: NodeSizePolicy,
 }
 
 impl CollectionHandleState {
@@ -215,20 +212,9 @@ impl CollectionHandleState {
 }
 
 impl CollectionCommit {
-    /// Creates collection commit coordination over semantic and physical
-    /// collection services.
-    pub(crate) fn new(
-        catalog: CollectionCatalog,
-        lifecycle: CollectionLifecycle,
-        monitor: Monitor,
-        node_size_policy: NodeSizePolicy,
-    ) -> Self {
-        Self {
-            catalog,
-            lifecycle,
-            monitor,
-            node_size_policy,
-        }
+    /// Creates collection commit coordination over the physical collections.
+    pub(crate) fn new(lifecycle: CollectionLifecycle, monitor: Monitor) -> Self {
+        Self { lifecycle, monitor }
     }
 
     /// Clears drop preparation left by an earlier body run under the same
@@ -289,37 +275,6 @@ impl CollectionCommit {
         handle.prepared.extend(created);
         self.lifecycle
             .prepare_collections(&handle.accesses.changes)
-            .await
-    }
-
-    /// Validates logical directory observations and mutations at the supplied
-    /// commit barrier.
-    pub(crate) async fn validate(
-        &self,
-        id: Option<&TxId>,
-        accesses: &CatalogAccesses,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        self.catalog
-            .validate(
-                id,
-                &accesses.reads,
-                &accesses.changes,
-                barrier,
-                &self.node_size_policy,
-            )
-            .await
-    }
-
-    /// Validates durable directory observations without staged collection changes.
-    pub(crate) async fn validate_reads(
-        &self,
-        handle: &CollectionHandleState,
-        barrier: CurrentnessBarrier,
-    ) -> Result<bool, TransError> {
-        let reads = handle.accesses.clone().into_read_only();
-        self.catalog
-            .validate(None, &reads.reads, &[], barrier, &self.node_size_policy)
             .await
     }
 

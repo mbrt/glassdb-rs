@@ -129,7 +129,12 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         };
         let valid = rt::timeout(
             Duration::from_secs(60),
-            tm.validator.validate(&handle.accesses, context, barrier),
+            tm.validator.validate(
+                &handle.accesses,
+                &CatalogAccesses::default(),
+                context,
+                barrier,
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("validation waited for the drop, scans: {scans}"))

@@ -33,8 +33,8 @@ use glassdb_concurr::{Background, Backoff, RetrySchedule, probe, rt};
 use glassdb_data::TxId;
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
 use glassdb_storage::{
-    CurrentnessBarrier, InlinePolicy, MonotonicFloor, NodeSizePolicy, Requirement, StalenessCutoff,
-    StorageError, Timeline, TreeRouter, ViewRead,
+    InlinePolicy, MonotonicFloor, NodeSizePolicy, Requirement, StorageError, Timeline, TreeRouter,
+    ViewRead,
 };
 
 use crate::access::{AccessSet, WriteOp};
@@ -61,7 +61,7 @@ pub use direct_commit::DirectCommitStats;
 use direct_commit::{DirectCommit, DirectOutcome};
 use handle_state::HandleState;
 pub(crate) use validation::ReadValidator;
-use validation::{ReadCertification, ValidationContext};
+use validation::{ReadBounds, ValidationContext};
 
 /// Parallel acquisition passes that end in a lock conflict before the
 /// transaction changes to serial acquisition (ADR-020, ADR-129). Parallel
@@ -238,17 +238,8 @@ pub struct Handle {
     /// The directory locks that this identity holds. The identity keeps them
     /// until it commits or ends (ADR-090).
     directory_locks: DirectoryLocks,
-    /// The staleness cutoff of the cut point of a read-only pass, captured
-    /// when the transaction starts (ADR-097, ADR-099).
-    staleness_cutoff: StalenessCutoff,
-    /// The monotonic floor of the stale view that runs the transaction. A
-    /// certified read-only pass uses and raises it. Only a stale read-only
-    /// transaction has one (ADR-099, ADR-102).
-    floor: Option<MonotonicFloor>,
-    /// How the body of a stale read-only transaction of a stale view reads:
-    /// the first execution at the floor, when the floor is within the bound at
-    /// the start of the transaction (ADR-103).
-    view_read: Option<ViewRead>,
+    /// The cut points that a read-only pass can use.
+    bounds: ReadBounds,
     /// The lock admission of an identity that can hold locks. The identity
     /// gives it back when it commits or renews.
     admission: Option<LockAdmission>,
@@ -269,13 +260,9 @@ impl Handle {
     }
 
     /// Returns how the next body execution reads, for a stale read-only
-    /// transaction of a stale view. Only the first execution reads at the
-    /// floor: a replay follows a cut that the floor could not give, so it
-    /// reads the latest states and the floor moves (ADR-103).
+    /// transaction of a stale view (ADR-103).
     pub(crate) fn next_view_read(&mut self) -> Option<ViewRead> {
-        let view_read = self.view_read;
-        self.view_read = view_read.map(ViewRead::for_replay);
-        view_read
+        self.bounds.next_view_read()
     }
 
     /// Whether this read-only transaction is past optimistic validation and must
@@ -509,11 +496,8 @@ impl Algo {
     /// its body keep the same cutoff. While the floor is within the bound, the
     /// first body execution reads at it (ADR-103).
     pub fn begin_stale(&self, max_staleness: Duration, floor: MonotonicFloor) -> Handle {
-        let mut tx = self.begin(AccessSet::default(), CatalogAccesses::default());
-        tx.staleness_cutoff = self.timeline.staleness_cutoff(max_staleness);
-        tx.view_read = Some(floor.view_read(tx.staleness_cutoff));
-        tx.floor = Some(floor);
-        tx
+        let bounds = self.validator.stale_bounds(max_staleness, floor);
+        self.begin_with(AccessSet::default(), CatalogAccesses::default(), bounds)
     }
 
     /// Starts a new transaction with its key and collection-management accesses.
@@ -522,24 +506,7 @@ impl Algo {
     /// A read-only pass of the transaction can use a cut point that follows
     /// the start of this call (ADR-099).
     pub fn begin(&self, accesses: AccessSet, catalog_accesses: CatalogAccesses) -> Handle {
-        let id = TxId::new_at(rt::WallTime::now());
-        Handle {
-            accesses,
-            collections: CollectionHandleState::new(
-                catalog_accesses,
-                self.collection_reservation_limit,
-            ),
-            state: HandleState::new(),
-            retirement: IdentityRetirementGuard::new(self.retirement.clone(), id),
-            id,
-            backoff: self.acquisition_retry.backoff(),
-            directory_locks: DirectoryLocks::default(),
-            staleness_cutoff: self.timeline.staleness_cutoff(Duration::ZERO),
-            floor: None,
-            view_read: None,
-            admission: None,
-            waited_for_holder: false,
-        }
+        self.begin_with(accesses, catalog_accesses, self.validator.bounds())
     }
 
     /// Validates all reads and applies all writes.
@@ -589,14 +556,6 @@ impl Algo {
         }
     }
 
-    /// Raises the monotonic floor of the stale view after a stale read-only
-    /// transaction validated its reads at `barrier` (ADR-097, ADR-102).
-    fn raise_floor_after_validation(&self, tx: &Handle, barrier: CurrentnessBarrier) {
-        if let Some(floor) = &tx.floor {
-            floor.raise_to_barrier(barrier);
-        }
-    }
-
     /// Replaces the transaction's access set before commit.
     pub fn reset(&self, tx: &mut Handle, accesses: AccessSet) {
         tx.assert_resettable();
@@ -623,6 +582,30 @@ impl Algo {
             tx.retirement.disarm();
         }
         result
+    }
+
+    fn begin_with(
+        &self,
+        accesses: AccessSet,
+        catalog_accesses: CatalogAccesses,
+        bounds: ReadBounds,
+    ) -> Handle {
+        let id = TxId::new_at(rt::WallTime::now());
+        Handle {
+            accesses,
+            collections: CollectionHandleState::new(
+                catalog_accesses,
+                self.collection_reservation_limit,
+            ),
+            state: HandleState::new(),
+            retirement: IdentityRetirementGuard::new(self.retirement.clone(), id),
+            id,
+            backoff: self.acquisition_retry.backoff(),
+            directory_locks: DirectoryLocks::default(),
+            bounds,
+            admission: None,
+            waited_for_holder: false,
+        }
     }
 
     /// Runs one commit pass as one owner operation of the current identity.
@@ -670,11 +653,9 @@ impl Algo {
         // identity before the recheck, so a foreign directory holder cannot
         // wait for this identity while the recheck waits for that holder.
         self.end(tx).await?;
-        // Barrier: after the work (the body and the end of the identity).
-        let barrier = self.timeline.currentness_barrier();
         if self
-            .collection_commit
-            .validate_reads(&tx.collections, barrier)
+            .validator
+            .directory_reads_hold(tx.collections.accesses())
             .await?
         {
             return Err(error);
@@ -772,29 +753,13 @@ impl Algo {
                 self.validate_coordination_keys(&tx.accesses)?;
                 let outcome = self.commit_locked(tx).await;
                 if matches!(outcome, Ok(PassOutcome::Complete)) {
-                    // Barrier: after the work (the validation).
-                    self.raise_floor_after_validation(tx, self.timeline.currentness_barrier());
+                    self.validator.raise_floor_after_locks(&tx.bounds);
                 }
                 return outcome;
             }
-            let certification = {
-                let _phase = probe::time!("tx.certify_at_cut");
-                self.validator
-                    .certify_at_cut(
-                        &tx.accesses,
-                        tx.collections.accesses(),
-                        tx.staleness_cutoff,
-                        tx.floor.as_ref(),
-                    )
-                    .await?
-            };
-            return match certification {
-                ReadCertification::AtCutPoint => {
-                    tx.commit();
-                    Ok(PassOutcome::Complete)
-                }
-                ReadCertification::ValidateAt(barrier) => self.commit_readonly(tx, barrier).await,
-            };
+            self.certify_reads(tx).await?;
+            tx.commit();
+            return Ok(PassOutcome::Complete);
         }
         self.validate_coordination_keys(&tx.accesses)?;
         // Try direct commit first: a complete point transaction whose
@@ -852,40 +817,12 @@ impl Algo {
         if tx.should_lock_reads() {
             let outcome = self.validate_locked_reads(tx).await;
             if matches!(outcome, Ok(PassOutcome::Complete)) {
-                // Barrier: after the work (the validation).
-                self.raise_floor_after_validation(tx, self.timeline.currentness_barrier());
+                self.validator.raise_floor_after_locks(&tx.bounds);
             }
             return outcome;
         }
-        // The transaction body has finished and no CAS has yet certified its
-        // reads, so optimistic validation must establish its own lower bound.
-        let barrier = match self
-            .validator
-            .certify_at_cut(
-                &tx.accesses,
-                tx.collections.accesses(),
-                tx.staleness_cutoff,
-                tx.floor.as_ref(),
-            )
-            .await?
-        {
-            ReadCertification::AtCutPoint => return Ok(PassOutcome::Complete),
-            ReadCertification::ValidateAt(barrier) => barrier,
-        };
-        if self
-            .validator
-            .validate(&tx.accesses, ValidationContext::Optimistic, barrier)
-            .await?
-            && self
-                .collection_commit
-                .validate(None, tx.collections.accesses(), barrier)
-                .await?
-        {
-            self.raise_floor_after_validation(tx, barrier);
-            return Ok(PassOutcome::Complete);
-        }
-        tx.fail_optimistic_validation();
-        Err(TransError::Retry)
+        self.certify_reads(tx).await?;
+        Ok(PassOutcome::Complete)
     }
 
     /// Rejects keys that can never fit before the transaction has side effects.
@@ -900,38 +837,22 @@ impl Algo {
         Ok(())
     }
 
-    /// Optimistic validation for read-only commit: re-resolve each read's
-    /// effective writer against the nodes and commit if none changed. The body
-    /// executions take no locks until [`LOCKED_READS_AFTER`] validations have
-    /// failed; the replays after that use locked validation.
+    /// Certifies the reads of a read-only pass without locks, or fails with
+    /// [`TransError::Retry`]. The body executions take no locks until
+    /// [`LOCKED_READS_AFTER`] validations have failed; the replays after that
+    /// use locked validation.
     ///
-    /// A failed validation does not back off before signalling [`Retry`]: the
+    /// A failed validation does not back off before it asks for a replay: the
     /// replay re-reads the authoritative values (the cache was just invalidated)
     /// rather than busy-spinning on the stale ones, and an idle delay would only
     /// add commit latency.
-    ///
-    /// [`Retry`]: TransError::Retry
-    ///
-    /// Read-only commit has no CAS receipt, so `barrier` must separate the
-    /// completed body from the physical observations that certify it.
-    async fn commit_readonly(
-        &self,
-        tx: &mut Handle,
-        barrier: CurrentnessBarrier,
-    ) -> Result<PassOutcome, TransError> {
-        let _phase = probe::time!("tx.optimistic_validation");
-        if self
+    async fn certify_reads(&self, tx: &mut Handle) -> Result<(), TransError> {
+        let valid = self
             .validator
-            .validate(&tx.accesses, ValidationContext::Optimistic, barrier)
-            .await?
-            && self
-                .collection_commit
-                .validate(None, tx.collections.accesses(), barrier)
-                .await?
-        {
-            self.raise_floor_after_validation(tx, barrier);
-            tx.commit();
-            return Ok(PassOutcome::Complete);
+            .certify(&tx.accesses, tx.collections.accesses(), &tx.bounds)
+            .await?;
+        if valid {
+            return Ok(());
         }
         tx.fail_optimistic_validation();
         Err(TransError::Retry)
@@ -1011,6 +932,7 @@ impl Algo {
             .validator
             .validate(
                 &tx.accesses,
+                &directory,
                 ValidationContext::LocksHeldBy {
                     tx_id: &tx.id,
                     locked: &locked,
@@ -1018,10 +940,6 @@ impl Algo {
                 barrier,
             )
             .await?
-            || !self
-                .collection_commit
-                .validate(Some(&tx.id), &directory, barrier)
-                .await?
         {
             return Err(TransError::Retry);
         }
@@ -1114,6 +1032,7 @@ impl Algo {
             .validator
             .validate(
                 &tx.accesses,
+                &directory,
                 ValidationContext::LocksHeldBy {
                     tx_id: &tx.id,
                     locked: &locked,
@@ -1121,10 +1040,6 @@ impl Algo {
                 barrier,
             )
             .await?
-            && self
-                .collection_commit
-                .validate(Some(&tx.id), &directory, barrier)
-                .await?
         {
             return Ok(PassOutcome::Complete);
         }
