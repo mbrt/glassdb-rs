@@ -149,19 +149,11 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         .await
         .unwrap_or_else(|_| panic!("validation waited for the drop, scans: {scans}"))
         .unwrap();
-        let committed = tm
-            .commit_writes(
-                &handle.accesses,
-                &handle.collections,
-                locked.recorded.clone(),
-                &id,
-                None,
-            )
-            .await;
+        let committed = tm.identities.commit(&mut handle, &locked, None).await;
 
         assert!(valid, "scans: {scans}");
         assert!(
-            matches!(committed, Err(TransError::AlreadyFinalized)),
+            matches!(committed, Err(TransError::Wounded)),
             "scans: {scans}, {committed:?}"
         );
         assert_eq!(

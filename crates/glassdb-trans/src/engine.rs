@@ -16,7 +16,9 @@ use glassdb_storage::{
 };
 
 use crate::access::AccessSet;
-use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, LockAcquisition, ReadValidator};
+use crate::algo::{
+    Algo, BodyDecision, DirectCommitStats, Handle, LockAcquisition, ReadValidator, TxIdentities,
+};
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::backup_participants::BackupParticipants;
@@ -769,18 +771,24 @@ impl DormantEngine {
             timeline,
             retry.wait,
         );
+        let identities = TxIdentities::new(
+            monitor.clone(),
+            locker.clone(),
+            collection_commit.clone(),
+            gc_hints.clone(),
+            background_weak,
+            collection_reservation_limit,
+        );
         let algo = Algo::new(
             validator,
             locks,
             locker.clone(),
             coord.clone(),
-            monitor.clone(),
+            identities,
             collection_commit,
             gc_hints,
-            background_weak,
             router,
             node_size_policy,
-            collection_reservation_limit,
             inline_policy,
             restructurer.hint_sink(),
             marker,

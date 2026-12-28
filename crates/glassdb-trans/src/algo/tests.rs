@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::acquisition::{MAX_DEADLOCK_TIMEOUT, MAX_LEAF_FULL_WAIT, SERIAL_FALLBACK_AFTER};
@@ -9,22 +10,22 @@ use crate::collections::{
 use crate::engine::{AssemblyFixture, Engine, EngineConfig, EngineFixture, engine_fixture};
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
-use crate::monitor::{ProtocolTiming, TxRecoveryManifest};
+use crate::monitor::{Monitor, ProtocolTiming, TxRecoveryManifest};
 use crate::reader::Reader;
 use crate::tlocker::LockOutcome;
 use glassdb_backend::middleware::{
     BackendOp, HookBackend, HookFuture, OpLog, OpRecord, RecordingBackend,
 };
 use glassdb_backend::{Backend, BackendError, StatsBackend, memory::MemoryBackend};
-use glassdb_concurr::RetrySchedule;
+use glassdb_concurr::{RetrySchedule, rt};
 use glassdb_data::{
     CollectionAddress, CollectionId, CollectionName, DatabaseId, DbPrefix, LeafRef, LogicalKey,
     NodeId, ObjectPath,
 };
-use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
+use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxRecordStore, TxWrite};
 use glassdb_storage::{
     CachedStore, CollectionRecord, CollectionStore, CurrentState, LeafBody, LeafEntry, LockType,
-    Node, NodeStore, StorageError, Timeline, TreeRouter,
+    Node, NodeStore, Requirement, StorageError, Timeline, TreeRouter,
 };
 use tokio::sync::Notify;
 
@@ -72,6 +73,7 @@ pub(super) struct Tctx {
     pub(super) timeline: Timeline,
     pub(super) locker: Locker,
     pub(super) gc: crate::gc::Gc,
+    pub(super) gc_hints: GcHints,
     _engine: EngineFixture,
 }
 
@@ -154,6 +156,7 @@ async fn new_algo_from_config(
             timeline: foundation.timeline.clone(),
             locker: engine.locker.clone(),
             gc: engine.gc.clone(),
+            gc_hints: foundation.gc_hints.clone(),
             _engine: engine,
         },
     )
@@ -198,6 +201,17 @@ pub(super) fn begin_accesses(tm: &Algo, accesses: AccessSet) -> Handle {
 fn engage(tctx: &Tctx, handle: &mut Handle) {
     assert!(handle.state.engage(), "the identity is new");
     handle.locks.admission = Some(tctx.locker.admit_outside_limit(&handle.id));
+}
+
+/// Commits the record of the identity of `handle`, which does not know the
+/// result: its commit point landed, but its owner did not see it.
+async fn commit_record(tctx: &Tctx, handle: &Handle) {
+    let mut record = TxRecord::new(handle.id, TxCommitStatus::Committed);
+    handle
+        .collections
+        .committed_manifest(Vec::new())
+        .apply_to(&mut record);
+    tctx.tmon.commit_tx(record).await.unwrap();
 }
 
 pub(super) async fn commit_access(tm: &Algo, accesses: AccessSet) -> Handle {

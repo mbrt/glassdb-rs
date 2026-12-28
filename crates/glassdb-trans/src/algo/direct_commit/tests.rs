@@ -16,6 +16,7 @@ use crate::leaf_coord::{MemberOutcome, MemberPolicy, ReloadCause, ResolveCtx, St
 use crate::tlocker::LockOutcome;
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend};
 use glassdb_backend::{Backend, memory::MemoryBackend};
+use glassdb_concurr::rt;
 use glassdb_data::{CollectionAddress, CollectionId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
 use glassdb_storage::{
@@ -2157,11 +2158,11 @@ async fn direct_publication_reports_external_predecessors_only() {
     let writer = *external.current.writer().unwrap();
     commit_writes(&tm, vec![wa(&key, b"inline")]).await;
     // The GC hint feed is the seam between direct commit and GC.
-    assert_eq!(tm.gc_hints.pending(), vec![writer]);
+    assert_eq!(tctx.gc_hints.pending(), vec![writer]);
     commit_writes(&tm, vec![wa(&key, b"next")]).await;
     commit_writes(&tm, vec![wdel(&key)]).await;
     commit_writes(&tm, vec![wa(&key, b"after-delete")]).await;
-    assert_eq!(tm.gc_hints.pending(), vec![writer]);
+    assert_eq!(tctx.gc_hints.pending(), vec![writer]);
 }
 
 #[tokio::test]
