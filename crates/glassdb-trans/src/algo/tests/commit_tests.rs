@@ -121,7 +121,7 @@ async fn committed_manifest_preserves_prepared_roots_from_earlier_body_runs() {
         .await
         .unwrap();
     let id = *handle.id();
-    tm.mon.begin_tx(&id);
+    tctx.tmon.begin_tx(&id);
 
     tm.commit_writes(
         &AccessSet::default(),
@@ -162,7 +162,7 @@ async fn pending_collection_manifest_update_preserves_existing_locks() {
     let lock = TxLock::TopologyParticipant {
         collection: test_collection(),
     };
-    tm.mon
+    tctx.tmon
         .begin_persisted_tx(
             &id,
             TxRecoveryManifest {
@@ -210,8 +210,8 @@ async fn end_preserves_prepared_collection_when_commit_won() {
         .await
         .unwrap();
     let id = *handle.id();
-    tm.mon.begin_tx(&id);
-    handle.engage(tm.locker.admit_outside_limit(handle.id()));
+    tctx.tmon.begin_tx(&id);
+    engage(&tctx, &mut handle);
     tm.commit_writes(
         &AccessSet::default(),
         &handle.collections,
@@ -265,8 +265,8 @@ async fn a_replayed_body_clears_a_discarded_partial_drop() {
         },
     );
     let id = *handle.id();
-    tm.mon.begin_tx(&id);
-    handle.engage(tm.locker.admit_outside_limit(handle.id()));
+    tctx.tmon.begin_tx(&id);
+    engage(&tctx, &mut handle);
     tm.collection_commit
         .fence(&id, &mut handle.collections)
         .await

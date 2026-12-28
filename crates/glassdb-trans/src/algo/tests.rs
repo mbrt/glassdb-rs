@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::acquisition::{MAX_DEADLOCK_TIMEOUT, MAX_LEAF_FULL_WAIT, SERIAL_FALLBACK_AFTER};
 use super::*;
 use crate::access::{ReadAccess, ScanRange, WriteAccess};
 use crate::collections::{
@@ -10,6 +11,7 @@ use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::{ProtocolTiming, TxRecoveryManifest};
 use crate::reader::Reader;
+use crate::tlocker::LockOutcome;
 use glassdb_backend::middleware::{
     BackendOp, HookBackend, HookFuture, OpLog, OpRecord, RecordingBackend,
 };
@@ -22,7 +24,7 @@ use glassdb_data::{
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
 use glassdb_storage::{
     CachedStore, CollectionRecord, CollectionStore, CurrentState, LeafBody, LeafEntry, LockType,
-    Node, NodeStore, StorageError, TreeRouter,
+    Node, NodeStore, StorageError, Timeline, TreeRouter,
 };
 use tokio::sync::Notify;
 
@@ -189,6 +191,13 @@ pub(super) async fn read_outcome(tctx: &Tctx, key: &LogicalKey) -> crate::reader
 
 pub(super) fn begin_accesses(tm: &Algo, accesses: AccessSet) -> Handle {
     tm.begin(accesses, CatalogAccesses::default())
+}
+
+/// Engages the identity of `handle` as its first locked pass does, without its
+/// record.
+fn engage(tctx: &Tctx, handle: &mut Handle) {
+    assert!(handle.state.engage(), "the identity is new");
+    handle.locks.admission = Some(tctx.locker.admit_outside_limit(&handle.id));
 }
 
 pub(super) async fn commit_access(tm: &Algo, accesses: AccessSet) -> Handle {

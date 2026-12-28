@@ -41,8 +41,8 @@ async fn renewed_identity_keeps_accesses_without_old_physical_resources() {
     };
     let mut handle = tm.begin(AccessSet::default(), accesses.clone());
     let id = *handle.id();
-    tm.mon.begin_tx(&id);
-    handle.engage(tm.locker.admit_outside_limit(handle.id()));
+    tctx.tmon.begin_tx(&id);
+    engage(&tctx, &mut handle);
     tm.collection_commit
         .prepare(&mut handle.collections)
         .await
@@ -101,8 +101,8 @@ async fn renewed_identity_keeps_accesses_without_old_physical_resources() {
     // An abort of the renewed identity must not roll back the physical
     // resources of the retired identity.
     let renewed = *handle.id();
-    tm.mon.begin_tx(&renewed);
-    handle.engage(tm.locker.admit_outside_limit(handle.id()));
+    tctx.tmon.begin_tx(&renewed);
+    engage(&tctx, &mut handle);
     tm.end(&mut handle).await.unwrap();
     tctx.records
         .load_record(&created, Requirement::ANY)

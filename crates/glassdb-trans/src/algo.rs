@@ -17,24 +17,16 @@
 //! (hold-and-wait, ADR-024) instead of aborting; an older one wounds the holder
 //! and proceeds. Distinct priorities cannot deadlock (wound-wait keeps the
 //! wait-for graph acyclic); two equal-priority transactions that would cycle are
-//! broken by escalating to serial acquisition. Lock acquisition has two modes:
-//! the default **parallel acquisition** locks every leaf concurrently; after a
-//! [`MAX_DEADLOCK_TIMEOUT`] wait, after [`SERIAL_FALLBACK_AFTER`] parallel
-//! acquisition passes that end in a lock conflict, or after a lock CAS that
-//! stays in doubt, the commit pass ends and the parallel identity is renewed for
-//! **serial acquisition** in sorted order. First-CAS-wins on the lowest
-//! contended leaf then guarantees that one contender makes progress. Renewals
-//! for other reasons, such as a wound, keep parallel acquisition (ADR-129).
+//! broken by a renewal for serial acquisition ([`acquisition`]).
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use glassdb_concurr::{Background, Backoff, RetrySchedule, probe, rt};
+use glassdb_concurr::{Background, probe, rt};
 use glassdb_data::TxId;
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
 use glassdb_storage::{
-    InlinePolicy, MonotonicFloor, NodeSizePolicy, Requirement, StorageError, Timeline, TreeRouter,
-    ViewRead,
+    InlinePolicy, MonotonicFloor, NodeSizePolicy, Requirement, StorageError, TreeRouter, ViewRead,
 };
 
 use crate::access::{AccessSet, WriteOp};
@@ -44,31 +36,26 @@ use crate::collection_commit::{
     CollectionCommit, CollectionHandleState, CollectionReservations, IdentityCollectionResources,
     ObsoleteCollections,
 };
-use crate::collection_coordination::DirectoryLocks;
 use crate::collections::{CatalogAccesses, CollectionOp};
 use crate::error::TransError;
 use crate::gc::GcHints;
 use crate::leaf_coord::LeafCoordinator;
 use crate::monitor::{Monitor, OwnerAbortOutcome};
-use crate::structural::{LandedSplits, StructuralHintSink};
-use crate::tlocker::{LockAdmission, LockOutcome, LockedTx, Locker};
+use crate::structural::StructuralHintSink;
+use crate::tlocker::{LockedTx, Locker};
 
+mod acquisition;
 mod direct_commit;
 mod handle_state;
 mod validation;
 
+pub(crate) use acquisition::LockAcquisition;
+use acquisition::{Acquired, TxLocks};
 pub use direct_commit::DirectCommitStats;
 use direct_commit::{DirectCommit, DirectOutcome};
 use handle_state::HandleState;
 pub(crate) use validation::ReadValidator;
 use validation::{ReadBounds, ValidationContext};
-
-/// Parallel acquisition passes that end in a lock conflict before the
-/// transaction changes to serial acquisition (ADR-020, ADR-129). Parallel
-/// acquisition is fast but can *livelock* two equal-priority transactions that
-/// each grab a different leaf first; serial acquisition, where first-CAS-wins on
-/// the lowest contended leaf, guarantees one of them makes progress.
-const SERIAL_FALLBACK_AFTER: usize = 3;
 
 /// Failed optimistic validations of the reads of a transaction before its body
 /// replays use locked validation (ADR-091). A read lock on a hot leaf makes the
@@ -79,22 +66,6 @@ const SERIAL_FALLBACK_AFTER: usize = 3;
 /// `SERIAL_FALLBACK_AFTER`, the other point where a transaction gives up on
 /// its optimistic path.
 pub const LOCKED_READS_AFTER: usize = 3;
-
-/// Upper bound on how long a transaction blocks acquiring its locks with the
-/// default parallel acquisition before suspecting a deadlock and escalating to
-/// the serial-acquisition fallback (ADR-024). Under hold-and-wait a
-/// younger-or-equal transaction *waits* for a conflicting holder while keeping
-/// its locks; distinct priorities cannot cycle (wound-wait), but two
-/// equal-priority transactions can each wait on the other forever. This timeout
-/// bounds that wait: on elapse the commit pass ends and the identity is renewed
-/// for the global sorted order, where one contender always completes. Reuses
-/// v1's 5s budget (ADR-002 / architecture.md).
-const MAX_DEADLOCK_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Upper bound for one continuous leaf-capacity retry episode. Revisions and
-/// reroutes do not extend it: until acquisition succeeds, capacity has not made
-/// foreground progress.
-const MAX_LEAF_FULL_WAIT: Duration = Duration::from_secs(30);
 
 struct IdentityRetirement {
     mon: Monitor,
@@ -228,24 +199,11 @@ pub struct Handle {
     collections: CollectionHandleState,
     state: HandleState,
     id: TxId,
-    /// Per-transaction backoff for the internal CAS-contention retry in
-    /// [`Algo::acquire_locks`] (a lost leaf/root CAS race): advanced before each
-    /// same-identity re-lock so churning contenders spread out instead of busy-looping.
-    /// Body replay after a wound or invalidated read and read-only validation do not
-    /// use this schedule.
-    backoff: Backoff,
     retirement: IdentityRetirementGuard,
-    /// The directory locks that this identity holds. The identity keeps them
-    /// until it commits or ends (ADR-090).
-    directory_locks: DirectoryLocks,
+    /// The locks and the lock admission of the identity.
+    locks: TxLocks,
     /// The cut points that a read-only pass can use.
     bounds: ReadBounds,
-    /// The lock admission of an identity that can hold locks. The identity
-    /// gives it back when it commits or renews.
-    admission: Option<LockAdmission>,
-    /// An earlier identity of the transaction waited for a lock holder, so a
-    /// new identity waits for a lock admission within the admission limit.
-    waited_for_holder: bool,
 }
 
 impl Handle {
@@ -271,24 +229,13 @@ impl Handle {
         self.state.should_lock_reads()
     }
 
-    /// Engages the new identity with its lock admission. An engaged
-    /// identity keeps the lock admission until it commits or renews.
-    fn engage(&mut self, admission: LockAdmission) {
-        assert!(self.state.engage(), "the identity is new");
-        self.admission = Some(admission);
-    }
-
     fn commit(&mut self) {
         self.state.commit();
-        self.admission = None;
+        self.locks.end_admission();
     }
 
     fn fail_optimistic_validation(&mut self) {
         self.state.fail_optimistic_validation();
-    }
-
-    fn force_serial_acquisition(&mut self) {
-        self.state.force_serial_acquisition();
     }
 
     fn needs_abort(&self) -> bool {
@@ -304,18 +251,14 @@ impl Handle {
     }
 
     fn should_acquire_serially(&self) -> bool {
-        self.state.should_acquire_serially()
+        self.locks.is_serial()
     }
 
     fn renew(&mut self) {
         let id = self.id.renew();
         self.collections.renew();
         self.state.renew();
-        self.directory_locks = DirectoryLocks::default();
-        if self.admission.as_ref().is_some_and(LockAdmission::waited) {
-            self.waited_for_holder = true;
-        }
-        self.admission = None;
+        self.locks.renew();
         self.id = id;
         self.retirement.arm(id);
     }
@@ -380,23 +323,6 @@ impl PassOutcome {
     }
 }
 
-/// Outcome of one lock-acquisition episode. Read validation happens after
-/// [`Acquired::Locked`], so an invalidated read is not an acquisition outcome.
-enum Acquired {
-    /// Every lock is held; proceed to validate reads, then the commit point.
-    Locked(LockedTx),
-    /// A higher-priority peer aborted this transaction: renew the id and replay
-    /// the body ([`TransError::Wounded`]).
-    Wounded,
-    /// Parallel acquisition must end before the replacement identity enters
-    /// sorted serial acquisition.
-    RenewForSerial {
-        /// A cancelled acquisition write may still land after this function
-        /// returns. Retirement must keep the old identity pinned.
-        pending_writes: bool,
-    },
-}
-
 /// Coordinates transactions: when to validate reads, locking, commit, and
 /// write-back.
 #[derive(Clone)]
@@ -405,13 +331,9 @@ pub struct Algo {
     locker: Locker,
     direct_commit: DirectCommit,
     structural_hints: StructuralHintSink,
-    landed_splits: LandedSplits,
+    locks: LockAcquisition,
     mon: Monitor,
     gc_hints: GcHints,
-    timeline: Timeline,
-    // Factory for each transaction's same-identity acquisition schedule. Other
-    // coordination loops own independent schedules from the same engine policy.
-    acquisition_retry: RetrySchedule,
     node_size_policy: NodeSizePolicy,
     collection_reservation_limit: usize,
     collection_commit: CollectionCommit,
@@ -428,13 +350,12 @@ pub struct Algo {
 impl Algo {
     /// Creates a transaction algorithm coordinator.
     ///
-    /// Validation barriers use `timeline`; transaction priorities and leases
-    /// share the process-wide model-time domain.
+    /// Transaction priorities and leases share the process-wide model-time
+    /// domain.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         validator: ReadValidator,
-        timeline: Timeline,
-        acquisition_retry: RetrySchedule,
+        locks: LockAcquisition,
         locker: Locker,
         coord: LeafCoordinator,
         mon: Monitor,
@@ -446,7 +367,6 @@ impl Algo {
         collection_reservation_limit: usize,
         inline_policy: InlinePolicy,
         structural_hints: StructuralHintSink,
-        landed_splits: LandedSplits,
         marker: LeafMarker,
         marks: BackupMarks,
         participants: BackupParticipants,
@@ -470,11 +390,9 @@ impl Algo {
             locker,
             direct_commit,
             structural_hints,
-            landed_splits,
+            locks,
             mon,
             gc_hints,
-            timeline,
-            acquisition_retry,
             node_size_policy,
             collection_reservation_limit,
             collection_commit,
@@ -600,11 +518,8 @@ impl Algo {
             state: HandleState::new(),
             retirement: IdentityRetirementGuard::new(self.retirement.clone(), id),
             id,
-            backoff: self.acquisition_retry.backoff(),
-            directory_locks: DirectoryLocks::default(),
+            locks: self.locks.new_locks(),
             bounds,
-            admission: None,
-            waited_for_holder: false,
         }
     }
 
@@ -861,23 +776,23 @@ impl Algo {
     /// Locked commit for read-write transactions and read-only transactions that
     /// escalated to locked validation.
     async fn commit_locked(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        let is_new = self.engage(tx).await;
-        let _phase = probe::time!("tx.commit_locked");
-        // The key locks of this pass protect its covered binding reads until
-        // the commit point, so they need no directory lock (ADR-092).
-        let directory = tx
-            .collections
-            .accesses()
-            .without_covered_reads(&tx.accesses);
-        let directory_locks = DirectoryLocks::needed(&directory.reads, &directory.changes);
-        // A replay that needs a new directory lock would take it after its
-        // kept key locks. See `lock_directories`.
-        if !is_new && !tx.directory_locks.covers(&directory_locks) {
+        let Some(pass) = self
+            .locks
+            .begin_pass(
+                &tx.id,
+                &tx.accesses,
+                tx.collections.accesses(),
+                &mut tx.locks,
+            )
+            .await
+        else {
             return Ok(PassOutcome::Renew {
                 replay_body: tx.collections.has_writes(),
                 pending_writes: false,
             });
-        }
+        };
+        let _phase = probe::time!("tx.commit_locked");
+        let is_new = tx.state.engage();
 
         self.collection_commit
             .reconcile_replay(&tx.id, &mut tx.collections)
@@ -898,17 +813,12 @@ impl Algo {
         }
 
         self.collection_commit.prepare(&mut tx.collections).await?;
-        self.lock_directories(tx, directory_locks).await?;
-
-        // Barrier: after the work (the body). Capture before lock
-        // acquisition so every successful lock CAS is eligible to certify the
-        // reads it protects against this same bound.
-        let barrier = self.timeline.currentness_barrier();
-        let requirement = Requirement::after(barrier);
-        let mut locked = match self.acquire_locks(tx, requirement).await? {
-            Acquired::Locked(l) => l,
-            // A higher-priority peer aborted us: renew the id and replay the body.
-            Acquired::Wounded => return Err(TransError::Wounded),
+        let mut held = match self
+            .locks
+            .acquire(&tx.id, &tx.accesses, &mut tx.locks, pass)
+            .await?
+        {
+            Acquired::Locked(held) => held,
             Acquired::RenewForSerial { pending_writes } => {
                 return Ok(PassOutcome::Renew {
                     replay_body: tx.collections.has_writes(),
@@ -916,14 +826,8 @@ impl Algo {
                 });
             }
         };
-
-        // The locker added the planned locks before its CASes. The held set
-        // can have stronger membership locks than planned. The committed record
-        // lists the set of every pass, so that GC can release the locks that
-        // the last pass did not take again (ADR-095).
-        let locks = self.mon.add_tx_locks(&tx.id, locked.locked_paths());
-        let after_instant = self.backup_side(tx, &locked).await?;
-        locked.set_after_instant(after_instant);
+        let after_instant = self.backup_side(tx, &held.keys).await?;
+        held.keys.set_after_instant(after_instant);
 
         // Validate point reads and scans after their entry/predicate locks are
         // held. An invalidated read replays the body under the same id while the
@@ -932,12 +836,12 @@ impl Algo {
             .validator
             .validate(
                 &tx.accesses,
-                &directory,
+                &held.directory,
                 ValidationContext::LocksHeldBy {
                     tx_id: &tx.id,
-                    locked: &locked,
+                    locked: &held.keys,
                 },
-                barrier,
+                held.barrier,
             )
             .await?
         {
@@ -953,7 +857,7 @@ impl Algo {
             .commit_writes(
                 &tx.accesses,
                 &tx.collections,
-                locks.clone(),
+                held.recorded.clone(),
                 &tx.id,
                 after_instant,
             )
@@ -975,14 +879,14 @@ impl Algo {
             .write_back(
                 &tx.id,
                 &tx.collections.accesses().changes,
-                &locks,
+                &held.recorded,
                 Requirement::ANY,
             )
             .await
         {
             tracing::debug!(%error, "collection-directory write-back deferred");
         }
-        self.write_back(&tx.id, locked).await;
+        self.write_back(&tx.id, held.keys).await;
         self.reclaim_obsolete(tx.collections.obsolete()).await;
         Ok(PassOutcome::Complete)
     }
@@ -993,33 +897,30 @@ impl Algo {
     /// does not commit the handle.
     async fn validate_locked_reads(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
         self.validate_coordination_keys(&tx.accesses)?;
-        let is_new = self.engage(tx).await;
-        // As in `commit_locked`, the key locks protect the covered binding
-        // reads while the outcome is validated (ADR-092).
-        let directory = tx
-            .collections
-            .accesses()
-            .without_covered_reads(&tx.accesses);
-        let directory_locks = DirectoryLocks::needed(&directory.reads, &[]);
-        // See `lock_directories`.
-        if !is_new && !tx.directory_locks.covers(&directory_locks) {
+        let Some(pass) = self
+            .locks
+            .begin_pass(
+                &tx.id,
+                &tx.accesses,
+                tx.collections.accesses(),
+                &mut tx.locks,
+            )
+            .await
+        else {
             return Ok(PassOutcome::Renew {
                 replay_body: false,
                 pending_writes: false,
             });
-        }
-        if is_new {
+        };
+        if tx.state.engage() {
             self.mon.begin_tx(&tx.id);
         }
-        // Barrier: after the work (the body). The escalated read-only path
-        // uses lock CASes as validation evidence, so their shared lower bound
-        // must precede acquisition.
-        let barrier = self.timeline.currentness_barrier();
-        let requirement = Requirement::after(barrier);
-        self.lock_directories(tx, directory_locks).await?;
-        let locked = match self.acquire_locks(tx, requirement).await? {
-            Acquired::Locked(locked) => locked,
-            Acquired::Wounded => return Err(TransError::Wounded),
+        let held = match self
+            .locks
+            .acquire(&tx.id, &tx.accesses, &mut tx.locks, pass)
+            .await?
+        {
+            Acquired::Locked(held) => held,
             Acquired::RenewForSerial { pending_writes } => {
                 return Ok(PassOutcome::Renew {
                     replay_body: false,
@@ -1027,58 +928,22 @@ impl Algo {
                 });
             }
         };
-        self.mon.add_tx_locks(&tx.id, locked.locked_paths());
         if self
             .validator
             .validate(
                 &tx.accesses,
-                &directory,
+                &held.directory,
                 ValidationContext::LocksHeldBy {
                     tx_id: &tx.id,
-                    locked: &locked,
+                    locked: &held.keys,
                 },
-                barrier,
+                held.barrier,
             )
             .await?
         {
             return Ok(PassOutcome::Complete);
         }
         Err(TransError::Retry)
-    }
-
-    /// Engages the identity of `tx`, and reports whether this is its first
-    /// engagement. A new identity first takes a lock admission. It holds no
-    /// locks yet, so no admitted transaction waits for it. An engaged identity
-    /// keeps its lock admission, also in a locked replay, because admitted
-    /// transactions can wait for its locks.
-    ///
-    /// Each new identity waits for a lock admission of the leaves that it
-    /// writes, which only hot leaves limit (ADR-130). Then only a transaction
-    /// that waited for a lock holder before waits for a lock admission within
-    /// the admission limit of the instance. Other transactions get one
-    /// at once. So a transaction that writes no hot leaf and does not conflict
-    /// is not held back by hot keys of the same instance.
-    async fn engage(&self, tx: &mut Handle) -> bool {
-        if tx.needs_abort() {
-            return false;
-        }
-        let leaves = {
-            let _phase = probe::time!("tx.leaf_admission");
-            self.locker.admit_leaves(&tx.id, &tx.accesses).await
-        };
-        let admission = if tx.waited_for_holder {
-            let _phase = probe::time!("tx.lock_admission");
-            self.locker.admit(&tx.id).await
-        } else {
-            self.locker.admit_outside_limit(&tx.id)
-        };
-        tx.engage(match leaves {
-            Ok(leaves) => admission.with_leaves(leaves),
-            // The lock acquisition routes the keys again, and reports the
-            // error if it remains.
-            Err(_) => admission,
-        });
-        true
     }
 
     /// Takes the backup side of a locked commit that holds all its locks,
@@ -1097,7 +962,7 @@ impl Algo {
         let records = self
             .locker
             .collections()
-            .backup_marks(&tx.directory_locks)
+            .backup_marks(tx.locks.directories())
             .await?;
         let mut marks = locked.backup_marks();
         marks.extend(records.values().copied());
@@ -1121,36 +986,6 @@ impl Algo {
             }
         }
         rules.side(marks).await
-    }
-
-    /// Takes the directory locks of a pass, unless the identity already holds
-    /// them.
-    ///
-    /// The identity keeps its directory and key locks for a body replay
-    /// (ADR-024, ADR-090). A pass whose identity can hold locks of an earlier
-    /// pass must therefore need no other directory lock: the caller renews the
-    /// identity instead. So the directory locks of an identity are always taken
-    /// before its key locks, and in address order.
-    async fn lock_directories(
-        &self,
-        tx: &mut Handle,
-        directory_locks: DirectoryLocks,
-    ) -> Result<(), TransError> {
-        if tx.directory_locks.covers(&directory_locks) {
-            return Ok(());
-        }
-        self.mon
-            .add_tx_locks(&tx.id, directory_locks.durable_locks());
-        let admission = tx
-            .admission
-            .as_ref()
-            .expect("an engaged identity has a lock admission");
-        self.locker
-            .collections()
-            .lock(admission, &directory_locks)
-            .await?;
-        tx.directory_locks = directory_locks;
-        Ok(())
     }
 
     /// Publishes the committed transaction's current states and releases its locks.
@@ -1197,115 +1032,6 @@ impl Algo {
             }
             None => self.collection_commit.finish_committed(&obsolete).await,
         }
-    }
-
-    /// Acquires every lock the transaction needs while retaining successful
-    /// leaf holds across complete-set retries.
-    ///
-    /// A parallel timeout or repeated conflicting acquisition passes end the
-    /// commit pass and ask for an identity renewal for serial acquisition. An
-    /// identity that already starts with serial acquisition keeps its sorted
-    /// prefix and retries lock acquisition without another renewal.
-    async fn acquire_locks(
-        &self,
-        tx: &mut Handle,
-        requirement: Requirement,
-    ) -> Result<Acquired, TransError> {
-        let _phase = probe::time!("tx.acquire_locks");
-        let serial = tx.should_acquire_serially();
-        let mut conflicts: usize = 0;
-        let mut leaf_full_since: Option<rt::Instant> = None;
-        // Made before the first pass, so that a split that lands after a
-        // `LeafFull` and before its wait still ends the wait.
-        let mut landed_splits = self.landed_splits.watch();
-        loop {
-            // A higher-priority peer may have aborted us; re-checked each
-            // iteration so a wound landing during a long wait surfaces promptly
-            // rather than driving a pointless re-lock.
-            if self.was_wounded(tx).await {
-                return Ok(Acquired::Wounded);
-            }
-            let admission = tx
-                .admission
-                .as_ref()
-                .expect("an engaged identity has a lock admission");
-            let outcome = if serial {
-                self.locker
-                    .keys()
-                    .lock_at(admission, &tx.accesses, true, requirement)
-                    .await
-            } else {
-                let key_locker = self.locker.keys();
-                tokio::select! {
-                    res = key_locker.lock_at(admission, &tx.accesses, false, requirement) => res,
-                    _ = rt::sleep(MAX_DEADLOCK_TIMEOUT) => Err(TransError::LockTimeout),
-                }
-            };
-            match outcome {
-                Ok(LockOutcome::Locked(l)) => return Ok(Acquired::Locked(l)),
-                // A failed acquisition pass keeps any leaf holds that landed.
-                // The next acquisition pass can recognize or idempotently
-                // complete those same-identity holds.
-                Ok(LockOutcome::Conflict) => {
-                    conflicts += 1;
-                    if !serial && conflicts >= SERIAL_FALLBACK_AFTER {
-                        tx.force_serial_acquisition();
-                        return Ok(Acquired::RenewForSerial {
-                            pending_writes: false,
-                        });
-                    }
-                    rt::sleep(tx.backoff.next_delay()).await;
-                }
-                // Capacity is not lock contention. Retain other leaf holds and
-                // wait for the hinted split without serial escalation. A split
-                // that lands ends the wait at once, so that the transaction
-                // uses the new leaves before other changes, such as a merge,
-                // can join them again.
-                Ok(LockOutcome::LeafFull) => {
-                    let since = *leaf_full_since.get_or_insert_with(rt::Instant::now);
-                    if since.elapsed() >= MAX_LEAF_FULL_WAIT {
-                        return Err(TransError::other(format!(
-                            "leaf capacity remained unavailable for {} seconds",
-                            MAX_LEAF_FULL_WAIT.as_secs()
-                        )));
-                    }
-                    tokio::select! {
-                        _ = rt::sleep(tx.backoff.next_delay()) => {}
-                        _ = landed_splits.next() => {}
-                    }
-                }
-                // A lock CAS can still land. Leave the owner operation
-                // unresolved so end pins the old identity (ADR-105).
-                Ok(LockOutcome::InDoubt) => {
-                    tx.force_serial_acquisition();
-                    return Ok(Acquired::RenewForSerial {
-                        pending_writes: true,
-                    });
-                }
-                // The dropped parallel acquisition can still publish. Leave its
-                // owner operation unresolved so end pins the old identity.
-                Err(TransError::LockTimeout) => {
-                    tx.force_serial_acquisition();
-                    return Ok(Acquired::RenewForSerial {
-                        pending_writes: true,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// Reports whether the transaction was already aborted by a higher-priority
-    /// transaction. Best-effort: a status read error is not treated as a wound,
-    /// and a local pending status hides the wound of a peer, which
-    /// [`Monitor::is_wounded`] finds with a backend read.
-    async fn was_wounded(&self, tx: &Handle) -> bool {
-        matches!(
-            self.mon.tx_status(&tx.id).await,
-            // Before its commit write, the owner has not committed, so a blind
-            // wound is a wound of this identity too.
-            Ok(TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
-        )
     }
 
     /// Builds and writes the committed transaction record (the commit point).

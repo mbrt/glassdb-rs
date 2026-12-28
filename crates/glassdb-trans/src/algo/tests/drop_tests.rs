@@ -40,13 +40,13 @@ fn begin_drop(tm: &Algo) -> Handle {
 }
 
 // Fences the nodes of the collection. The drop stays pending.
-async fn fence_drop(tm: &Algo, drop: &mut Handle) {
+async fn fence_drop(tm: &Algo, tctx: &Tctx, drop: &mut Handle) {
     let id = *drop.id();
-    tm.mon
+    tctx.tmon
         .begin_persisted_tx(&id, TxRecoveryManifest::default())
         .await
         .unwrap();
-    drop.engage(tm.locker.admit_outside_limit(&id));
+    engage(tctx, drop);
     tm.collection_commit
         .fence(&id, &mut drop.collections)
         .await
@@ -86,7 +86,7 @@ async fn scan_dropped_collection(tctx: &Tctx) -> crate::access::ScanAccess {
 async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
     for scans in [false, true] {
         let (tm, tctx) = new_algo().await;
-        let (tm2, _t2) = new_algo_from_backend(tctx.backend.clone()).await;
+        let (tm2, t2) = new_algo_from_backend(tctx.backend.clone()).await;
         create_dropped_collection(&tctx).await;
         let key = LogicalKey::new(dropped_collection(), b"d");
         let created = LogicalKey::new(dropped_collection(), b"e");
@@ -108,24 +108,34 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
             AccessSet::new(reads, vec![wa(&logical_key(b"k"), b"v")], ranges),
         );
         let id = *handle.id();
-        tm.engage(&mut handle).await;
-        tm.mon.begin_tx(&id);
-        let barrier = tctx.timeline.currentness_barrier();
+        let pass = tm
+            .locks
+            .begin_pass(
+                &id,
+                &handle.accesses,
+                handle.collections.accesses(),
+                &mut handle.locks,
+            )
+            .await
+            .unwrap();
+        handle.state.engage();
+        tctx.tmon.begin_tx(&id);
         let Acquired::Locked(locked) = tm
-            .acquire_locks(&mut handle, Requirement::after(barrier))
+            .locks
+            .acquire(&id, &handle.accesses, &mut handle.locks, pass)
             .await
             .unwrap()
         else {
             panic!("the transaction did not get its locks");
         };
-        rt::timeout(Duration::from_secs(60), fence_drop(&tm2, &mut drop))
+        rt::timeout(Duration::from_secs(60), fence_drop(&tm2, &t2, &mut drop))
             .await
             .expect("the drop did not wound the transaction");
         assert_eq!(current_drop_intent(&tctx).await, Some(*drop.id()));
 
         let context = ValidationContext::LocksHeldBy {
             tx_id: &id,
-            locked: &locked,
+            locked: &locked.keys,
         };
         let valid = rt::timeout(
             Duration::from_secs(60),
@@ -133,7 +143,7 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
                 &handle.accesses,
                 &CatalogAccesses::default(),
                 context,
-                barrier,
+                locked.barrier,
             ),
         )
         .await
@@ -143,7 +153,7 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
             .commit_writes(
                 &handle.accesses,
                 &handle.collections,
-                locked.locked_paths(),
+                locked.recorded.clone(),
                 &id,
                 None,
             )
@@ -166,12 +176,12 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
 #[tokio::test(start_paused = true)]
 async fn a_read_does_not_wait_for_a_drop_that_cleared_its_intent() {
     let (tm, tctx) = new_algo().await;
-    let (tm2, _t2) = new_algo_from_backend(tctx.backend.clone()).await;
+    let (tm2, t2) = new_algo_from_backend(tctx.backend.clone()).await;
     create_dropped_collection(&tctx).await;
     let key = LogicalKey::new(dropped_collection(), b"d");
     commit_writes(&tm, vec![wa(&key, b"live")]).await;
     let mut drop = begin_drop(&tm2);
-    fence_drop(&tm2, &mut drop).await;
+    fence_drop(&tm2, &t2, &mut drop).await;
     let drop_id = *drop.id();
     assert_eq!(current_drop_intent(&tctx).await, Some(drop_id));
 

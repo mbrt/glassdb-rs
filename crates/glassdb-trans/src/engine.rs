@@ -16,7 +16,7 @@ use glassdb_storage::{
 };
 
 use crate::access::AccessSet;
-use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
+use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, LockAcquisition, ReadValidator};
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::backup_participants::BackupParticipants;
@@ -762,10 +762,16 @@ impl DormantEngine {
             retry.contention,
             parallelism.transaction_leaf,
         );
-        let algo = Algo::new(
-            validator,
+        let locks = LockAcquisition::new(
+            locker.clone(),
+            restructurer.landed_splits(),
+            monitor.clone(),
             timeline,
             retry.wait,
+        );
+        let algo = Algo::new(
+            validator,
+            locks,
             locker.clone(),
             coord.clone(),
             monitor.clone(),
@@ -777,7 +783,6 @@ impl DormantEngine {
             collection_reservation_limit,
             inline_policy,
             restructurer.hint_sink(),
-            restructurer.landed_splits(),
             marker,
             marks,
             participants,

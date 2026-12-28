@@ -10,8 +10,10 @@ use super::super::tests::{
 };
 use super::super::*;
 use super::*;
+use crate::algo::acquisition::MAX_DEADLOCK_TIMEOUT;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{MemberOutcome, MemberPolicy, ReloadCause, ResolveCtx, Step};
+use crate::tlocker::LockOutcome;
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend};
 use glassdb_backend::{Backend, memory::MemoryBackend};
 use glassdb_data::{CollectionAddress, CollectionId};

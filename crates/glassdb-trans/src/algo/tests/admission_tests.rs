@@ -13,11 +13,11 @@ const NO_ADMISSION_WAIT: Duration = Duration::from_secs(60);
 /// not take admissions forever.
 const MAX_ADMISSIONS: usize = 1024;
 
-/// Takes every lock admission within the limit of `tm` that has room now.
-fn take_free_admissions(tm: &Algo) -> Vec<LockAdmission> {
+/// Takes every lock admission within the limit of `tctx` that has room now.
+fn take_free_admissions(tctx: &Tctx) -> Vec<LockAdmission> {
     let mut taken = Vec::new();
     while taken.len() < MAX_ADMISSIONS
-        && let Some(admission) = tm
+        && let Some(admission) = tctx
             .locker
             .admit(&TxId::with_priority(taken.len() as u64, b"filler"))
             .now_or_never()
@@ -30,10 +30,10 @@ fn take_free_admissions(tm: &Algo) -> Vec<LockAdmission> {
 
 /// Takes every lock admission of the leaves that `accesses` writes that has
 /// room now.
-fn take_free_leaf_admissions(tm: &Algo, accesses: &AccessSet) -> Vec<LeafAdmission> {
+fn take_free_leaf_admissions(tctx: &Tctx, accesses: &AccessSet) -> Vec<LeafAdmission> {
     let mut taken = Vec::new();
     while taken.len() < MAX_ADMISSIONS
-        && let Some(admission) = tm
+        && let Some(admission) = tctx
             .locker
             .admit_leaves(&TxId::new_random(), accesses)
             .now_or_never()
@@ -57,8 +57,8 @@ fn locked_write(key: &LogicalKey, reads: Vec<ReadAccess>) -> AccessSet {
 #[tokio::test(start_paused = true)]
 async fn a_transaction_that_did_not_wait_for_a_lock_holder_commits_while_every_lock_admission_is_taken()
  {
-    let (tm, _tctx) = new_algo().await;
-    let _taken = take_free_admissions(&tm);
+    let (tm, tctx) = new_algo().await;
+    let _taken = take_free_admissions(&tctx);
     let mut h = begin_accesses(&tm, locked_write(&logical_key(b"cold"), Vec::new()));
     let decision = rt::timeout(NO_ADMISSION_WAIT, tm.commit(&mut h))
         .await
@@ -99,7 +99,7 @@ async fn a_transaction_waits_for_a_lock_admission_after_it_waited_for_a_lock_hol
         .unwrap();
     assert!(matches!(outcome, LockOutcome::Locked(_)));
 
-    let mut taken = take_free_admissions(&tm);
+    let mut taken = take_free_admissions(&tctx);
     let mut h = begin_accesses(&tm, accesses);
     let first = *h.id();
     let release = async {
@@ -139,11 +139,11 @@ async fn a_locked_replay_commits_while_every_lock_admission_is_taken() {
     // counts as one that waited for a lock holder, so that it would need a lock
     // admission within the limit if it renewed.
     let mut h = begin_accesses(&tm, locked_write(&ka, vec![ra]));
-    h.waited_for_holder = true;
+    h.locks.waited_for_holder = true;
     assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
     let replayed = *h.id();
 
-    let _taken = take_free_admissions(&tm);
+    let _taken = take_free_admissions(&tctx);
     let ra = do_read(&tctx, &ka).await;
     tm.reset(&mut h, locked_write(&ka, vec![ra]));
     let decision = rt::timeout(NO_ADMISSION_WAIT, tm.commit(&mut h))
@@ -187,9 +187,9 @@ async fn escalate_to_locked_validation(tm: &Algo, tctx: &Tctx) -> (Handle, ReadA
 async fn a_locked_validation_of_an_error_outcome_waits_for_a_lock_admission() {
     let (tm, tctx) = new_algo().await;
     let (mut h, fresh) = escalate_to_locked_validation(&tm, &tctx).await;
-    h.waited_for_holder = true;
+    h.locks.waited_for_holder = true;
 
-    let mut taken = take_free_admissions(&tm);
+    let mut taken = take_free_admissions(&tctx);
     tm.reset(&mut h, AccessSet::new(vec![fresh], Vec::new(), Vec::new()));
     assert!(
         rt::timeout(NO_ADMISSION_WAIT, tm.validate_reads(&mut h))
@@ -215,7 +215,7 @@ async fn a_locked_validation_with_no_wait_for_a_lock_holder_runs_while_every_loc
     let (tm, tctx) = new_algo().await;
     let (mut h, fresh) = escalate_to_locked_validation(&tm, &tctx).await;
 
-    let _taken = take_free_admissions(&tm);
+    let _taken = take_free_admissions(&tctx);
     tm.reset(&mut h, AccessSet::new(vec![fresh], Vec::new(), Vec::new()));
     let decision = rt::timeout(NO_ADMISSION_WAIT, tm.validate_reads(&mut h))
         .await
@@ -275,10 +275,10 @@ async fn a_first_pass_waits_for_a_lock_admission_of_a_hot_leaf() {
 
     // The leaf stays hot only while an identity uses it, so the fillers take
     // the room of each writer before the next one leaves.
-    let mut taken = take_free_leaf_admissions(&tm, &hot);
+    let mut taken = take_free_leaf_admissions(&tctx, &hot);
     for writer in writers {
         drop(writer);
-        taken.extend(take_free_leaf_admissions(&tm, &hot));
+        taken.extend(take_free_leaf_admissions(&tctx, &hot));
     }
     drop(holder);
 
@@ -291,7 +291,7 @@ async fn a_first_pass_waits_for_a_lock_admission_of_a_hot_leaf() {
     assert_eq!(decision, BodyDecision::ReturnOutcome);
 
     let mut h = begin_accesses(&tm, hot);
-    assert!(!h.waited_for_holder);
+    assert!(!h.locks.waited_for_holder);
     assert!(
         rt::timeout(NO_ADMISSION_WAIT, tm.commit(&mut h))
             .await
