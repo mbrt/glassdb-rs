@@ -35,7 +35,7 @@ jobs:
         java-version: 21
 
     - name: Bounded checks
-      timeout-minutes: 60
+      timeout-minutes: 45
       run: make test-formal
 
     - name: Upload the output of TLC
@@ -60,7 +60,7 @@ jobs:
         java-version: 21
 
     - name: Inductive proofs
-      timeout-minutes: 90
+      timeout-minutes: 30
       run: make test-formal-proof
 
     - name: Upload the output of Apalache

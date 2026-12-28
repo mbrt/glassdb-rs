@@ -34,7 +34,7 @@ does not depend on the order of the search. To check only some configs, give a
 glob: `hack/tla/check.sh 'Mutant*'`. The output of each run, with the
 counterexample, is in `target/tla/<config>.out`.
 
-The full suite takes about 30 minutes on 4 cores. The configs with a
+The full suite takes about 8 minutes on 4 cores. The configs with a
 `\* slow:` line start first.
 
 The result depends only on the files in `spec/` and `hack/tla/`. The CI
@@ -107,7 +107,34 @@ stale.
 - Reads are atomic and current.
 - Two equal mutations in flight are two copies, and each copy can land.
 
-`MaxMsgs` limits the number of mutations that one run sends.
+Two constants limit the mutations of a run:
+
+- `MaxInFlight` limits the mutations in flight at one time. A run can send any
+  number of mutations. A mutation that can have no effect any more does not
+  count, and two CAS on the same leaf or node state count as one if only their
+  copy number is different.
+- `MaxMsgs` limits the number of mutations that the run sends.
+
+The value 0 is no limit.
+
+### Reader
+
+The reader only reads, and it sees only a small part of the protocol state: the
+lock and the writer of `kw`, the status of the record, and the history of the
+final records (`Observed`). `ObservedNext` states each change of this part that
+the protocol can make. The check has two halves:
+
+- The base configs of a key identity check that each step of `Next` obeys
+  `ObservedNext` (`ObservedByReader`).
+- The reader configs use `ReaderSpec`, which replaces the protocol with
+  `ObservedNext` and with leaf writes that change nothing else that the reader
+  sees (`LeafRewrite`).
+
+So TLC does not search each state of the protocol for each state of the reader.
+`ObservedNext` can allow a step that the protocol does not make. Then a reader
+config can fail for a run that is not possible, or a `Reach*` config of the
+reader can reach a state that is not possible. If a change to the protocol
+breaks `ObservedByReader`, add the new step to `ObservedNext`.
 
 ## Invariants
 
@@ -122,7 +149,9 @@ stale.
 | `NoErrorToUser` | No read and no directory locker ends with an error. |
 | `MembershipLeavesWithKeyLocks` | An action property: a holder leaves the membership lock only in a CAS that also removes each of its key locks (ADR-077). `no_key_lock_outlives_membership` in `glassdb-storage/src/node_store.rs` checks the same rule. |
 
-Every base config checks every invariant and the action property:
+The base configs of the protocol check every invariant and the action
+property. The configs of a key identity also check `ObservedByReader`. The base
+configs of the reader check the invariants that `ReaderSpec` can break:
 
 - `RecordLifecycle`: a key identity.
 - `KeysPreempt`: a key identity with local preemption.
@@ -131,8 +160,6 @@ Every base config checks every invariant and the action property:
 - `Reader`: a key identity, a reader with one point read, and two other
   writers.
 - `ReaderLateStatus`: `Reader` with one other writer and `LateStatus`.
-- `ReaderLateCommitted`: `ReaderLateStatus` from the state after the commit, so
-  that the bound reaches a late blind wound.
 
 ## Views
 
@@ -142,6 +169,12 @@ observation of an idle peer, or a CAS from a state that never returns.
 resets this data. `spec/apalache/RecordLemmas.tla` has its own `View`, which
 resets less, because the lemmas read more. A config with the line `VIEW View`
 makes TLC take two states with the same view as one state.
+
+With `MaxMsgs`, most states of a search are at the limit: the run cannot send a
+mutation any more. Then most steps of the owner, the peer, and GC change nothing
+that a property reads, and the view resets their data (`Spent` in
+`RecordView.tla`). The `View*` configs with `View <- FullView` compare the view
+without these resets.
 
 A view is exact if all states with the same view have the same next views. If
 a view is not exact, TLC can miss states, and then a check passes for nothing.
@@ -154,8 +187,6 @@ The `View*` configs have two limits:
 
 - Their bounds are smaller than the bounds of the other configs. After a
   change to a view, raise the bounds one time and run them again.
-  `ViewReaderCommitted` starts after a commit, because its bound does not reach
-  the reads after a commit from the initial state.
 - They do not check that the view keeps the data that an invariant reads.
   `View` in `RecordView.tla` and `BackupView.tla` has the value of `TypeOK`,
   because `TypeOK` reads data that no step reads. All other properties,
@@ -234,11 +265,12 @@ reached, and it expects a violation:
 
 ## Bounds and limits
 
-- One identity in each config, one leaf with two keys, and one node. The
-  `MaxMsgs` of the base configs: 7 for `RecordLifecycle`, 6 for `KeysPreempt`
-  and `KeysStaged`, 8 for `Claims`, 5 for `Reader`, and 4 for
-  `ReaderLateStatus` and `ReaderLateCommitted`. Mutants and reachability
-  configs use 8 or less.
+- One identity in each config, one leaf with two keys, and one node.
+- `RecordLifecycle`, `Claims`, the mutants, and the reachability configs of the
+  protocol have `MaxInFlight = 2`. `KeysPreempt` and `KeysStaged` have
+  `MaxMsgs = 6`, because the search with `MaxInFlight = 2` is too long. The
+  reader configs have no limit, but `ObservedByReader` is checked only within
+  the limits of the base configs.
 - The reader does one point read. It does not run range scans, it does not
   validate, and it does not wound. The invariants state what each read
   returns, not what validation accepts at a cut point.
@@ -269,14 +301,15 @@ reached, and it expects a violation:
   (`acknowledge_retired_wound`). Every identity of the model lists locks or a
   gate, so it never retires without a record, and the model has no such
   path.
-- A bounded check is not a proof. A bug that needs more than `MaxMsgs`
-  mutations is out of reach.
+- A bounded check is not a proof. A bug that needs more mutations than the
+  limit of the config is out of reach.
 
 ## Inductive proofs
 
-TLC checks every interleaving up to `MaxMsgs` mutations. For some properties,
-an inductive invariant removes that bound on the history: the property holds
-after any number of steps on a slice of the model.
+TLC checks every interleaving within the limits of a config. For some
+properties, an inductive invariant extends the check on a slice of the model:
+the property holds after any number of steps with at most 3 mutations in
+flight.
 
 ### What is proved
 
@@ -295,7 +328,8 @@ Both prove `NoHolderWithoutRecord`, `OutcomeAgreesWithHistory`,
 
 No proof has a reader, a directory locker, two lock stages, or a key identity
 with local preemption. The configs for TLC set the same constants as the
-proofs, and an `ASSUME` fails if they differ. Only `MaxMsgs` can differ.
+proofs, and an `ASSUME` fails if they differ. Only `MaxMsgs` can differ, because
+the proofs take any budget.
 
 Each lemma module defines `IndInv`: a type invariant, the properties, and the
 lemmas that make them inductive. Apalache 0.62.4 checks:
@@ -353,15 +387,16 @@ the leaf locks:
   state of the slice, with `MaxMsgs` 5 and 6, and that the step operators cover
   `Next`. A change that makes a lemma false, or a new action without a step
   operator, fails here.
-- `hack/tla/prove.sh --quick` runs the Apalache type check, `Init => IndInv`,
-  the probes, and the check of `Covers`, in about 5 minutes.
-- `make test-formal-proof` runs `hack/tla/prove.sh`: the quick checks, the check
-  of `MembershipStep`, and the step check of every step operator. It takes
-  about 20 minutes on 4 cores, and about one minute for each step. A step with
-  no successor state fails, except `A_Disabled`. To run some checks only, name
-  them: `hack/tla/prove.sh record/A_OwnerClose worker/A_PreClose`.
+- `hack/tla/prove.sh --quick` runs `Init => IndInv`, the check of `Covers`, and
+  the check `reached`: each step operator except `A_Disabled` has a successor
+  state, and `IndInv` admits the state of each probe. It takes about one minute.
+- `make test-formal-proof` runs `hack/tla/prove.sh`: the quick checks, and the
+  step check of every step operator with `MembershipStep`. It takes about 3
+  minutes on 4 cores. One run of Apalache checks many steps, and it stops at the
+  first step that fails. To check some steps only, name them:
+  `hack/tla/prove.sh record/A_OwnerClose worker/A_PreClose`.
 
-After a failed step, `hack/tla/cti.sh PROOF/ACTION` shows the counterexample to
+After a failed step, `hack/tla/cti.sh PROOF/CHECK` shows the counterexample to
 induction: the variables that the step changes, and the lemma groups that the
 state after the step breaks.
 

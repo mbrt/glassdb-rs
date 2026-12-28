@@ -3,10 +3,10 @@
 # the variables that the step changes, and the lemma groups that the state
 # after the step breaks. See the proof section of docs/guides/formal-model.md.
 #
-# Usage: hack/tla/cti.sh PROOF/ACTION
-#   PROOF is `record` or `worker`, and ACTION is a step operator A_* of its
-#   lemmas, for example worker/A_PreClose. For record/membership, no lemma
-#   group is broken: the step breaks MembershipStep.
+# Usage: hack/tla/cti.sh PROOF/CHECK
+#   PROOF/CHECK is a failed step check, for example record/steps-2 or
+#   worker/A_PreClose. If no lemma group is broken, the step breaks
+#   MembershipStep.
 #
 # Environment:
 #   JOBS   lemma groups that are checked at the same time (default 3)
@@ -15,8 +15,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$(pwd)
 
-action=${1:?usage: hack/tla/cti.sh PROOF/ACTION}
-work="target/apalache/runs/$action"
+check=${1:?usage: hack/tla/cti.sh PROOF/CHECK}
+work="target/apalache/runs/$check"
 bin="$root/target/apalache/apalache-0.62.4/bin/apalache-mc"
 
 trace=$(find "$work/_apalache-out" -name 'violation*.itf.json' -printf '%T@ %p\n' 2>/dev/null |
@@ -49,7 +49,7 @@ EOF
 # each lemma group can be checked on the state after the step.
 violation=${trace%.itf.json}.tla
 cp "$violation" "$work/counterexample.tla"
-proof=${action%%/*}
+proof=${check%%/*}
 groups=$(sed -n 's/^Strengthen == //p' "spec/apalache/${proof^}Lemmas.tla" | sed 's/[^A-Za-z0-9 ]//g')
 # Each check is one Java process of up to 3 GB, so only a few run at once.
 running=0
@@ -60,7 +60,7 @@ for lemma in TypeInv Safety $groups; do
     fi
     (
         status=0
-        (cd "$work" && JVM_ARGS="-Xmx3g" "$bin" check --cinit=ConstInit --init=State1 --inv="$lemma" \
+        (cd "$work" && JVM_ARGS="-Xmx3g" "$bin" check --cinit=ConstInit --init=State1 --next=RunNext --inv="$lemma" \
             --length=0 --out-dir="_cti/$lemma" counterexample.tla >/dev/null 2>&1) || status=$?
         case $status in
             0) ;;

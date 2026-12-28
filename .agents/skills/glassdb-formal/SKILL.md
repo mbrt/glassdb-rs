@@ -28,8 +28,8 @@ There are two levels of check:
 
 | Check | Command | Time | When |
 | --- | --- | --- | --- |
-| Bounded | `make test-formal` | about 30 minutes on 4 cores | Each time that you change the model or bring it in sync |
-| Full proof | `make test-formal-proof` | about 20 minutes on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
+| Bounded | `make test-formal` | about 8 minutes on 4 cores | Each time that you change the model or bring it in sync |
+| Full proof | `make test-formal-proof` | about 3 minutes on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
 
 `make test-formal-all` runs both.
 
@@ -86,6 +86,8 @@ guide and the comments in the spec name the code. Check three things:
   `RecordLemmas.tla` or `WorkerLemmas.tla` of `spec/apalache`, or in both if
   both kinds of owner take it, also when the slice switches it off
   (`A_Disabled`). `make test-formal` fails otherwise.
+- If a base config breaks `ObservedByReader`, the protocol has a new step that
+  the reader sees. Add the step to `ObservedNext`.
 - Keep `spec/tla/RecordView.tla` and `spec/tla/BackupView.tla` exact. A new
   field stays in the view on its own in `RecordView.tla`. A new variable, and
   a new field in `BackupView.tla`, needs a place in `View`. If an action starts
@@ -144,7 +146,7 @@ a release, or when the user asks. If a step fails, repair the lemmas as below.
 
 ### Repair a broken lemma
 
-`hack/tla/cti.sh PROOF/ACTION` shows the counterexample to induction of a
+`hack/tla/cti.sh PROOF/CHECK` shows the counterexample to induction of a
 failed step. It starts from a state that satisfies `IndInv`, but that the protocol
 does not always reach. Decide which case it is:
 

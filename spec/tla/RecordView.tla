@@ -12,7 +12,9 @@
 (*     data, so View has its value.                                       *)
 (*   - Each part is a record of the model with some fields reset, so a    *)
 (*     new field stays in the view until someone resets it here. A new    *)
-(*     variable needs a place in View.                                    *)
+(*     variable needs a place in View. The exception is a state with no   *)
+(*     budget left (Spent): a new step that sends no mutation, and that   *)
+(*     changes data of a property, needs its fields there.                *)
 (*                                                                         *)
 (* An observation of the leaf holds only its relation to the stored leaf. *)
 (* With FixNodeSeq, a leaf state never repeats, so an observation is      *)
@@ -30,13 +32,8 @@ OldNode == [NoNode EXCEPT !.seq = -2]
 SeenLeaf(l) == IF l = NoLeaf THEN NoLeaf ELSE IF l.seq = leaf.seq THEN InitLeaf ELSE OldLeaf
 SeenNode(n) == IF n = NoNode THEN NoNode ELSE IF n.seq = node.seq THEN InitNode ELSE OldNode
 
-\* A CAS that expects an old state cannot apply. From an orphan, it has no
-\* effect at all. Two copies of a CAS on one state act as one, because the
-\* first one that applies makes the other one old.
-NoEffect(m) ==
-    /\ m.from = Orphan
-    /\ \/ m.obj = "leaf" /\ m.lexp.seq # leaf.seq
-       \/ m.obj = "node" /\ m.nexp.seq # node.seq
+\* A CAS that expects an old state has no effect, and copies of a CAS on one
+\* state act as one (InFlight).
 ViewMsg(m) ==
     CASE m.obj = "leaf" ->
             [m EXCEPT !.lexp = SeenLeaf(@), !.copy = 1,
@@ -104,7 +101,11 @@ ViewOwn(t) ==
 ViewRef(t) ==
     LET r == ref[t] IN
     [r EXCEPT !.rep = IF r.pc \in {"wait", "observe"} THEN @ ELSE "none",
-              !.creates = IF own[t].pc \in FromCommit THEN 0 ELSE @,
+              \* The steps read only whether a create can land. A create that a
+              \* sender waits for leaves the count with its reply. A create in
+              \* doubt never leaves it.
+              !.creates = LET waited == IF r.pc = "wait" \/ own[t].pc = "wRecWait" THEN 1 ELSE 0 IN
+                          IF own[t].pc \in FromCommit \/ @ <= waited THEN 0 ELSE 1,
               !.stop = r.pc = "wait" /\ @]
 
 ViewPre(t) ==
@@ -126,10 +127,10 @@ ViewGc ==
                !.obs = IF gc.pc = "idle" THEN Missing ELSE @,
                !.rep = IF gc.pc \in {"relWait", "relGateWait"} THEN @ ELSE "none"]
 
-\* `aborted` serves only the lemmas of the proof, and `final` and
-\* `pendingAfterFinal` only NotPendingAfterAbort.
+\* `aborted` serves only the lemmas of the proof and ObservedNext, and `final`
+\* and `pendingAfterFinal` only NotPendingAfterAbort.
 ViewHist(t) ==
-    [hist[t] EXCEPT !.aborted = FALSE, !.final = FALSE, !.pendingAfterFinal = FALSE]
+    [hist[t] EXCEPT !.aborted = KeyTx # {} /\ @, !.final = FALSE, !.pendingAfterFinal = FALSE]
 
 \* A read uses only the entry of WKey. A cached leaf also counts as equal to
 \* the stored leaf or not (RdObserve).
@@ -156,38 +157,44 @@ ViewHp ==
     ELSE [hp EXCEPT !.node = IF hp.pc # "seen" \/ @.seq = node.seq THEN InitNode
                              ELSE [OldNode EXCEPT !.gate = hp.node.gate]]
 
-View ==
+\* With MaxMsgs, most states of a search have no budget left. Then no step
+\* sends a mutation. The mutations in flight can still land, and an owner in its
+\* commit can still learn its outcome. All other steps of the owner, the
+\* refresher, the preemption, the peer, and GC change nothing that a property
+\* reads.
+Spent == MaxMsgs > 0 /\ budget = 0
+ViewSpentOwn(t) ==
+    LET o == ViewOwn(t) IN
+    IF o.pc \in {"commitWait", "commitRead"}
+    THEN [o EXCEPT !.admission = "closed", !.guarded = FALSE, !.active = FALSE,
+                   !.unresolved = FALSE, !.commitWrite = "NotStarted", !.recSt = "Other",
+                   !.commitCreateMayLand = FALSE, !.pendObs = FALSE]
+    ELSE [InitOwner EXCEPT !.outcome = o.outcome]
+\* Only a sender in its commit reads the reply. For the others, the number of
+\* mutations with the same effect is enough.
+ViewSpentMsgs ==
+    LET effect(m) ==
+            [ViewMsg(m) EXCEPT !.copy = 0,
+                !.from = IF \E t \in Tx : own[t].pc = "commitWait" /\ @ = OwnTag(t) THEN @ ELSE Orphan]
+        live == {m \in msgs : ~ExpectsOld(m)}
+        \* Copies of a CAS on one state act as one (InFlight).
+        count(e) == IF e.obj \in {"leaf", "node"} THEN 1
+                    ELSE Cardinality({m \in live : effect(m) = e})
+    IN {<<e, count(e)>> : e \in {effect(m) : m \in live}}
+
+FullView ==
     <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewMsgs, budget,
       [t \in Tx |-> ViewOwn(t)], [t \in Tx |-> ViewRef(t)], [t \in Tx |-> ViewPre(t)],
       ViewPeer, ViewGc, [t \in Tx |-> ViewHist(t)],
       [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp,
       TypeOK>>
 
-\* The state after the lock CAS and the commit create of t1. It lets a config
-\* with a reader check the steps after a commit at small bounds.
-CommittedInit ==
-    LET locked == Bump(AddLocks(InitLeaf, "t1", Slots)) IN
-    /\ leaf = locked
-    /\ node = InitNode
-    /\ rec = [t \in Tx |-> CommittedRec(t)]
-    /\ msgs = {}
-    /\ budget = MaxMsgs
-    /\ own = [t \in Tx |-> [InitOwner EXCEPT
-                !.pc = "wb", !.rep = "ok", !.leaf = locked, !.exp = InitLeaf,
-                !.guarded = TRUE, !.commitWrite = "Finished", !.commitCreate = TRUE,
-                !.outcome = "Committed"]]
-    /\ ref = [t \in Tx |-> [InitRef EXCEPT !.pc = "done", !.stop = TRUE]]
-    /\ pre = [t \in Tx |-> InitPre]
-    /\ peer = [pc |-> "idle", leaf |-> InitLeaf, node |-> InitNode]
-    /\ gc = [pc |-> "idle", t |-> "t1", obs |-> Missing, rep |-> "none", pinDone |-> {}]
-    /\ hist = [t \in Tx |-> [written |-> TRUE, committed |-> TRUE, aborted |-> FALSE,
-                             abortSide |-> FALSE, final |-> TRUE,
-                             pendingAfterFinal |-> FALSE,
-                             pendingAfterCommit |-> FALSE]]
-    /\ env = [n |-> 0, live |-> {}]
-    /\ rd = InitRd
-    /\ hp = InitHp
-CommittedSpec == CommittedInit /\ [][Next]_vars
+View ==
+    IF Spent
+    THEN <<[leaf EXCEPT !.seq = 0], [node EXCEPT !.seq = 0], rec, ViewSpentMsgs,
+           [t \in Tx |-> ViewSpentOwn(t)], [t \in Tx |-> ViewHist(t)],
+           [env EXCEPT !.live = IF Reads > 0 THEN @ ELSE {}], ViewReader, ViewHp, TypeOK>>
+    ELSE FullView
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
 \* comparison makes TLC sort the parts of a value, so that equal values print
