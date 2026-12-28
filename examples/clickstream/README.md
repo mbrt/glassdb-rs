@@ -65,4 +65,5 @@ example changes these things:
   producers, and take over the segments of a consumer that falls behind.
 - A large read in `clickstream` is a read-only transaction that reads only
   data that does not change. A key that other transactions write is read in a
-  small transaction.
+  small transaction. A query of the whole pipeline works in the same way, and
+  leaves out only the segments that are still open.

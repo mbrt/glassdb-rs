@@ -46,7 +46,8 @@
 //!    keep the highest sequence number that they took for each stream
 //!    ([`Marks`]), and skip a micro-batch at or below it.
 //!
-//! A [`Snapshot`] reads the whole pipeline at one point in time.
+//! [`Pipeline::snapshot`] reads the whole pipeline in the same way: a small
+//! transaction reads the position, and then others read the micro-batches.
 
 mod archive;
 mod consumer;
@@ -67,7 +68,7 @@ pub use model::{Batch, Click, ClickId, Marks, Timing, minute};
 pub use producer::{Producer, Stream, Unsent};
 
 use consumer::{decode_rollup, rollup_key, rollup_minute};
-use model::{Archived, Progress, decode_producer_name, decode_u64, producer_name};
+use model::{Archived, Progress, decode_producer_name, decode_u64, producer_name, segment_key};
 
 /// An error of the lake or of GlassDB.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -177,11 +178,13 @@ impl Pipeline {
         .await
     }
 
-    /// Reads the whole state of the pipeline at one point in time, with the
+    /// Reads the state of the closed segments at one point in time, with the
     /// clicks of the archive.
     ///
-    /// All the micro-batches in GlassDB count against the operation limit of
-    /// one transaction, so the consumers and the archiver must keep up.
+    /// The snapshot leaves out the acknowledged clicks of open segments. That
+    /// is normally about the last segment of each producer. It is more when a
+    /// write of the producer is not acknowledged yet, or when the producer
+    /// stopped. [`Snapshot::closed`] says how far the snapshot reaches.
     pub async fn snapshot(&self, lake: &Lake) -> Result<Snapshot, BoxError> {
         let mut missing: Option<String> = None;
         loop {
@@ -206,49 +209,143 @@ impl Pipeline {
 
     /// Reads the state of the pipeline in GlassDB, without the clicks of the
     /// archive.
+    ///
+    /// A small read-only transaction reads the position of the pipeline. Then
+    /// other read-only transactions read the micro-batches of the closed
+    /// segments. One transaction for everything would not finish under load,
+    /// because the producers add micro-batches while it runs.
+    ///
+    /// A closed segment changes only by a late copy (rule 2). The marks and the
+    /// rollups are from the first transaction, so a copy that lands after it
+    /// does not change what the snapshot counts.
     async fn read_state(&self) -> Result<Snapshot, Error> {
+        loop {
+            let position = self.read_position().await?;
+            match self.read_waiting(&position).await {
+                // The archiver dropped an epoch after the read of the position.
+                // A new position names the file that holds its micro-batches.
+                Err(Error::StaleCollection) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Reads the keys that say where each micro-batch is, and the rollups, at
+    /// one point in time.
+    async fn read_position(&self) -> Result<Position, Error> {
         self.read(|tx| async move {
             let files = scan_all(&tx, &self.manifest, KeyScan::all()).await?;
             let files = files
                 .into_iter()
                 .map(|f| String::from_utf8(f).map_err(|_| Error::internal("bad file name")))
                 .collect::<Result<_, _>>()?;
-            let (mut consumed, mut pending) = (Vec::new(), Vec::new());
-            let mut counted = Marks::default();
+            let mut producer_positions = Vec::new();
             for (producer, dir) in producers(&tx, &self.log).await? {
-                let progress = progress(&tx, &self.progress, producer).await?;
-                let archived = archived(&tx, &self.archived, producer).await?;
-                counted.extend(progress.marks);
-                for (_, epoch) in epochs(&tx, &dir).await? {
-                    // Micro-batches up to the archiver's position are in
-                    // the files already.
-                    let after = archived.after.as_deref();
-                    let all = read_batches(&tx, &epoch, (&[], &[0xff; 21]), after, None).await?;
-                    for batch in all {
-                        if batch.segment < progress.next {
-                            consumed.push(batch);
-                        } else {
-                            pending.push(batch);
-                        }
-                    }
-                }
+                producer_positions.push(ProducerPosition {
+                    id: producer,
+                    progress: progress(&tx, &self.progress, producer).await?,
+                    archived: archived(&tx, &self.archived, producer).await?,
+                    closed: closed(&tx, &dir).await?,
+                    epochs: epochs(&tx, &dir).await?,
+                });
             }
             let keys = scan_all(&tx, &self.rollups, KeyScan::all()).await?;
             let values = try_join_all(keys.iter().map(|k| tx.read(&self.rollups, k))).await?;
-            Ok(Snapshot {
+            Ok(Position {
                 files,
-                archive: Vec::new(),
-                consumed,
-                pending,
-                counted,
+                producers: producer_positions,
                 rollups: sum_rollups(keys.iter().zip(values))?,
             })
         })
         .await
     }
+
+    /// Reads the micro-batches of the segments that were closed at `position`,
+    /// and that were not in a file. Fails with [`Error::StaleCollection`] when
+    /// the archiver dropped one of their epochs.
+    ///
+    /// The archiver removes no micro-batch before it drops the epoch. So this
+    /// finds every micro-batch of those segments, however late it reads.
+    async fn read_waiting(&self, position: &Position) -> Result<Snapshot, Error> {
+        let mut counted = Marks::default();
+        let mut closed = BTreeMap::new();
+        let mut reads = Vec::new();
+        for producer in &position.producers {
+            counted.extend(producer.progress.marks.clone());
+            closed.insert(producer.id, producer.closed);
+            // Micro-batches up to the archiver's position are in the files
+            // already.
+            let after = &producer.archived.after;
+            reads.extend(producer.epochs.iter().map(|(_, epoch)| async move {
+                let end = segment_key(producer.closed);
+                let batches = self.read_epoch(epoch, after.clone(), &end).await?;
+                Ok::<_, Error>((producer.progress.next, batches))
+            }));
+        }
+        let (mut consumed, mut pending) = (Vec::new(), Vec::new());
+        for (next, batches) in try_join_all(reads).await? {
+            let (before, after): (Vec<_>, Vec<_>) =
+                batches.into_iter().partition(|b| b.segment < next);
+            consumed.extend(before);
+            pending.extend(after);
+        }
+        Ok(Snapshot {
+            files: position.files.clone(),
+            archive: Vec::new(),
+            consumed,
+            pending,
+            closed,
+            counted,
+            rollups: position.rollups.clone(),
+        })
+    }
+
+    /// Reads the micro-batches of `epoch` after the key `after` to the key
+    /// `end`, with one transaction for each page.
+    async fn read_epoch(
+        &self,
+        epoch: &Collection,
+        mut after: Option<Vec<u8>>,
+        end: &[u8],
+    ) -> Result<Vec<Batch>, Error> {
+        let mut batches = Vec::new();
+        loop {
+            let start = after.as_deref();
+            let page =
+                self.read(|tx| async move {
+                    read_batches(&tx, epoch, (&[], end), start, Some(PAGE)).await
+                })
+                .await?;
+            let full = page.len() == PAGE;
+            after = page.last().map(Batch::key);
+            batches.extend(page);
+            if !full {
+                return Ok(batches);
+            }
+        }
+    }
 }
 
-/// The state of the pipeline at one point in time.
+/// Where each micro-batch of the pipeline is at one point in time, and the
+/// rollups at that point.
+struct Position {
+    files: Vec<String>,
+    producers: Vec<ProducerPosition>,
+    rollups: Rollups,
+}
+
+/// How far the consumers and the archiver are with one producer.
+struct ProducerPosition {
+    id: u32,
+    progress: Progress,
+    archived: Archived,
+    /// The first segment that is not closed.
+    closed: u64,
+    /// The epochs that are not archived yet, oldest first.
+    epochs: Vec<(u64, Collection)>,
+}
+
+/// The state of the pipeline. See [`Pipeline::snapshot`].
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// The archived files, from the manifest.
@@ -258,8 +355,11 @@ pub struct Snapshot {
     /// Micro-batches of consumed segments that wait for the archiver. A copy
     /// of a micro-batch can be here and in `pending` or in a file too.
     pub consumed: Vec<Batch>,
-    /// Micro-batches that wait for a consumer.
+    /// Micro-batches of closed segments that wait for a consumer.
     pub pending: Vec<Batch>,
+    /// The first segment of each producer that was not closed. The snapshot
+    /// holds every acknowledged click of the segments before it.
+    pub closed: BTreeMap<u32, u64>,
     /// The highest sequence number of each stream that the consumers took. The
     /// rollups count exactly the micro-batches at or below these marks.
     pub counted: Marks,
@@ -268,7 +368,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Returns every click of the pipeline: the archive and the micro-batches
+    /// Returns every click of the snapshot: the archive and the micro-batches
     /// in GlassDB. A click that was sent twice can appear twice.
     pub fn clicks(&self) -> Vec<(ClickId, Click)> {
         let mut clicks = self.archive.clone();

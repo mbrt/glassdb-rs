@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use glassdb::Database;
 use glassdb::memory::MemoryBackend;
+use glassdb::{Database, Error};
 
 use crate::model::{ClickId, epoch_name, producer_name};
 use crate::{
@@ -240,6 +240,10 @@ async fn the_archiver_writes_full_chunks() {
         tokio::time::sleep(TIMING.segment / 4).await;
     }
     assert_eq!(rolled_up().await, SENT, "the consumer took all");
+    // The query reads these in more than one page.
+    let consumed = p.snapshot(&lake).await.unwrap().consumed;
+    let ids: HashSet<_> = consumed.iter().flat_map(Batch::ids).collect();
+    assert_eq!((consumed.len(), ids.len()), (SENT, SENT));
 
     let file_rows = async || {
         let files = p.snapshot(&lake).await.unwrap().files;
@@ -270,6 +274,43 @@ async fn the_archiver_writes_full_chunks() {
     }
     assert_eq!(file_rows().await, [SENT - ARCHIVE_BATCHES, ARCHIVE_BATCHES]);
     assert!(p.is_drained().await.unwrap(), "the epoch is dropped");
+}
+
+/// A query that read the position before the archiver dropped an epoch fails to
+/// read the micro-batches of that epoch, and does not count them as gone. A new
+/// snapshot finds them in the archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_position_finds_its_epoch_dropped() {
+    let memory = Arc::new(MemoryBackend::new());
+    // The query has its own instance, as a separate process would.
+    let (p, queries) = (pipeline(&memory).await, pipeline(&memory).await);
+    let lake_dir = tempfile::tempdir().unwrap();
+    let lake = Lake::new(lake_dir.path()).unwrap();
+    let producer = Producer::open(p.clone(), 0).await.unwrap();
+    let consumer = Consumer::new(p.clone(), 0, 1);
+    let archiver = Archiver::new(p.clone(), lake.clone());
+    let batch = send(&mut Stream::new(producer.clone(), 1), clicks("/", 3)).await;
+    producer.finish().await.unwrap();
+
+    let position = queries.read_position().await.unwrap();
+    let waiting = queries.read_waiting(&position).await.unwrap();
+    assert_eq!(waiting.pending, std::slice::from_ref(&batch));
+
+    for _ in 0..500 {
+        consumer.poll().await.unwrap();
+        archiver.run_once().await.unwrap();
+        if p.is_drained().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(TIMING.segment / 4).await;
+    }
+    assert!(p.is_drained().await.unwrap(), "the epoch is dropped");
+    let read = queries.read_waiting(&position).await;
+    assert!(matches!(read, Err(Error::StaleCollection)), "{read:?}");
+
+    let snapshot = queries.snapshot(&lake).await.unwrap();
+    let archived: Vec<_> = snapshot.archive.iter().map(|(id, _)| *id).collect();
+    assert_eq!(archived, batch.ids().collect::<Vec<_>>());
 }
 
 /// A query that read the manifest before a compaction finds the small files

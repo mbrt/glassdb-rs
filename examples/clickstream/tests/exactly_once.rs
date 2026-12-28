@@ -94,8 +94,15 @@ async fn open_producer(
     }
 }
 
-/// Every click whose micro-batch a producer saw acknowledged.
-type Ledger = Arc<Mutex<HashMap<ClickId, Click>>>;
+/// Every click whose micro-batch a producer saw acknowledged, with the segment
+/// of the micro-batch.
+type Ledger = Arc<Mutex<HashMap<ClickId, (Click, u64)>>>;
+
+/// Returns the producer of a stream. Each producer instance owns a contiguous
+/// range of streams.
+fn producer_of(stream: u32) -> u32 {
+    stream / STREAMS.div_ceil(PRODUCERS)
+}
 
 /// What a stream task returns when its producer instance crashes: the
 /// unacknowledged clicks, the next micro-batch to make, and its generator.
@@ -122,10 +129,8 @@ async fn run_stream(
             match sent {
                 None => return Some((stream.unsent(), next, rng)),
                 Some(Ok(Ok(Some(batch)))) => {
-                    ledger
-                        .lock()
-                        .unwrap()
-                        .extend(batch.ids().zip(batch.clicks.iter().cloned()));
+                    let clicks = batch.clicks.iter().map(|c| (c.clone(), batch.segment));
+                    ledger.lock().unwrap().extend(batch.ids().zip(clicks));
                 }
                 Some(_) => pause().await,
             }
@@ -185,8 +190,6 @@ async fn each_click_counts_once_under_faults() {
     let (queries, query_transport) = open(&memory, 4).await;
     transports.extend([consumer_transport, archiver_transport, query_transport]);
 
-    // Producers: each producer instance owns a contiguous range of streams.
-    let producer_of = |stream: u32| stream / STREAMS.div_ceil(PRODUCERS);
     let mut stream_tasks = Vec::new();
     for id in 0..STREAMS {
         let producer = producers[producer_of(id) as usize].clone();
@@ -308,7 +311,7 @@ async fn each_click_counts_once_under_faults() {
         }));
     }
 
-    // Queries: each snapshot must count each acknowledged click once.
+    // Queries: each snapshot must count each click once.
     let query_task = {
         let (ledger, lake, stop) = (ledger.clone(), lake.clone(), stop.clone());
         tokio::spawn(async move {
@@ -392,8 +395,8 @@ async fn each_click_counts_once_under_faults() {
     let ledger = ledger.lock().unwrap().clone();
     let all = check_snapshot(&final_snapshot, &ledger);
     assert_eq!(
-        all.len(),
-        ledger.len(),
+        all,
+        ledger.keys().copied().collect(),
         "the archive must hold only acknowledged clicks"
     );
     let orphans = lake.files().unwrap().len() - final_snapshot.files.len();
@@ -413,10 +416,14 @@ async fn each_click_counts_once_under_faults() {
 /// - The archive holds each ID at most once.
 /// - Two copies of one ID have the same content.
 /// - Every click acknowledged before the snapshot is in it, with the same
-///   content. A snapshot can also hold clicks whose ack is still on the way.
+///   content, unless its segment was still open. A snapshot can also hold
+///   clicks whose ack is still on the way.
 /// - The rollups count each ID at or below the consumer marks once, and no
 ///   other ID.
-fn check_snapshot(snapshot: &Snapshot, acked_before: &HashMap<ClickId, Click>) -> HashSet<ClickId> {
+fn check_snapshot(
+    snapshot: &Snapshot,
+    acked_before: &HashMap<ClickId, (Click, u64)>,
+) -> HashSet<ClickId> {
     let mut archived = HashSet::new();
     for (id, _) in &snapshot.archive {
         assert!(archived.insert(*id), "click {id:?} is archived twice");
@@ -427,9 +434,13 @@ fn check_snapshot(snapshot: &Snapshot, acked_before: &HashMap<ClickId, Click>) -
             assert_eq!(other, click, "two copies of click {id:?} differ");
         }
     }
-    for (id, click) in acked_before {
+    for (id, (click, segment)) in acked_before {
+        let found = by_id.get(id);
+        if found.is_none() && *segment >= snapshot.closed[&producer_of(id.stream)] {
+            continue;
+        }
         assert_eq!(
-            by_id.get(id),
+            found,
             Some(click),
             "acknowledged click {id:?} is missing or changed"
         );
