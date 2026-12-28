@@ -73,7 +73,7 @@ GC deletes the record of each other writer that no leaf names.
 | Actor | Steps | Code |
 | --- | --- | --- |
 | Key owner | Lock the keys in one or two round members. Reload, fence an in-doubt CAS, or end the pass. A round skips a member of an identity that the instance knows as final. | `LeafCoordinator` round, `fence`, and `fences` in `glassdb-trans/src/leaf_coord.rs` |
-| Key owner | Replay: settle the owner operation after a failed validation, and start the next commit pass. | `commit_pass`, `begin_owner_operation` in `algo.rs` and `monitor.rs` |
+| Key owner | Replay: settle the owner operation after a failed validation, and start the next commit pass. | `Algo::commit_pass` in `algo.rs`, `TxIdentities::end_pass` in `algo/identity.rs`, and `begin_owner_operation` in `monitor.rs` |
 | Key owner | Write back: one CAS that makes the identity the writer of `kw` and releases every lock. | `TxIdentities::write_back` in `glassdb-trans/src/algo/identity.rs` |
 | Worker | Create the `Pending` record, open the owner operation, take the gate, release it, and settle the owner operation. | `begin_owned_worker`, `begin_gated_worker`, `end_worker` in `glassdb-trans/src/structural/nodes.rs`; `acquire_gate`, `release_gate` in `node_locking.rs` |
 | Both owners | Commit: create the record as `Committed`, or replace the seen `Pending` record. Classify the read-back. | `Monitor::commit_tx`, `persist_committed_record`, `classify_commit_observation` in `glassdb-trans/src/monitor.rs` |

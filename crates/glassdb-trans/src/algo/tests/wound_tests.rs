@@ -40,7 +40,7 @@ async fn repeated_wounds_keep_parallel_acquisition() {
         tctx.tmon.preempt_tx(&id).await.unwrap();
         assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
         assert_ne!(*h.id(), id);
-        assert!(!h.should_acquire_serially());
+        assert!(!h.locks.is_serial());
     }
 
     tm.end(&mut h).await.unwrap();

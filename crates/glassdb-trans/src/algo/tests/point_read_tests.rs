@@ -196,7 +196,7 @@ async fn readonly_replay_locks_its_complete_point_read_set() {
             AccessSet::new(vec![ra.clone(), rb.clone()], Vec::new(), Vec::new()),
         );
         assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
-        assert_eq!(h.should_lock_reads(), failures == LOCKED_READS_AFTER);
+        assert_eq!(h.state.should_lock_reads(), failures == LOCKED_READS_AFTER);
         for key in [b"a".as_slice(), b"b"] {
             assert_eq!(
                 entry(&tctx, key).await.unwrap().lock_type(),

@@ -118,9 +118,8 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
             )
             .await
             .unwrap();
-        handle.state.engage();
-        tctx.tmon.begin_tx(&id);
-        let Acquired::Locked(locked) = tm
+        tm.identities.engage(&mut handle).await.unwrap();
+        let Acquired::Locked(mut locked) = tm
             .locks
             .acquire(&id, &handle.accesses, &mut handle.locks, pass)
             .await
@@ -149,7 +148,8 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         .await
         .unwrap_or_else(|_| panic!("validation waited for the drop, scans: {scans}"))
         .unwrap();
-        let committed = tm.identities.commit(&mut handle, &locked, None).await;
+        locked.keys.set_after_instant(None);
+        let committed = tm.identities.commit(&mut handle, &locked).await;
 
         assert!(valid, "scans: {scans}");
         assert!(

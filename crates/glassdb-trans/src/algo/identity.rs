@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use glassdb_concurr::{Background, rt};
 use glassdb_data::TxId;
-use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxWrite};
+use glassdb_storage::transaction::{TxCommitStatus, TxRecord, TxWrite};
 use glassdb_storage::{Requirement, StorageError, ViewRead};
 
 use super::acquisition::{HeldLocks, TxLocks};
@@ -31,7 +31,6 @@ pub(super) enum PassOutcome {
     /// identity: for serial acquisition (ADR-065), or to keep the lock order
     /// (ADR-090).
     Renew {
-        replay_body: bool,
         /// A cancelled lock-acquisition write may still land under the old
         /// identity. Its owner operation must remain unresolved so retirement
         /// pins that identity as `Wounded`.
@@ -45,8 +44,8 @@ fn trace_pass(pass: &'static str, tx: &Handle, result: &Result<PassOutcome, Tran
         target: "glassdb::tx",
         tx = %tx.id,
         pass,
-        renewals = tx.renewals(),
-        serial = tx.should_acquire_serially(),
+        renewals = tx.state.renewals(),
+        serial = tx.locks.is_serial(),
         outcome = ?result,
         "pass ended"
     );
@@ -56,20 +55,9 @@ fn trace_pass(pass: &'static str, tx: &Handle, result: &Result<PassOutcome, Tran
 /// pass ends with `result`.
 fn pass_has_pending_writes(result: &Result<PassOutcome, TransError>) -> bool {
     match result {
-        Ok(outcome) => outcome.has_pending_writes(),
+        Ok(PassOutcome::Complete) => false,
+        Ok(PassOutcome::Renew { pending_writes }) => *pending_writes,
         Err(error) => error.write_may_land(),
-    }
-}
-
-impl PassOutcome {
-    fn has_pending_writes(&self) -> bool {
-        matches!(
-            self,
-            Self::Renew {
-                pending_writes: true,
-                ..
-            }
-        )
     }
 }
 
@@ -105,40 +93,10 @@ impl Handle {
         self.bounds.next_view_read()
     }
 
-    /// Whether this read-only transaction is past optimistic validation and must
-    /// use locked validation.
-    pub(super) fn should_lock_reads(&self) -> bool {
-        self.state.should_lock_reads()
-    }
-
     /// Marks the transaction committed.
     pub(super) fn commit(&mut self) {
         self.state.commit();
         self.locks.end_admission();
-    }
-
-    /// Records a failed validation without locks.
-    pub(super) fn fail_optimistic_validation(&mut self) {
-        self.state.fail_optimistic_validation();
-    }
-
-    /// Whether the current identity is engaged.
-    pub(super) fn needs_abort(&self) -> bool {
-        self.state.needs_abort()
-    }
-
-    /// Checks that the accesses of the transaction can still change.
-    pub(super) fn assert_resettable(&self) {
-        self.state.assert_resettable();
-    }
-
-    fn renewals(&self) -> usize {
-        self.state.renewals()
-    }
-
-    /// Whether the transaction uses serial acquisition.
-    pub(super) fn should_acquire_serially(&self) -> bool {
-        self.locks.is_serial()
     }
 
     /// Replaces the ended identity with a new one of the same priority.
@@ -255,18 +213,9 @@ impl TxIdentities {
     }
 
     /// Commits `tx`, which holds `held`. This is the commit point:
-    /// create-or-flip the transaction record to committed. `after_instant` is
-    /// the instant identity of the backup instant that the commit is after.
-    pub(super) async fn commit(
-        &self,
-        tx: &mut Handle,
-        held: &HeldLocks,
-        after_instant: Option<TxId>,
-    ) -> Result<(), TransError> {
-        match self
-            .write_record(tx, held.recorded.clone(), after_instant)
-            .await
-        {
+    /// create-or-flip the transaction record to committed.
+    pub(super) async fn commit(&self, tx: &mut Handle, held: &HeldLocks) -> Result<(), TransError> {
+        match self.write_record(tx, held).await {
             Ok(()) => {
                 tx.commit();
                 Ok(())
@@ -322,7 +271,7 @@ impl TxIdentities {
     /// can continue in the background.
     pub(super) async fn renew_after_wound(&self, tx: &mut Handle) {
         let retired_id = tx.id;
-        if tx.needs_abort()
+        if tx.state.needs_abort()
             && let Some(bg) = self.retirement.background()
         {
             // The wound is decided: admission is closed and the record is, or
@@ -354,7 +303,7 @@ impl TxIdentities {
         tx: &Handle,
         result: Result<PassOutcome, TransError>,
     ) -> Result<PassOutcome, TransError> {
-        if tx.needs_abort()
+        if tx.state.needs_abort()
             && matches!(
                 result,
                 Err(TransError::Storage(StorageError::NotFound | StorageError::StaleCollection)
@@ -370,7 +319,7 @@ impl TxIdentities {
     }
 
     async fn end_inner(&self, tx: &mut Handle) -> Result<(), TransError> {
-        if !tx.needs_abort() {
+        if !tx.state.needs_abort() {
             return Ok(());
         }
         let outcome = self.retirement.mon.abort_owned_tx(&tx.id).await?;
@@ -398,16 +347,11 @@ impl TxIdentities {
     }
 
     /// Builds and writes the committed record of `tx` (the commit point).
-    /// Records `locks` (the held lock set) alongside `writes` so the object
+    /// Records the held lock set alongside `writes` so the object
     /// carries its full recovery manifest for the GC check (ADR-022).
-    async fn write_record(
-        &self,
-        tx: &Handle,
-        locks: Vec<TxLock>,
-        after_instant: Option<TxId>,
-    ) -> Result<(), TransError> {
+    async fn write_record(&self, tx: &Handle, held: &HeldLocks) -> Result<(), TransError> {
         let mut record = TxRecord::new(tx.id, TxCommitStatus::Committed);
-        record.after_instant = after_instant;
+        record.after_instant = held.keys.after_instant();
         for w in tx.accesses.final_writes() {
             let (value, deleted): (Arc<[u8]>, bool) = match w.operation() {
                 WriteOp::Put(value) => (value.clone(), false),
@@ -420,7 +364,7 @@ impl TxIdentities {
             });
         }
         tx.collections
-            .committed_manifest(locks)
+            .committed_manifest(held.recorded.clone())
             .apply_to(&mut record);
         // `context` preserves the `AlreadyFinalized` sentinel and any in-doubt
         // outcome instead of collapsing them into a generic error.

@@ -145,9 +145,11 @@ impl Algo {
         loop {
             match self.commit_pass(tx).await {
                 Ok(PassOutcome::Complete) => return Ok(BodyDecision::ReturnOutcome),
-                Ok(PassOutcome::Renew { replay_body, .. }) => {
+                Ok(PassOutcome::Renew { .. }) => {
                     self.identities.end_and_renew(tx).await?;
-                    if replay_body {
+                    // The physical resources of the collection changes
+                    // belonged to the old identity (ADR-065).
+                    if tx.collections.has_writes() {
                         return Ok(BodyDecision::ReplayBody);
                     }
                 }
@@ -168,13 +170,7 @@ impl Algo {
         loop {
             match self.validation_pass(tx).await {
                 Ok(PassOutcome::Complete) => return Ok(BodyDecision::ReturnOutcome),
-                Ok(PassOutcome::Renew { replay_body, .. }) => {
-                    debug_assert!(
-                        !replay_body,
-                        "read-only validation cannot change collections"
-                    );
-                    self.identities.end_and_renew(tx).await?;
-                }
+                Ok(PassOutcome::Renew { .. }) => self.identities.end_and_renew(tx).await?,
                 Err(TransError::Wounded) => {
                     self.identities.renew_after_wound(tx).await;
                     return Ok(BodyDecision::ReplayBody);
@@ -189,7 +185,7 @@ impl Algo {
 
     /// Replaces the transaction's access set before commit.
     pub fn reset(&self, tx: &mut Handle, accesses: AccessSet) {
-        tx.assert_resettable();
+        tx.state.assert_resettable();
         tx.accesses = accesses;
     }
 
@@ -263,7 +259,7 @@ impl Algo {
 
     async fn commit_inner(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
         if !tx.accesses.has_writes() && !tx.collections.has_writes() {
-            if tx.should_lock_reads() {
+            if tx.state.should_lock_reads() {
                 self.validate_coordination_keys(&tx.accesses)?;
                 let outcome = self.commit_locked(tx).await;
                 if matches!(outcome, Ok(PassOutcome::Complete)) {
@@ -285,7 +281,7 @@ impl Algo {
         // a locked commit releases and finalizes.
         // A direct commit validates no directory read, so every directory
         // read must be a covered binding read (ADR-092).
-        if !tx.needs_abort()
+        if !tx.state.needs_abort()
             && !tx.collections.has_writes()
             && tx
                 .collections
@@ -328,7 +324,7 @@ impl Algo {
                 "cannot validate only reads when writes are present",
             ));
         }
-        if tx.should_lock_reads() {
+        if tx.state.should_lock_reads() {
             let outcome = self.validate_locked_reads(tx).await;
             if matches!(outcome, Ok(PassOutcome::Complete)) {
                 self.validator.raise_floor_after_locks(&tx.bounds);
@@ -368,7 +364,7 @@ impl Algo {
         if valid {
             return Ok(());
         }
-        tx.fail_optimistic_validation();
+        tx.state.fail_optimistic_validation();
         Err(TransError::Retry)
     }
 
@@ -386,7 +382,6 @@ impl Algo {
             .await
         else {
             return Ok(PassOutcome::Renew {
-                replay_body: tx.collections.has_writes(),
                 pending_writes: false,
             });
         };
@@ -403,16 +398,18 @@ impl Algo {
         {
             Acquired::Locked(held) => held,
             Acquired::RenewForSerial { pending_writes } => {
-                return Ok(PassOutcome::Renew {
-                    replay_body: tx.collections.has_writes(),
-                    pending_writes,
-                });
+                return Ok(PassOutcome::Renew { pending_writes });
             }
         };
         let after_instant = self
             .backup
-            .take_side(&mut held, tx.locks.directories(), tx.collections.accesses())
+            .take_side(
+                &held.keys,
+                tx.locks.directories(),
+                tx.collections.accesses(),
+            )
             .await?;
+        held.keys.set_after_instant(after_instant);
 
         // Validate point reads and scans after their entry/predicate locks are
         // held. An invalidated read replays the body under the same id while the
@@ -437,7 +434,7 @@ impl Algo {
             .fence(&tx.id, &mut tx.collections)
             .await?;
 
-        self.identities.commit(tx, &held, after_instant).await?;
+        self.identities.commit(tx, &held).await?;
         self.identities.write_back(tx, held).await;
         Ok(PassOutcome::Complete)
     }
@@ -459,7 +456,6 @@ impl Algo {
             .await
         else {
             return Ok(PassOutcome::Renew {
-                replay_body: false,
                 pending_writes: false,
             });
         };
@@ -471,10 +467,7 @@ impl Algo {
         {
             Acquired::Locked(held) => held,
             Acquired::RenewForSerial { pending_writes } => {
-                return Ok(PassOutcome::Renew {
-                    replay_body: false,
-                    pending_writes,
-                });
+                return Ok(PassOutcome::Renew { pending_writes });
             }
         };
         if self

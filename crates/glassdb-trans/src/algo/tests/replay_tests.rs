@@ -291,10 +291,6 @@ async fn a_replayed_drop_does_not_wait_for_its_own_intent() {
         },
     );
     let id = *handle.id();
-    tctx.tmon
-        .begin_persisted_tx(&id, TxRecoveryManifest::default())
-        .await
-        .unwrap();
     let pass = tm
         .locks
         .begin_pass(
@@ -305,7 +301,7 @@ async fn a_replayed_drop_does_not_wait_for_its_own_intent() {
         )
         .await
         .unwrap();
-    handle.state.engage();
+    tm.identities.engage(&mut handle).await.unwrap();
     let acquired = tm
         .locks
         .acquire(&id, &handle.accesses, &mut handle.locks, pass)

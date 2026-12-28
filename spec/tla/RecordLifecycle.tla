@@ -576,7 +576,7 @@ OwnerNextPass(t) ==
                  ELSE [own[t] EXCEPT !.pc = "reload", !.active = TRUE, !.stage = 1])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
-\* Algo::write_back, from the current leaf.
+\* TxIdentities::write_back, from the current leaf.
 OwnerWriteBack(t) ==
     LET o == own[t] IN
     /\ o.pc = "wb"

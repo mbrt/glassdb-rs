@@ -139,7 +139,7 @@ async fn a_locked_replay_commits_while_every_lock_admission_is_taken() {
     // counts as one that waited for a lock holder, so that it would need a lock
     // admission within the limit if it renewed.
     let mut h = begin_accesses(&tm, locked_write(&ka, vec![ra]));
-    h.locks.waited_for_holder = true;
+    h.locks.set_waited_for_holder();
     assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
     let replayed = *h.id();
 
@@ -175,7 +175,7 @@ async fn escalate_to_locked_validation(tm: &Algo, tctx: &Tctx) -> (Handle, ReadA
             BodyDecision::ReplayBody
         );
     }
-    assert!(h.should_lock_reads());
+    assert!(h.state.should_lock_reads());
     (h, do_read(tctx, &ka).await)
 }
 
@@ -187,7 +187,7 @@ async fn escalate_to_locked_validation(tm: &Algo, tctx: &Tctx) -> (Handle, ReadA
 async fn a_locked_validation_of_an_error_outcome_waits_for_a_lock_admission() {
     let (tm, tctx) = new_algo().await;
     let (mut h, fresh) = escalate_to_locked_validation(&tm, &tctx).await;
-    h.locks.waited_for_holder = true;
+    h.locks.set_waited_for_holder();
 
     let mut taken = take_free_admissions(&tctx);
     tm.reset(&mut h, AccessSet::new(vec![fresh], Vec::new(), Vec::new()));
@@ -291,7 +291,7 @@ async fn a_first_pass_waits_for_a_lock_admission_of_a_hot_leaf() {
     assert_eq!(decision, BodyDecision::ReturnOutcome);
 
     let mut h = begin_accesses(&tm, hot);
-    assert!(!h.locks.waited_for_holder);
+    assert!(!h.locks.waited_for_holder());
     assert!(
         rt::timeout(NO_ADMISSION_WAIT, tm.commit(&mut h))
             .await

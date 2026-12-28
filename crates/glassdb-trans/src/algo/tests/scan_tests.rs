@@ -140,7 +140,7 @@ async fn scan_detects_racing_create() {
             BodyDecision::ReplayBody
         );
         assert_eq!(
-            stale.should_lock_reads(),
+            stale.state.should_lock_reads(),
             failures == LOCKED_READS_AFTER,
             "scan body replays escalate to read locks at the bound"
         );

@@ -51,13 +51,13 @@ pub(super) const MAX_LEAF_FULL_WAIT: Duration = Duration::from_secs(30);
 pub(super) struct TxLocks {
     /// The lock admission of an identity that can hold locks. The identity
     /// gives it back when it commits or renews.
-    pub(super) admission: Option<LockAdmission>,
+    admission: Option<LockAdmission>,
     /// The directory locks that this identity holds. The identity keeps them
     /// until it commits or ends (ADR-090).
     directories: DirectoryLocks,
     /// An earlier identity of the transaction waited for a lock holder, so a
     /// new identity waits for a lock admission within the admission limit.
-    pub(super) waited_for_holder: bool,
+    waited_for_holder: bool,
     /// The identity and its renewals use serial acquisition.
     serial: bool,
     /// Spreads out the acquisition passes of one identity after a lost CAS
@@ -80,6 +80,24 @@ impl TxLocks {
     /// Gives back the lock admission of a committed identity.
     pub(super) fn end_admission(&mut self) {
         self.admission = None;
+    }
+
+    // Fixture: the lock admission of an identity that a test engages itself.
+    #[cfg(test)]
+    pub(super) fn set_admission(&mut self, admission: LockAdmission) {
+        self.admission = Some(admission);
+    }
+
+    // Fixture: an earlier identity waited for a lock holder.
+    #[cfg(test)]
+    pub(super) fn set_waited_for_holder(&mut self) {
+        self.waited_for_holder = true;
+    }
+
+    // Probe: whether an earlier identity waited for a lock holder.
+    #[cfg(test)]
+    pub(super) fn waited_for_holder(&self) -> bool {
+        self.waited_for_holder
     }
 
     /// Starts a new identity, which holds no locks. It keeps the acquisition
@@ -116,9 +134,9 @@ pub(super) struct HeldLocks {
 
 /// The non-error end of a lock acquisition. Read validation happens after
 /// [`Acquired::Locked`], so an invalidated read is not an acquisition outcome.
-pub(super) enum Acquired {
+pub(super) enum Acquired<L> {
     /// Every lock is held.
-    Locked(HeldLocks),
+    Locked(L),
     /// Parallel acquisition must end before the replacement identity enters
     /// sorted serial acquisition.
     RenewForSerial {
@@ -209,7 +227,7 @@ impl LockAcquisition {
         accesses: &AccessSet,
         held: &mut TxLocks,
         pass: LockPass,
-    ) -> Result<Acquired, TransError> {
+    ) -> Result<Acquired<HeldLocks>, TransError> {
         // Barrier: after the work (the body). Capture before lock
         // acquisition so every successful lock CAS is eligible to certify the
         // reads it protects against this same bound.
@@ -219,8 +237,8 @@ impl LockAcquisition {
             .lock_keys(id, accesses, held, Requirement::after(barrier))
             .await?
         {
-            KeysAcquired::Locked(keys) => keys,
-            KeysAcquired::RenewForSerial { pending_writes } => {
+            Acquired::Locked(keys) => keys,
+            Acquired::RenewForSerial { pending_writes } => {
                 held.serial = true;
                 return Ok(Acquired::RenewForSerial { pending_writes });
             }
@@ -300,7 +318,7 @@ impl LockAcquisition {
         accesses: &AccessSet,
         held: &mut TxLocks,
         requirement: Requirement,
-    ) -> Result<KeysAcquired, TransError> {
+    ) -> Result<Acquired<LockedTx>, TransError> {
         let _phase = probe::time!("tx.acquire_locks");
         let serial = held.serial;
         let mut conflicts: usize = 0;
@@ -329,14 +347,14 @@ impl LockAcquisition {
                 }
             };
             match outcome {
-                Ok(LockOutcome::Locked(l)) => return Ok(KeysAcquired::Locked(l)),
+                Ok(LockOutcome::Locked(l)) => return Ok(Acquired::Locked(l)),
                 // A failed acquisition pass keeps any leaf holds that landed.
                 // The next acquisition pass can recognize or idempotently
                 // complete those same-identity holds.
                 Ok(LockOutcome::Conflict) => {
                     conflicts += 1;
                     if !serial && conflicts >= SERIAL_FALLBACK_AFTER {
-                        return Ok(KeysAcquired::RenewForSerial {
+                        return Ok(Acquired::RenewForSerial {
                             pending_writes: false,
                         });
                     }
@@ -363,14 +381,14 @@ impl LockAcquisition {
                 // A lock CAS can still land. Leave the owner operation
                 // unresolved so end pins the old identity (ADR-105).
                 Ok(LockOutcome::InDoubt) => {
-                    return Ok(KeysAcquired::RenewForSerial {
+                    return Ok(Acquired::RenewForSerial {
                         pending_writes: true,
                     });
                 }
                 // The dropped parallel acquisition can still publish. Leave its
                 // owner operation unresolved so end pins the old identity.
                 Err(TransError::LockTimeout) => {
-                    return Ok(KeysAcquired::RenewForSerial {
+                    return Ok(Acquired::RenewForSerial {
                         pending_writes: true,
                     });
                 }
@@ -391,12 +409,6 @@ impl LockAcquisition {
             Ok(TxCommitStatus::Aborted | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded)
         )
     }
-}
-
-/// The non-error end of the acquisition of the key locks.
-enum KeysAcquired {
-    Locked(LockedTx),
-    RenewForSerial { pending_writes: bool },
 }
 
 fn admission(held: &TxLocks) -> &LockAdmission {

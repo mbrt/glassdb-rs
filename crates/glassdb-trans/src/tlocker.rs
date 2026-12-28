@@ -280,9 +280,19 @@ impl LockedTx {
             .collect()
     }
 
-    /// Records the backup side of the commit, for the write-back.
+    /// Records the backup side of the commit, for its record and its
+    /// write-back.
     pub(crate) fn set_after_instant(&mut self, after_instant: Option<TxId>) {
         self.side = KnownSide::Known { after_instant };
+    }
+
+    /// Returns the instant identity of the backup instant that the commit is
+    /// after. Panics if the commit did not take its backup side.
+    pub(crate) fn after_instant(&self) -> Option<TxId> {
+        match self.side {
+            KnownSide::Known { after_instant } => after_instant,
+            KnownSide::Unknown => panic!("a locked commit takes its backup side first"),
+        }
     }
 
     /// The typed entry and leaf locks that this acquisition holds. The owner

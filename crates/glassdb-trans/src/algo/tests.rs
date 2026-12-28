@@ -201,7 +201,9 @@ pub(super) fn begin_accesses(tm: &Algo, accesses: AccessSet) -> Handle {
 /// record.
 fn engage(tctx: &Tctx, handle: &mut Handle) {
     assert!(handle.state.engage(), "the identity is new");
-    handle.locks.admission = Some(tctx.locker.admit_outside_limit(&handle.id));
+    handle
+        .locks
+        .set_admission(tctx.locker.admit_outside_limit(&handle.id));
 }
 
 /// Commits the record of the identity of `handle`, which does not know the
