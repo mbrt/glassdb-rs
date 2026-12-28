@@ -680,6 +680,10 @@ _Avoid_: Backup fence
 Whether a writer is ordered before or after the backup instant.
 _Avoid_: Backup epoch
 
+**Backup participant**:
+The transaction identity with which one database instance takes part in a backup, so that its direct commits on marked leaves stay direct and are before the backup instant.
+_Avoid_: Backup member, topology participant (when referring to a backup)
+
 **Instant body**:
 The body of a marked object at the backup instant, which the first change of the object after the instant keeps as a separate object until the copy of the backup ends.
 _Avoid_: Pre-image, snapshot
@@ -688,7 +692,7 @@ _Avoid_: Pre-image, snapshot
 The transaction identity that keeps GC from deleting the transaction records that a backup still reads, until the backup ends.
 
 **Backup registry**:
-The stored object that lists the copy identities of the backups of one database whose backup marks can exist.
+The stored object that lists the copy identities of the backups of one database whose backup marks can exist, and the backup participants of each one.
 
 **Restore**:
 The load of a backup into a new database.

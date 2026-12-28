@@ -82,6 +82,7 @@ fn put_policy(
         },
         InlinePolicy::default(),
         tm.direct_commit.structural_hints.clone(),
+        tm.direct_commit.participants.clone(),
     )
 }
 
@@ -1179,6 +1180,7 @@ async fn any_exact_output_marker_proves_a_mixed_member_landed() {
         member,
         InlinePolicy::default(),
         tm.direct_commit.structural_hints.clone(),
+        tm.direct_commit.participants.clone(),
     );
     let pa = TxId::with_priority(1, b"pa");
     let pb = TxId::with_priority(1, b"pb");
@@ -1249,6 +1251,7 @@ async fn reclaimed_all_absent_delete_markers_leave_recovery_in_doubt() {
         member,
         InlinePolicy::default(),
         tm.direct_commit.structural_hints.clone(),
+        tm.direct_commit.participants.clone(),
     );
     let empty = BTreeMap::new();
     assert!(matches!(
@@ -1293,6 +1296,7 @@ async fn a_surviving_predecessor_can_still_prove_mixed_deletes_did_not_land() {
         member,
         InlinePolicy::default(),
         tm.direct_commit.structural_hints.clone(),
+        tm.direct_commit.participants.clone(),
     );
     let predecessor = TxId::with_priority(1, b"predecessor");
     let unchanged = BTreeMap::from([(
@@ -1848,6 +1852,7 @@ async fn cross_key_aggregate_rejection_moves_the_member() {
             max_leaf_bytes: 8,
         },
         tm.direct_commit.structural_hints.clone(),
+        tm.direct_commit.participants.clone(),
     );
     let staged = BTreeMap::from([(
         source.key().to_vec(),

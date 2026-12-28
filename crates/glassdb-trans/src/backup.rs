@@ -22,10 +22,10 @@ use glassdb_data::{
 };
 use glassdb_storage::transaction::{TxCollectionOp, TxCommitStatus, TxRecord, TxRecordStore};
 use glassdb_storage::{
-    BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, BackupRegistryStore,
-    CasRetries, CollectionRecord, CollectionStore, Converged, CurrentState, Decision, Fenced,
-    InstantBody, InstantBodyStore, LeafBody, LeafEntry, LockType, Node, NodeStore, Requirement,
-    SharedExclusiveLock, StorageError, Timeline,
+    BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, BackupRegistry,
+    BackupRegistryStore, CasRetries, CollectionRecord, CollectionStore, Converged, CurrentState,
+    Decision, Fenced, InstantBody, InstantBodyStore, LeafBody, LeafEntry, LockType, Node,
+    NodeStore, Requirement, SharedExclusiveLock, StorageError, Timeline,
 };
 
 use crate::backup_marks::{BackupMarks, LeafMarker, MarkIds, MarkState};
@@ -35,8 +35,17 @@ use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest}
 use crate::tlocker::Locker;
 
 /// The backup instants that a backup tries before it fails, when the lease of
-/// its instant identity expires before the commit.
+/// its instant identity expires before the commit, or when a participant does
+/// not acknowledge its wound.
 const INSTANT_ATTEMPTS: u32 = 3;
+
+/// The time between two checks for the acknowledgement of a participant. It is
+/// about one round trip to an object store.
+const ACKNOWLEDGEMENT_POLL: Duration = Duration::from_millis(50);
+
+/// The attempts of a change of the backup registry after a transient error. A
+/// few attempts cover a short failure, and an outage still ends the backup.
+const REGISTRY_ATTEMPTS: u32 = 8;
 
 /// The encoded size after which a backup starts a new chunk.
 const CHUNK_BYTES: usize = 4 << 20;
@@ -245,10 +254,10 @@ impl Backups {
         self.monitor.start_refresh_tx(&copy);
         let registered = self
             .registry
-            .change(&self.db_prefix, |registry| Some(registry.with(copy)))
+            .change(&self.db_prefix, |registry| registry.add(copy))
             .await;
         let result = match registered {
-            Ok(()) => self.run(&copy, &dest, &retirement.instant).await,
+            Ok(_) => self.run(&copy, &dest, &retirement.instant).await,
             Err(error) => Err(error.into()),
         };
         // The guard stays armed until `retire` returns, because a drop can stop
@@ -333,10 +342,15 @@ impl Backups {
         let mut attempts = 0;
         let (ids, mark) = loop {
             attempts += 1;
-            match self.take_instant(copy, slot).await {
-                // The lease of the instant identity expired, for example in
-                // an outage. The marks of that identity have no effect, so the
-                // backup marks again with a new identity.
+            // The last attempt has no participants, so an instance that stops
+            // cannot make it fail (ADR-132).
+            let participants = attempts < INSTANT_ATTEMPTS;
+            match self.take_instant(copy, slot, participants).await {
+                // The lease of the instant identity expired, for example in an
+                // outage, or a participant did not acknowledge its wound. The
+                // marks of that identity have no effect, so the backup marks
+                // again with a new identity. Each new mark is a CAS, which
+                // fences the direct commits of the old participants.
                 Err(TransError::Wounded) if attempts < INSTANT_ATTEMPTS => {}
                 result => break result?,
             }
@@ -393,11 +407,13 @@ impl Backups {
     /// Marks each object and commits a new instant identity: the backup
     /// instant. Returns the identities of the marks and the time from the
     /// first mark to the instant. `slot` holds the instant identity while it
-    /// has no final status.
+    /// has no final status. `participants` tells whether other instances can
+    /// join as backup participants, so that their direct commits stay direct.
     async fn take_instant(
         &self,
         copy: &TxId,
         slot: &Mutex<Option<TxId>>,
+        participants: bool,
     ) -> Result<(MarkIds, Duration), TransError> {
         let instant = TxId::new_at(rt::WallTime::now());
         *slot.lock().unwrap() = Some(instant);
@@ -414,7 +430,18 @@ impl Backups {
         self.monitor.begin_persisted_tx(&instant, recovery).await?;
         self.monitor.start_refresh_tx(&instant);
         let first_mark = rt::Instant::now();
-        if let Err(error) = self.mark_all(&ids).await {
+        let ready = async {
+            if participants {
+                self.change_registry(|registry| registry.open(copy, instant))
+                    .await?;
+            }
+            self.mark_all(&ids).await?;
+            if participants {
+                self.stop_participants(copy).await?;
+            }
+            Ok(())
+        };
+        if let Err(error) = ready.await {
             self.abort(&instant).await;
             *slot.lock().unwrap() = None;
             return Err(error);
@@ -432,6 +459,75 @@ impl Backups {
             }
             TxFinalStatus::Aborted => Err(TransError::Wounded),
         }
+    }
+
+    /// Lets no further participant join the backup of `copy`, wounds each one
+    /// that joined, and waits until all of them acknowledge. After that, no
+    /// direct commit from before the instant is in flight (ADR-132). Returns
+    /// [`TransError::Wounded`] if one does not acknowledge in time.
+    async fn stop_participants(&self, copy: &TxId) -> Result<(), TransError> {
+        let _stop = probe::time!("backup.participants");
+        let registry = self
+            .change_registry(|registry| registry.close(copy))
+            .await?;
+        let participants: Vec<TxId> = registry.participants(copy).copied().collect();
+        map_all_bounded(participants, self.parallelism, |participant| async move {
+            self.stop_participant(&participant).await
+        })
+        .await
+        .into_iter()
+        .collect()
+    }
+
+    /// Wounds `participant` and waits until it acknowledges, for at most one
+    /// pending timeout: a longer silence is the same as an expired lease.
+    async fn stop_participant(&self, participant: &TxId) -> Result<(), TransError> {
+        let started = rt::Instant::now();
+        let timeout = self.monitor.protocol_timing().pending_timeout();
+        // Every direct commit on a marked leaf waits for this answer, so the
+        // interval does not grow.
+        let poll = ACKNOWLEDGEMENT_POLL.min(timeout / 8);
+        loop {
+            // A wound of a wounded identity changes nothing. A transient error
+            // uses only a part of the time.
+            let status = match self.monitor.preempt_tx(participant).await {
+                Ok(_) => {
+                    let read = self.tx_records.commit_status_at(participant, self.fresh());
+                    read.await.ok().and_then(|status| status.status())
+                }
+                Err(_) => None,
+            };
+            // Only the owner writes this status, after its last CAS (ADR-059).
+            if status == Some(TxCommitStatus::Aborted) {
+                return Ok(());
+            }
+            if started.elapsed() >= timeout {
+                tracing::debug!(
+                    target: "glassdb::backup",
+                    %participant,
+                    "a backup participant did not acknowledge"
+                );
+                return Err(TransError::Wounded);
+            }
+            rt::sleep(poll).await;
+        }
+    }
+
+    /// Changes the backup registry with the idempotent `change`, and returns
+    /// its new state. It tries again after a transient error, because the marks
+    /// before it can have taken hours.
+    async fn change_registry(
+        &self,
+        change: impl Fn(&mut BackupRegistry),
+    ) -> Result<BackupRegistry, TransError> {
+        let mut backoff = self.retry.backoff();
+        for _ in 1..REGISTRY_ATTEMPTS {
+            match self.registry.change(&self.db_prefix, &change).await {
+                Err(StorageError::Unavailable(_)) => rt::sleep(backoff.next_delay()).await,
+                result => return Ok(result?),
+            }
+        }
+        Ok(self.registry.change(&self.db_prefix, &change).await?)
     }
 
     /// Removes from the registry each other backup whose copy identity is
@@ -453,11 +549,10 @@ impl Backups {
             }
             self.registry
                 .change(&self.db_prefix, |registry| {
-                    let listed = registry.copy_identities().any(|id| ended.contains(id));
-                    listed.then(|| registry.without(|id| ended.contains(id)))
+                    registry.remove(|id| ended.contains(id));
                 })
-                .await
-                .map_err(TransError::from)
+                .await?;
+            Ok::<_, TransError>(())
         };
         if let Err(error) = forgotten.await {
             tracing::debug!(target: "glassdb::backup", %error, "removing replaced backups failed");

@@ -574,10 +574,24 @@ pub struct YieldRequest {
 /// at `{db}/_b` (ADR-122, ADR-126), sorted so the encoding is canonical. GC
 /// keeps the records of the identities of a listed backup. While a listed
 /// identity is pending, GC also keeps the committed records that hold writes.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BackupRegistry {
-    #[prost(bytes = "vec", repeated, tag = "1")]
-    pub copy_identities: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    #[prost(message, repeated, tag = "1")]
+    pub backups: ::prost::alloc::vec::Vec<ListedBackup>,
+}
+/// One listed backup.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListedBackup {
+    #[prost(bytes = "vec", tag = "1")]
+    pub copy_identity: ::prost::alloc::vec::Vec<u8>,
+    /// The instant identity that backup participants can join. Empty means that
+    /// no participant can join.
+    #[prost(bytes = "vec", tag = "2")]
+    pub open_instant: ::prost::alloc::vec::Vec<u8>,
+    /// The backup participants of the last instant identity that was open,
+    /// sorted.
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub participants: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 /// The manifest of a backup, written after every other object of the backup
 /// (ADR-122). A backup without a manifest is not valid.

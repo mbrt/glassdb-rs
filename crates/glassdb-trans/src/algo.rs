@@ -39,6 +39,7 @@ use glassdb_storage::{
 
 use crate::access::{AccessSet, WriteOp};
 use crate::backup_marks::{BackupMarks, LeafMarker, MarkState};
+use crate::backup_participants::BackupParticipants;
 use crate::collection_commit::{
     CollectionCommit, CollectionHandleState, CollectionReservations, IdentityCollectionResources,
     ObsoleteCollections,
@@ -461,6 +462,7 @@ impl Algo {
         landed_splits: LandedSplits,
         marker: LeafMarker,
         marks: BackupMarks,
+        participants: BackupParticipants,
     ) -> Self {
         let direct_commit = DirectCommit::new(
             router,
@@ -468,6 +470,7 @@ impl Algo {
             inline_policy,
             structural_hints.clone(),
             gc_hints.clone(),
+            participants,
         );
         let retirement = Arc::new(IdentityRetirement {
             mon: mon.clone(),

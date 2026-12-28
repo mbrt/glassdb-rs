@@ -3,14 +3,14 @@
 #
 # The sync commit is the last commit where the model was checked against this
 # code. Change it only after that check (see the glassdb-formal skill).
-sync: be17011eb9403ac9306f9e38807f1a4629b7d6cd
+sync: b2c811b28e06e542f684408e30a410b327967016
 #
 # Each line: a path, the functions of that path that the model follows, a
 # colon, and the model actions that follow them. An action of
 # BackupInstant.tla has the prefix `BackupInstant.`.
 crates/glassdb-trans/src/leaf_coord.rs attempt run_attempts plan_mutation fence fences persist : SendLock OwnerReload OwnerFenceEnd OwnerGiveUp OwnerStage OwnerStageMerged BackupInstant.WriteBack BackupInstant.Direct BackupInstant.CreateBody
 crates/glassdb-trans/src/algo.rs end end_inner commit_pass validation_pass pass_has_pending_writes write_back backup_side : OwnerStart EndPass OwnerReplay OwnerNextPass OwnerWriteBack BackupInstant.Check
-crates/glassdb-trans/src/algo/direct_commit.rs reconcile_node_blockers : BackupInstant.Direct
+crates/glassdb-trans/src/algo/direct_commit.rs reconcile_node_blockers hold_permit complete : BackupInstant.Direct BackupInstant.Send BackupInstant.Land BackupInstant.Lose
 crates/glassdb-trans/src/tlocker.rs resolve exhausted_outcome resolve_and_lock sweep_aborted_holders writeback_changes release_changes release release_leaf backup_side : SendLock PeerResolve OwnerWriteBack GcRelease BackupInstant.WriteBack
 crates/glassdb-trans/src/node_locking.rs exhausted_outcome acquire_gate acquire_leaf_gate acquire_index_gate release_gate gate_locks admit_non_structural reclaim reclaim_holders may_wound release admit_publication acquire_membership admit_membership_writer clear_membership remove_membership_writers : PeerResolve WorkerGate WorkerGateReload WorkerRelease PeerResolveGate GcReleaseGate
 crates/glassdb-trans/src/error.rs write_may_land : OwnerGiveUp WorkerGateGiveUp WorkerEnd
@@ -28,6 +28,8 @@ crates/glassdb-storage/src/cached_store/converge.rs converge_fenced fence : Work
 crates/glassdb-storage/src/transaction/model.rs relation_to is_final is_immutable : AbortTarget OwnerCommitRead
 crates/glassdb-storage/src/transaction/store.rs set set_if delete commit_status_at : Send Land GcDelete
 crates/glassdb-trans/src/backup_marks.rs known instant_committed side prune_leaf decide prepare_node keep resolve complete mark_node : BackupInstant.Check BackupInstant.Observe BackupInstant.Direct BackupInstant.CreateBody BackupInstant.Mark
-crates/glassdb-trans/src/backup.rs take_instant copy_collection next_in_order read_instant_body instant_value settle instant_view names_instant_body : BackupInstant.Instant BackupInstant.Copy BackupInstant.Wound
+crates/glassdb-trans/src/backup.rs run take_instant stop_participants stop_participant copy_collection next_in_order read_instant_body instant_value settle instant_view names_instant_body : BackupInstant.Instant BackupInstant.Copy BackupInstant.Wound BackupInstant.Close BackupInstant.Again
+crates/glassdb-trans/src/backup_participants.rs permit take_part join stay fence_leaves fence : BackupInstant.Join BackupInstant.Send BackupInstant.Fence BackupInstant.Ack
+crates/glassdb-storage/src/backup_registry.rs open close join : BackupInstant.Join BackupInstant.Close BackupInstant.Again
 crates/glassdb-storage/src/instant_body_store.rs create read : BackupInstant.CreateBody BackupInstant.Copy
 crates/glassdb-storage/src/node.rs keep_instant_body instant_leaf : BackupInstant.CreateBody BackupInstant.Copy

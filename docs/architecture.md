@@ -1257,8 +1257,13 @@ identities:
 
 A writer on a marked object takes a backup side. A locked commit reads the
 status of the instant identity after it holds all its locks, and its record
-keeps the side. A direct commit on a marked leaf takes the locked commit until
-it knows that the instant identity committed. Merges and drops wait for a
+keeps the side. A direct commit on a marked leaf stays direct before the instant
+if its instance joined the backup with a backup participant
+([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Else it
+takes the locked commit until it knows that the instant identity committed. Before
+the instant, the backup closes the list of participants, wounds each one, and waits
+for its acknowledgement. If one stays silent, the backup marks again with a new
+instant identity. Merges and drops wait for a
 mark until the copy ends. Splits and creates continue: a new node or
 collection gets the mark of its source or parent.
 
@@ -1294,7 +1299,7 @@ transactions.
 | `_y` | yield requests | `mydb/_c/<collection-id>/_y` |
 | `_t` | transaction record | `mydb/_t/<a>/<b>/<transaction-identity>` |
 | `_s` | structural intent | `mydb/_s/<participant-id>/<intent-id>` |
-| `_b` | backup registry | `mydb/_b` |
+| `_b` | backup registry, with the backup participants | `mydb/_b` |
 | `_v` | instant body | `mydb/_v/<instant>/<collection-id>/i/<sequence>` (record), `.../r/<sequence>` (tree root), `.../n/<node-id>/<sequence>` (node) |
 
 Collection IDs, node IDs, transaction identities, and structural intent IDs have

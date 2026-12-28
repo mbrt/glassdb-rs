@@ -34,7 +34,7 @@ async fn an_instant_keeps_the_pending_backups_listed() {
     let registry = BackupRegistryStore::new(fixture.objects.clone());
     for copy in [ended, pending, current] {
         registry
-            .change(&db(), |listed| Some(listed.with(copy)))
+            .change(&db(), |listed| listed.add(copy))
             .await
             .unwrap();
     }

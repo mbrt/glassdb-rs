@@ -421,7 +421,8 @@ state after the step breaks.
 
 `spec/tla/BackupInstant.tla` is a separate model. It checks the order of the
 backup instant of
-[ADR-126](../adr/126-writers-continue-through-a-backup.md), not the record
+[ADR-126](../adr/126-writers-continue-through-a-backup.md) and the participants
+of [ADR-132](../adr/132-direct-commits-stay-direct-while-a-backup-marks.md), not the record
 lifecycle. Three transactions run on two leaves while a backup marks the
 leaves, commits its instant identity, and copies each leaf. Each config picks
 one of three scenarios: `chain` (a locked writer, a read-only transaction,
@@ -438,12 +439,18 @@ names the module with a `\* module: BackupInstant` line.
 | Mutant | Rule that it turns off | Expected violation |
 | --- | --- | --- |
 | `MutantBackupInstantCheckBeforeLocks` | A locked writer reads the status after its locks. | `InstantIsPrefix` |
-| `MutantBackupInstantDirectBeforeInstant` | A direct commit on a marked leaf takes the locked commit before the instant. | `InstantIsPrefix` |
+| `MutantBackupInstantDirectBeforeInstant` | A direct commit on a marked leaf without a participant takes the locked commit before the instant. | `InstantIsPrefix` |
 | `MutantBackupInstantNoInstantBody` | The first change after the instant keeps the instant body. | `CopyMatchesInstant` |
 | `MutantBackupInstantNoBodySequence` | The path of an instant body has the sequence of the revision that it holds. | `CopyMatchesInstant` |
+| `MutantBackupInstantNoAwaitParticipants` | The instant waits until each participant acknowledged. | `InstantIsPrefix` |
+| `MutantBackupInstantAckBeforeCas` | A participant acknowledges only when no CAS of it can still land. | `InstantIsPrefix` |
+| `MutantBackupInstantLateJoin` | No participant joins after the backup closed the list. | `InstantIsPrefix` |
+| `MutantBackupInstantNoRemark` | The backup marks again when a participant does not acknowledge. | `InstantIsPrefix` |
 
-`ReachBackupInstantInstantBody`, `ReachBackupInstantPostWriter`, and
-`ReachBackupInstantStaleBody` show that the base configs reach an instant body,
+`ReachBackupInstantParticipant` and `ReachBackupInstantLateCas` show that the base
+configs reach a direct commit of a participant, and an instant that comes while a
+silent participant still waits for its CAS. `ReachBackupInstantInstantBody`,
+`ReachBackupInstantPostWriter`, and `ReachBackupInstantStaleBody` show that the base configs reach an instant body,
 a writer after the instant, and an instant body that a writer created from a
 stale revision, on a leaf whose mark names another body.
 
@@ -455,8 +462,17 @@ the instant. A load can come from any time after the mark, as a cached load in
 the code does. A leaf mark is one CAS in a round of the leaf coordinator, so
 `Mark` is one atomic change of the leaf.
 
-Each backend call is atomic and its reply arrives. A failed transaction does
-not replay, and locks are taken in key order, so the model has no wound-wait.
+Each direct plan runs on its own instance with its own participant. Its CAS on a
+marked leaf has two steps, `Send` and `Land`, so it can land late. A silent
+participant is one that never does `Ack`. Then `Again` starts a second attempt,
+without participants.
+
+The constant `MaxAttempts` is the number of attempts, and the last attempt has no
+participants. So a config with `MaxAttempts = 1` has no participants at all, which
+makes the checks of the other rules faster.
+
+Each other backend call is atomic and its reply arrives. A failed transaction
+does not replay, and locks are taken in key order, so the model has no wound-wait.
 The model has no splits, creates, removal of marks, in-doubt CASes, or GC.
 
 ## Drift check
