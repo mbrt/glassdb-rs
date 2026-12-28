@@ -3,7 +3,7 @@
 #
 # The sync commit is the last commit where the model was checked against this
 # code. Change it only after that check (see the glassdb-formal skill).
-sync: be17011eb9403ac9306f9e38807f1a4629b7d6cd
+sync: b2c811b28e06e542f684408e30a410b327967016
 #
 # Each line: a path, the functions of that path that the model follows, a
 # colon, and the model actions that follow them. An action of
