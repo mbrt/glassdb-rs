@@ -17,7 +17,8 @@ use glassdb_storage::{
 
 use crate::access::AccessSet;
 use crate::algo::{
-    Algo, BodyDecision, DirectCommitStats, Handle, LockAcquisition, ReadValidator, TxIdentities,
+    Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
+    ReadValidator, TxIdentities,
 };
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
@@ -744,6 +745,12 @@ impl DormantEngine {
             retry.wait,
             backups.clone(),
         );
+        let backup = CommitBackup::new(
+            locker.clone(),
+            collection_lifecycle.clone(),
+            marker,
+            marks.clone(),
+        );
         let collection_commit = CollectionCommit::new(collection_lifecycle, monitor.clone());
         let validator = ReadValidator::new(
             nodes,
@@ -756,7 +763,7 @@ impl DormantEngine {
         );
         let background_weak = managed_retirement.then_some(background_weak);
         let participants = BackupParticipants::new(
-            marks.clone(),
+            marks,
             coord.clone(),
             monitor.clone(),
             timeline.clone(),
@@ -779,21 +786,23 @@ impl DormantEngine {
             background_weak,
             collection_reservation_limit,
         );
-        let algo = Algo::new(
-            validator,
-            locks,
-            locker.clone(),
-            coord.clone(),
-            identities,
-            collection_commit,
-            gc_hints,
+        let direct_commit = DirectCommit::new(
             router,
-            node_size_policy,
+            coord.clone(),
             inline_policy,
             restructurer.hint_sink(),
-            marker,
-            marks,
+            gc_hints,
             participants,
+        );
+        let algo = Algo::new(
+            validator,
+            direct_commit,
+            locks,
+            identities,
+            collection_commit,
+            backup,
+            restructurer.hint_sink(),
+            node_size_policy,
         );
         let engine = Engine {
             backend,

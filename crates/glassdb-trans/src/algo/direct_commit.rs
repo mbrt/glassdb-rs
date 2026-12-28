@@ -63,7 +63,7 @@ struct DirectCommitCounters {
 
 /// Owns the direct same-leaf commit subprotocol.
 #[derive(Clone)]
-pub(super) struct DirectCommit {
+pub(crate) struct DirectCommit {
     router: TreeRouter,
     coord: LeafCoordinator,
     inline_policy: InlinePolicy,
@@ -75,7 +75,7 @@ pub(super) struct DirectCommit {
 
 impl DirectCommit {
     /// Creates direct commit over the engine's shared collaborators.
-    pub(super) fn new(
+    pub(crate) fn new(
         router: TreeRouter,
         coord: LeafCoordinator,
         inline_policy: InlinePolicy,

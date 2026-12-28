@@ -154,10 +154,8 @@ fn only_listed_files_write_nodes_outside_the_coordinator_round() {
     );
 }
 
-/// The files of `Algo` and the storage names that they must not use, from
-/// its "Must not know" column: leaf routing, caching, and how reads are
-/// certified. `TreeRouter` is not here: `Algo::new` only passes it on to
-/// `DirectCommit`.
+/// The files of `Algo` and the names that they must not use, from its "Must
+/// not know" column.
 const ALGO_FILES: &[&str] = &[
     "crates/glassdb-trans/src/algo.rs",
     "crates/glassdb-trans/src/algo/handle_state.rs",
@@ -168,6 +166,14 @@ const ALGO_FORBIDDEN: &[&str] = &[
     "KeyResolver",
     "CutSearch",
     "CachedStore",
+    "TreeRouter",
+    "Monitor",
+    "Timeline",
+    "CurrentnessBarrier",
+    "BackupMarks",
+    "LeafMarker",
+    "Background",
+    "GcHints",
 ];
 
 #[test]

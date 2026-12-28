@@ -22,21 +22,16 @@
 use std::time::Duration;
 
 use glassdb_concurr::probe;
-use glassdb_data::TxId;
-use glassdb_storage::{InlinePolicy, MonotonicFloor, NodeSizePolicy, StorageError, TreeRouter};
+use glassdb_storage::{MonotonicFloor, NodeSizePolicy, StorageError};
 
 use crate::access::AccessSet;
-use crate::backup_marks::{BackupMarks, LeafMarker, MarkState};
-use crate::backup_participants::BackupParticipants;
 use crate::collection_commit::CollectionCommit;
-use crate::collections::{CatalogAccesses, CollectionOp};
+use crate::collections::CatalogAccesses;
 use crate::error::TransError;
-use crate::gc::GcHints;
-use crate::leaf_coord::LeafCoordinator;
 use crate::structural::StructuralHintSink;
-use crate::tlocker::{LockedTx, Locker};
 
 mod acquisition;
+mod backup;
 mod direct_commit;
 mod handle_state;
 mod identity;
@@ -44,8 +39,10 @@ mod validation;
 
 use acquisition::Acquired;
 pub(crate) use acquisition::LockAcquisition;
+pub(crate) use backup::CommitBackup;
+pub(crate) use direct_commit::DirectCommit;
 pub use direct_commit::DirectCommitStats;
-use direct_commit::{DirectCommit, DirectOutcome};
+use direct_commit::DirectOutcome;
 pub use identity::Handle;
 use identity::PassOutcome;
 pub(crate) use identity::TxIdentities;
@@ -76,57 +73,37 @@ pub enum BodyDecision {
 #[derive(Clone)]
 pub struct Algo {
     validator: ReadValidator,
-    locker: Locker,
     direct_commit: DirectCommit,
-    structural_hints: StructuralHintSink,
     locks: LockAcquisition,
     identities: TxIdentities,
-    node_size_policy: NodeSizePolicy,
     collection_commit: CollectionCommit,
-    /// Marks the leaves of a collection that a commit creates while a backup
-    /// marks.
-    marker: LeafMarker,
-    marks: BackupMarks,
+    backup: CommitBackup,
+    structural_hints: StructuralHintSink,
+    node_size_policy: NodeSizePolicy,
 }
 
 impl Algo {
     /// Creates a transaction algorithm coordinator.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         validator: ReadValidator,
+        direct_commit: DirectCommit,
         locks: LockAcquisition,
-        locker: Locker,
-        coord: LeafCoordinator,
         identities: TxIdentities,
         collection_commit: CollectionCommit,
-        gc_hints: GcHints,
-        router: TreeRouter,
-        node_size_policy: NodeSizePolicy,
-        inline_policy: InlinePolicy,
+        backup: CommitBackup,
         structural_hints: StructuralHintSink,
-        marker: LeafMarker,
-        marks: BackupMarks,
-        participants: BackupParticipants,
+        node_size_policy: NodeSizePolicy,
     ) -> Self {
-        let direct_commit = DirectCommit::new(
-            router,
-            coord,
-            inline_policy,
-            structural_hints.clone(),
-            gc_hints,
-            participants,
-        );
-        Algo {
+        Self {
             validator,
-            locker,
             direct_commit,
-            structural_hints,
             locks,
             identities,
-            node_size_policy,
             collection_commit,
-            marker,
-            marks,
+            backup,
+            structural_hints,
+            node_size_policy,
         }
     }
 
@@ -432,8 +409,10 @@ impl Algo {
                 });
             }
         };
-        let after_instant = self.backup_side(tx, &held.keys).await?;
-        held.keys.set_after_instant(after_instant);
+        let after_instant = self
+            .backup
+            .take_side(&mut held, tx.locks.directories(), tx.collections.accesses())
+            .await?;
 
         // Validate point reads and scans after their entry/predicate locks are
         // held. An invalidated read replays the body under the same id while the
@@ -514,48 +493,6 @@ impl Algo {
             return Ok(PassOutcome::Complete);
         }
         Err(TransError::Retry)
-    }
-
-    /// Takes the backup side of a locked commit that holds all its locks,
-    /// before its validation (ADR-126). Returns the instant identity of the
-    /// backup instant that the commit is after.
-    ///
-    /// The locks keep the commit in its place from this read to its commit. A
-    /// commit that locked no marked object took each lock before the last
-    /// mark, so it is before the instant.
-    async fn backup_side(
-        &self,
-        tx: &Handle,
-        locked: &LockedTx,
-    ) -> Result<Option<TxId>, TransError> {
-        let rules = &self.marks;
-        let records = self
-            .locker
-            .collections()
-            .backup_marks(tx.locks.directories())
-            .await?;
-        let mut marks = locked.backup_marks();
-        marks.extend(records.values().copied());
-        // A collection that a commit creates below a marked record gets the
-        // mark too, before the commit makes it visible. A collection that the
-        // commit creates below such a collection gets it in turn, because a
-        // create of a child follows the create of its parent.
-        let mut marked = records;
-        for change in &tx.collections.accesses().changes {
-            if change.op == CollectionOp::Create
-                && let Some(ids) = marked.get(&change.parent).copied()
-                && rules.known(&ids) != MarkState::Ended
-            {
-                self.collection_commit
-                    .mark_created(&change.collection, &ids)
-                    .await?;
-                // A split can make the fresh root an index before this, while
-                // this transaction fills the root with its locks.
-                self.marker.mark_tree(&change.collection, &ids).await?;
-                marked.insert(change.collection.clone(), ids);
-            }
-        }
-        rules.side(marks).await
     }
 }
 

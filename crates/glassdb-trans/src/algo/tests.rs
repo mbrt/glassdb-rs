@@ -8,11 +8,12 @@ use crate::collections::{
     CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
 };
 use crate::engine::{AssemblyFixture, Engine, EngineConfig, EngineFixture, engine_fixture};
+use crate::gc::GcHints;
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::{Monitor, ProtocolTiming, TxRecoveryManifest};
 use crate::reader::Reader;
-use crate::tlocker::LockOutcome;
+use crate::tlocker::{LockOutcome, Locker};
 use glassdb_backend::middleware::{
     BackendOp, HookBackend, HookFuture, OpLog, OpRecord, RecordingBackend,
 };
@@ -20,12 +21,12 @@ use glassdb_backend::{Backend, BackendError, StatsBackend, memory::MemoryBackend
 use glassdb_concurr::{RetrySchedule, rt};
 use glassdb_data::{
     CollectionAddress, CollectionId, CollectionName, DatabaseId, DbPrefix, LeafRef, LogicalKey,
-    NodeId, ObjectPath,
+    NodeId, ObjectPath, TxId,
 };
 use glassdb_storage::transaction::{TxCommitStatus, TxLock, TxRecord, TxRecordStore, TxWrite};
 use glassdb_storage::{
-    CachedStore, CollectionRecord, CollectionStore, CurrentState, LeafBody, LeafEntry, LockType,
-    Node, NodeStore, Requirement, StorageError, Timeline, TreeRouter,
+    CachedStore, CollectionRecord, CollectionStore, CurrentState, InlinePolicy, LeafBody,
+    LeafEntry, LockType, Node, NodeStore, Requirement, StorageError, Timeline, TreeRouter,
 };
 use tokio::sync::Notify;
 

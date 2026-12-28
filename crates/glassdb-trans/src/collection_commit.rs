@@ -7,7 +7,6 @@ use glassdb_data::{CollectionAddress, CollectionId, CollectionName, TxId};
 use glassdb_storage::Requirement;
 use glassdb_storage::transaction::{TxCollectionChange, TxCollectionOp, TxLock};
 
-use crate::backup_marks::MarkIds;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
 use crate::monitor::{Monitor, TxRecoveryManifest};
@@ -276,16 +275,6 @@ impl CollectionCommit {
         self.lifecycle
             .prepare_collections(&handle.accesses.changes)
             .await
-    }
-
-    /// Puts the backup mark `ids` on the record of the collection
-    /// `collection` that this transaction creates (ADR-126).
-    pub(crate) async fn mark_created(
-        &self,
-        collection: &CollectionAddress,
-        ids: &MarkIds,
-    ) -> Result<(), TransError> {
-        self.lifecycle.mark_created(collection, ids).await
     }
 
     /// Installs drop intents for every drop in the current body run.
