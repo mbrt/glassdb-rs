@@ -475,6 +475,45 @@ Each other backend call is atomic and its reply arrives. A failed transaction
 does not replay, and locks are taken in key order, so the model has no wound-wait.
 The model has no splits, creates, removal of marks, in-doubt CASes, or GC.
 
+## Model of a snapshot
+
+`spec/tla/SnapshotInstant.tla` is a separate model of the snapshots of
+[ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md), which is a
+proposal. No code follows this model yet, so `spec/tla/coverage.txt` does not
+list it. Two or three transactions run on three leaves while a snapshot marks
+two of them. The `Same`, `Shifted`, and `Backup` configs add a second snapshot of
+the same leaves, a snapshot that shares one leaf, or a backup.
+
+| Invariant | What it states |
+| --- | --- |
+| `Serializable` | Each edge of the precedence of the history goes forward in the commit order. This checks the model itself. |
+| `InstantIsPrefix` | No writer that a snapshot shows follows a writer that it does not show, also through transactions on leaves without a mark. |
+| `SnapshotMatchesInstant` | A snapshot that is used has the last value of each key before its instant. |
+| `LaterInstantHasMore` | A snapshot that starts after the instant of another one has each writer of the shared leaves that the other one has. |
+
+| Mutant | Rule that it turns off | Expected violation |
+| --- | --- | --- |
+| `MutantSnapshotInstantNoWait` | A snapshot waits for the writers that held a lock when its marks landed. | `InstantIsPrefix` |
+| `MutantSnapshotInstantOneSide` | A locked writer keeps its side of each instant. | `SnapshotMatchesInstant` |
+| `MutantSnapshotInstantOneBody` | A change keeps the instant body for each instant. | `SnapshotMatchesInstant` |
+| `MutantSnapshotInstantReadExpired` | A snapshot is used only if its copy identity was pending after its reads. | `SnapshotMatchesInstant` |
+
+The `ReachSnapshotInstant*` configs show that the base configs reach a writer that
+the snapshot waited for, a writer after two instants, a leaf with two instant
+bodies, and a snapshot after another one that has a writer.
+
+Three larger combinations also passed, but they take 6 to 20 minutes each, so
+they have no config: the scenario `ww` with the setup `shifted`, and the scenario
+`pair` with the setups `same` and `backup`. Run them after a change to this model.
+
+The model does not check these parts:
+
+- The path of an instant body and the backup participants, which
+  `BackupInstant.tla` checks. Here, a CAS keeps the body in one step, and each
+  direct commit before an instant becomes a locked commit.
+- Splits, GC of records, collection records, and the cache of snapshots.
+- An expired copy identity together with a second instant.
+
 ## Drift check
 
 `spec/tla/coverage.txt` lists the files and the functions that the two models
