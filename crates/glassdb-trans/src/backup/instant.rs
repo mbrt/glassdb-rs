@@ -15,7 +15,7 @@ use super::abort;
 use super::record_marker::RecordMarker;
 use crate::backup_marks::LeafMarker;
 use crate::error::TransError;
-use crate::listed_backups::{ListedBackups, MarkIds};
+use crate::listed_backups::{MarkIds, RunningBackup};
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 
 /// The backup instants that a backup tries before it fails, when the lease of
@@ -34,7 +34,6 @@ pub(super) struct BackupInstants {
     pub(super) nodes: NodeStore,
     pub(super) record_marker: RecordMarker,
     pub(super) leaf_marker: LeafMarker,
-    pub(super) listed: ListedBackups,
     pub(super) tx_records: TxRecordStore,
     pub(super) monitor: Monitor,
     pub(super) timeline: Timeline,
@@ -42,14 +41,13 @@ pub(super) struct BackupInstants {
 }
 
 impl BackupInstants {
-    /// Takes the instant of the backup of the copy identity `copy`, which the
-    /// registry lists. Returns the identities of the marks and the time from
+    /// Takes the instant of `backup`. Returns the identities of the marks and the time from
     /// the first mark to the instant. `slot` holds the instant identity while
     /// it has no final status, so that the caller can end it after a
     /// cancellation.
     pub(super) async fn take(
         &self,
-        copy: &TxId,
+        backup: &RunningBackup,
         slot: &Mutex<Option<TxId>>,
     ) -> Result<(MarkIds, Duration), TransError> {
         let mut attempts = 0;
@@ -58,7 +56,7 @@ impl BackupInstants {
             // The last attempt has no participants, so an instance that stops
             // cannot make it fail (ADR-132).
             let participants = attempts < INSTANT_ATTEMPTS;
-            match self.try_take(copy, slot, participants).await {
+            match self.try_take(backup, slot, participants).await {
                 // The lease of the instant identity expired, for example in an
                 // outage, or a participant did not acknowledge its wound. The
                 // marks of that identity have no effect, so the backup marks
@@ -77,7 +75,7 @@ impl BackupInstants {
     /// join as backup participants, so that their direct commits stay direct.
     async fn try_take(
         &self,
-        copy: &TxId,
+        backup: &RunningBackup,
         slot: &Mutex<Option<TxId>>,
         participants: bool,
     ) -> Result<(MarkIds, Duration), TransError> {
@@ -85,12 +83,12 @@ impl BackupInstants {
         *slot.lock().unwrap() = Some(instant);
         let ids = MarkIds {
             instant,
-            copy: *copy,
+            copy: *backup.copy(),
         };
         // The record names the copy identity, so GC keeps it while marks can
         // name it, and writers can read its status.
         let recovery = TxRecoveryManifest {
-            backup_copy: Some(*copy),
+            backup_copy: Some(ids.copy),
             ..TxRecoveryManifest::default()
         };
         self.monitor.begin_persisted_tx(&instant, recovery).await?;
@@ -98,11 +96,11 @@ impl BackupInstants {
         let first_mark = rt::Instant::now();
         let ready = async {
             if participants {
-                self.listed.open(&ids).await?;
+                backup.open(instant).await?;
             }
             self.mark_all(&ids).await?;
             if participants {
-                self.stop_participants(copy).await?;
+                self.stop_participants(backup).await?;
             }
             Ok(())
         };
@@ -119,20 +117,20 @@ impl BackupInstants {
         *slot.lock().unwrap() = None;
         match committed? {
             TxFinalStatus::Committed => {
-                self.listed.forget_replaced(copy).await;
+                backup.forget_replaced().await;
                 Ok((ids, first_mark.elapsed()))
             }
             TxFinalStatus::Aborted => Err(TransError::Wounded),
         }
     }
 
-    /// Lets no further participant join the backup of `copy`, wounds each one
+    /// Lets no further participant join `backup`, wounds each one
     /// that joined, and waits until all of them acknowledge. After that, no
     /// direct commit from before the instant is in flight (ADR-132). Returns
     /// [`TransError::Wounded`] if one does not acknowledge in time.
-    async fn stop_participants(&self, copy: &TxId) -> Result<(), TransError> {
+    async fn stop_participants(&self, backup: &RunningBackup) -> Result<(), TransError> {
         let _stop = probe::time!("backup.participants");
-        let participants = self.listed.close(copy).await?;
+        let participants = backup.close().await?;
         map_all_bounded(participants, self.parallelism, |participant| async move {
             self.stop_participant(&participant).await
         })

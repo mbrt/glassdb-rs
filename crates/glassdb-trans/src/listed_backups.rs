@@ -1,15 +1,12 @@
-//! The backups that the backup registry lists, and the objects that only a
-//! running backup needs (ADR-126).
+//! The backups that the backup registry lists (ADR-126).
 
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
 
 use futures::FutureExt;
-use glassdb_concurr::{RetrySchedule, map_all_bounded, rt};
-use glassdb_data::{DbPrefix, ObjectPath, TxId};
+use glassdb_concurr::{RetrySchedule, rt};
+use glassdb_data::{DbPrefix, TxId};
 use glassdb_storage::{
-    BackupMark, BackupRegistry, BackupRegistryStore, InstantBodyStore, Requirement, StorageError,
-    Timeline,
+    BackupMark, BackupRegistry, BackupRegistryStore, Requirement, StorageError, Timeline,
 };
 
 use crate::error::TransError;
@@ -43,31 +40,25 @@ impl MarkIds {
 pub(crate) struct ListedBackups {
     db_prefix: DbPrefix,
     registry: BackupRegistryStore,
-    bodies: InstantBodyStore,
     monitor: Monitor,
     timeline: Timeline,
     retry: RetrySchedule,
-    parallelism: NonZeroUsize,
 }
 
 impl ListedBackups {
     pub(crate) fn new(
         db_prefix: DbPrefix,
         registry: BackupRegistryStore,
-        bodies: InstantBodyStore,
         monitor: Monitor,
         timeline: Timeline,
         retry: RetrySchedule,
-        parallelism: NonZeroUsize,
     ) -> Self {
         Self {
             db_prefix,
             registry,
-            bodies,
             monitor,
             timeline,
             retry,
-            parallelism,
         }
     }
 
@@ -121,88 +112,15 @@ impl ListedBackups {
         Ok(false)
     }
 
-    /// Deletes the instant bodies of the database, if no copy identity in the
-    /// registry is pending. Returns the number of bodies that it deleted.
-    ///
-    /// It lists each page of bodies before it reads the registry. A backup
-    /// that registers after the read creates its bodies after it, so the page
-    /// does not have them.
-    pub(crate) async fn delete_instant_bodies(&self) -> Result<usize, TransError> {
-        let store = &self.bodies;
-        let prefix = ObjectPath::instant_bodies_prefix(&self.db_prefix);
-        let mut cursor = None;
-        let mut deleted = 0;
-        loop {
-            let page = store.list(&prefix, cursor.as_ref()).await?;
-            if page.paths.is_empty() || self.copy_in_progress().await? {
-                return Ok(deleted);
-            }
-            deleted += page.paths.len();
-            // Barrier: fresh state (a body that this instance saw absent).
-            let fresh = Requirement::after(self.timeline.currentness_barrier());
-            map_all_bounded(page.paths, self.parallelism, |path| {
-                store.delete(path, fresh)
-            })
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => return Ok(deleted),
-            }
-        }
-    }
-
-    /// Lists the backup of the copy identity `copy`.
-    pub(crate) async fn add(&self, copy: TxId) -> Result<(), TransError> {
+    /// Lists the backup of the copy identity `copy`, before its first mark.
+    pub(crate) async fn register(&self, copy: TxId) -> Result<RunningBackup, TransError> {
         self.registry
             .change(&self.db_prefix, |registry| registry.add(copy))
             .await?;
-        Ok(())
-    }
-
-    /// Lets participants join the instant identity of `ids`, and forgets those
-    /// of an earlier instant identity of the same backup.
-    pub(crate) async fn open(&self, ids: &MarkIds) -> Result<(), TransError> {
-        self.change(|registry| registry.open(&ids.copy, ids.instant))
-            .await?;
-        Ok(())
-    }
-
-    /// Lets no further participant join the backup of `copy`. Returns each one
-    /// that joined.
-    pub(crate) async fn close(&self, copy: &TxId) -> Result<Vec<TxId>, TransError> {
-        let registry = self.change(|registry| registry.close(copy)).await?;
-        Ok(registry.participants(copy).copied().collect())
-    }
-
-    /// Removes from the registry each other backup whose copy identity is
-    /// final, after the instant of the backup of `copy` committed. Each object
-    /// now has the mark of this backup, which replaced the marks of the ended
-    /// backups, so GC can delete their records (ADR-126). A backup that is
-    /// still pending stays listed. A failed change only keeps records longer.
-    pub(crate) async fn forget_replaced(&self, copy: &TxId) {
-        let forgotten = async {
-            let registry = self.read().await?;
-            let mut ended = BTreeSet::new();
-            for id in registry.copy_identities().filter(|id| *id != copy) {
-                if self.monitor.tx_status(id).await?.is_final() {
-                    ended.insert(*id);
-                }
-            }
-            if ended.is_empty() {
-                return Ok(());
-            }
-            self.registry
-                .change(&self.db_prefix, |registry| {
-                    registry.remove(|id| ended.contains(id));
-                })
-                .await?;
-            Ok::<_, TransError>(())
-        };
-        if let Err(error) = forgotten.await {
-            tracing::debug!(target: "glassdb::backup", %error, "removing replaced backups failed");
-        }
+        Ok(RunningBackup {
+            listed: self.clone(),
+            copy,
+        })
     }
 
     /// Changes the backup registry with the idempotent `change`, and returns
@@ -237,6 +155,73 @@ impl ListedBackups {
     }
 }
 
+/// A backup that the registry lists, for the code that runs it. Only
+/// [`ListedBackups::register`] makes one.
+///
+/// A drop does not end the backup: the registry lists it until the instant of a
+/// later backup.
+pub(crate) struct RunningBackup {
+    listed: ListedBackups,
+    copy: TxId,
+}
+
+impl RunningBackup {
+    /// Returns the copy identity.
+    pub(crate) fn copy(&self) -> &TxId {
+        &self.copy
+    }
+
+    /// Lets participants join the instant identity `instant`, and forgets those
+    /// of an earlier instant identity of the same backup.
+    pub(crate) async fn open(&self, instant: TxId) -> Result<(), TransError> {
+        self.listed
+            .change(|registry| registry.open(&self.copy, instant))
+            .await?;
+        Ok(())
+    }
+
+    /// Lets no further participant join the backup. Returns each one
+    /// that joined.
+    pub(crate) async fn close(&self) -> Result<Vec<TxId>, TransError> {
+        let registry = self
+            .listed
+            .change(|registry| registry.close(&self.copy))
+            .await?;
+        Ok(registry.participants(&self.copy).copied().collect())
+    }
+
+    /// Removes from the registry each other backup whose copy identity is
+    /// final, after the instant of this backup committed. Each object
+    /// now has the mark of this backup, which replaced the marks of the ended
+    /// backups, so GC can delete their records (ADR-126). A backup that is
+    /// still pending stays listed. A failed change only keeps records longer.
+    pub(crate) async fn forget_replaced(&self) {
+        let listed = &self.listed;
+        let forgotten = async {
+            let registry = listed.read().await?;
+            let mut ended = BTreeSet::new();
+            for id in registry.copy_identities().filter(|id| **id != self.copy) {
+                if listed.monitor.tx_status(id).await?.is_final() {
+                    ended.insert(*id);
+                }
+            }
+            if ended.is_empty() {
+                return Ok(());
+            }
+            listed
+                .registry
+                .change(&listed.db_prefix, |registry| {
+                    registry.remove(|id| ended.contains(id));
+                })
+                .await?;
+            Ok::<_, TransError>(())
+        };
+        if let Err(error) = forgotten.await {
+            tracing::debug!(target: "glassdb::backup", %error, "removing replaced backups failed");
+        }
+    }
+}
+
 // Fixture: the listed backups of the database `db` over the stores of a unit
 // test.
 #[cfg(test)]
@@ -248,11 +233,9 @@ pub(crate) fn listed_fixture(
     ListedBackups::new(
         DbPrefix::try_from("db").unwrap(),
         BackupRegistryStore::new(objects.clone()),
-        InstantBodyStore::new(objects.clone()),
         monitor.clone(),
         timeline.clone(),
         RetrySchedule::default(),
-        NonZeroUsize::MIN,
     )
 }
 
@@ -300,7 +283,13 @@ mod tests {
                 .unwrap();
         }
 
-        fixture.listed_backups.forget_replaced(&current).await;
+        fixture
+            .listed_backups
+            .register(current)
+            .await
+            .unwrap()
+            .forget_replaced()
+            .await;
 
         let listed: BTreeSet<TxId> = registry
             .read(

@@ -203,8 +203,9 @@ not depend on. These limits keep a change to one policy from spreading.
 | `Algo` | direct or locked commit, the order of the commit phases, when to validate and with which locks, when to replay the body or renew the identity | leaf routing, CAS details, caching, barriers, how reads are certified, transaction records, backup marks, GC |
 | `LockAcquisition` | lock admission of an identity, order of directory and key locks, conflict policy, when an identity must be renewed for its locks | how a lock is taken, identity renewal, validation, commit policy |
 | `TxIdentities` | how an identity engages, commits, aborts, and is renewed, and the work after its commit | when to commit or renew, lock acquisition, validation |
-| `ListedBackups` | the backup registry: which backups run or can have marks, their participants, the deletion of instant bodies | what a mark means, how a backup runs |
+| `ListedBackups` | the backup registry: which backups run or can have marks, their participants | what a mark means, how a backup runs |
 | `Backups` | the phases of one backup, the end of its identities | how each phase works |
+| `InstantBodyCleanup` | when instant bodies can be deleted, and their deletion | how a backup runs |
 | `BackupInstants` | the marks of all objects, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
 | `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |

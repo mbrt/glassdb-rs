@@ -22,8 +22,8 @@ use glassdb_storage::StorageError;
 use glassdb_storage::transaction::{TxListPage, TxRecordStore};
 use tokio::sync::Notify;
 
+use crate::backup::InstantBodyCleanup;
 use crate::error::TransError;
-use crate::listed_backups::ListedBackups;
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
 use reclaim::GcOutcome;
@@ -331,7 +331,7 @@ pub(crate) struct Gc {
     // Paces the in-place retries of a LIST of a full GC.
     retry: RetrySchedule,
     // Deletes leftover instant bodies (ADR-126).
-    backups: ListedBackups,
+    cleanup: InstantBodyCleanup,
 }
 
 impl Gc {
@@ -345,7 +345,7 @@ impl Gc {
         max_checks: NonZeroUsize,
         writes: Option<WriteMeter>,
         retry: RetrySchedule,
-        backups: ListedBackups,
+        cleanup: InstantBodyCleanup,
     ) -> Self {
         Self {
             tx_records,
@@ -354,7 +354,7 @@ impl Gc {
             max_checks,
             writes,
             retry,
-            backups,
+            cleanup,
         }
     }
 
@@ -382,7 +382,7 @@ impl Gc {
             ..self.clone()
         };
         let mut report = full_gc.collect_inner(parallelism).await?;
-        match self.backups.delete_instant_bodies().await {
+        match self.cleanup.delete_all().await {
             Ok(deleted) => report.instant_bodies = deleted as u64,
             Err(error) => {
                 tracing::debug!(target: "glassdb::gc", %error, "deleting instant bodies failed");

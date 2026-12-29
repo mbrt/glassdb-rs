@@ -8,6 +8,7 @@
 //! the instant when they change it after the instant, and the copy reads that
 //! state.
 
+mod body_cleanup;
 mod copy;
 mod instant;
 mod record_marker;
@@ -27,9 +28,10 @@ use glassdb_storage::{
 
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::error::TransError;
-use crate::listed_backups::ListedBackups;
+use crate::listed_backups::{ListedBackups, RunningBackup};
 use crate::monitor::{Monitor, TxRecoveryManifest};
 use crate::tlocker::Locker;
+pub(crate) use body_cleanup::InstantBodyCleanup;
 use copy::CopyStores;
 use instant::BackupInstants;
 use record_marker::RecordMarker;
@@ -56,6 +58,7 @@ pub struct BackupStats {
 #[derive(Clone)]
 pub(crate) struct Backups {
     listed: ListedBackups,
+    cleanup: InstantBodyCleanup,
     instants: BackupInstants,
     copy: CopyStores,
     monitor: Monitor,
@@ -71,6 +74,7 @@ impl Backups {
         nodes: NodeStore,
         tx_records: TxRecordStore,
         listed: ListedBackups,
+        cleanup: InstantBodyCleanup,
         bodies: InstantBodyStore,
         marks: BackupMarks,
         marker: LeafMarker,
@@ -105,7 +109,6 @@ impl Backups {
             nodes,
             record_marker,
             leaf_marker: marker,
-            listed: listed.clone(),
             tx_records,
             monitor: monitor.clone(),
             timeline,
@@ -113,6 +116,7 @@ impl Backups {
         };
         Self {
             listed,
+            cleanup,
             instants,
             copy,
             monitor,
@@ -150,8 +154,8 @@ impl Backups {
         };
         self.monitor.begin_persisted_tx(&copy, recovery).await?;
         self.monitor.start_refresh_tx(&copy);
-        let result = match self.listed.add(copy).await {
-            Ok(()) => self.run(&copy, &dest, &retirement.instant).await,
+        let result = match self.listed.register(copy).await {
+            Ok(backup) => self.run(&backup, &dest, &retirement.instant).await,
             Err(error) => Err(error),
         };
         // The guard stays armed until `retire` returns, because a drop can stop
@@ -178,7 +182,7 @@ impl Backups {
         // After the abort, writers stop to create instant bodies once they
         // read the status of `copy`. The next backup or a full GC deletes a
         // body that one creates later, or that a failed delete leaves.
-        if let Err(error) = self.listed.delete_instant_bodies().await {
+        if let Err(error) = self.cleanup.delete_all().await {
             tracing::debug!(target: "glassdb::backup", %error, "deleting instant bodies failed");
         }
     }
@@ -187,11 +191,11 @@ impl Backups {
     /// `slot` holds the instant identity while it has no final status.
     async fn run(
         &self,
-        copy: &TxId,
+        backup: &RunningBackup,
         dest: &BackupObjects,
         slot: &Mutex<Option<TxId>>,
     ) -> Result<BackupStats, TransError> {
-        let (ids, mark) = self.instants.take(copy, slot).await?;
+        let (ids, mark) = self.instants.take(backup, slot).await?;
         let mut stats = self.copy.of(ids).write_to(dest).await?;
         stats.mark = mark;
         Ok(stats)

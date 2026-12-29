@@ -20,7 +20,7 @@ use crate::algo::{
     Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
+use crate::backup::{BackupSource, BackupStats, Backups, InstantBodyCleanup, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
@@ -465,11 +465,9 @@ impl AssemblyFoundation {
         let listed_backups = ListedBackups::new(
             db_prefix,
             BackupRegistryStore::new(objects.clone()),
-            instant_bodies.clone(),
             monitor.clone(),
             timeline.clone(),
             config.retry.contention,
-            config.parallelism.backup,
         );
         let marks = BackupMarks::new(
             monitor.clone(),
@@ -719,12 +717,20 @@ impl DormantEngine {
             timeline.clone(),
             retry.contention,
         );
+        let body_cleanup = InstantBodyCleanup::new(
+            db_prefix.clone(),
+            instant_bodies.clone(),
+            listed_backups.clone(),
+            timeline.clone(),
+            parallelism.backup,
+        );
         let backups = Backups::new(
             db_prefix,
             records.clone(),
             nodes.clone(),
             tx_records.clone(),
             listed_backups.clone(),
+            body_cleanup.clone(),
             instant_bodies,
             marks.clone(),
             marker.clone(),
@@ -753,7 +759,7 @@ impl DormantEngine {
             parallelism.gc,
             Some(backend.write_meter()),
             retry.wait,
-            listed_backups.clone(),
+            body_cleanup,
         );
         let backup = CommitBackup::new(
             locker.clone(),

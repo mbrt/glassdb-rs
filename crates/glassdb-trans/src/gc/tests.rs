@@ -372,7 +372,13 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         Parallelism::default().gc,
         None,
         RetrySchedule::default(),
-        backups,
+        crate::backup::InstantBodyCleanup::new(
+            DbPrefix::try_from("db").unwrap(),
+            glassdb_storage::InstantBodyStore::new(foundation.objects.clone()),
+            backups,
+            timeline.clone(),
+            NonZeroUsize::MIN,
+        ),
     );
     Ctx {
         gc,
@@ -4497,7 +4503,7 @@ async fn concurrency_rises_above_the_read_only_limit_only_while_checks_write() {
         NonZeroUsize::new(64).unwrap(),
         None,
         RetrySchedule::default(),
-        ctx.gc.backups.clone(),
+        ctx.gc.cleanup.clone(),
     );
     let mut scheduler = Scheduler::new(&gc);
     // Aborted records past their retention period are deleted, which is a
