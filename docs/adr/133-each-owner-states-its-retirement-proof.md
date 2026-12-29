@@ -1,14 +1,14 @@
-# ADR-133: Every identity ends with a stated retirement proof
+# ADR-133: Each owner states its retirement proof
 
 ## Status
 
 Proposed.
 
-Refines [ADR-059](059-pin-foreign-wounds-until-owner-retirement.md): an owner
-gets an acknowledged abort only if it states that no write can land. The
-identities of a backup
-([ADR-126](126-writers-continue-through-a-backup.md)) then follow the same rule
-as all others.
+Refines [ADR-059](059-pin-foreign-wounds-until-owner-retirement.md): each
+owner opens an owner operation, and settles it with a reason. The identities of
+a backup ([ADR-126](126-writers-continue-through-a-backup.md)) then follow the
+same steps as all others. The effect of an operation on an abort does not
+change.
 
 ## Context
 
@@ -52,9 +52,8 @@ only steps 1 and 3 apply to them.
 4. **End** the identity with a commit or an abort. The settled operation, not
    the caller, decides between `Aborted` and `Wounded`.
 
-An identity whose owner never opened an operation has no proof, so its abort
-writes `Wounded`. A forgotten operation then leaves a pinned wound, which is
-safe and which a test can see.
+An abort without any operation stays a clean abort, as today. So the protocol is
+a rule for the code of the owners, and the monitor does not enforce it.
 
 ### A backup settles its operations because of the backup registry
 
@@ -92,8 +91,8 @@ for, so no caller drops them. If one stops early, its operation stays unresolved
 
 ## Consequences
 
-- An owner that forgets its operation gets a pinned wound, and not a clean abort
-  without proof.
+- A forgotten operation stays invisible: the abort is clean, without a proof. A
+  review must find it.
 - The reason for the clean end of a backup is in the code that ends it.
 - No backend operation is added, and the record format does not change. An
   acknowledged abort of a backup stays acknowledged, so GC deletes the same
@@ -101,7 +100,6 @@ for, so no caller drops them. If one stops early, its operation stays unresolved
 - A structural worker opens its operation before its record. The formal model
   of the transaction record lifecycle has the present order, so it must change
   and run again.
-- Tests that end an identity without an operation must open one.
 - If the argument for a late write of a backup is wrong, the backup hides it, as
   it does today. A test must cancel a backup at each stage, and check that no
   identity ends as a pinned wound and that later backups and writes continue.
@@ -117,5 +115,6 @@ for, so no caller drops them. If one stops early, its operation stays unresolved
 - **Write the record before every first lock.** Then all identities are the same
   also in this step. But ADR-059 rejected it, because it adds a serial write to
   each locked commit.
-- **Keep the present rule, and write it down.** The code stays as it is, but a
-  forgotten operation still ends as a clean abort.
+- **Pin the abort of an identity without an operation.** A forgotten operation
+  then leaves a pinned wound, which a test can see. But after this decision each
+  owner opens one, and many tests, which end an identity without one, must change.
