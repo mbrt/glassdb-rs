@@ -20,9 +20,10 @@ use crate::access::AccessSet;
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
+use crate::lock_admission::LockAdmission;
 use crate::monitor::Monitor;
 use crate::structural::LandedSplits;
-use crate::tlocker::{LockAdmission, LockOutcome, LockedTx, Locker};
+use crate::tlocker::{LockOutcome, LockedTx, Locker};
 
 /// Parallel acquisition passes that end in a lock conflict before the
 /// transaction changes to serial acquisition (ADR-020, ADR-129). Parallel
