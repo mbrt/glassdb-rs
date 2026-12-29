@@ -65,10 +65,11 @@ async fn recover_peer_participant(committed: bool, case: ParticipantReclamation)
         id
     } else {
         let id = TxId::with_priority(1, b"peer-participant");
+        let joining = owner.changes.topology.open(&id).unwrap();
         owner
             .changes
             .topology
-            .begin(&collection(), None, &id)
+            .begin(&collection(), None, &joining)
             .await
             .unwrap();
         owner
@@ -76,7 +77,6 @@ async fn recover_peer_participant(committed: bool, case: ParticipantReclamation)
             .prepare_intent(&collection(), None, ChangeKind::Split, &id)
             .await
             .unwrap();
-        let joining = owner.changes.topology.begin_attempt(&id).unwrap();
         owner
             .changes
             .topology
@@ -367,9 +367,10 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
     let sp = restructurer(&s, &bg, tiny());
     let participant = TxId::with_priority(1, b"participant");
 
+    let joining = sp.changes.topology.open(&participant).unwrap();
     sp.changes
         .topology
-        .begin(&collection(), None, &participant)
+        .begin(&collection(), None, &joining)
         .await
         .unwrap();
     let intent = sp
@@ -377,7 +378,6 @@ async fn settlement_cancels_a_prepared_split_before_node_creation() {
         .prepare_intent(&collection(), None, ChangeKind::Split, &participant)
         .await
         .unwrap();
-    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
     sp.changes
         .topology
         .join(&collection(), &[&joining])
@@ -924,12 +924,12 @@ async fn check_recovery_batch_reuses_source_reads(explicit: bool) {
     let bg = Arc::new(Background::new());
     let sp = restructurer(&s, &bg, tiny());
     let participant = TxId::with_priority(1, b"batch-participant");
+    let joining = sp.changes.topology.open(&participant).unwrap();
     sp.changes
         .topology
-        .begin(&collection(), None, &participant)
+        .begin(&collection(), None, &joining)
         .await
         .unwrap();
-    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
     sp.changes
         .topology
         .join(&collection(), &[&joining])
@@ -1051,12 +1051,12 @@ async fn a_cancelled_settlement_leaves_no_structural_gate() {
     let bg = Arc::new(Background::new());
     let sp = restructurer(&s, &bg, tiny());
     let participant = TxId::with_priority(1, b"cancelled-settlement");
+    let joining = sp.changes.topology.open(&participant).unwrap();
     sp.changes
         .topology
-        .begin(&collection(), None, &participant)
+        .begin(&collection(), None, &joining)
         .await
         .unwrap();
-    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
     sp.changes
         .topology
         .join(&collection(), &[&joining])
@@ -1149,12 +1149,12 @@ async fn shutdown_stops_a_settlement_between_two_intents() {
     let bg = Arc::new(Background::new());
     let sp = restructurer(&s, &bg, tiny());
     let participant = TxId::with_priority(1, b"stopped-settlement");
+    let joining = sp.changes.topology.open(&participant).unwrap();
     sp.changes
         .topology
-        .begin(&collection(), None, &participant)
+        .begin(&collection(), None, &joining)
         .await
         .unwrap();
-    let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
     sp.changes
         .topology
         .join(&collection(), &[&joining])
@@ -1244,12 +1244,12 @@ async fn later_participant_discovery_checks_sources_after_its_own_ready_intents(
         let bg = Arc::new(Background::new());
         let sp = restructurer(&s, &bg, tiny());
         let participant = TxId::with_priority(1, b"later-discovery-participant");
+        let joining = sp.changes.topology.open(&participant).unwrap();
         sp.changes
             .topology
-            .begin(&collection(), None, &participant)
+            .begin(&collection(), None, &joining)
             .await
             .unwrap();
-        let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
         sp.changes
             .topology
             .join(&collection(), &[&joining])

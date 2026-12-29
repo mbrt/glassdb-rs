@@ -11,7 +11,9 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
-use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
+use crate::monitor::Monitor;
+
+use super::identity::StructuralIdentity;
 
 /// Adds and removes the topology participants of collection records.
 #[derive(Clone)]
@@ -39,40 +41,30 @@ impl TopologyMembership {
         }
     }
 
-    /// Opens the owner operation of the owned participant `id` for one attempt
-    /// of its change, before the attempt publishes `id` anywhere. While the
-    /// operation is open, a wound of `id` stays pinned. The attempt settles
-    /// the operation as complete when no write of `id` can still land, and as
-    /// unresolved otherwise, so that the abort of `id` stays pinned (ADR-059,
-    /// ADR-106).
-    pub(super) fn begin_attempt(&self, id: &TxId) -> Result<OwnerOperation, TransError> {
-        self.mon.begin_owner_operation(id)
+    /// Opens the participant `id` for one attempt of its change, before the
+    /// attempt publishes `id` anywhere.
+    pub(super) fn open(&self, id: &TxId) -> Result<StructuralIdentity, TransError> {
+        StructuralIdentity::open(&self.mon, id)
     }
 
-    /// Persists the recovery manifest of a topology participant, whose
-    /// change gates the node `source` of `collection` (ADR-117).
+    /// Persists the record of `participant`, whose change gates the node
+    /// `source` of `collection`. The record lists both claims (ADR-117).
     pub(super) async fn begin(
         &self,
         collection: &CollectionAddress,
         source: Option<&NodeId>,
-        id: &TxId,
+        participant: &StructuralIdentity,
     ) -> Result<(), TransError> {
-        self.mon
-            .begin_persisted_tx(
-                id,
-                TxRecoveryManifest {
-                    locks: vec![
-                        TxLock::TopologyParticipant {
-                            collection: collection.clone(),
-                        },
-                        TxLock::StructuralGate {
-                            collection: collection.clone(),
-                            node: source.copied(),
-                        },
-                    ],
-                    ..TxRecoveryManifest::default()
+        participant
+            .persist(vec![
+                TxLock::TopologyParticipant {
+                    collection: collection.clone(),
                 },
-            )
+                TxLock::StructuralGate {
+                    collection: collection.clone(),
+                    node: source.copied(),
+                },
+            ])
             .await
     }
 
@@ -83,9 +75,12 @@ impl TopologyMembership {
     pub(super) async fn join(
         &self,
         collection: &CollectionAddress,
-        participants: &[&OwnerOperation],
+        participants: &[&StructuralIdentity],
     ) -> Result<(), TransError> {
-        let ids: Vec<TxId> = participants.iter().map(|owner| *owner.id()).collect();
+        let ids: Vec<TxId> = participants
+            .iter()
+            .map(|participant| *participant.id())
+            .collect();
         let ids = &ids[..];
         let decide = |mut record: CollectionRecord, _| async move {
             // Proof: shared local knowledge (same cache, one
@@ -194,46 +189,6 @@ impl TopologyMembership {
             Converged::Written { .. } => Ok(true),
             Converged::Done(()) | Converged::Missing => Ok(false),
             Converged::Stop(()) | Converged::Exhausted => Err(TransError::Retry),
-        }
-    }
-
-    /// Aborts `id`, whose join can still land. Its attempt left its owner
-    /// operation unresolved, so the abort stays pinned (ADR-106). GC then
-    /// keeps its record, so a late join cannot leave a participant without
-    /// one.
-    pub(super) async fn abandon_in_doubt(&self, id: &TxId) {
-        if let Err(e) = self.mon.abort_owned_tx(id).await {
-            tracing::debug!(
-                target: "glassdb::restructurer",
-                participant = %id,
-                error = %e,
-                "abandoning topology participant failed"
-            );
-        }
-    }
-
-    /// Gives a topology participant its final status, so that recovery does
-    /// not treat it as in-flight work. If a peer wounded the participant, this
-    /// acknowledges the wound, so that GC can delete the record (ADR-059). If
-    /// the final write fails, the participant hands `id` to the owner abort,
-    /// as a transaction does.
-    pub(super) async fn finalize(&self, id: &TxId) {
-        let Err(error) = self.mon.finish_persisted_tx(id).await else {
-            return;
-        };
-        tracing::debug!(
-            target: "glassdb::restructurer",
-            participant = %id,
-            error = %error,
-            "finalizing topology participant failed"
-        );
-        if let Err(error) = self.mon.abort_owned_tx(id).await {
-            tracing::debug!(
-                target: "glassdb::restructurer",
-                participant = %id,
-                error = %error,
-                "aborting topology participant failed"
-            );
         }
     }
 }

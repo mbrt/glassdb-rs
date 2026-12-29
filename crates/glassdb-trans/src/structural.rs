@@ -13,6 +13,7 @@
 mod candidates;
 mod change;
 mod contention;
+mod identity;
 mod merge;
 mod nodes;
 mod policy;

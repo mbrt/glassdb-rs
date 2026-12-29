@@ -220,6 +220,7 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `CollectionCatalog` | logical snapshots, read-your-writes, precondition checks | locking, CAS, wound-wait |
 | `LeafCoordinator` | batching, mutation plans, admission, one CAS per attempt, in-doubt recovery, turns for one caller | operation-specific results, commit orchestration, GC selection |
 | `Restructurer` | split and merge scheduling, planning, and node writes | durable intent phases, recovery classification |
+| `StructuralIdentity` | the owner operation and the end of a topology participant or a structural worker | gates, the topology, structural intents |
 | `TopologyMembership` | topology participant admission and departure | structural intents, GC eligibility |
 | `StructuralRecovery` | structural intent lifecycle, fencing, orphan cleanup | split and merge planning, maintenance causes |
 | `Monitor` | the lifecycle of an identity: commit, abort, wound, wait, value lookup | leaves |

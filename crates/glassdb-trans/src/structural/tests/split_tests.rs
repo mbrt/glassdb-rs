@@ -190,7 +190,7 @@ async fn a_failed_worker_finalize_hands_the_identity_to_the_owner_abort() {
         }
     });
 
-    nodes.end_worker(owner, &Ok::<(), TransError>(())).await;
+    owner.end(&Ok::<(), TransError>(())).await;
 
     hook.clear_before();
     // Probe: no public signal shows that this instance owns an identity.
@@ -223,9 +223,7 @@ async fn a_worker_that_keeps_its_gate_lists_it_in_its_final_record() {
             .is_some()
     );
 
-    nodes
-        .end_worker(owner, &Err::<(), _>(TransError::Retry))
-        .await;
+    owner.end(&Err::<(), _>(TransError::Retry)).await;
 
     let record = s
         .foundation
@@ -279,11 +277,10 @@ async fn a_younger_worker_gets_the_gate_after_an_abandoned_worker_abort_fails() 
     // The abort and its retries fail until the monitor drops the local
     // owner state at lease expiry.
     let failed = crate::monitor::testing::fail_record_writes_while_owned(&hook, &sp.mon, worker);
-    nodes
-        .end_worker(
-            owner,
-            &Err::<(), _>(TransError::MutationInDoubt("injected".into())),
-        )
+    owner
+        .end(&Err::<(), _>(TransError::MutationInDoubt(
+            "injected".into(),
+        )))
         .await;
     assert!(
         failed.load(std::sync::atomic::Ordering::SeqCst),
@@ -1039,12 +1036,12 @@ async fn separator_capacity_splits_parent_during_reconciliation_and_recovery() {
             // This is the durable state after a source shrink and before its
             // parent reconciliation. Recovery must retain the capacity cause.
             let participant = TxId::with_priority(1, b"interrupted-split");
+            let joining = sp.changes.topology.open(&participant).unwrap();
             sp.changes
                 .topology
-                .begin(&collection(), None, &participant)
+                .begin(&collection(), None, &joining)
                 .await
                 .unwrap();
-            let joining = sp.changes.topology.begin_attempt(&participant).unwrap();
             sp.changes
                 .topology
                 .join(&collection(), &[&joining])
