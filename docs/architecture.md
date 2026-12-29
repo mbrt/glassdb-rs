@@ -206,7 +206,7 @@ not depend on. These limits keep a change to one policy from spreading.
 | `ListedBackups` | the backup registry: which backups run or can have marks, their participants, the deletion of instant bodies | what a mark means, how a backup runs |
 | `Backups` | the phases of one backup, the end of its identities | how each phase works |
 | `BackupInstants` | the marks of all objects, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
-| `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | marks, the registry, how the instant is taken |
+| `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |

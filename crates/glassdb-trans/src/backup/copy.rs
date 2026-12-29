@@ -661,6 +661,7 @@ impl InstantCopy<'_> {
             }
         }
     }
+
     /// Returns [`TransError::Wounded`] if the copy identity is no longer
     /// pending.
     async fn check_pending(&self) -> Result<(), TransError> {
