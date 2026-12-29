@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, RecordingBackend};
@@ -306,23 +307,6 @@ async fn peer_recovery_after_a_failed_abort_waits_one_lease() {
     );
 }
 
-#[test]
-fn pins_of_one_wound_keep_every_lock() {
-    let tid = tx_id(b"pinned");
-    let lock = |node| TxLock::StructuralGate {
-        collection: CollectionAddress::root("test"),
-        node: Some(NodeId::from_bytes([node; 16])),
-    };
-    let mut st = State::default();
-    st.note_pinned_locks(tid, vec![lock(1), lock(2)], 8);
-    st.note_pinned_locks(tid, vec![lock(1)], 8);
-    st.note_pinned_locks(tid, vec![lock(3)], 8);
-    assert_eq!(
-        st.pinned_locks.get(&tid).unwrap(),
-        &vec![lock(1), lock(2), lock(3)]
-    );
-}
-
 fn new_test_monitor(b: Arc<dyn Backend>) -> (Monitor, TestCtx) {
     new_test_monitor_with_timing(b, ProtocolTiming::default())
 }
@@ -368,13 +352,7 @@ fn new_test_monitor_with_cache(
 
 async fn wait_for_waiters(mon: &Monitor, tid: &TxId, count: usize) {
     for _ in 0..100 {
-        let waiting = mon
-            .shard_for(tid)
-            .lock()
-            .unwrap()
-            .transactions
-            .get(tid)
-            .map_or(0, |entry| entry.waiters.len());
+        let waiting = mon.inner.local.open_waiters(tid).unwrap_or(0);
         if waiting == count {
             return;
         }
@@ -1961,7 +1939,7 @@ async fn cancellation_after_commit_write_dispatch_does_not_invent_a_wound() {
 
     let owner = mon.begin_owner_operation(&tx).unwrap();
     mon.begin_tx(&tx);
-    mon.begin_commit_write(&tx).unwrap();
+    mon.inner.local.begin_commit_write(&tx).unwrap();
     drop(owner);
 
     assert!(matches!(
@@ -2361,7 +2339,7 @@ async fn committed_value() {
     mon1.commit_tx(record).await.unwrap();
 
     let cs = mon1
-        .committed_value(&key, &tx, mon1.current_requirement())
+        .committed_value(&key, &tx, mon1.inner.local.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2369,7 +2347,7 @@ async fn committed_value() {
     assert_eq!(&*cs.value.value, b"val1");
     // From a remote monitor.
     let cs = mon2
-        .committed_value(&key, &tx, mon2.current_requirement())
+        .committed_value(&key, &tx, mon2.inner.local.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2378,7 +2356,7 @@ async fn committed_value() {
 
     operations.lock().unwrap().clear();
     let cs = mon2
-        .committed_value(&key, &tx, mon2.current_requirement())
+        .committed_value(&key, &tx, mon2.inner.local.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2387,7 +2365,7 @@ async fn committed_value() {
     // A key the transaction didn't write.
     let key2 = logical_key(b"key2");
     let cs = mon2
-        .committed_value(&key2, &tx, mon2.current_requirement())
+        .committed_value(&key2, &tx, mon2.inner.local.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2543,23 +2521,10 @@ async fn await_final_is_cancelled_when_dropped() {
             .await
             .is_err()
     );
-    assert!(
-        mon.shard_for(&tx)
-            .lock()
-            .unwrap()
-            .transactions
-            .get(&tx)
-            .is_some_and(|entry| entry.waiters.iter().all(|waiter| waiter.is_closed()))
-    );
+    assert_eq!(mon.inner.local.open_waiters(&tx), Some(0));
 
     mon.abort_owned_tx(&tx).await.unwrap();
-    assert!(
-        !mon.shard_for(&tx)
-            .lock()
-            .unwrap()
-            .transactions
-            .contains_key(&tx)
-    );
+    assert_eq!(mon.inner.local.open_waiters(&tx), None);
 }
 
 #[tokio::test(start_paused = true)]

@@ -151,11 +151,7 @@ impl OwnerLifecycle {
         self.commit_create_may_land |= create_may_land;
     }
 
-    pub(super) fn close(
-        &mut self,
-        reason: OwnerCloseReason,
-        record: OwnerRecordState,
-    ) -> OwnerClosePlan {
+    fn close(&mut self, reason: OwnerCloseReason, record: OwnerRecordState) -> OwnerClosePlan {
         self.admission = OwnerAdmission::Closed;
         if reason == OwnerCloseReason::OwnerAbort && record == OwnerRecordState::NotEngaged {
             return OwnerClosePlan::AlreadyFinished;
@@ -245,6 +241,7 @@ impl OwnerLifecycle {
     }
 }
 
+#[derive(Default)]
 pub(super) struct OwnedTxRuntime {
     pub(super) record: Option<TxStatusEntry>,
     pub(super) lifecycle: OwnerLifecycle,
@@ -254,14 +251,6 @@ pub(super) struct OwnedTxRuntime {
 }
 
 impl OwnedTxRuntime {
-    pub(super) fn new(record: Option<TxStatusEntry>) -> Self {
-        Self {
-            record,
-            lifecycle: OwnerLifecycle::default(),
-            abort_retrying: false,
-        }
-    }
-
     /// Reports whether the identity sent no record write, holds no recovery
     /// manifest, and has a retirement proof. Then a later wound of it can be
     /// acknowledged after its owner state is gone (ADR-059).
