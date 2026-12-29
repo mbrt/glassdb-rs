@@ -740,7 +740,6 @@ impl DormantEngine {
             collection_lifecycle.clone(),
             monitor.clone(),
             backups.clone(),
-            &gc_hints,
         );
         let gc = Gc::new(
             tx_records.clone(),

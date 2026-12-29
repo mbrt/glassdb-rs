@@ -386,7 +386,6 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         collection_lifecycle.clone(),
         mon.clone(),
         backups.clone(),
-        &hints,
     );
     let gc = Gc::new(
         tx_records.clone(),
@@ -4513,15 +4512,15 @@ async fn concurrency_rises_above_the_read_only_limit_only_while_checks_write() {
         base_write_rate: 1e9,
         ..GcLimits::default()
     });
-    let gc = Gc {
-        max_checks: NonZeroUsize::new(64).unwrap(),
-        reclaimer: ctx
-            .gc
-            .reclaimer
-            .counting_into(hints.counters.background_writes.clone()),
+    let gc = Gc::new(
+        ctx.tx_records.clone(),
+        ctx.gc.reclaimer.clone(),
         hints,
-        ..ctx.gc.clone()
-    };
+        NonZeroUsize::new(64).unwrap(),
+        None,
+        RetrySchedule::default(),
+        ctx.gc.backups.clone(),
+    );
     let mut scheduler = Scheduler::new(&gc);
     // Aborted records past their retention period are deleted, which is a
     // write; pending records are only read. The read-only records follow the

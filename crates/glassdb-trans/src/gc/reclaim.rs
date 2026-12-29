@@ -34,7 +34,6 @@ use glassdb_storage::{
     Timeline, TreeRouter,
 };
 
-use super::GcHints;
 use crate::backup::Backups;
 use crate::collections::CollectionLifecycle;
 use crate::error::TransError;
@@ -129,7 +128,7 @@ pub(crate) struct Reclaimer {
 }
 
 impl Reclaimer {
-    /// Creates a reclaimer that counts its writes as background GC of `hints`.
+    /// Creates a reclaimer with a write counter of its own.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         tx_records: TxRecordStore,
@@ -141,7 +140,6 @@ impl Reclaimer {
         collection_lifecycle: CollectionLifecycle,
         monitor: Monitor,
         backups: Backups,
-        hints: &GcHints,
     ) -> Self {
         Self {
             tx_records,
@@ -153,7 +151,7 @@ impl Reclaimer {
             monitor,
             timeline,
             backups,
-            own_writes: hints.counters.background_writes.clone(),
+            own_writes: Arc::default(),
         }
     }
 

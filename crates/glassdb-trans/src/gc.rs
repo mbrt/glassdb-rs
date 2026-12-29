@@ -349,7 +349,7 @@ impl Gc {
     ) -> Self {
         Self {
             tx_records,
-            reclaimer,
+            reclaimer: reclaimer.counting_into(hints.counters.background_writes.clone()),
             hints,
             max_checks,
             writes,

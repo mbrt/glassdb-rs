@@ -137,7 +137,8 @@ flowchart TD
     Restructurer["Restructurer<br/>splits and merges"]
     Recovery["StructuralRecovery"]
     Coord["LeafCoordinator<br/>one CAS per leaf and attempt"]
-    Gc["Gc"]
+    Gc["Gc<br/>GC scheduling"]
+    Reclaimer["Reclaimer<br/>check and reclamation of one record"]
 
     Engine -->|"transaction lifecycle"| Algo
     Engine -->|"reads · scans · snapshots"| Reader
@@ -165,7 +166,8 @@ flowchart TD
     Direct --> Coord
     Restructurer -->|"structural gate"| Coord
     Recovery -->|"fencing · gate release"| Coord
-    Gc -->|"reclaim through unlock"| Locker
+    Gc -->|"check · reclaim"| Reclaimer
+    Reclaimer -->|"reclaim through unlock"| Locker
   end
 
   Stores["glassdb-storage<br/>typed stores over CachedStore"]
@@ -178,12 +180,13 @@ flowchart TD
   Coord -->|"node CAS"| Stores
   Restructurer --> Stores
   Recovery --> Stores
-  Gc --> Stores
+  Gc -->|"LIST"| Stores
+  Reclaimer --> Stores
   Stores --> Backend
 ```
 
 `Engine` also owns and wires `Locker`, `Monitor`, `ReadValidator`,
-`Restructurer`, `LeafCoordinator`, and `Gc`. The diagram leaves out those
+`Restructurer`, `LeafCoordinator`, `Reclaimer`, and `Gc`. The diagram leaves out those
 edges.
 
 ### Separate policy from mechanism
