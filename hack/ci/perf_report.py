@@ -9,8 +9,7 @@ inconclusive if they overlap but the medians differ. An inconclusive counter
 whose runs on one side take only the paths of the other side is noisy, not a
 warning. `timing.json` comes from the experiments with the tag `ci/timing`, in
 several runs with latency jitter: each run is one independent sample of the
-latency. The runs can be divided between several files, `timing*.json`, which
-the report reads as one set of runs.
+latency.
 """
 
 from __future__ import annotations
@@ -33,8 +32,8 @@ MODEL = {
 
 # The version of the perfbench results that the comparison reads.
 SCHEMA_VERSION = 3
-TIMING_KIND = "timing"
-COUNTERS_KIND = "counters"
+TIMING_FILE = "timing.json"
+COUNTERS_FILE = "counters.json"
 # The tag of the expensive timing experiments, which run only on request.
 EXTENDED_TAG = "ci/extended"
 
@@ -146,24 +145,14 @@ def read_cells(path: Path, latency_jitter: bool) -> list[tuple[int, str, dict]]:
     return cells
 
 
-def result_files(directory: Path, kind: str) -> list[Path]:
-    """Return the files with the results of `kind`. Without any, return the
-    path of the usual file, so that its reader reports that it is missing."""
-    return sorted(directory.glob(f"{kind}*.json")) or [directory / f"{kind}.json"]
-
-
 def has_extended(directory: Path) -> bool:
-    """Return whether a timing result of `directory` has an experiment with
+    """Return whether the timing result of `directory` has an experiment with
     the tag `ci/extended`. An invalid result has none."""
-
-    def extended(path: Path) -> bool:
-        try:
-            experiments = read_json(path)["experiments"]
-            return any(EXTENDED_TAG in e.get("tags", []) for e in experiments)
-        except (ReportError, KeyError, TypeError, AttributeError):
-            return False
-
-    return any(extended(path) for path in result_files(directory, TIMING_KIND))
+    try:
+        experiments = read_json(directory / TIMING_FILE)["experiments"]
+        return any(EXTENDED_TAG in e.get("tags", []) for e in experiments)
+    except (ReportError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def add(metrics: dict, name: str, unit: str, kind: str, value) -> None:
@@ -187,25 +176,19 @@ def read_side(directory: Path) -> tuple[dict, list[str]]:
     """
     metrics, warnings = {}, []
     side = directory.name
-    for files, jitter, load, kind in (
-        (TIMING_KIND, True, load_latency, "latency"),
-        (COUNTERS_KIND, False, load_costs, "counter"),
+    for path, jitter, load, kind in (
+        (directory / TIMING_FILE, True, load_latency, "latency"),
+        (directory / COUNTERS_FILE, False, load_costs, "counter"),
     ):
-        # The runs of each file start at 1, and the runs of a side are numbered
-        # over all its files.
-        previous = 0
-        for path in result_files(directory, files):
-            try:
-                cells = read_cells(path, jitter)
-                for run, name, cell in cells:
-                    label = f"{side}/{name}/run {previous + run}"
-                    if cell["failures"]:
-                        warnings.append(f"{label}: cell failed")
-                        continue
-                    load(name, cell, metrics, warnings, label)
-                previous += max((run for run, _, _ in cells), default=0)
-            except (ReportError, KeyError, TypeError, ValueError, IndexError) as error:
-                warnings.append(f"{side}: invalid {kind} measurement ({error})")
+        try:
+            for run, name, cell in read_cells(path, jitter):
+                label = f"{side}/{name}/run {run}"
+                if cell["failures"]:
+                    warnings.append(f"{label}: cell failed")
+                    continue
+                load(name, cell, metrics, warnings, label)
+        except (ReportError, KeyError, TypeError, ValueError, IndexError) as error:
+            warnings.append(f"{side}: invalid {kind} measurement ({error})")
     return metrics, warnings
 
 

@@ -139,16 +139,11 @@ The build step copies the harness of the candidate into a snapshot of the base,
 so both binaries and both runs use the same benchmark code and experiments, and
 only the engine differs.
 
-CI does the same work in parallel jobs. One job builds each side
-(`perf_compare.py --side`). One job runs the counters of both sides
-(`make bench PART=counters`), and the other jobs divide the 32 timing runs:
-`make bench PART=timing RUNS=4` in 8 jobs, or `RUNS=2` in 16 jobs with the
-extended experiments. Each of these jobs runs all timing experiments of both
-sides, so all take about the same time. The runs use virtual time, so they can
-be on different hosts. The report reads the files `timing*.json` of a side as one
-set of runs. If a measurement job fails, the report uses the runs of the other
-jobs and has a warning, and the comparison fails. `make test-bench` has its own
-job, and the report does not wait for it.
+In CI, each side has its own job, which builds and measures it
+(`perf_compare.py --side`). The runs use virtual time, so the sides can run on
+different hosts. If the harness of the candidate does not build against the
+base, the job of `main` builds and measures both sides. `make test-bench` has its
+own job, and the comparison does not wait for it.
 
 A push to `main` builds one side to save the cache of the dependencies, which
 the pull requests only read.
@@ -164,8 +159,8 @@ median p50, p90, and throughput of each shape over the runs, with the spread of
 one run, and the backend operations and coordinator rounds per transaction of
 each case. While it runs, it prints the notes of perfbench about its cells, and
 on a terminal its progress bar. The results go to `OUT`, by default a new
-directory in `/tmp`. CI writes the output of each job to `<side>-<part>.log`
-beside the results. To print the summary of a result directory again, run
+directory in `/tmp`. CI writes the output of each side to `<side>.log` beside
+its results. To print the summary of a result directory again, run
 `hack/ci/perf_report.py --summary DIR`.
 
 The counter runs compare the `costs` of each cell over the five runs. A counter
@@ -317,9 +312,8 @@ label `perf` or `perf:extended`. A PR that changes performance has the label
 `perf`. To compare the extended experiments for another PR, add the label
 `perf:extended`. A new label starts no comparison: to compare with it, run the
 jobs of the last comparison again, or push a commit. The title of a report that
-compares them is `Performance comparison [extended]`. With a cold build cache,
-the comparison takes about 10 minutes in CI, with or without the extended
-experiments. For `compare_refs.sh`, set `EXTENDED=1` in the environment.
+compares them is `Performance comparison [extended]`. For `compare_refs.sh`,
+set `EXTENDED=1` in the environment.
 
 If the candidate's harness does not build against the base engine, for example
 because it uses an API that the base does not have, both sides use the harness

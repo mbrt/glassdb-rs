@@ -5,10 +5,10 @@ The CI comparison builds both binaries with this script, runs `make bench`
 with each binary, and compares the results with perf_report.py. Only the
 engine differs between the two binaries.
 
-With `--side`, it builds only one side, so that CI can build the two sides at
-the same time. If the harness of the candidate does not build against the base,
-`--side main` builds both sides with the harness of the base, and its results
-replace those of `--side pr`.
+With `--side`, it builds only one side, so that CI can build and measure each
+side in its own job. If the harness of the candidate does not build against the
+base, `--side main` builds both sides with the harness of the base, and the
+results of its job replace those of the job with `--side pr`.
 """
 
 from __future__ import annotations
@@ -176,14 +176,11 @@ def prepare(
         target = {name: targets / name for name in ("main", "pr")}
         if side:
             target[side] = targets / "build"
-        if side == "pr":
-            manifest["pr"] = build(snapshots / "pr", target["pr"], output, "pr")
-            write_manifest(output, manifest)
-            return manifest
         try:
-            manifest["main"] = build(
-                snapshots / "main", target["main"], output, "main", "main-shared"
-            )
+            if side != "pr":
+                manifest["main"] = build(
+                    snapshots / "main", target["main"], output, "main", "main-shared"
+                )
         except RuntimeError as error:
             # The candidate harness needs APIs that the base lacks. Measure both
             # engines with the base harness, so that the sides stay comparable.
@@ -202,7 +199,7 @@ def prepare(
             manifest["main"] = build(
                 snapshots / "main", target["main"], output, "main"
             )
-        if side is None or "harness" in manifest:
+        if side != "main" or "harness" in manifest:
             manifest["pr"] = build(snapshots / "pr", target["pr"], output, "pr")
         # The candidate snapshot has the harness that both sides use, and the
         # measurement reads its experiment files after the snapshots are gone.
@@ -215,12 +212,8 @@ def prepare(
             if (snapshots / "pr" / relative).is_dir():
                 shutil.copytree(snapshots / "pr" / relative, harness / relative)
         manifest["experiments"] = str(harness / EXPERIMENTS)
-    write_manifest(output, manifest)
-    return manifest
-
-
-def write_manifest(output: Path, manifest: dict) -> None:
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return manifest
 
 
 def main() -> int:
