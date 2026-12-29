@@ -20,10 +20,10 @@ use glassdb_data::{ObjectPath, TxId};
 use glassdb_storage::{Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
-use crate::backup::ListedBackups;
-use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
+use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
 use crate::leaf_coord::LeafCoordinator;
+use crate::listed_backups::{ListedBackups, MarkIds};
 use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// The longest time between two checks of a participant for the wound of its

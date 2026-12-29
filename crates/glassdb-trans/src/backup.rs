@@ -10,7 +10,6 @@
 
 mod copy;
 mod instant;
-mod listed;
 mod record_marker;
 
 use std::num::NonZeroUsize;
@@ -28,14 +27,11 @@ use glassdb_storage::{
 
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::error::TransError;
+use crate::listed_backups::ListedBackups;
 use crate::monitor::{Monitor, TxRecoveryManifest};
 use crate::tlocker::Locker;
 use copy::CopyStores;
 use instant::BackupInstants;
-pub(crate) use listed::ListedBackups;
-// Fixture: see `listed_fixture`.
-#[cfg(test)]
-pub(crate) use listed::listed_fixture;
 use record_marker::RecordMarker;
 
 /// What one backup did.
@@ -268,6 +264,3 @@ impl BackupSource {
         Ok(self.objects.read_chunk(collection, chunk).await?)
     }
 }
-
-#[cfg(test)]
-mod tests;

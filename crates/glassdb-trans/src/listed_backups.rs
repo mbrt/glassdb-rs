@@ -8,16 +8,32 @@ use futures::FutureExt;
 use glassdb_concurr::{RetrySchedule, map_all_bounded, rt};
 use glassdb_data::{DbPrefix, ObjectPath, TxId};
 use glassdb_storage::{
-    BackupRegistry, BackupRegistryStore, InstantBodyStore, Requirement, StorageError, Timeline,
+    BackupMark, BackupRegistry, BackupRegistryStore, InstantBodyStore, Requirement, StorageError,
+    Timeline,
 };
 
-use crate::backup_marks::MarkIds;
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
 /// The attempts of a change of the backup registry after a transient error. A
 /// few attempts cover a short failure, and an outage still ends the backup.
 const REGISTRY_ATTEMPTS: u32 = 8;
+
+/// The identities that a mark names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MarkIds {
+    pub(crate) instant: TxId,
+    pub(crate) copy: TxId,
+}
+
+impl MarkIds {
+    pub(crate) fn of(mark: &BackupMark) -> Self {
+        Self {
+            instant: *mark.instant(),
+            copy: *mark.copy(),
+        }
+    }
+}
 
 /// The backups of one database that the backup registry lists.
 ///
@@ -138,7 +154,7 @@ impl ListedBackups {
     }
 
     /// Lists the backup of the copy identity `copy`.
-    pub(super) async fn add(&self, copy: TxId) -> Result<(), TransError> {
+    pub(crate) async fn add(&self, copy: TxId) -> Result<(), TransError> {
         self.registry
             .change(&self.db_prefix, |registry| registry.add(copy))
             .await?;
@@ -147,7 +163,7 @@ impl ListedBackups {
 
     /// Lets participants join the instant identity of `ids`, and forgets those
     /// of an earlier instant identity of the same backup.
-    pub(super) async fn open(&self, ids: &MarkIds) -> Result<(), TransError> {
+    pub(crate) async fn open(&self, ids: &MarkIds) -> Result<(), TransError> {
         self.change(|registry| registry.open(&ids.copy, ids.instant))
             .await?;
         Ok(())
@@ -155,7 +171,7 @@ impl ListedBackups {
 
     /// Lets no further participant join the backup of `copy`. Returns each one
     /// that joined.
-    pub(super) async fn close(&self, copy: &TxId) -> Result<Vec<TxId>, TransError> {
+    pub(crate) async fn close(&self, copy: &TxId) -> Result<Vec<TxId>, TransError> {
         let registry = self.change(|registry| registry.close(copy)).await?;
         Ok(registry.participants(copy).copied().collect())
     }
@@ -165,7 +181,7 @@ impl ListedBackups {
     /// now has the mark of this backup, which replaced the marks of the ended
     /// backups, so GC can delete their records (ADR-126). A backup that is
     /// still pending stays listed. A failed change only keeps records longer.
-    pub(super) async fn forget_replaced(&self, copy: &TxId) {
+    pub(crate) async fn forget_replaced(&self, copy: &TxId) {
         let forgotten = async {
             let registry = self.read().await?;
             let mut ended = BTreeSet::new();
@@ -239,3 +255,6 @@ pub(crate) fn listed_fixture(
         NonZeroUsize::MIN,
     )
 }
+
+#[cfg(test)]
+mod tests;

@@ -20,7 +20,7 @@ use crate::algo::{
     Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{BackupSource, BackupStats, Backups, ListedBackups, backup_name};
+use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
@@ -34,6 +34,7 @@ use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
     CoordinatorConfig, CoordinatorStats, DEFAULT_BATCHING_WINDOW, LeafCoordinator,
 };
+use crate::listed_backups::ListedBackups;
 use crate::monitor::{Monitor, MonitorStats, ProtocolTiming};
 use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;

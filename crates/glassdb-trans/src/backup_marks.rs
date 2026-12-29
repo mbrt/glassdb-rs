@@ -23,29 +23,13 @@ use glassdb_storage::{
     NodeStore, Requirement, StorageError, Timeline,
 };
 
-use crate::backup::ListedBackups;
 use crate::error::TransError;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
     StageAdmission, StagedLeaf, Step,
 };
+use crate::listed_backups::{ListedBackups, MarkIds};
 use crate::monitor::Monitor;
-
-/// The identities that a mark names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct MarkIds {
-    pub(crate) instant: TxId,
-    pub(crate) copy: TxId,
-}
-
-impl MarkIds {
-    pub(crate) fn of(mark: &BackupMark) -> Self {
-        Self {
-            instant: *mark.instant(),
-            copy: *mark.copy(),
-        }
-    }
-}
 
 /// What this database instance knows of a mark, without backend I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +226,7 @@ pub(crate) fn marks_fixture(
     BackupMarks::new(
         monitor.clone(),
         InstantBodyStore::new(objects.clone()),
-        crate::backup::listed_fixture(monitor, objects, timeline),
+        crate::listed_backups::listed_fixture(monitor, objects, timeline),
     )
 }
 

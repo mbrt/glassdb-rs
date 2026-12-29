@@ -42,7 +42,7 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, ScanAccess, WriteOp};
-use crate::backup_marks::{KnownSide, MarkIds};
+use crate::backup_marks::KnownSide;
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
@@ -50,6 +50,7 @@ use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
+use crate::listed_backups::MarkIds;
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;

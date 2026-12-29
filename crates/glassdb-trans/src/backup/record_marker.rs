@@ -8,8 +8,9 @@ use glassdb_storage::{
     LockType, Requirement, StorageError, Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
+use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
+use crate::listed_backups::MarkIds;
 use crate::monitor::Monitor;
 use crate::tlocker::Locker;
 

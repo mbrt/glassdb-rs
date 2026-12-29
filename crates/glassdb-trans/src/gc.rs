@@ -22,8 +22,8 @@ use glassdb_storage::StorageError;
 use glassdb_storage::transaction::{TxListPage, TxRecordStore};
 use tokio::sync::Notify;
 
-use crate::backup::ListedBackups;
 use crate::error::TransError;
+use crate::listed_backups::ListedBackups;
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
 use reclaim::GcOutcome;

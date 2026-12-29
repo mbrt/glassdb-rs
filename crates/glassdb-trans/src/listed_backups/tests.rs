@@ -1,8 +1,7 @@
+use std::sync::Arc;
+
 use glassdb_backend::memory::MemoryBackend;
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
-use glassdb_storage::{BackupRegistryStore, Requirement};
-
-use std::collections::BTreeSet;
 
 use super::*;
 use crate::engine::{AssemblyFixture, EngineConfig};
