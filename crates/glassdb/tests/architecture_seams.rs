@@ -204,6 +204,31 @@ fn gc_scheduling_does_not_use_what_it_must_not_know() {
     assert_forbidden_names("Gc", GC_FILES, GC_FORBIDDEN);
 }
 
+#[test]
+fn only_listed_backups_uses_the_backup_registry() {
+    const USERS: &[&str] = &[
+        "crates/glassdb-trans/src/backup/listed.rs",
+        // Creates the store.
+        "crates/glassdb-trans/src/engine.rs",
+    ];
+    let mut violations = Vec::new();
+    for source in production_sources(&["crates/glassdb-trans/src"]) {
+        if USERS.iter().any(|file| source.path == Path::new(file)) {
+            continue;
+        }
+        for (line_number, line) in code_lines(&source) {
+            if contains_word(line, "BackupRegistryStore") {
+                violations.push(format!("{}:{line_number}", source.path.display()));
+            }
+        }
+    }
+    assert_no_violations(
+        violations,
+        "ListedBackups owns the backup registry (docs/architecture.md, \
+         \"Separate policy from mechanism\")",
+    );
+}
+
 fn assert_forbidden_names(component: &str, files: &[&str], forbidden: &[&str]) {
     let mut violations = Vec::new();
     for source in production_sources(&["crates/glassdb-trans/src"]) {

@@ -8,6 +8,8 @@
 //! the instant when they change it after the instant, and the copy reads that
 //! state.
 
+mod listed;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Weak};
@@ -22,10 +24,10 @@ use glassdb_data::{
 };
 use glassdb_storage::transaction::{TxCollectionOp, TxCommitStatus, TxRecord, TxRecordStore};
 use glassdb_storage::{
-    BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, BackupRegistry,
-    BackupRegistryStore, CasRetries, CollectionRecord, CollectionStore, Converged, CurrentState,
-    Decision, Fenced, InstantBody, InstantBodyStore, LeafBody, LeafEntry, LockType, Node,
-    NodeStore, Requirement, SharedExclusiveLock, StorageError, Timeline,
+    BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, CasRetries,
+    CollectionRecord, CollectionStore, Converged, CurrentState, Decision, Fenced, InstantBody,
+    InstantBodyStore, LeafBody, LeafEntry, LockType, Node, NodeStore, Requirement,
+    SharedExclusiveLock, StorageError, Timeline,
 };
 
 use crate::backup_marks::{BackupMarks, LeafMarker, MarkIds, MarkState};
@@ -33,6 +35,10 @@ use crate::error::TransError;
 use crate::holder_wait::Reclaim;
 use crate::monitor::{CommittedValue, Monitor, TxFinalStatus, TxRecoveryManifest};
 use crate::tlocker::Locker;
+pub(crate) use listed::ListedBackups;
+// Fixture: see `listed_fixture`.
+#[cfg(test)]
+pub(crate) use listed::listed_fixture;
 
 /// The backup instants that a backup tries before it fails, when the lease of
 /// its instant identity expires before the commit, or when a participant does
@@ -42,10 +48,6 @@ const INSTANT_ATTEMPTS: u32 = 3;
 /// The time between two checks for the acknowledgement of a participant. It is
 /// about one round trip to an object store.
 const ACKNOWLEDGEMENT_POLL: Duration = Duration::from_millis(50);
-
-/// The attempts of a change of the backup registry after a transient error. A
-/// few attempts cover a short failure, and an outage still ends the backup.
-const REGISTRY_ATTEMPTS: u32 = 8;
 
 /// The encoded size after which a backup starts a new chunk.
 const CHUNK_BYTES: usize = 4 << 20;
@@ -153,7 +155,7 @@ pub(crate) struct Backups {
     marks: BackupMarks,
     nodes: NodeStore,
     tx_records: TxRecordStore,
-    registry: BackupRegistryStore,
+    listed: ListedBackups,
     bodies: InstantBodyStore,
     /// Writes back the committed directory changes that a mark waits for.
     locker: Locker,
@@ -172,7 +174,7 @@ impl Backups {
         records: CollectionStore,
         nodes: NodeStore,
         tx_records: TxRecordStore,
-        registry: BackupRegistryStore,
+        listed: ListedBackups,
         bodies: InstantBodyStore,
         marks: BackupMarks,
         marker: LeafMarker,
@@ -190,7 +192,7 @@ impl Backups {
             marks,
             nodes,
             tx_records,
-            registry,
+            listed,
             bodies,
             locker,
             monitor,
@@ -199,27 +201,6 @@ impl Backups {
             parallelism,
             background,
         }
-    }
-
-    /// Reports whether the registry lists a copy identity with no final
-    /// status. A listed identity with a final status stays, because the marks
-    /// of its backup can exist until the instant of a later backup.
-    ///
-    /// Call it after the check that no current object names a record, so that
-    /// a backup that registers later cannot find a body that names it.
-    pub(crate) async fn copy_in_progress(&self) -> Result<bool, TransError> {
-        // Barrier: fresh state. A registry from before the reference check can
-        // miss a backup that marked an object before that check.
-        let requirement = self.fresh();
-        let registry = self.registry.read(&self.db_prefix, requirement).await?;
-        for id in registry.copy_identities() {
-            // A status read of an expired lease wounds the identity, so the
-            // copy identity of a backup that stopped does not stay pending.
-            if !self.monitor.tx_status_at(id, requirement).await?.is_final() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Writes a backup of the database to `dest`, which must be empty.
@@ -236,7 +217,7 @@ impl Backups {
         }
         // Two backups that start together both register. Then the marks of
         // one of them stop the other.
-        if self.copy_in_progress().await? {
+        if self.listed.copy_in_progress().await? {
             return Err(TransError::BackupInProgress);
         }
         let copy = TxId::new_at(rt::WallTime::now());
@@ -252,13 +233,9 @@ impl Backups {
         };
         self.monitor.begin_persisted_tx(&copy, recovery).await?;
         self.monitor.start_refresh_tx(&copy);
-        let registered = self
-            .registry
-            .change(&self.db_prefix, |registry| registry.add(copy))
-            .await;
-        let result = match registered {
-            Ok(_) => self.run(&copy, &dest, &retirement.instant).await,
-            Err(error) => Err(error.into()),
+        let result = match self.listed.add(copy).await {
+            Ok(()) => self.run(&copy, &dest, &retirement.instant).await,
+            Err(error) => Err(error),
         };
         // The guard stays armed until `retire` returns, because a drop can stop
         // it. A second run of `retire` is idempotent.
@@ -284,39 +261,8 @@ impl Backups {
         // After the abort, writers stop to create instant bodies once they
         // read the status of `copy`. The next backup or a full GC deletes a
         // body that one creates later, or that a failed delete leaves.
-        if let Err(error) = self.delete_instant_bodies().await {
+        if let Err(error) = self.listed.delete_instant_bodies().await {
             tracing::debug!(target: "glassdb::backup", %error, "deleting instant bodies failed");
-        }
-    }
-
-    /// Deletes the instant bodies of the database, if no copy identity in the
-    /// registry is pending. Returns the number of bodies that it deleted.
-    ///
-    /// It lists each page of bodies before it reads the registry. A backup
-    /// that registers after the read creates its bodies after it, so the page
-    /// does not have them.
-    pub(crate) async fn delete_instant_bodies(&self) -> Result<usize, TransError> {
-        let store = &self.bodies;
-        let prefix = ObjectPath::instant_bodies_prefix(&self.db_prefix);
-        let mut cursor = None;
-        let mut deleted = 0;
-        loop {
-            let page = store.list(&prefix, cursor.as_ref()).await?;
-            if page.paths.is_empty() || self.copy_in_progress().await? {
-                return Ok(deleted);
-            }
-            deleted += page.paths.len();
-            let fresh = self.fresh();
-            map_all_bounded(page.paths, self.parallelism, |path| {
-                store.delete(path, fresh)
-            })
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => return Ok(deleted),
-            }
         }
     }
 
@@ -432,8 +378,7 @@ impl Backups {
         let first_mark = rt::Instant::now();
         let ready = async {
             if participants {
-                self.change_registry(|registry| registry.open(copy, instant))
-                    .await?;
+                self.listed.open(&ids).await?;
             }
             self.mark_all(&ids).await?;
             if participants {
@@ -454,7 +399,7 @@ impl Backups {
         *slot.lock().unwrap() = None;
         match committed? {
             TxFinalStatus::Committed => {
-                self.forget_replaced(copy).await;
+                self.listed.forget_replaced(copy).await;
                 Ok((ids, first_mark.elapsed()))
             }
             TxFinalStatus::Aborted => Err(TransError::Wounded),
@@ -467,10 +412,7 @@ impl Backups {
     /// [`TransError::Wounded`] if one does not acknowledge in time.
     async fn stop_participants(&self, copy: &TxId) -> Result<(), TransError> {
         let _stop = probe::time!("backup.participants");
-        let registry = self
-            .change_registry(|registry| registry.close(copy))
-            .await?;
-        let participants: Vec<TxId> = registry.participants(copy).copied().collect();
+        let participants = self.listed.close(copy).await?;
         map_all_bounded(participants, self.parallelism, |participant| async move {
             self.stop_participant(&participant).await
         })
@@ -511,58 +453,6 @@ impl Backups {
             }
             rt::sleep(poll).await;
         }
-    }
-
-    /// Changes the backup registry with the idempotent `change`, and returns
-    /// its new state. It tries again after a transient error, because the marks
-    /// before it can have taken hours.
-    async fn change_registry(
-        &self,
-        change: impl Fn(&mut BackupRegistry),
-    ) -> Result<BackupRegistry, TransError> {
-        let mut backoff = self.retry.backoff();
-        for _ in 1..REGISTRY_ATTEMPTS {
-            match self.registry.change(&self.db_prefix, &change).await {
-                Err(StorageError::Unavailable(_)) => rt::sleep(backoff.next_delay()).await,
-                result => return Ok(result?),
-            }
-        }
-        Ok(self.registry.change(&self.db_prefix, &change).await?)
-    }
-
-    /// Removes from the registry each other backup whose copy identity is
-    /// final, after the instant of the backup of `copy` committed. Each object
-    /// now has the mark of this backup, which replaced the marks of the ended
-    /// backups, so GC can delete their records (ADR-126). A backup that is
-    /// still pending stays listed. A failed change only keeps records longer.
-    async fn forget_replaced(&self, copy: &TxId) {
-        let forgotten = async {
-            let registry = self.registry.read(&self.db_prefix, self.fresh()).await?;
-            let mut ended = BTreeSet::new();
-            for id in registry.copy_identities().filter(|id| *id != copy) {
-                if self.monitor.tx_status(id).await?.is_final() {
-                    ended.insert(*id);
-                }
-            }
-            if ended.is_empty() {
-                return Ok(());
-            }
-            self.registry
-                .change(&self.db_prefix, |registry| {
-                    registry.remove(|id| ended.contains(id));
-                })
-                .await?;
-            Ok::<_, TransError>(())
-        };
-        if let Err(error) = forgotten.await {
-            tracing::debug!(target: "glassdb::backup", %error, "removing replaced backups failed");
-        }
-    }
-
-    /// Reports whether a mark can name an identity of the backup of the copy
-    /// identity `copy`. See [`BackupMarks::listed`].
-    pub(crate) async fn marks_can_name(&self, copy: &TxId) -> Result<bool, TransError> {
-        self.marks.listed(copy).await
     }
 
     /// Puts the marks of `ids` on each collection record, parents first, and

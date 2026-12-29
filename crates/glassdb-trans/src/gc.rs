@@ -22,7 +22,7 @@ use glassdb_storage::StorageError;
 use glassdb_storage::transaction::{TxListPage, TxRecordStore};
 use tokio::sync::Notify;
 
-use crate::backup::Backups;
+use crate::backup::ListedBackups;
 use crate::error::TransError;
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
@@ -331,7 +331,7 @@ pub(crate) struct Gc {
     // Paces the in-place retries of a LIST of a full GC.
     retry: RetrySchedule,
     // Deletes leftover instant bodies (ADR-126).
-    backups: Backups,
+    backups: ListedBackups,
 }
 
 impl Gc {
@@ -345,7 +345,7 @@ impl Gc {
         max_checks: NonZeroUsize,
         writes: Option<WriteMeter>,
         retry: RetrySchedule,
-        backups: Backups,
+        backups: ListedBackups,
     ) -> Self {
         Self {
             tx_records,

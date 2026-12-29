@@ -203,6 +203,7 @@ not depend on. These limits keep a change to one policy from spreading.
 | `Algo` | direct or locked commit, the order of the commit phases, when to validate and with which locks, when to replay the body or renew the identity | leaf routing, CAS details, caching, barriers, how reads are certified, transaction records, backup marks, GC |
 | `LockAcquisition` | lock admission of an identity, order of directory and key locks, conflict policy, when an identity must be renewed for its locks | how a lock is taken, identity renewal, validation, commit policy |
 | `TxIdentities` | how an identity engages, commits, aborts, and is renewed, and the work after its commit | when to commit or renew, lock acquisition, validation |
+| `ListedBackups` | the backup registry: which backups run or can have marks, their participants, the deletion of instant bodies | what a mark means, how a backup runs |
 | `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |

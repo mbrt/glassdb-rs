@@ -34,7 +34,7 @@ use glassdb_storage::{
     Timeline, TreeRouter,
 };
 
-use crate::backup::Backups;
+use crate::backup::ListedBackups;
 use crate::collections::CollectionLifecycle;
 use crate::error::TransError;
 use crate::monitor::{Monitor, ProtocolTiming};
@@ -120,7 +120,7 @@ pub(crate) struct Reclaimer {
     topology: TopologyMembership,
     monitor: Monitor,
     timeline: Timeline,
-    backups: Backups,
+    backups: ListedBackups,
     // Where this clone counts its estimated writes. Background GC spends
     // them from its budget; full GCs count them only so that GC earns no
     // budget from them.
@@ -139,7 +139,7 @@ impl Reclaimer {
         topology: TopologyMembership,
         collection_lifecycle: CollectionLifecycle,
         monitor: Monitor,
-        backups: Backups,
+        backups: ListedBackups,
     ) -> Self {
         Self {
             tx_records,
@@ -241,7 +241,7 @@ impl Reclaimer {
         // ends (ADR-126). So, as for a lock, the record stays while an object
         // can name it.
         if let Some(copy) = &record.backup_copy
-            && self.backups.marks_can_name(copy).await?
+            && self.backups.lists(copy).await?
         {
             return Ok(GcOutcome::Retained);
         }

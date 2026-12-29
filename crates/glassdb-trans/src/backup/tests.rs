@@ -1,8 +1,9 @@
 use glassdb_backend::memory::MemoryBackend;
+use glassdb_storage::BackupRegistryStore;
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
 
 use super::*;
-use crate::engine::{AssemblyFixture, EngineConfig, engine_fixture};
+use crate::engine::{AssemblyFixture, EngineConfig};
 
 fn db() -> DbPrefix {
     DbPrefix::try_from("db").unwrap()
@@ -20,7 +21,6 @@ fn id(byte: u8) -> TxId {
 async fn an_instant_keeps_the_pending_backups_listed() {
     let config = EngineConfig::default();
     let fixture = AssemblyFixture::new(Arc::new(MemoryBackend::new()), db(), &config);
-    let engine = engine_fixture(&fixture, db(), config, false);
     let (ended, pending, current) = (id(1), id(2), id(3));
     for (copy, status) in [
         (ended, TxCommitStatus::Aborted),
@@ -39,7 +39,7 @@ async fn an_instant_keeps_the_pending_backups_listed() {
             .unwrap();
     }
 
-    engine.backups.forget_replaced(&current).await;
+    fixture.listed_backups.forget_replaced(&current).await;
 
     let listed: BTreeSet<TxId> = registry
         .read(

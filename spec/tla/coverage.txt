@@ -31,6 +31,7 @@ crates/glassdb-storage/src/transaction/model.rs relation_to is_final is_immutabl
 crates/glassdb-storage/src/transaction/store.rs set set_if delete commit_status_at : Send Land GcDelete
 crates/glassdb-trans/src/backup_marks.rs known instant_committed side prune_leaf decide prepare_node keep resolve complete mark_node : BackupInstant.Check BackupInstant.Observe BackupInstant.Direct BackupInstant.CreateBody BackupInstant.Mark
 crates/glassdb-trans/src/backup.rs run take_instant stop_participants stop_participant copy_collection next_in_order read_instant_body instant_value settle instant_view names_instant_body : BackupInstant.Instant BackupInstant.Copy BackupInstant.Wound BackupInstant.Close BackupInstant.Again
+crates/glassdb-trans/src/backup/listed.rs open close accepts_participants add_participant : BackupInstant.Join BackupInstant.Close BackupInstant.Again
 crates/glassdb-trans/src/backup_participants.rs permit take_part join stay fence_leaves fence : BackupInstant.Join BackupInstant.Send BackupInstant.Fence BackupInstant.Ack
 crates/glassdb-storage/src/backup_registry.rs open close join : BackupInstant.Join BackupInstant.Close BackupInstant.Again
 crates/glassdb-storage/src/instant_body_store.rs create read : BackupInstant.CreateBody BackupInstant.Copy

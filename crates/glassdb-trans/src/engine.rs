@@ -20,7 +20,7 @@ use crate::algo::{
     Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
+use crate::backup::{BackupSource, BackupStats, Backups, ListedBackups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
@@ -427,7 +427,7 @@ struct AssemblyFoundation {
     timeline: Timeline,
     tx_records: TxRecordStore,
     instant_bodies: InstantBodyStore,
-    backup_registry: BackupRegistryStore,
+    listed_backups: ListedBackups,
     background: Arc<Background>,
     monitor: Monitor,
     marks: BackupMarks,
@@ -451,7 +451,6 @@ impl AssemblyFoundation {
         let yield_requests = YieldRequestStore::new(objects.clone());
         let tx_records = TxRecordStore::new(objects.clone(), db_prefix.clone());
         let instant_bodies = InstantBodyStore::new(objects.clone());
-        let backup_registry = BackupRegistryStore::new(objects.clone());
         let background = Arc::new(Background::new());
         let gc_hints = GcHints::new(config.gc_limits);
         let monitor = Monitor::with_config(
@@ -462,12 +461,19 @@ impl AssemblyFoundation {
             config.protocol_timing,
             gc_hints.clone(),
         );
+        let listed_backups = ListedBackups::new(
+            db_prefix,
+            BackupRegistryStore::new(objects.clone()),
+            instant_bodies.clone(),
+            monitor.clone(),
+            timeline.clone(),
+            config.retry.contention,
+            config.parallelism.backup,
+        );
         let marks = BackupMarks::new(
             monitor.clone(),
             instant_bodies.clone(),
-            backup_registry.clone(),
-            db_prefix,
-            timeline.clone(),
+            listed_backups.clone(),
         );
         Self {
             backend,
@@ -479,7 +485,7 @@ impl AssemblyFoundation {
             timeline,
             tx_records,
             instant_bodies,
-            backup_registry,
+            listed_backups,
             background,
             monitor,
             marks,
@@ -504,8 +510,7 @@ pub(crate) struct AssemblyFixture {
     pub(crate) background: Arc<Background>,
     pub(crate) monitor: Monitor,
     pub(crate) marks: BackupMarks,
-    pub(crate) instant_bodies: InstantBodyStore,
-    pub(crate) backup_registry: BackupRegistryStore,
+    pub(crate) listed_backups: ListedBackups,
     pub(crate) gc_hints: GcHints,
 }
 
@@ -536,8 +541,7 @@ impl AssemblyFixture {
             background: foundation.background.clone(),
             monitor: foundation.monitor.clone(),
             marks: foundation.marks.clone(),
-            instant_bodies: foundation.instant_bodies.clone(),
-            backup_registry: foundation.backup_registry.clone(),
+            listed_backups: foundation.listed_backups.clone(),
             gc_hints: foundation.gc_hints.clone(),
             foundation,
         }
@@ -626,7 +630,7 @@ impl DormantEngine {
             timeline,
             tx_records,
             instant_bodies,
-            backup_registry,
+            listed_backups,
             background,
             monitor,
             marks,
@@ -719,7 +723,7 @@ impl DormantEngine {
             records.clone(),
             nodes.clone(),
             tx_records.clone(),
-            backup_registry,
+            listed_backups.clone(),
             instant_bodies,
             marks.clone(),
             marker.clone(),
@@ -739,7 +743,7 @@ impl DormantEngine {
             topology,
             collection_lifecycle.clone(),
             monitor.clone(),
-            backups.clone(),
+            listed_backups.clone(),
         );
         let gc = Gc::new(
             tx_records.clone(),
@@ -748,7 +752,7 @@ impl DormantEngine {
             parallelism.gc,
             Some(backend.write_meter()),
             retry.wait,
-            backups.clone(),
+            listed_backups.clone(),
         );
         let backup = CommitBackup::new(
             locker.clone(),
@@ -769,6 +773,7 @@ impl DormantEngine {
         let background_weak = managed_retirement.then_some(background_weak);
         let participants = BackupParticipants::new(
             marks,
+            listed_backups,
             coord.clone(),
             monitor.clone(),
             timeline.clone(),
@@ -836,7 +841,6 @@ pub(crate) struct EngineFixture {
     pub(crate) algo: Algo,
     pub(crate) locker: Locker,
     pub(crate) gc: Gc,
-    pub(crate) backups: Backups,
     _engine: DormantEngine,
 }
 
@@ -859,7 +863,6 @@ pub(crate) fn engine_fixture(
         algo: dormant.engine.algo.clone(),
         locker: dormant.engine.locker.clone(),
         gc: dormant.engine.gc.clone(),
-        backups: dormant.engine.backups.clone(),
         _engine: dormant,
     }
 }
