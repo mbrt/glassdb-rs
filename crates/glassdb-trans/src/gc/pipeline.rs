@@ -9,10 +9,9 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use glassdb_concurr::rt;
 use glassdb_data::TxId;
-use glassdb_storage::{CurrentnessBarrier, Observation, transaction::TxRecord};
 
 use super::PAGE_SIZE;
-use super::reclaim::{GcEligibility, GcOutcome, Reclaimer};
+use super::reclaim::{Checked, GcOutcome, Reclaimable, Reclaimer};
 use crate::error::TransError;
 use crate::monitor::ProtocolTiming;
 
@@ -31,17 +30,8 @@ pub(super) fn epoch_wait(timing: ProtocolTiming) -> Duration {
     MAX_EPOCH_WAIT.min(timing.retention_period() / 16)
 }
 
-type StatusRead = BoxFuture<'static, (TxId, Result<GcEligibility, TransError>)>;
+type StatusRead = BoxFuture<'static, (TxId, Result<Checked, TransError>)>;
 type ReferenceCheck = BoxFuture<'static, (TxId, Result<GcOutcome, TransError>)>;
-
-/// A candidate that GC can reclaim if no leaf references it.
-struct Reclaimable {
-    tid: TxId,
-    observation: Observation<TxRecord>,
-    /// The bound of the reads that prove the absence of a reference. It follows
-    /// the status read of this candidate (ADR-079).
-    barrier: CurrentnessBarrier,
-}
 
 /// Runs GC checks with at most `limit` backend operations in flight.
 ///
@@ -158,19 +148,12 @@ impl CheckPipeline {
                 }
                 Some((tid, result)) = self.status_reads.next(), if !self.status_reads.is_empty() => {
                     let outcome = match result {
-                        Ok(GcEligibility::Ready(observation)) => {
+                        Ok(Checked::Ready(candidate)) => {
                             self.forming_since.get_or_insert_with(rt::Instant::now);
-                            // Barrier: after the proving read (the status read).
-                            // A leaf state from after it shows each reference
-                            // of this record (ADR-079).
-                            let barrier = self.reclaimer.timeline.currentness_barrier();
-                            self.forming.push(Reclaimable { tid, observation, barrier });
+                            self.forming.push(candidate);
                             continue;
                         }
-                        Ok(GcEligibility::Deferred(delay)) => Ok(GcOutcome::Deferred(delay)),
-                        Ok(GcEligibility::Retained) => Ok(GcOutcome::Retained),
-                        Ok(GcEligibility::Missing) => Ok(GcOutcome::Missing),
-                        Ok(GcEligibility::Checked(outcome)) => Ok(outcome),
+                        Ok(Checked::Done(outcome)) => Ok(outcome),
                         Err(error) => Err(error),
                     };
                     self.refill();
@@ -222,17 +205,12 @@ impl CheckPipeline {
             let reclaimer = self.reclaimer.clone();
             self.reference_checks.push(
                 async move {
-                    let Reclaimable {
-                        tid,
-                        observation,
-                        barrier,
-                    } = candidate;
                     // Yield so concurrent writers can publish observations
                     // that satisfy the barrier; otherwise GC adds backend reads
                     // for leaves those writers are already refreshing.
                     rt::yield_now().await;
-                    let result = reclaimer.try_reclaim(&tid, &observation, barrier).await;
-                    (tid, result)
+                    let result = reclaimer.reclaim(&candidate).await;
+                    (candidate.tid(), result)
                 }
                 .boxed(),
             );
@@ -248,14 +226,7 @@ impl CheckPipeline {
             let reclaimer = self.reclaimer.clone();
             self.status_reads.push(
                 async move {
-                    // Barrier: fresh state (the status of a candidate). A cached
-                    // committed or aborted status is final, so the read serves
-                    // it without a check. The barrier applies to the
-                    // states that can change: a stale absence would report the
-                    // candidate missing, and a stale pending or wounded state
-                    // would decide its outcome.
-                    let barrier = reclaimer.timeline.currentness_barrier();
-                    let result = reclaimer.filter_candidate(&tid, barrier).await;
+                    let result = reclaimer.check(&tid).await;
                     (tid, result)
                 }
                 .boxed(),

@@ -1300,7 +1300,7 @@ HpHelp ==
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, peer, gc, hist, env, rd>>
 
 -----------------------------------------------------------------------------
-(* GC: filter_candidate, reclaim_committed, reclaim_aborted, release_locks *)
+(* GC: check, reclaim_committed, reclaim_aborted, release_locks            *)
 (* in gc/reclaim.rs. The retention period does not count for safety, so GC *)
 (* can check at any step (ADR-079).                                        *)
 

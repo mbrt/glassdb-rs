@@ -1,4 +1,4 @@
-use super::reclaim::GcEligibility;
+use super::reclaim::{Checked, Reclaimable};
 use super::*;
 use crate::collection_coordination::{
     CollectionLocker, CollectionStateResolver, DirectoryLocks, StandaloneCollectionLocker,
@@ -532,19 +532,9 @@ impl Gc {
 }
 
 async fn check_candidate(gc: &Gc, tid: &TxId) -> Result<GcOutcome, TransError> {
-    let status = gc
-        .reclaimer
-        .filter_candidate(tid, gc.reclaimer.timeline.currentness_barrier())
-        .await?;
-    let barrier = gc.reclaimer.timeline.currentness_barrier();
-    match status {
-        GcEligibility::Ready(observation) => {
-            gc.reclaimer.try_reclaim(tid, &observation, barrier).await
-        }
-        GcEligibility::Deferred(delay) => Ok(GcOutcome::Deferred(delay)),
-        GcEligibility::Retained => Ok(GcOutcome::Retained),
-        GcEligibility::Missing => Ok(GcOutcome::Missing),
-        GcEligibility::Checked(outcome) => Ok(outcome),
+    match gc.reclaimer.check(tid).await? {
+        Checked::Ready(candidate) => gc.reclaimer.reclaim(&candidate).await,
+        Checked::Done(outcome) => Ok(outcome),
     }
 }
 
@@ -1557,7 +1547,7 @@ async fn aborted_entry_release_refreshes_leaves_without_refreshing_indexes() {
         assert!(
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, barrier)
+                .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
                 .await
                 .is_err()
         );
@@ -1569,7 +1559,7 @@ async fn aborted_entry_release_refreshes_leaves_without_refreshing_indexes() {
         assert_eq!(
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, barrier)
+                .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
                 .await
                 .unwrap(),
             GcOutcome::Reclaimed
@@ -1918,7 +1908,7 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
     assert_eq!(
         ctx.gc
             .reclaimer
-            .try_reclaim(&id, &observed, barrier)
+            .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
             .await
             .unwrap(),
         GcOutcome::Reclaimed
@@ -2102,7 +2092,7 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
         assert!(
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, barrier)
+                .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
                 .await
                 .is_err()
         );
@@ -2113,7 +2103,7 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
     assert_eq!(
         ctx.gc
             .reclaimer
-            .try_reclaim(&id, &observed, barrier)
+            .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
             .await
             .unwrap(),
         GcOutcome::Reclaimed
@@ -2248,7 +2238,7 @@ async fn committed_directory_gc_reuses_removal_after_cache_eviction() {
     assert_eq!(
         ctx.gc
             .reclaimer
-            .try_reclaim(&id, &observed, barrier)
+            .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
             .await
             .unwrap(),
         GcOutcome::Reclaimed
@@ -2408,7 +2398,11 @@ async fn committed_directory_removal_does_not_prove_other_records_clear() {
             });
         }
         operations.lock().unwrap().clear();
-        let result = ctx.gc.reclaimer.try_reclaim(&id, &observed, barrier).await;
+        let result = ctx
+            .gc
+            .reclaimer
+            .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
+            .await;
         if fail_check {
             assert!(result.is_err());
         } else {
@@ -2608,7 +2602,11 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         let reclaimed = ctx
             .gc
             .reclaimer
-            .try_reclaim(&id, &observed, ctx.timeline.currentness_barrier())
+            .reclaim(&Reclaimable::at(
+                id,
+                observed.clone(),
+                ctx.timeline.currentness_barrier(),
+            ))
             .await;
         if applied {
             // ADR-106: the fence finds a changed record sequence, so the
@@ -2641,7 +2639,11 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         let outcome = ctx
             .gc
             .reclaimer
-            .try_reclaim(&id, &observed, ctx.timeline.currentness_barrier())
+            .reclaim(&Reclaimable::at(
+                id,
+                observed.clone(),
+                ctx.timeline.currentness_barrier(),
+            ))
             .await
             .unwrap();
         let live_value = matches!(case, DirectoryWriteBack::LiveValue);
@@ -2651,7 +2653,11 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
             // bypass bounded directory completion after owner write-back.
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, ctx.timeline.currentness_barrier())
+                .reclaim(&Reclaimable::at(
+                    id,
+                    observed.clone(),
+                    ctx.timeline.currentness_barrier(),
+                ))
                 .await
                 .unwrap();
             assert!(!is_gone(&ctx.tx_records, &id).await);
@@ -2899,7 +2905,7 @@ async fn reclaim_topology(committed: bool, case: TopologyReclamation) {
         assert_eq!(
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, barrier)
+                .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
                 .await
                 .unwrap(),
             GcOutcome::Retained
@@ -2929,7 +2935,7 @@ async fn reclaim_topology(committed: bool, case: TopologyReclamation) {
         assert!(
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, barrier)
+                .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
                 .await
                 .is_err()
         );
@@ -2940,7 +2946,7 @@ async fn reclaim_topology(committed: bool, case: TopologyReclamation) {
     assert_eq!(
         ctx.gc
             .reclaimer
-            .try_reclaim(&id, &observed, barrier)
+            .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
             .await
             .unwrap(),
         GcOutcome::Reclaimed
@@ -3265,7 +3271,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         assert!(
             ctx.gc
                 .reclaimer
-                .try_reclaim(&id, &observed, barrier)
+                .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
                 .await
                 .is_err()
         );
@@ -3278,7 +3284,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
     assert_eq!(
         ctx.gc
             .reclaimer
-            .try_reclaim(&id, &observed, barrier)
+            .reclaim(&Reclaimable::at(id, observed.clone(), barrier))
             .await
             .unwrap(),
         GcOutcome::Reclaimed

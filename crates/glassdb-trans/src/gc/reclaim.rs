@@ -48,14 +48,41 @@ use crate::tlocker::Locker;
 // copy ends. 2 s is short compared to the retention period.
 const BACKUP_PIN_DELAY: Duration = Duration::from_secs(2);
 
-/// Whether a transaction's durable state permits reclamation of its effects.
-pub(super) enum GcEligibility {
-    Ready(Observation<TxRecord>),
-    Deferred(Duration),
-    Retained,
-    Missing,
+/// Result of the status read of a candidate.
+pub(super) enum Checked {
     /// The status read already completed the check.
-    Checked(GcOutcome),
+    Done(GcOutcome),
+    Ready(Reclaimable),
+}
+
+/// A candidate that GC can reclaim if no leaf references it. Only
+/// [`Reclaimer::check`] makes one, so its barrier always follows the status read.
+pub(super) struct Reclaimable {
+    tid: TxId,
+    observation: Observation<TxRecord>,
+    /// The bound of the reads that prove the absence of a reference (ADR-079).
+    barrier: CurrentnessBarrier,
+}
+
+impl Reclaimable {
+    pub(super) fn tid(&self) -> TxId {
+        self.tid
+    }
+
+    // Fixture: a candidate from a state of the test's choice, for tests that
+    // change objects between the status read and the reclamation.
+    #[cfg(test)]
+    pub(super) fn at(
+        tid: TxId,
+        observation: Observation<TxRecord>,
+        barrier: CurrentnessBarrier,
+    ) -> Self {
+        Self {
+            tid,
+            observation,
+            barrier,
+        }
+    }
 }
 
 /// Result of a GC candidate check.
@@ -93,7 +120,7 @@ pub(crate) struct Reclaimer {
     locker: Locker,
     topology: TopologyMembership,
     monitor: Monitor,
-    pub(super) timeline: Timeline,
+    timeline: Timeline,
     backups: Backups,
     // Where this clone counts its estimated writes. Background GC spends
     // them from its budget; full GCs count them only so that GC earns no
@@ -142,14 +169,16 @@ impl Reclaimer {
         self.monitor.protocol_timing()
     }
 
-    /// Selects candidates whose durable state and retention period permit
-    /// reclamation.
-    pub(super) async fn filter_candidate(
-        &self,
-        tid: &TxId,
-        barrier: CurrentnessBarrier,
-    ) -> Result<GcEligibility, TransError> {
+    /// Reads the status of `tid`, and reports whether its durable state and
+    /// retention period permit reclamation.
+    pub(super) async fn check(&self, tid: &TxId) -> Result<Checked, TransError> {
         let _phase = probe::time!("gc.check");
+        // Barrier: fresh state (the status of a candidate). A cached committed
+        // or aborted status is final, so the read serves it without a check.
+        // The barrier applies to the states that can change: a stale absence
+        // would report the candidate missing, and a stale pending or wounded
+        // state would decide its outcome.
+        let barrier = self.timeline.currentness_barrier();
         // GC needs exact durable evidence for reclamation. A status cached
         // without its record cannot authorize deletion, and absence must not
         // create a wound merely because a scan or hint named an ID.
@@ -158,8 +187,8 @@ impl Reclaimer {
             .commit_status_at(tid, Requirement::after(barrier))
             .await?;
         match TxRecordState::from_observation(&status.observation) {
-            TxRecordState::Missing => return Ok(GcEligibility::Missing),
-            TxRecordState::Pending => return Ok(GcEligibility::Retained),
+            TxRecordState::Missing => return Ok(Checked::Done(GcOutcome::Missing)),
+            TxRecordState::Pending => return Ok(Checked::Done(GcOutcome::Retained)),
             // A wound stays pinned, unless this instance retired the identity
             // with a proof and so acknowledges for its owner (ADR-059). The
             // acknowledgement restarts the retention period.
@@ -171,7 +200,7 @@ impl Reclaimer {
                 {
                     Some(aborted) => status = aborted,
                     None => {
-                        return Ok(GcEligibility::Checked(
+                        return Ok(Checked::Done(
                             self.release_pinned_locks(tid, barrier).await?,
                         ));
                     }
@@ -185,10 +214,47 @@ impl Reclaimer {
             .last_update
             .map_or(Duration::MAX, rt::WallTime::likely_age);
         let left = self.timing().retention_period().saturating_sub(age);
-        if left.is_zero() {
-            Ok(GcEligibility::Ready(status.observation))
-        } else {
-            Ok(GcEligibility::Deferred(left))
+        if !left.is_zero() {
+            return Ok(Checked::Done(GcOutcome::Deferred(left)));
+        }
+        // Barrier: after the proving read (the status read). A leaf state from
+        // after it shows each reference of this record (ADR-079).
+        let barrier = self.timeline.currentness_barrier();
+        Ok(Checked::Ready(Reclaimable {
+            tid: *tid,
+            observation: status.observation,
+            barrier,
+        }))
+    }
+
+    /// Reclaims a candidate after checking its recorded references.
+    pub(super) async fn reclaim(&self, candidate: &Reclaimable) -> Result<GcOutcome, TransError> {
+        let _phase = probe::time!("gc.reclaim");
+        let Reclaimable {
+            tid,
+            observation: observed,
+            barrier,
+        } = candidate;
+        let barrier = *barrier;
+        let record = observed
+            .value()
+            .ok_or_else(|| StorageError::other("GC candidate has no transaction record"))?;
+        // Marks name the identities of a backup, and they stay after its copy
+        // ends (ADR-126). So, as for a lock, the record stays while an object
+        // can name it.
+        if let Some(copy) = &record.backup_copy
+            && self.backups.marks_can_name(copy).await?
+        {
+            return Ok(GcOutcome::Retained);
+        }
+        match record.status {
+            TxCommitStatus::Committed => {
+                self.reclaim_committed(tid, record, observed, barrier).await
+            }
+            TxCommitStatus::Aborted => self.reclaim_aborted(tid, record, observed, barrier).await,
+            TxCommitStatus::Pending | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded => {
+                Ok(GcOutcome::Retained)
+            }
         }
     }
 
@@ -242,36 +308,6 @@ impl Reclaimer {
             .await?;
         self.count_writes(deleted);
         Ok(deleted > 0)
-    }
-
-    /// Reclaims an eligible candidate after checking its recorded references.
-    pub(super) async fn try_reclaim(
-        &self,
-        tid: &TxId,
-        observed: &Observation<TxRecord>,
-        barrier: CurrentnessBarrier,
-    ) -> Result<GcOutcome, TransError> {
-        let _phase = probe::time!("gc.reclaim");
-        let record = observed
-            .value()
-            .ok_or_else(|| StorageError::other("GC candidate has no transaction record"))?;
-        // Marks name the identities of a backup, and they stay after its copy
-        // ends (ADR-126). So, as for a lock, the record stays while an object
-        // can name it.
-        if let Some(copy) = &record.backup_copy
-            && self.backups.marks_can_name(copy).await?
-        {
-            return Ok(GcOutcome::Retained);
-        }
-        match record.status {
-            TxCommitStatus::Committed => {
-                self.reclaim_committed(tid, record, observed, barrier).await
-            }
-            TxCommitStatus::Aborted => self.reclaim_aborted(tid, record, observed, barrier).await,
-            TxCommitStatus::Pending | TxCommitStatus::Wounded | TxCommitStatus::BlindWounded => {
-                Ok(GcOutcome::Retained)
-            }
-        }
     }
 
     /// A committed candidate past its retention period is deleted only once its complete
