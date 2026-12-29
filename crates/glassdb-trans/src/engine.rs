@@ -20,8 +20,10 @@ use crate::algo::{
     Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{BackupSource, BackupStats, Backups, InstantBodyCleanup, backup_name};
-use crate::backup_marks::{BackupMarks, LeafMarker};
+use crate::backup::{
+    BackupSource, BackupStats, Backups, InstantBodyCleanup, LeafMarker, backup_name,
+};
+use crate::backup_marks::BackupMarks;
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
