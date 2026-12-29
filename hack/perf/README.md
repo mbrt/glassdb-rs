@@ -139,6 +139,20 @@ The build step copies the harness of the candidate into a snapshot of the base,
 so both binaries and both runs use the same benchmark code and experiments, and
 only the engine differs.
 
+CI does the same work in parallel jobs. One job builds each side
+(`perf_compare.py --side`). One job runs the counters of both sides
+(`make bench PART=counters`), and the other jobs divide the 32 timing runs:
+`make bench PART=timing RUNS=4` in 8 jobs, or `RUNS=2` in 16 jobs with the
+extended experiments. Each of these jobs runs all timing experiments of both
+sides, so all take about the same time. The runs use virtual time, so they can
+be on different hosts. The report reads the files `timing*.json` of a side as one
+set of runs. If a measurement job fails, the report uses the runs of the other
+jobs and has a warning, and the comparison fails. `make test-bench` has its own
+job, and the report does not wait for it.
+
+A push to `main` builds one side to save the cache of the dependencies, which
+the pull requests only read.
+
 `make bench` runs two perfbench processes: `--tag=ci/counters
 --latency-jitter=false --runs=5` and `--tag=ci/timing --latency-jitter=true
 --runs=32`. The Makefile is the only place that has their options. By default it
@@ -150,8 +164,8 @@ median p50, p90, and throughput of each shape over the runs, with the spread of
 one run, and the backend operations and coordinator rounds per transaction of
 each case. While it runs, it prints the notes of perfbench about its cells, and
 on a terminal its progress bar. The results go to `OUT`, by default a new
-directory in `/tmp`. CI writes the output of each side to `<side>.log` beside
-its results. To print the summary of a result directory again, run
+directory in `/tmp`. CI writes the output of each job to `<side>-<part>.log`
+beside the results. To print the summary of a result directory again, run
 `hack/ci/perf_report.py --summary DIR`.
 
 The counter runs compare the `costs` of each cell over the five runs. A counter
@@ -302,9 +316,9 @@ CI excludes the experiments with the tag `ci/extended`, unless the PR has the
 label `perf` or `perf:extended`. A PR that changes performance has the label
 `perf`. To compare the extended experiments for another PR, add the label
 `perf:extended`. A new label starts no comparison: to compare with it, run the
-jobs of the last comparison again, or push a commit. The title of a report
-that compares them is `Performance comparison [extended]`. The comparison
-takes about 25 minutes, and about 1 hour with the extended experiments. For
+jobs of the last comparison again, or push a commit. The title of a report that
+compares them is `Performance comparison [extended]`. The comparison takes
+about 6 minutes in CI, and about 7 minutes with the extended experiments. For
 `compare_refs.sh`, set `EXTENDED=1` in the environment.
 
 If the candidate's harness does not build against the base engine, for example

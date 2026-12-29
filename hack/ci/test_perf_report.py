@@ -726,6 +726,43 @@ class PerfReportTest(unittest.TestCase):
                 (self.root / "pr" / "timing.json").write_text(contents)
                 self.assertIn("invalid latency measurement", self.report())
 
+    def shard(self, side, count):
+        """Divide the timing runs of `side` between `count` files, whose runs
+        start at 1, as the files of the CI jobs."""
+        whole = self.root / side / "timing.json"
+        value = json.loads(whole.read_text())
+        whole.unlink()
+        size = RUNS // count
+        for index in range(count):
+            shard = json.loads(json.dumps(value))
+            for experiment in shard["experiments"]:
+                runs = experiment["runs"][index * size : (index + 1) * size]
+                experiment["runs"] = [
+                    {**run, "run": number} for number, run in enumerate(runs, 1)
+                ]
+            self.write(self.root / side / f"timing-{index + 1}.json", shard)
+
+    def test_the_runs_of_several_files_are_one_set_of_runs(self):
+        self.set_latencies((130, 131, 132, 133))
+        whole = self.report()
+        self.assertIn("regressed", whole)
+        for side in ("main", "pr"):
+            self.shard(side, 2)
+        self.assertEqual(self.report(), whole)
+
+    def test_the_runs_of_a_side_are_numbered_over_its_files(self):
+        self.update_cell("timing", "example", lambda c: c.update(failures=1), runs=(4,))
+        self.shard("pr", 2)
+        _, warnings = perf_report.read_side(self.root / "pr")
+        self.assertEqual(warnings, ["pr/example/run 4: cell failed"])
+
+    def test_an_invalid_file_does_not_hide_the_runs_of_the_others(self):
+        self.shard("pr", 2)
+        (self.root / "pr" / "timing-1.json").write_text("")
+        metrics, warnings = perf_report.read_side(self.root / "pr")
+        self.assertEqual(len(metrics["example: p50Ms"].values), 2)
+        self.assertIn("invalid latency measurement", warnings[0])
+
     def test_models_must_match_before_latency_is_compared(self):
         directory = self.root / "pr"
         metrics, warnings = perf_report.read_side(directory)

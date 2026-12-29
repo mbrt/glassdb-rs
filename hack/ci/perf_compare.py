@@ -4,6 +4,11 @@
 The CI comparison builds both binaries with this script, runs `make bench`
 with each binary, and compares the results with perf_report.py. Only the
 engine differs between the two binaries.
+
+With `--side`, it builds only one side, so that CI can build the two sides at
+the same time. If the harness of the candidate does not build against the base,
+`--side main` builds both sides with the harness of the base, and its results
+replace those of `--side pr`.
 """
 
 from __future__ import annotations
@@ -134,7 +139,14 @@ def build(
     return result
 
 
-def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
+def prepare(
+    repo: Path,
+    output: Path,
+    base: str,
+    candidate: str | None,
+    side: str | None = None,
+) -> dict:
+    """Build both sides, or only `side`, and write the manifest to `output`."""
     output.mkdir(parents=True, exist_ok=False)
     manifest: dict[str, Any] = {
         "schemaVersion": MANIFEST_VERSION,
@@ -156,10 +168,15 @@ def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
             repo, snapshots / "pr", manifest["candidateCommit"] if candidate else None
         )
         manifest["harnessSha256"] = use_harness(snapshots / "pr", snapshots / "main")
-        targets = repo / "target/performance"
+        # The sides share the artifacts of their dependencies.
+        target = repo / "target/performance/build"
+        if side == "pr":
+            manifest["pr"] = build(snapshots / "pr", target, output, "pr")
+            write_manifest(output, manifest)
+            return manifest
         try:
             manifest["main"] = build(
-                snapshots / "main", targets / "main", output, "main", "main-shared"
+                snapshots / "main", target, output, "main", "main-shared"
             )
         except RuntimeError as error:
             # The candidate harness needs APIs that the base lacks. Measure both
@@ -176,8 +193,9 @@ def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
                 f"The candidate harness does not build against {base}; "
                 "both revisions were measured with the harness of the base."
             )
-            manifest["main"] = build(snapshots / "main", targets / "main", output, "main")
-        manifest["pr"] = build(snapshots / "pr", targets / "pr", output, "pr")
+            manifest["main"] = build(snapshots / "main", target, output, "main")
+        if side is None or "harness" in manifest:
+            manifest["pr"] = build(snapshots / "pr", target, output, "pr")
         # The candidate snapshot has the harness that both sides use, and the
         # measurement reads its experiment files after the snapshots are gone.
         harness = output.resolve() / "harness"
@@ -189,8 +207,12 @@ def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
             if (snapshots / "pr" / relative).is_dir():
                 shutil.copytree(snapshots / "pr" / relative, harness / relative)
         manifest["experiments"] = str(harness / EXPERIMENTS)
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    write_manifest(output, manifest)
     return manifest
+
+
+def write_manifest(output: Path, manifest: dict) -> None:
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 def main() -> int:
@@ -198,10 +220,11 @@ def main() -> int:
     parser.add_argument("--base", default="main")
     parser.add_argument("--candidate")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--side", choices=("main", "pr"), help="build only this side")
     args = parser.parse_args()
     repo = Path(capture(["git", "rev-parse", "--show-toplevel"], Path.cwd()).strip())
     try:
-        prepare(repo, args.output.resolve(), args.base, args.candidate)
+        prepare(repo, args.output.resolve(), args.base, args.candidate, args.side)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)

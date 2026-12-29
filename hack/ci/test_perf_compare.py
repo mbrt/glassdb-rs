@@ -33,9 +33,12 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual((root / "base/crates/glassdb/lib.rs").read_text(), "base")
             self.assertEqual((root / "base/Cargo.lock").read_text(), "base")
 
-    def prepare_with(self, fail_candidate_harness, base_has_experiments=True):
+    def prepare_with(
+        self, fail_candidate_harness, base_has_experiments=True, side=None
+    ):
         """Prepare a comparison of fake snapshots, and return what the sides
-        built, the manifest, and the experiment file that both sides read."""
+        built, the manifest, and the experiment file that both sides read. The
+        build of `pr` alone has no experiment file."""
         built = []
         self.events = []
 
@@ -64,7 +67,10 @@ class HarnessTest(unittest.TestCase):
             perf_compare, "snapshot", fake_snapshot
         ), mock.patch.object(perf_compare, "build", fake_build):
             output = Path(directory).resolve() / "out"
-            manifest = perf_compare.prepare(Path(directory), output, "main", None)
+            manifest = perf_compare.prepare(Path(directory), output, "main", None, side)
+            if side == "pr":
+                self.assertFalse((output / "harness").exists())
+                return built, manifest, None
             experiments = output / "harness" / perf_compare.EXPERIMENTS
             self.assertEqual(manifest["experiments"], str(experiments))
             experiment = (experiments / "read-warm.toml").read_text()
@@ -99,6 +105,25 @@ class HarnessTest(unittest.TestCase):
                 ("build", "pr"),
             ],
         )
+
+    def test_each_side_builds_alone_with_the_candidate_harness(self):
+        built, main, experiment = self.prepare_with(False, side="main")
+        self.assertEqual(built, [("main", "pr")])
+        self.assertEqual(experiment, "pr")
+        self.assertNotIn("pr", main)
+        built, pr, _ = self.prepare_with(False, side="pr")
+        self.assertEqual(built, [("pr", "pr")])
+        self.assertNotIn("main", pr)
+
+    def test_the_main_side_builds_both_when_the_candidate_harness_fails(self):
+        # The job of the other side cannot know that this build failed.
+        built, manifest, experiment = self.prepare_with(True, side="main")
+        self.assertEqual(
+            built, [("main", "pr"), ("main", "main"), ("pr", "main")]
+        )
+        self.assertEqual(manifest["harness"], "base")
+        self.assertIn("pr", manifest)
+        self.assertEqual(experiment, "main")
 
     def test_a_base_harness_without_experiment_files_is_unsupported(self):
         with self.assertRaisesRegex(RuntimeError, "harness has no"):
@@ -249,6 +274,16 @@ class BenchTest(unittest.TestCase):
         self.assertIn(exclude, self.arguments()["timing"])
         self.bench("third", "EXTENDED=1")
         self.assertNotIn(exclude, self.arguments()["timing"])
+
+    def test_a_part_runs_one_process_with_the_runs_of_its_job(self):
+        self.bench("counters-only", "PART=counters")
+        self.assertEqual(self.order(), [["counters", "counters-only"]])
+        self.bench("timing-only", "PART=timing", "RUNS=4")
+        self.assertEqual(self.order()[1:], [["timing", "timing-only"]])
+        self.assertIn("--runs=4", self.arguments()["timing"])
+        result = self.bench("other", "PART=other", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.order()), 2)
 
     def test_clear_changes_are_reported_in_both_directions(self):
         self.bench("main")

@@ -104,7 +104,14 @@ BENCH_ARGS = --backend=memory --delays=s3 --time=virtual --prefix-depth=3 \
 # the time of the timing process. EXPERIMENT runs other experiment files or
 # directories instead, for example
 # `make bench EXPERIMENT=hack/perf/experiments/contention.toml`.
+# PART=counters or PART=timing runs only that process, without the summary, and
+# RUNS sets the runs of the timing process. CI uses them to divide the 32 runs
+# between several jobs.
+RUNS ?= 32
 bench:
+ifneq ($(filter-out counters timing,$(PART)),)
+	$(error PART must be counters or timing, not $(PART))
+endif
 ifdef EXPERIMENT
 	cargo run --release -p glassdb-bench-scale --bin perfbench -- \
 		--time=virtual --experiment=$(EXPERIMENT)
@@ -114,12 +121,18 @@ ifndef PERFBENCH
 endif
 # A new directory, so that the results of two runs do not mix.
 	mkdir -p $(dir $(BENCH_OUT)) && mkdir $(BENCH_OUT)
+ifneq ($(PART),timing)
 	$(BENCH_PERFBENCH) $(BENCH_ARGS) --tag=ci/counters \
 		--latency-jitter=false --runs=5 --output=$(BENCH_OUT)/counters.json
+endif
+ifneq ($(PART),counters)
 	$(BENCH_PERFBENCH) $(BENCH_ARGS) --tag=ci/timing \
 		$(if $(filter 1,$(EXTENDED)),,--exclude-tag=ci/extended) \
-		--latency-jitter=true --runs=32 --output=$(BENCH_OUT)/timing.json
+		--latency-jitter=true --runs=$(RUNS) --output=$(BENCH_OUT)/timing.json
+endif
+ifndef PART
 	python3 hack/ci/perf_report.py --summary $(BENCH_OUT)
+endif
 	@echo "Results: $(BENCH_OUT)"
 endif
 

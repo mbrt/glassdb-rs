@@ -12,7 +12,8 @@ mod scenarios;
 mod stall;
 mod time;
 
-#[cfg(target_env = "musl")]
+// The experiments of the CI comparison use 15% to 30% less CPU than with the
+// allocator of the system. In virtual time, CPU time does not change a result.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
