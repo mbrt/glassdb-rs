@@ -1,4 +1,5 @@
-//! The start value of a node sequence and a record sequence (ADR-109).
+//! The start value of a node sequence, a record sequence, and the sequence of the
+//! backup registry (ADR-109).
 
 use glassdb_concurr::entropy::fill_bytes;
 

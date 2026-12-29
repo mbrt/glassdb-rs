@@ -1224,8 +1224,8 @@ The cache and the coordinator depend on, and keep, these properties:
 1. Backend single-object reads and conditional mutations are linearizable. A
    read after a definitive mutation sees that mutation or a later state.
 2. A conditional mutation stays safe if its predicate becomes true again,
-   because revisions can repeat (ABA). A node or a collection record never
-   comes back to an earlier state, because each change changes its sequence
+   because revisions can repeat (ABA). A node, a collection record, or the
+   backup registry never comes back to an earlier state, because each change changes its sequence
    ([ADR-105](adr/105-a-node-state-never-repeats.md),
    [ADR-106](adr/106-a-collection-record-state-never-repeats.md)), and each
    create starts the sequence at a random value
@@ -1287,7 +1287,8 @@ if its instance joined the backup with a backup participant
 ([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Else it
 takes the locked commit until it knows that the instant identity committed. Before
 the instant, the backup closes the list of participants, wounds each one, and waits
-for its acknowledgement. If one stays silent, the backup marks again with a new
+for its acknowledgement. Each change of the registry changes its sequence, so a
+late CAS cannot open the closed list again. If a participant stays silent, the backup marks again with a new
 instant identity. Merges and drops wait for a
 mark until the copy ends. Splits and creates continue: a new node or
 collection gets the mark of its source or parent.
