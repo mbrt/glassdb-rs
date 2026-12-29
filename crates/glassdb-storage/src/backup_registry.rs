@@ -17,6 +17,9 @@ use crate::wire_id::{decode_id, decode_optional_id};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackupRegistry {
     backups: BTreeMap<TxId, ListedBackup>,
+    /// Changes on each change of the registry, from a random start at its
+    /// creation (ADR-106, ADR-109). Only the registry store sets it.
+    sequence: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,6 +115,7 @@ impl BackupRegistry {
                     participants: backup.participants.iter().map(bytes).collect(),
                 })
                 .collect(),
+            registry_sequence: self.sequence,
         }
         .encode_to_vec()
     }
@@ -142,7 +146,10 @@ impl BackupRegistry {
                 },
             );
         }
-        Ok(Self { backups })
+        Ok(Self {
+            backups,
+            sequence: raw.registry_sequence,
+        })
     }
 }
 
@@ -241,8 +248,12 @@ impl BackupRegistryStore {
     async fn write(
         &self,
         expected: &Observation<BackupRegistry>,
-        next: BackupRegistry,
+        mut next: BackupRegistry,
     ) -> Result<bool, StorageError> {
+        next.sequence = match expected.value() {
+            Some(current) => current.sequence.wrapping_add(1),
+            None => crate::sequence::random_start(),
+        };
         let result = if expected.is_absent() {
             let key = expected.path().clone();
             self.registry
@@ -306,7 +317,10 @@ mod tests {
 
     #[test]
     fn registry_round_trips() {
-        let mut registry = BackupRegistry::default();
+        let mut registry = BackupRegistry {
+            sequence: 7,
+            ..BackupRegistry::default()
+        };
         registry.add(id(2));
         registry.add(id(1));
         assert_eq!(
@@ -411,6 +425,51 @@ mod tests {
             .await
             .unwrap();
         assert!(store.read(&db(), any).await.unwrap().is_empty());
+    }
+
+    // The write that opens the list of participants is in doubt, and a second
+    // attempt lands. After the close, the first write must not open the list
+    // again, because no instance can join after the close (ADR-132).
+    #[tokio::test]
+    async fn a_late_open_does_not_land_after_the_close() {
+        let store = store();
+        let (db, copy, instant) = (db(), id(1), id(2));
+        let listed = store.change(&db, |registry| registry.add(copy));
+        listed.await.unwrap();
+        let path = BackupRegistryStore::path(&db);
+        let expected = store.registry.read(path, Requirement::ANY).await.unwrap();
+        let late = after(expected.value().unwrap(), |registry| {
+            registry.open(&copy, instant)
+        });
+        let open = store.change(&db, |registry| registry.open(&copy, instant));
+        assert!(open.await.unwrap().is_open(&copy, &instant));
+        let closed = store.change(&db, |registry| registry.close(&copy));
+        closed.await.unwrap();
+
+        assert!(!store.write(&expected, late).await.unwrap());
+
+        let now = Requirement::after(store.registry.currentness_barrier());
+        let current = store.read(&db, now).await.unwrap();
+        assert!(!current.is_open(&copy, &instant));
+    }
+
+    // ADR-109: a registry that is created again starts at another sequence, so
+    // a late CAS that expected the state of the first create cannot land.
+    #[tokio::test]
+    async fn a_registry_created_again_does_not_repeat_its_first_state() {
+        let store = store();
+        let (db, copy) = (db(), id(1));
+        let listed = store.change(&db, |registry| registry.add(copy));
+        listed.await.unwrap();
+        let path = BackupRegistryStore::path(&db);
+        let first = store.registry.read(path, Requirement::ANY).await.unwrap();
+        let removed = store.change(&db, |registry| registry.remove(|id| *id == copy));
+        removed.await.unwrap();
+        let again = store.change(&db, |registry| registry.add(copy));
+        again.await.unwrap();
+
+        let late = after(first.value().unwrap(), |registry| registry.add(id(2)));
+        assert!(!store.write(&first, late).await.unwrap());
     }
 
     #[tokio::test]

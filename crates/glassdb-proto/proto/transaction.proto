@@ -341,6 +341,11 @@ message YieldRequest {
 // identity is pending, GC also keeps the committed records that hold writes.
 message BackupRegistry {
     repeated ListedBackup backups = 1;
+    // Changes on each change of the registry, from a random start at each
+    // creation. Each replace stores the expected value plus one, wrapping, so a
+    // state of the registry never repeats, as for a collection record (ADR-106,
+    // ADR-109).
+    uint32 registry_sequence = 2;
 }
 
 // One listed backup.
