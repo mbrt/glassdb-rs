@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, RecordingBackend};
 use glassdb_backend::{Backend, BackendError, memory::MemoryBackend};
 use glassdb_concurr::RetrySchedule;
+use glassdb_concurr::rt::WallTime;
 use glassdb_data::{CollectionAddress, CollectionId, CollectionName, DbPrefix};
 use glassdb_storage::transaction::{TxCollectionOp, TxWrite};
 use glassdb_storage::{CachedStore, LockType, Timeline};
@@ -2374,7 +2375,9 @@ async fn await_final_treats_a_pinned_wound_as_aborted() {
         .unwrap()
         .observation;
     assert_eq!(
-        mon.try_wound_observed(&tx, &observed)
+        mon.inner
+            .peers
+            .try_wound_observed(&tx, &observed)
             .await
             .unwrap()
             .0
@@ -2744,7 +2747,9 @@ async fn try_wound_observed_preserves_an_immutable_observation() {
     operations.lock().unwrap().clear();
 
     assert_eq!(
-        mon.try_wound_observed(&tx, &committed)
+        mon.inner
+            .peers
+            .try_wound_observed(&tx, &committed)
             .await
             .unwrap()
             .0

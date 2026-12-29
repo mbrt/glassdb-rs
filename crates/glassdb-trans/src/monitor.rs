@@ -6,15 +6,14 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::{AddAssign, Sub};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use glassdb_concurr::rt::{self, WallClock, WallTime};
+use glassdb_concurr::rt;
 use glassdb_concurr::{Background, RetrySchedule};
 use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, NodeId, TxId};
 use glassdb_storage::transaction::{
-    TxCollectionChange, TxCommitStatus, TxLock, TxRecord, TxRecordState, TxRecordStore, TxStatus,
+    TxCollectionChange, TxCommitStatus, TxLock, TxRecord, TxRecordStore, TxStatus,
 };
 use glassdb_storage::{LockType, Observation, Requirement, StorageError, Timeline};
 
@@ -25,10 +24,12 @@ use crate::retry_timing::RetryTiming;
 mod final_status;
 mod local_txs;
 mod owner;
+mod peer_status;
 mod record_writes;
 
-use local_txs::{LocalTxs, RemoteLivenessDecision, TxStatusEvidence};
+use local_txs::LocalTxs;
 use owner::{AbortTransition, OwnerClosePlan};
+use peer_status::PeerStatus;
 use record_writes::RecordWrites;
 
 /// How long the identities of the owner operations of this database instance
@@ -163,33 +164,15 @@ struct Inner {
     tx_records: TxRecordStore,
     local: Arc<LocalTxs>,
     writes: Arc<RecordWrites>,
+    peers: Arc<PeerStatus>,
     // Weak so a `Monitor` clone captured inside a spawned task does not keep
     // the [`Background`] alive across DB shutdown. `Engine` is the single
     // strong owner.
     background: Weak<Background>,
     retry: RetryTiming,
     timing: ProtocolTiming,
-    clock: WallClock,
     // Reports the wounds whose lock sets GC must release.
     gc_hints: GcHints,
-    expiries: ExpiryCounters,
-}
-
-/// The liveness decisions that [`MonitorStats`] reports.
-#[derive(Default)]
-struct ExpiryCounters {
-    lease: AtomicU64,
-    missing_record: AtomicU64,
-}
-
-impl ExpiryCounters {
-    fn take(&self) -> MonitorStats {
-        MonitorStats {
-            lease_expiries: self.lease.swap(0, Ordering::Relaxed),
-            missing_record_expiries: self.missing_record.swap(0, Ordering::Relaxed),
-            ..MonitorStats::default()
-        }
-    }
 }
 
 /// Tracks the lifecycle of transactions: commit, abort, status queries, and
@@ -205,7 +188,7 @@ pub struct Monitor {
 /// is cancelled, leaves it unresolved.
 #[must_use = "dropping an owner operation leaves it unresolved"]
 pub(crate) struct OwnerOperation {
-    monitor: Monitor,
+    local: Arc<LocalTxs>,
     tid: TxId,
     completed: bool,
 }
@@ -221,10 +204,7 @@ impl OwnerOperation {
     /// stays unresolved, so a later abort stays pinned.
     pub(crate) fn settle(mut self, pending_writes: bool) {
         if !pending_writes {
-            self.monitor
-                .inner
-                .local
-                .finish_owner_operation(&self.tid, false);
+            self.local.finish_owner_operation(&self.tid, false);
             self.completed = true;
         }
     }
@@ -241,10 +221,7 @@ impl OwnerOperation {
 impl Drop for OwnerOperation {
     fn drop(&mut self) {
         if !self.completed {
-            self.monitor
-                .inner
-                .local
-                .finish_owner_operation(&self.tid, true);
+            self.local.finish_owner_operation(&self.tid, true);
         }
     }
 }
@@ -407,17 +384,24 @@ impl Monitor {
             retry,
             timing,
         });
+        let peers = Arc::new(PeerStatus::new(
+            tx_records.clone(),
+            local.clone(),
+            writes.clone(),
+            retry.holder_poll,
+            timing,
+            gc_hints.clone(),
+        ));
         Monitor {
             inner: Arc::new(Inner {
                 tx_records,
                 local,
                 writes,
+                peers,
                 background,
                 retry,
                 timing,
-                clock: WallClock::new(timing.max_clock_skew()),
                 gc_hints,
-                expiries: ExpiryCounters::default(),
             }),
         }
     }
@@ -426,7 +410,7 @@ impl Monitor {
     /// previous sample.
     pub(crate) fn stats_and_reset(&self) -> MonitorStats {
         let mut stats = self.inner.local.take_stats();
-        stats += self.inner.expiries.take();
+        stats += self.inner.peers.take_stats();
         stats
     }
 
@@ -480,7 +464,7 @@ impl Monitor {
     pub(crate) fn begin_owner_operation(&self, tid: &TxId) -> Result<OwnerOperation, TransError> {
         self.inner.local.begin_owner_operation(tid)?;
         Ok(OwnerOperation {
-            monitor: self.clone(),
+            local: self.inner.local.clone(),
             tid: *tid,
             completed: false,
         })
@@ -810,6 +794,8 @@ impl Monitor {
     /// wounded.
     pub(crate) async fn tx_status(&self, tid: &TxId) -> Result<TxCommitStatus, TransError> {
         Ok(self
+            .inner
+            .peers
             .resolve_tx_status_at(tid, self.inner.local.current_requirement())
             .await?
             .status())
@@ -826,7 +812,11 @@ impl Monitor {
         tid: &TxId,
         requirement: Requirement,
     ) -> Result<bool, TransError> {
-        let evidence = self.resolve_tx_status_at(tid, requirement).await?;
+        let evidence = self
+            .inner
+            .peers
+            .resolve_tx_status_at(tid, requirement)
+            .await?;
         Ok(evidence.stored == Some(TxCommitStatus::Pending))
     }
 
@@ -836,7 +826,12 @@ impl Monitor {
         tid: &TxId,
         requirement: Requirement,
     ) -> Result<TxCommitStatus, TransError> {
-        Ok(self.resolve_tx_status_at(tid, requirement).await?.status())
+        Ok(self
+            .inner
+            .peers
+            .resolve_tx_status_at(tid, requirement)
+            .await?
+            .status())
     }
 
     /// Returns the final status of `tid` if this database instance already
@@ -914,7 +909,7 @@ impl Monitor {
 
             // Notifications and poll failures are only wake-up hints. Resolve
             // again before returning so a cancelled poll cannot decide status.
-            self.wait_for_tx_change(tid).await;
+            self.inner.peers.wait_for_tx_change(tid).await;
             requirement = self.inner.local.current_requirement();
         }
     }
@@ -935,7 +930,11 @@ impl Monitor {
         tid: &TxId,
         requirement: Requirement,
     ) -> Result<CommittedValue, TransError> {
-        let evidence = self.resolve_tx_status_at(tid, requirement).await?;
+        let evidence = self
+            .inner
+            .peers
+            .resolve_tx_status_at(tid, requirement)
+            .await?;
         let status = evidence.status();
         let known = |value, after_instant| {
             Ok(CommittedValue::Known(KeyCommitStatus {
@@ -979,63 +978,6 @@ impl Monitor {
             },
         };
         known(value, record.after_instant)
-    }
-
-    /// Conditionally pins an exact foreign transaction observation as wounded.
-    /// The boolean reports a confirmed state change made by this call.
-    async fn try_wound_observed(
-        &self,
-        tid: &TxId,
-        expected: &Observation<TxRecord>,
-    ) -> Result<(TxStatus, bool), TransError> {
-        self.inner
-            .writes
-            .advance_abort_transition(
-                tid,
-                expected,
-                AbortTransition::EnsureWounded,
-                &TxRecoveryManifest::default(),
-            )
-            .await
-    }
-
-    /// Gives GC the lock list of the pending record `pending` that this
-    /// instance wounded after its lease expired. The owner is probably gone
-    /// and will not acknowledge. The list can be older than the lock set of
-    /// the owner, so the release can miss locks (ADR-095).
-    ///
-    /// Only the instance whose wound write was confirmed gives the list. A
-    /// wound write that was in doubt and landed reads back as an existing
-    /// wound, so its release is lost.
-    fn release_expired_locks(&self, tid: &TxId, pending: &Observation<TxRecord>) {
-        let Some(record) = pending.value() else {
-            return;
-        };
-        if record.locks.is_empty() {
-            return;
-        }
-        self.inner.local.pin_locks(tid, record.locks.clone());
-        self.inner.gc_hints.schedule(*tid);
-    }
-
-    /// Resolves status at the requested bound together with its exact evidence.
-    async fn resolve_tx_status_at(
-        &self,
-        tid: &TxId,
-        requirement: Requirement,
-    ) -> Result<TxStatusEvidence, TransError> {
-        if let Some(evidence) = self.inner.local.owned_status_evidence(tid) {
-            return Ok(evidence);
-        }
-        if let Some(status) = self.inner.local.cached_final_status(tid) {
-            return Ok(TxStatusEvidence::cached_final(status));
-        }
-        let status = self
-            .inner
-            .tx_records
-            .commit_status_at(tid, requirement)
-            .await?;
-        self.resolve_remote_tx_status(tid, status).await
     }
 
     /// Returns the lock set that this instance kept when it pinned `tid` as
@@ -1125,7 +1067,7 @@ impl Monitor {
         };
         let mut backoff = self.inner.retry.holder_poll.backoff();
         let status = loop {
-            if let Ok(evidence) = self.fetch_remote_tx_status(tid).await {
+            if let Ok(evidence) = self.inner.peers.fetch_remote_tx_status(tid).await {
                 let status = evidence.status();
                 if status.is_final() {
                     break status;
@@ -1179,159 +1121,6 @@ impl Monitor {
                 error.context(format!("getting TID {tid}")),
             )),
         }
-    }
-
-    /// Waits until the state of `tid` changes, and polls the record of a
-    /// foreign identity.
-    async fn wait_for_tx_change(&self, tid: &TxId) {
-        let (changed, must_poll) = self.inner.local.add_waiter(tid);
-        if must_poll {
-            let m = self.clone();
-            let tid = *tid;
-            // Detached poller: it terminates either when the tx finalizes (final
-            // status or a fetch error) or when every caller has dropped its
-            // `await_tx_final` future.
-            rt::spawn(async move {
-                m.poll_tx_status_with_liveness(&tid).await;
-            });
-        }
-        let _ = changed.await;
-    }
-
-    async fn fetch_remote_tx_status(&self, tid: &TxId) -> Result<TxStatusEvidence, TransError> {
-        self.resolve_tx_status_at(tid, self.inner.local.current_requirement())
-            .await
-    }
-
-    async fn resolve_remote_tx_status(
-        &self,
-        tid: &TxId,
-        status: TxStatus,
-    ) -> Result<TxStatusEvidence, TransError> {
-        // The backend read is outside the runtime-state lock. A local owner may
-        // have registered the identity while it was in flight; ownership takes
-        // precedence over foreign liveness tracking.
-        if let Some(evidence) = self.inner.local.owned_status_evidence(tid) {
-            return Ok(evidence);
-        }
-
-        match TxRecordState::from_observation(&status.observation) {
-            TxRecordState::Missing => self.resolve_missing_tx(tid, status).await,
-            TxRecordState::Pending => self.resolve_pending_tx(tid, status).await,
-            TxRecordState::Wounded
-            | TxRecordState::BlindWounded
-            | TxRecordState::Committed
-            | TxRecordState::Aborted => {
-                self.inner
-                    .local
-                    .record_durable_observation(tid, &status.observation);
-                Ok(TxStatusEvidence::observed(status))
-            }
-        }
-    }
-
-    async fn resolve_pending_tx(
-        &self,
-        tid: &TxId,
-        status: TxStatus,
-    ) -> Result<TxStatusEvidence, TransError> {
-        match self.check_remote_liveness(tid, status.last_update) {
-            RemoteLivenessDecision::Owned(evidence) => Ok(evidence),
-            RemoteLivenessDecision::Live => Ok(TxStatusEvidence::observed(status)),
-            RemoteLivenessDecision::Expired => {
-                self.inner.expiries.lease.fetch_add(1, Ordering::Relaxed);
-                let (wounded, changed) = self.try_wound_observed(tid, &status.observation).await?;
-                if changed {
-                    self.release_expired_locks(tid, &status.observation);
-                }
-                Ok(TxStatusEvidence::observed(wounded))
-            }
-        }
-    }
-
-    /// Observes the last refresh of the holder `tid` (see
-    /// [`LocalTxs::check_remote_liveness`]).
-    fn check_remote_liveness(
-        &self,
-        tid: &TxId,
-        last_refresh: Option<WallTime>,
-    ) -> RemoteLivenessDecision {
-        self.inner
-            .local
-            .check_remote_liveness(tid, last_refresh, |observation| {
-                self.inner.clock.least_age(observation) > self.inner.timing.pending_timeout()
-            })
-    }
-
-    async fn resolve_missing_tx(
-        &self,
-        tid: &TxId,
-        status: TxStatus,
-    ) -> Result<TxStatusEvidence, TransError> {
-        match self.check_remote_liveness(tid, None) {
-            RemoteLivenessDecision::Owned(evidence) => return Ok(evidence),
-            RemoteLivenessDecision::Live => return Ok(TxStatusEvidence::observed(status)),
-            RemoteLivenessDecision::Expired => {}
-        }
-
-        // The record must appear within one observer-relative timeout. Re-read
-        // at the boundary so a concurrently created pending or final record is
-        // never used as the expected side of an absence-based wound.
-        let refreshed = self
-            .inner
-            .tx_records
-            .commit_status_at(tid, self.inner.local.current_requirement())
-            .await?;
-        if refreshed.observation.is_absent() {
-            self.inner
-                .expiries
-                .missing_record
-                .fetch_add(1, Ordering::Relaxed);
-            let (wounded, _) = self.try_wound_observed(tid, &refreshed.observation).await?;
-            return Ok(TxStatusEvidence::observed(wounded));
-        }
-        match TxRecordState::from_observation(&refreshed.observation) {
-            TxRecordState::Pending => self.resolve_pending_tx(tid, refreshed).await,
-            TxRecordState::Wounded
-            | TxRecordState::BlindWounded
-            | TxRecordState::Committed
-            | TxRecordState::Aborted => {
-                self.inner
-                    .local
-                    .record_durable_observation(tid, &refreshed.observation);
-                Ok(TxStatusEvidence::observed(refreshed))
-            }
-            TxRecordState::Missing => Err(TransError::other(
-                "present transaction read normalized to a missing record",
-            )),
-        }
-    }
-
-    /// Polls the remote tx status until it finalizes, a fetch fails, or every
-    /// caller has dropped its `await_tx_final` future (signalled by closed
-    /// `oneshot::Sender`s in the waiters list). The latter is the future-drop
-    /// equivalent of the per-call cancellation contexts the Go original used.
-    ///
-    /// [`Monitor::await_tx_final`] re-resolves after every wake, so the poller
-    /// only needs to wake its waiters when it stops. Each waiter resolved the
-    /// status just before it registered, so the first fetch comes after one
-    /// backoff.
-    async fn poll_tx_status_with_liveness(&self, tid: &TxId) {
-        let mut backoff = self.inner.retry.holder_poll.backoff();
-        let finalized = loop {
-            rt::sleep(backoff.next_delay()).await;
-            if !self.inner.local.retain_live_waiters(tid) {
-                break false;
-            }
-            let evidence = match self.fetch_remote_tx_status(tid).await {
-                Err(_) => break false,
-                Ok(evidence) => evidence,
-            };
-            if evidence.status().is_final() {
-                break true;
-            }
-        };
-        self.inner.local.finish_status_poll(tid, finalized);
     }
 }
 
