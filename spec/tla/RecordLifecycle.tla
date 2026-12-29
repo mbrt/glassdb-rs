@@ -867,11 +867,11 @@ OwnerAbortEnd(t) ==
     /\ StopWaiting(OwnTag(t))
 
 -----------------------------------------------------------------------------
-(* Local preemption: preempt_tx in monitor.rs and preemption_plan in        *)
-(* monitor/local_txs.rs. An older transaction on the owner's instance       *)
-(* wounds t, while the owner of t keeps running. More preemptions can       *)
-(* follow, one after the other, also during the owner abort. When the owner *)
-(* is done, a wound from its instance is the same as the wound of a peer.   *)
+(* Local preemption: preempt_tx and preemption_plan in monitor.rs. An older *)
+(* transaction on the owner's instance wounds t, while the owner of t keeps *)
+(* running. More preemptions can follow, one after the other, also during   *)
+(* the owner abort. When the owner is done, a wound from its instance is    *)
+(* the same as the wound of a peer.                                         *)
 
 \* OwnerLifecycle::close with OwnerCloseReason::Preemption. While the commit
 \* write is in flight, commit recovery can still read the record, so it does
@@ -1314,7 +1314,7 @@ GcRead(t) ==
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, hist, env, rd, hp>>
 
 \* A pinned identity: its owner abort ended with a wound, and the owner's
-\* instance keeps its lock set for GC (finish_pinned_tx).
+\* instance keeps its lock set for GC (LocalTxs::finish).
 \* @type: (Str) => Bool;
 Pinned(t) ==
     /\ own[t].pc = "done"

@@ -22,13 +22,15 @@ use crate::gc_hints::GcHints;
 use crate::retry_timing::RetryTiming;
 
 mod final_status;
+mod local_history;
 mod local_txs;
 mod owner;
 mod peer_status;
 mod record_writes;
+mod status_evidence;
 
-use local_txs::LocalTxs;
-use owner::{AbortTransition, OwnerClosePlan};
+use local_txs::{End, LocalTxs};
+use owner::{AbortTransition, OwnerClosePlan, OwnerCloseReason};
 use peer_status::PeerStatus;
 use record_writes::RecordWrites;
 
@@ -409,7 +411,7 @@ impl Monitor {
     /// Returns final-status cache activity and liveness decisions since the
     /// previous sample.
     pub(crate) fn stats_and_reset(&self) -> MonitorStats {
-        let mut stats = self.inner.local.take_stats();
+        let mut stats = self.inner.local.statuses.take_stats();
         stats += self.inner.peers.take_stats();
         stats
     }
@@ -425,9 +427,7 @@ impl Monitor {
 
     /// Registers a new pending local transaction.
     pub(crate) fn begin_tx(&self, tid: &TxId) {
-        self.inner
-            .local
-            .register_tx(tid, TxRecoveryManifest::default());
+        self.engage(tid, TxRecoveryManifest::default());
     }
 
     /// Registers a transaction and makes its recovery manifest durable before
@@ -437,10 +437,17 @@ impl Monitor {
         tid: &TxId,
         recovery: TxRecoveryManifest,
     ) -> Result<(), TransError> {
-        self.inner.local.register_tx(tid, recovery);
+        self.engage(tid, recovery);
         self.inner.writes.persist_pending_tx(tid).await?;
         self.start_refresh_tx(tid);
         Ok(())
+    }
+
+    fn engage(&self, tid: &TxId, recovery: TxRecoveryManifest) {
+        self.inner
+            .local
+            .own(tid, |tx| tx.engage(recovery))
+            .expect("cannot register a foreign transaction identity as owned");
     }
 
     /// Updates a pending transaction's recovery manifest and makes the result
@@ -450,7 +457,10 @@ impl Monitor {
         tid: &TxId,
         update: impl FnOnce(&mut TxRecoveryManifest) + Send,
     ) -> Result<(), TransError> {
-        self.inner.local.update_recovery(tid, update)?;
+        self.inner
+            .local
+            .owned(tid, |tx| tx.update_recovery(update))
+            .ok_or_else(not_owned)??;
         self.inner.writes.persist_pending_tx(tid).await?;
         self.start_refresh_tx(tid);
         Ok(())
@@ -473,7 +483,9 @@ impl Monitor {
     /// Reports whether the identity `tid` opened an owner operation in this
     /// database instance less than [`LOCAL_RETENTION`] ago (ADR-085).
     pub(crate) fn is_recent_local(&self, tid: &TxId) -> bool {
-        self.inner.local.is_recent_local(tid)
+        self.inner
+            .local
+            .history(tid, |history| history.is_recent_local(tid))
     }
 
     /// Whether this database instance still tracks `tid` as one of its locked-commit identities.
@@ -481,7 +493,10 @@ impl Monitor {
     /// cancellation recovery releases local ownership. Transactions that never
     /// engage the locked commit are not tracked.
     pub(crate) fn is_tracked_local(&self, tid: &TxId) -> bool {
-        self.inner.local.is_tracked_local(tid)
+        self.inner
+            .local
+            .owned(tid, |tx| tx.is_engaged())
+            .unwrap_or(false)
     }
 
     /// Adds `locks` to the lock set of an owned identity and returns the whole
@@ -494,14 +509,22 @@ impl Monitor {
         tid: &TxId,
         locks: impl IntoIterator<Item = TxLock>,
     ) -> Vec<TxLock> {
-        self.inner.local.add_tx_locks(tid, locks)
+        let mut recorded = TxRecoveryManifest::default();
+        recorded.add_locks(locks);
+        self.inner.local.owned(tid, |tx| {
+            let _ = tx.update_recovery(|recovery| {
+                recovery.add_locks(std::mem::take(&mut recorded.locks));
+                recorded.locks.clone_from(&recovery.locks);
+            });
+        });
+        recorded.locks
     }
 
     /// Starts a background task that periodically refreshes the pending record so
     /// the transaction is not considered expired. The task is aborted when its
     /// [`Background`] is dropped.
     pub(crate) fn start_refresh_tx(&self, tid: &TxId) {
-        if !self.inner.local.begin_refresh(tid) {
+        if self.inner.local.owned(tid, |tx| tx.begin_refresh()) != Some(true) {
             return;
         }
         // The task holds no `Background`, so it does not keep `Background`
@@ -542,19 +565,22 @@ impl Monitor {
         {
             // The refresh stops first, so that it sends no create of the
             // pending record after the check of `begin_commit_write`.
-            self.inner.local.stop_refresh(&tid);
+            self.inner.local.owned(&tid, |tx| tx.stop_refresh());
             // This handshake shares the owner-state lock with local wounding.
             // Either the wound closes admission first, or the commit is marked
             // as dispatched before a local task can report safe retirement.
-            self.inner.local.begin_commit_write(&tid)?;
+            self.inner
+                .local
+                .own(&tid, |tx| tx.begin_commit_write())
+                .ok_or(TransError::AlreadyFinalized)??;
             let result = self.inner.writes.persist_committed_record(record).await;
             let create_may_land = result.as_ref().is_err_and(|error| error.create_may_land);
             let lost = result
                 .as_ref()
                 .is_err_and(|error| matches!(error.error, TransError::AlreadyFinalized));
-            self.inner
-                .local
-                .finish_commit_write(&tid, create_may_land, lost);
+            self.inner.local.owned(&tid, |tx| {
+                tx.lifecycle.finish_commit_write(create_may_land, lost)
+            });
             tracing::debug!(
                 target: "glassdb::monitor",
                 tx = %tid,
@@ -570,10 +596,10 @@ impl Monitor {
             // `persist_committed_record` because the record is keyed by transaction
             // identity and the write is idempotent.
             result.map_err(|error| error.error.context("writing transaction record"))?;
-            self.inner.local.finish_local_tx(&tid);
+            self.inner.local.finish(&tid, End::Settled);
         } else {
             tracing::debug!(target: "glassdb::monitor", tx = %tid, "committed without a record");
-            self.inner.local.finish_tx_without_record(&tid);
+            self.inner.local.finish(&tid, End::WithoutRecord);
         }
         Ok(())
     }
@@ -588,7 +614,14 @@ impl Monitor {
         tid: &TxId,
     ) -> Result<TxFinalStatus, TransError> {
         let mut record = TxRecord::new(*tid, TxCommitStatus::Committed);
-        self.inner.local.apply_recovery(tid, &mut record);
+        if let Some(recovery) = self
+            .inner
+            .local
+            .owned(tid, |tx| tx.recovery().cloned())
+            .flatten()
+        {
+            recovery.apply_to(&mut record);
+        }
         match self.commit_tx(record).await {
             Ok(()) => Ok(TxFinalStatus::Committed),
             Err(TransError::AlreadyFinalized) => {
@@ -611,7 +644,11 @@ impl Monitor {
         tid: &TxId,
         observed: &Observation<TxRecord>,
     ) -> Result<Option<TxStatus>, TransError> {
-        if !self.inner.local.retired_without_record(tid) {
+        if !self
+            .inner
+            .local
+            .history(tid, |history| history.retired_without_record(tid))
+        {
             return Ok(None);
         }
         let (status, _) = self
@@ -648,7 +685,7 @@ impl Monitor {
     /// it. While the retry runs, a later call returns
     /// [`OwnerAbortOutcome::AlreadyFinished`].
     pub(crate) async fn abort_owned_tx(&self, tid: &TxId) -> Result<OwnerAbortOutcome, TransError> {
-        if self.inner.local.is_abort_retrying(tid) {
+        if self.inner.local.owned(tid, |tx| tx.abort_retrying) == Some(true) {
             return Ok(OwnerAbortOutcome::AlreadyFinished);
         }
         let result = self.close_and_abort_owned_tx(tid).await;
@@ -658,25 +695,49 @@ impl Monitor {
         result
     }
 
+    /// Closes the owner admission of `tid`, if this instance owns it, and returns
+    /// the abort-side transition for its wound, with the recovery manifest for
+    /// its record.
+    fn preemption_plan(&self, tid: &TxId) -> (AbortTransition, TxRecoveryManifest) {
+        match self.inner.local.close(tid, OwnerCloseReason::Preemption) {
+            Some((OwnerClosePlan::Transition(transition), recovery)) => (transition, recovery),
+            plan => {
+                debug_assert!(plan.is_none(), "preemption must select an abort transition");
+                (
+                    AbortTransition::EnsureWounded,
+                    TxRecoveryManifest::default(),
+                )
+            }
+        }
+    }
+
     async fn close_and_abort_owned_tx(&self, tid: &TxId) -> Result<OwnerAbortOutcome, TransError> {
-        let (plan, recovery) = self.inner.local.owner_close_plan(tid);
+        let Some((plan, recovery)) = self.inner.local.close(tid, OwnerCloseReason::OwnerAbort)
+        else {
+            return Ok(OwnerAbortOutcome::AlreadyFinished);
+        };
         let transition = match plan {
             OwnerClosePlan::Transition(transition) => transition,
             OwnerClosePlan::PreserveCommit => {
                 // The owner has stopped, but its commit outcome is unknown.
                 // Retaining local Pending state would keep waiters from using
                 // durable recovery after the refresher has stopped.
-                self.inner.local.finish_local_tx(tid);
+                self.inner.local.finish(tid, End::Settled);
                 return Ok(OwnerAbortOutcome::CommitOutcomePreserved);
             }
             OwnerClosePlan::AlreadyFinished => return Ok(OwnerAbortOutcome::AlreadyFinished),
         };
-        let mut status = match self.inner.local.owned_wound_observation(tid) {
+        let mut status = match self
+            .inner
+            .local
+            .owned(tid, |tx| tx.wound_observation())
+            .flatten()
+        {
             Some(observation) => TxStatus::from_observation(observation),
             None => {
                 self.inner
                     .tx_records
-                    .commit_status_at(tid, self.inner.local.current_requirement())
+                    .commit_status_at(tid, self.inner.local.statuses.current_requirement())
                     .await?
             }
         };
@@ -717,9 +778,9 @@ impl Monitor {
                     "owner abort ended"
                 );
                 if outcome == OwnerAbortOutcome::Pinned {
-                    self.inner.local.finish_pinned_tx(tid);
+                    self.inner.local.finish(tid, End::Pinned);
                 } else {
-                    self.inner.local.finish_local_tx(tid);
+                    self.inner.local.finish(tid, End::Settled);
                 }
                 return Ok(outcome);
             }
@@ -734,7 +795,7 @@ impl Monitor {
     /// defeat a wound: after each rejected wound, the wound is sent again
     /// until either the abort lands or the owner commits.
     pub(crate) async fn preempt_tx(&self, tid: &TxId) -> Result<TxFinalStatus, TransError> {
-        let (transition, recovery) = self.inner.local.preemption_plan(tid);
+        let (transition, recovery) = self.preemption_plan(tid);
         // Proof for a pending or missing record: conditional mutation
         // (Rejected create). A rejected wound reads the record again at a new
         // barrier. Proof for a final record: stable fact (Transaction
@@ -796,7 +857,7 @@ impl Monitor {
         Ok(self
             .inner
             .peers
-            .resolve_tx_status_at(tid, self.inner.local.current_requirement())
+            .resolve_tx_status_at(tid, self.inner.local.statuses.current_requirement())
             .await?
             .status())
     }
@@ -860,7 +921,8 @@ impl Monitor {
         if self
             .inner
             .local
-            .owned_status_evidence(tid)
+            .owned(tid, |tx| tx.status_evidence())
+            .flatten()
             .is_some_and(|evidence| is_wound(evidence.status()))
         {
             return Ok(true);
@@ -868,7 +930,7 @@ impl Monitor {
         let status = self
             .inner
             .tx_records
-            .commit_status_at(tid, self.inner.local.current_requirement())
+            .commit_status_at(tid, self.inner.local.statuses.current_requirement())
             .await?;
         // The owner asks before its commit write, so it has not committed and
         // a blind wound is a wound of this identity too.
@@ -910,7 +972,7 @@ impl Monitor {
             // Notifications and poll failures are only wake-up hints. Resolve
             // again before returning so a cancelled poll cannot decide status.
             self.inner.peers.wait_for_tx_change(tid).await;
-            requirement = self.inner.local.current_requirement();
+            requirement = self.inner.local.statuses.current_requirement();
         }
     }
 
@@ -919,7 +981,7 @@ impl Monitor {
     /// committed record reclaimed (ADR-104). If this instance lost it, returns
     /// a requirement after now: the next read of the record learns a newer one.
     pub(crate) fn no_value_requirement(&self, tid: &TxId) -> Requirement {
-        self.inner.local.no_value_requirement(tid)
+        self.inner.local.statuses.no_value_requirement(tid)
     }
 
     /// Returns what this instance knows about the value of `tid` for `key`.
@@ -949,11 +1011,15 @@ impl Monitor {
         ) {
             return known(TValue::default(), None);
         }
-        let after = self.inner.local.no_value_after(tid, &evidence);
+        let after = self
+            .inner
+            .local
+            .statuses
+            .no_value_after(tid, evidence.observation.as_ref());
         if after.is_some() || status == TxCommitStatus::BlindWounded {
             // Without the requirement of a blind wound, the next read of the
             // record learns a newer one.
-            let after = after.unwrap_or_else(|| self.inner.local.current_requirement());
+            let after = after.unwrap_or_else(|| self.inner.local.statuses.current_requirement());
             return Ok(CommittedValue::NoValueAfter { status, after });
         }
 
@@ -984,7 +1050,9 @@ impl Monitor {
     /// wounded. The set stays until [`Self::forget_pinned_locks`], so a
     /// failed or cancelled release can run again.
     pub(crate) fn pinned_locks(&self, tid: &TxId) -> Option<Vec<TxLock>> {
-        self.inner.local.pinned_locks(tid)
+        self.inner
+            .local
+            .history(tid, |history| history.pinned_locks(tid))
     }
 
     /// Drops the lock set of the pinned identity `tid` after a complete
@@ -992,7 +1060,9 @@ impl Monitor {
     /// lock stays until a writer on the same key removes it, and a reader
     /// drops it at once.
     pub(crate) fn forget_pinned_locks(&self, tid: &TxId) {
-        self.inner.local.forget_pinned_locks(tid);
+        self.inner
+            .local
+            .history(tid, |history| history.forget_pinned_locks(tid));
     }
 
     /// Retries the failed owner abort of `tid` until the lease of `tid`
@@ -1003,7 +1073,12 @@ impl Monitor {
     /// without a record. When no such work can start any more, for example
     /// while shutdown drains, the caller runs it.
     async fn retry_abort(&self, tid: &TxId) {
-        if !self.inner.local.begin_abort_retry(tid) {
+        if self
+            .inner
+            .local
+            .owned(tid, |tx| tx.abort_retrying = true)
+            .is_none()
+        {
             return;
         }
         let failed_at = rt::Instant::now();
@@ -1098,7 +1173,7 @@ impl Monitor {
         match self
             .inner
             .tx_records
-            .get_at(tid, self.inner.local.current_requirement())
+            .get_at(tid, self.inner.local.statuses.current_requirement())
             .await
         {
             Ok(observed)
@@ -1114,7 +1189,7 @@ impl Monitor {
             // no value of the identity, also when it still names it as a stray
             // holder (ADR-104).
             Ok(_) | Err(StorageError::NotFound) => {
-                let reclaimed = self.inner.local.note_reclaimed(tid);
+                let reclaimed = self.inner.local.statuses.note_reclaimed(tid);
                 Ok(FinalRecord::Reclaimed(reclaimed))
             }
             Err(error) => Err(TransError::Storage(
@@ -1122,6 +1197,10 @@ impl Monitor {
             )),
         }
     }
+}
+
+fn not_owned() -> TransError {
+    TransError::other("this database instance does not own the pending transaction")
 }
 
 /// Builds the error that reports a transaction outcome as irreducibly unknown,

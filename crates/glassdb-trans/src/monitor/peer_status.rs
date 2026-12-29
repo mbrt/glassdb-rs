@@ -9,9 +9,10 @@ use glassdb_data::TxId;
 use glassdb_storage::transaction::{TxRecord, TxRecordState, TxRecordStore, TxStatus};
 use glassdb_storage::{Observation, Requirement};
 
-use super::local_txs::{LocalTxs, RemoteLivenessDecision, TxStatusEvidence};
+use super::local_txs::{LocalTxs, RemoteLivenessDecision};
 use super::owner::AbortTransition;
 use super::record_writes::RecordWrites;
+use super::status_evidence::TxStatusEvidence;
 use super::{MonitorStats, ProtocolTiming, TxRecoveryManifest};
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
@@ -63,10 +64,10 @@ impl PeerStatus {
         tid: &TxId,
         requirement: Requirement,
     ) -> Result<TxStatusEvidence, TransError> {
-        if let Some(evidence) = self.local.owned_status_evidence(tid) {
+        if let Some(evidence) = self.local.owned(tid, |tx| tx.status_evidence()).flatten() {
             return Ok(evidence);
         }
-        if let Some(status) = self.local.cached_final_status(tid) {
+        if let Some(status) = self.local.statuses.get(tid) {
             return Ok(TxStatusEvidence::cached_final(status));
         }
         let status = self.tx_records.commit_status_at(tid, requirement).await?;
@@ -77,7 +78,7 @@ impl PeerStatus {
         &self,
         tid: &TxId,
     ) -> Result<TxStatusEvidence, TransError> {
-        self.resolve_tx_status_at(tid, self.local.current_requirement())
+        self.resolve_tx_status_at(tid, self.local.statuses.current_requirement())
             .await
     }
 
@@ -130,7 +131,8 @@ impl PeerStatus {
         if record.locks.is_empty() {
             return;
         }
-        self.local.pin_locks(tid, record.locks.clone());
+        self.local
+            .history(tid, |history| history.pin_locks(tid, record.locks.clone()));
         self.gc_hints.schedule(*tid);
     }
 
@@ -142,7 +144,7 @@ impl PeerStatus {
         // The backend read is outside the runtime-state lock. A local owner may
         // have registered the identity while it was in flight; ownership takes
         // precedence over foreign liveness tracking.
-        if let Some(evidence) = self.local.owned_status_evidence(tid) {
+        if let Some(evidence) = self.local.owned(tid, |tx| tx.status_evidence()).flatten() {
             return Ok(evidence);
         }
 
@@ -208,7 +210,7 @@ impl PeerStatus {
         // never used as the expected side of an absence-based wound.
         let refreshed = self
             .tx_records
-            .commit_status_at(tid, self.local.current_requirement())
+            .commit_status_at(tid, self.local.statuses.current_requirement())
             .await?;
         if refreshed.observation.is_absent() {
             self.expiries.missing_record.fetch_add(1, Ordering::Relaxed);

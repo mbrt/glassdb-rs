@@ -10,9 +10,9 @@ use glassdb_storage::transaction::{
 };
 use glassdb_storage::{Observation, Requirement, StorageError};
 
-use super::local_txs::{LocalTxs, PendingWrite};
-use super::owner::AbortTransition;
-use super::{ProtocolTiming, TxRecoveryManifest, in_doubt};
+use super::local_txs::LocalTxs;
+use super::owner::{AbortTransition, PendingWrite};
+use super::{ProtocolTiming, TxRecoveryManifest, in_doubt, not_owned};
 use crate::error::TransError;
 use crate::retry_timing::RetryTiming;
 
@@ -34,7 +34,7 @@ impl RecordWrites {
     ) -> Result<(), CommitWriteError> {
         let tid = &record.id;
         record.status = TxCommitStatus::Committed;
-        let mut expected = self.local.last_observation(tid);
+        let mut expected = self.local.owned(tid, |tx| tx.last_observation()).flatten();
 
         let mut attempts = CommitAttempts {
             saw_pending: expected.as_ref().is_some_and(|observed| {
@@ -92,7 +92,7 @@ impl RecordWrites {
                     CommitResolution::Reclaimed => {
                         // The blind wound says less than this owner knows: the
                         // identity committed, and GC reclaimed its record.
-                        self.local.note_reclaimed(tid);
+                        self.local.statuses.note_reclaimed(tid);
                         return Ok(());
                     }
                     CommitResolution::AlreadyFinalized => {
@@ -208,7 +208,7 @@ impl RecordWrites {
         loop {
             match self
                 .tx_records
-                .commit_status_at(tid, self.local.current_requirement())
+                .commit_status_at(tid, self.local.statuses.current_requirement())
                 .await
             {
                 Ok(status) => return Ok(status),
@@ -225,7 +225,8 @@ impl RecordWrites {
         loop {
             let write = self
                 .local
-                .pending_write_snapshot(tid, false)?
+                .owned(tid, |tx| tx.next_pending_write(tid, false))
+                .ok_or_else(not_owned)??
                 .ok_or(TransError::AlreadyFinalized)?;
             match self.write_pending(&write).await {
                 Ok(observed) => {
@@ -247,7 +248,7 @@ impl RecordWrites {
                         // requirement.
                         status = self
                             .tx_records
-                            .commit_status_at(tid, self.local.current_requirement())
+                            .commit_status_at(tid, self.local.statuses.current_requirement())
                             .await?;
                     }
                     // An absent object was reclaimed rather than never written,
@@ -297,15 +298,18 @@ impl RecordWrites {
     /// than abandoning the lease, since re-applying a pending refresh is
     /// idempotent and convergent (ADR-009).
     pub(super) async fn refresh_pending(&self, tid: TxId) {
-        if !self.local.should_refresh(&tid) {
+        if self.local.owned(&tid, |tx| tx.should_refresh()) != Some(true) {
             return;
         }
 
         loop {
             rt::sleep(self.timing.refresh_interval()).await;
-            let write = match self.local.pending_write_snapshot(&tid, true) {
-                Ok(Some(write)) => write,
-                Ok(None) | Err(_) => return,
+            let write = match self
+                .local
+                .owned(&tid, |tx| tx.next_pending_write(&tid, true))
+            {
+                Some(Ok(Some(write))) => write,
+                Some(Ok(None) | Err(_)) | None => return,
             };
             match self.write_pending(&write).await {
                 Ok(observed) => {
@@ -318,7 +322,7 @@ impl RecordWrites {
                 Err(StorageError::Precondition) => {
                     match self
                         .tx_records
-                        .commit_status_at(&tid, self.local.current_requirement())
+                        .commit_status_at(&tid, self.local.statuses.current_requirement())
                         .await
                     {
                         Ok(st) if st.status().is_some_and(TxCommitStatus::is_final) => {
@@ -377,9 +381,9 @@ impl RecordWrites {
         }
     }
 
-    /// Sends a pending write from [`LocalTxs::pending_write_snapshot`]. A create
-    /// leaves the count of creates that can land only when it landed or was
-    /// rejected.
+    /// Sends a pending write from
+    /// [`super::owner::OwnedTxRuntime::next_pending_write`]. A create leaves the
+    /// count of creates that can land only when it landed or was rejected.
     async fn write_pending(
         &self,
         write: &PendingWrite,
@@ -387,7 +391,8 @@ impl RecordWrites {
         let Some(observed) = &write.expected else {
             let result = self.tx_records.set(&write.record).await;
             if matches!(result, Ok(_) | Err(StorageError::Precondition)) {
-                self.local.finish_pending_create(&write.record.id);
+                self.local
+                    .owned(&write.record.id, |tx| tx.finish_pending_create());
             }
             return result;
         };

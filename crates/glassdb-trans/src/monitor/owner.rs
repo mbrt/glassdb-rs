@@ -1,24 +1,27 @@
 //! What the owner of a transaction identity did in this database instance, and
 //! which abort-side transition it can prove (ADR-059).
 
+use glassdb_concurr::rt::WallTime;
+use glassdb_data::TxId;
 use glassdb_storage::Observation;
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
 
 use super::TxRecoveryManifest;
+use super::status_evidence::TxStatusEvidence;
 use crate::error::TransError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RefreshState {
+enum RefreshState {
     NotStarted,
     Running,
     Stopped,
 }
 
-pub(super) struct TxStatusEntry {
-    pub(super) status: TxCommitStatus,
-    pub(super) last_observation: Option<Observation<TxRecord>>,
-    pub(super) refresh_state: RefreshState,
-    pub(super) recovery: TxRecoveryManifest,
+struct TxStatusEntry {
+    status: TxCommitStatus,
+    last_observation: Option<Observation<TxRecord>>,
+    refresh_state: RefreshState,
+    recovery: TxRecoveryManifest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,14 +35,14 @@ enum OwnerOperations {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum OwnerAdmission {
+enum OwnerAdmission {
     #[default]
     Open,
     Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum CommitWrite {
+enum CommitWrite {
     #[default]
     NotStarted,
     InFlight,
@@ -51,8 +54,8 @@ pub(super) enum CommitWrite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct OwnerLifecycle {
     operations: OwnerOperations,
-    pub(super) admission: OwnerAdmission,
-    pub(super) commit_write: CommitWrite,
+    admission: OwnerAdmission,
+    commit_write: CommitWrite,
     /// A create of the committed record ended in doubt, so it can still land
     /// on an empty path. No later write can clear this. The owner then never
     /// acknowledges a wound, so GC keeps the record that fences the create
@@ -65,7 +68,7 @@ pub(super) struct OwnerLifecycle {
     /// identity does not commit, so a late create cannot bring back the
     /// pending record of a committed identity (ADR-111).
     /// [`Self::commit_create_may_land`] guards the committed record instead.
-    pub(super) pending_creates_may_land: usize,
+    pending_creates_may_land: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +100,8 @@ pub(super) enum OwnerClosePlan {
 }
 
 impl OwnerLifecycle {
+    /// Only [`super::local_txs::LocalTxs`] calls this, because it must also note
+    /// the identity as recent.
     pub(super) fn begin_operation(&mut self) -> Result<(), TransError> {
         if self.admission == OwnerAdmission::Closed {
             return Err(TransError::Wounded);
@@ -126,7 +131,7 @@ impl OwnerLifecycle {
         *has_unresolved |= unresolved;
     }
 
-    pub(super) fn begin_commit_write(&mut self) -> Result<(), TransError> {
+    fn begin_commit_write(&mut self) -> Result<(), TransError> {
         // A create of the pending record that can still land would land on
         // the empty path after GC deleted the committed record, and a wound of
         // it would state that this identity never committed (ADR-111).
@@ -243,7 +248,7 @@ impl OwnerLifecycle {
 
 #[derive(Default)]
 pub(super) struct OwnedTxRuntime {
-    pub(super) record: Option<TxStatusEntry>,
+    record: Option<TxStatusEntry>,
     pub(super) lifecycle: OwnerLifecycle,
     /// An owner abort failed, and the `Monitor` retries it in the background
     /// (see [`super::Monitor::abort_owned_tx`]).
@@ -251,6 +256,193 @@ pub(super) struct OwnedTxRuntime {
 }
 
 impl OwnedTxRuntime {
+    /// Engages the identity as pending, with the manifest `recovery`.
+    pub(super) fn engage(&mut self, recovery: TxRecoveryManifest) {
+        self.record = Some(TxStatusEntry {
+            status: TxCommitStatus::Pending,
+            last_observation: None,
+            refresh_state: RefreshState::NotStarted,
+            recovery,
+        });
+    }
+
+    pub(super) fn is_engaged(&self) -> bool {
+        self.record.is_some()
+    }
+
+    /// Changes the recovery manifest of an engaged identity.
+    pub(super) fn update_recovery(
+        &mut self,
+        update: impl FnOnce(&mut TxRecoveryManifest),
+    ) -> Result<(), TransError> {
+        update(&mut self.record.as_mut().ok_or_else(not_begun)?.recovery);
+        Ok(())
+    }
+
+    /// Returns the recovery manifest of an engaged identity.
+    pub(super) fn recovery(&self) -> Option<&TxRecoveryManifest> {
+        self.record.as_ref().map(|record| &record.recovery)
+    }
+
+    /// Marks the lease refresh as running. Returns `false` if it must not
+    /// start: it started before, or the identity is closed or not pending.
+    pub(super) fn begin_refresh(&mut self) -> bool {
+        match self.record.as_mut() {
+            Some(record)
+                if self.lifecycle.admission == OwnerAdmission::Open
+                    && record.status == TxCommitStatus::Pending
+                    && record.refresh_state == RefreshState::NotStarted =>
+            {
+                record.refresh_state = RefreshState::Running;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reports whether the lease refresh must go on.
+    pub(super) fn should_refresh(&self) -> bool {
+        self.record.as_ref().is_some_and(|record| {
+            record.status == TxCommitStatus::Pending
+                && record.refresh_state == RefreshState::Running
+        })
+    }
+
+    pub(super) fn stop_refresh(&mut self) {
+        if let Some(record) = self.record.as_mut()
+            && record.refresh_state == RefreshState::Running
+        {
+            record.refresh_state = RefreshState::Stopped;
+        }
+    }
+
+    /// Builds the next pending-record mutation of `tid` from the current state.
+    pub(super) fn next_pending_write(
+        &mut self,
+        tid: &TxId,
+        require_running_refresh: bool,
+    ) -> Result<Option<PendingWrite>, TransError> {
+        let record = self.record.as_ref().ok_or_else(not_begun)?;
+        if record.status != TxCommitStatus::Pending
+            || (require_running_refresh && record.refresh_state != RefreshState::Running)
+        {
+            return Ok(None);
+        }
+
+        let mut pending_record = TxRecord::new(*tid, TxCommitStatus::Pending);
+        pending_record.timestamp = Some(WallTime::now());
+        record.recovery.clone().apply_to(&mut pending_record);
+        let expected = record.last_observation.clone();
+        // The count changes under the same lock as the refresh state, so a
+        // commit that stops the refresh sees each create that the refresh
+        // can still send.
+        if expected.is_none() {
+            self.lifecycle.pending_creates_may_land += 1;
+        }
+        Ok(Some(PendingWrite {
+            record: pending_record,
+            expected,
+        }))
+    }
+
+    /// Records that a create from [`Self::next_pending_write`] landed or was
+    /// rejected, so it can no longer land.
+    pub(super) fn finish_pending_create(&mut self) {
+        let count = &mut self.lifecycle.pending_creates_may_land;
+        debug_assert!(*count > 0, "a pending create left an empty count");
+        *count = count.saturating_sub(1);
+    }
+
+    /// Admits the commit write. After it, readers use the stored status until
+    /// the write ends.
+    pub(super) fn begin_commit_write(&mut self) -> Result<(), TransError> {
+        if self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.status != TxCommitStatus::Pending)
+        {
+            return Err(TransError::AlreadyFinalized);
+        }
+        self.lifecycle.begin_commit_write()
+    }
+
+    /// Records the durable observation `observed`, in the state `status`.
+    /// Returns whether an engaged identity got a final status, so that its
+    /// waiters can stop.
+    /// Only [`super::local_txs::LocalTxs`] calls this, because it must also fill
+    /// the final-status cache and wake the waiters.
+    pub(super) fn observe(
+        &mut self,
+        status: TxCommitStatus,
+        observed: &Observation<TxRecord>,
+    ) -> bool {
+        let Some(record) = self.record.as_mut() else {
+            return false;
+        };
+        record.status = status;
+        record.last_observation = Some(observed.clone());
+        if status.is_final() {
+            record.refresh_state = RefreshState::Stopped;
+            self.lifecycle.admission = OwnerAdmission::Closed;
+        }
+        status.is_final()
+    }
+
+    /// Returns the last observation of the record.
+    pub(super) fn last_observation(&self) -> Option<Observation<TxRecord>> {
+        self.record.as_ref()?.last_observation.clone()
+    }
+
+    /// Returns the durable observation of a wound, when this Database already
+    /// saw it.
+    pub(super) fn wound_observation(&self) -> Option<Observation<TxRecord>> {
+        // Only the owner changes a `Wounded` record: other aborters settle on
+        // it, a refresh or commit cannot replace it, and GC skips it
+        // (ADR-071). So an old observation is still a correct CAS expectation,
+        // and a stale one only fails the CAS and causes a read.
+        self.last_observation().filter(|observation| {
+            observation.value().is_some_and(|record| {
+                matches!(
+                    record.status,
+                    TxCommitStatus::Wounded | TxCommitStatus::BlindWounded
+                )
+            })
+        })
+    }
+
+    /// Returns the status that the owner state decides. `None` means that the
+    /// stored status decides, because the commit write can have landed.
+    pub(super) fn status_evidence(&self) -> Option<TxStatusEvidence> {
+        // A dispatched commit can take effect before its acknowledgement.
+        // Readers must check durable status while that outcome is pending,
+        // including when a peer has already published the writer in a leaf.
+        if self.lifecycle.commit_write != CommitWrite::NotStarted && !self.is_final() {
+            return None;
+        }
+        Some(TxStatusEvidence {
+            aborted_locally: self.cannot_commit(),
+            ..self.seen_status()
+        })
+    }
+
+    /// Returns the last status that the owner saw. An owner operation may
+    /// precede entry into the locked commit. Like a freshly observed absent
+    /// foreign record, it is not yet final and is exposed as pending.
+    pub(super) fn seen_status(&self) -> TxStatusEvidence {
+        TxStatusEvidence {
+            stored: self.record.as_ref().map(|record| record.status),
+            observation: self.last_observation(),
+            aborted_locally: false,
+        }
+    }
+
+    /// Reports whether the owner saw a final status.
+    pub(super) fn is_final(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|record| record.status.is_final())
+    }
+
     /// Reports whether the identity sent no record write, holds no recovery
     /// manifest, and has a retirement proof. Then a later wound of it can be
     /// acknowledged after its owner state is gone (ADR-059).
@@ -289,6 +481,8 @@ impl OwnedTxRuntime {
     /// its mutations. So the manifest cannot grow after this copy. The copy
     /// stays valid when this owner state becomes foreign before the write,
     /// which removes the manifest from the state.
+    /// Only [`super::local_txs::LocalTxs`] calls this, because it must also wake
+    /// the waiters of an owner that cannot commit.
     pub(super) fn close(
         &mut self,
         reason: OwnerCloseReason,
@@ -313,6 +507,15 @@ impl OwnedTxRuntime {
         };
         (plan, recovery)
     }
+}
+
+pub(super) struct PendingWrite {
+    pub(super) record: TxRecord,
+    pub(super) expected: Option<Observation<TxRecord>>,
+}
+
+fn not_begun() -> TransError {
+    TransError::other("pending transaction was not begun")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

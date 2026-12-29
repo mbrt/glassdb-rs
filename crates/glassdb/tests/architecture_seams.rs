@@ -214,13 +214,18 @@ fn a_backup_copy_does_not_use_what_it_must_not_know() {
     );
 }
 
-/// `LocalTxs` changes a runtime entry in one atomic step under a lock, so it
-/// does no backend I/O and starts no task.
+/// `LocalTxs` and its parts change their state in atomic steps under a lock, so
+/// they do no backend I/O and start no task.
 #[test]
 fn local_transaction_state_does_not_use_what_it_must_not_know() {
     assert_forbidden_names(
         "LocalTxs",
-        &["crates/glassdb-trans/src/monitor/local_txs.rs"],
+        &[
+            "crates/glassdb-trans/src/monitor/final_status.rs",
+            "crates/glassdb-trans/src/monitor/local_history.rs",
+            "crates/glassdb-trans/src/monitor/local_txs.rs",
+            "crates/glassdb-trans/src/monitor/owner.rs",
+        ],
         &[
             "TxRecordStore",
             "async",

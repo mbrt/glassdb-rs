@@ -1851,7 +1851,11 @@ async fn cancellation_after_commit_write_dispatch_does_not_invent_a_wound() {
 
     let owner = mon.begin_owner_operation(&tx).unwrap();
     mon.begin_tx(&tx);
-    mon.inner.local.begin_commit_write(&tx).unwrap();
+    mon.inner
+        .local
+        .own(&tx, |tx| tx.begin_commit_write())
+        .unwrap()
+        .unwrap();
     drop(owner);
 
     assert!(matches!(
@@ -2251,7 +2255,7 @@ async fn committed_value() {
     mon1.commit_tx(record).await.unwrap();
 
     let cs = mon1
-        .committed_value(&key, &tx, mon1.inner.local.current_requirement())
+        .committed_value(&key, &tx, mon1.inner.local.statuses.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2259,7 +2263,7 @@ async fn committed_value() {
     assert_eq!(&*cs.value.value, b"val1");
     // From a remote monitor.
     let cs = mon2
-        .committed_value(&key, &tx, mon2.inner.local.current_requirement())
+        .committed_value(&key, &tx, mon2.inner.local.statuses.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2268,7 +2272,7 @@ async fn committed_value() {
 
     operations.lock().unwrap().clear();
     let cs = mon2
-        .committed_value(&key, &tx, mon2.inner.local.current_requirement())
+        .committed_value(&key, &tx, mon2.inner.local.statuses.current_requirement())
         .await
         .unwrap()
         .known();
@@ -2277,7 +2281,7 @@ async fn committed_value() {
     // A key the transaction didn't write.
     let key2 = logical_key(b"key2");
     let cs = mon2
-        .committed_value(&key2, &tx, mon2.inner.local.current_requirement())
+        .committed_value(&key2, &tx, mon2.inner.local.statuses.current_requirement())
         .await
         .unwrap()
         .known();
