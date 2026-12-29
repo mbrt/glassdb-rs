@@ -291,27 +291,30 @@ async fn a_replayed_drop_does_not_wait_for_its_own_intent() {
         },
     );
     let id = *handle.id();
-    let pass = tm
+    let mut pass = tm.identities.begin_pass(&mut handle).unwrap();
+    let lock_pass = tm
         .locks
         .begin_pass(
             &id,
-            &handle.accesses,
-            handle.collections.accesses(),
-            &mut handle.locks,
+            &pass.tx.accesses,
+            pass.tx.collections.accesses(),
+            &mut pass.tx.locks,
         )
         .await
         .unwrap();
-    tm.identities.engage(&mut handle).await.unwrap();
+    pass.engage().await.unwrap();
     let acquired = tm
         .locks
-        .acquire(&id, &handle.accesses, &mut handle.locks, pass)
+        .acquire(&id, &pass.tx.accesses, &mut pass.tx.locks, lock_pass)
         .await
         .unwrap();
     assert!(matches!(acquired, Acquired::Locked(_)));
     tm.collection_commit
-        .fence(&id, &mut handle.collections)
+        .fence(&id, &mut pass.tx.collections)
         .await
         .unwrap();
+    let ended = pass.finish("commit", Err(TransError::Retry)).await;
+    assert!(matches!(ended, Err(TransError::Retry)));
 
     let decision = rt::timeout(Duration::from_secs(60), tm.commit(&mut handle))
         .await

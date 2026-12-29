@@ -108,20 +108,21 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
             AccessSet::new(reads, vec![wa(&logical_key(b"k"), b"v")], ranges),
         );
         let id = *handle.id();
-        let pass = tm
+        let mut pass = tm.identities.begin_pass(&mut handle).unwrap();
+        let lock_pass = tm
             .locks
             .begin_pass(
                 &id,
-                &handle.accesses,
-                handle.collections.accesses(),
-                &mut handle.locks,
+                &pass.tx.accesses,
+                pass.tx.collections.accesses(),
+                &mut pass.tx.locks,
             )
             .await
             .unwrap();
-        tm.identities.engage(&mut handle).await.unwrap();
+        pass.engage().await.unwrap();
         let Acquired::Locked(mut locked) = tm
             .locks
-            .acquire(&id, &handle.accesses, &mut handle.locks, pass)
+            .acquire(&id, &pass.tx.accesses, &mut pass.tx.locks, lock_pass)
             .await
             .unwrap()
         else {
@@ -139,7 +140,7 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         let valid = rt::timeout(
             Duration::from_secs(60),
             tm.validator.validate(
-                &handle.accesses,
+                &pass.tx.accesses,
                 &CatalogAccesses::default(),
                 context,
                 locked.barrier,
@@ -149,7 +150,7 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         .unwrap_or_else(|_| panic!("validation waited for the drop, scans: {scans}"))
         .unwrap();
         locked.keys.set_after_instant(None);
-        let committed = tm.identities.commit(&mut handle, &locked).await;
+        let committed = pass.commit(&locked).await;
 
         assert!(valid, "scans: {scans}");
         assert!(

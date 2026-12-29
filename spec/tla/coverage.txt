@@ -10,7 +10,7 @@ sync: b2c811b28e06e542f684408e30a410b327967016
 # BackupInstant.tla has the prefix `BackupInstant.`.
 crates/glassdb-trans/src/leaf_coord.rs attempt run_attempts plan_mutation fence fences persist : SendLock OwnerReload OwnerFenceEnd OwnerGiveUp OwnerStage OwnerStageMerged BackupInstant.WriteBack BackupInstant.Direct BackupInstant.CreateBody
 crates/glassdb-trans/src/algo.rs end commit_pass validation_pass commit_locked : OwnerStart EndPass OwnerReplay OwnerNextPass BackupInstant.Check
-crates/glassdb-trans/src/algo/identity.rs begin_pass end_pass pass_has_pending_writes end end_inner write_back write_back_keys : OwnerStart EndPass OwnerReplay OwnerNextPass OwnerWriteBack
+crates/glassdb-trans/src/algo/identity.rs begin_pass finish pass_has_pending_writes end end_inner write_back write_back_keys : OwnerStart EndPass OwnerReplay OwnerNextPass OwnerWriteBack
 crates/glassdb-trans/src/algo/backup.rs take_side : BackupInstant.Check
 crates/glassdb-trans/src/algo/direct_commit.rs reconcile_node_blockers hold_permit complete : BackupInstant.Direct BackupInstant.Send BackupInstant.Land BackupInstant.Lose
 crates/glassdb-trans/src/tlocker.rs resolve exhausted_outcome resolve_and_lock sweep_aborted_holders writeback_changes release_changes release release_leaf backup_side : SendLock PeerResolve OwnerWriteBack GcRelease BackupInstant.WriteBack

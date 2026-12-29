@@ -44,8 +44,8 @@ pub(crate) use direct_commit::DirectCommit;
 pub use direct_commit::DirectCommitStats;
 use direct_commit::DirectOutcome;
 pub use identity::Handle;
-use identity::PassOutcome;
 pub(crate) use identity::TxIdentities;
+use identity::{PassOutcome, TxPass};
 pub(crate) use validation::ReadValidator;
 use validation::ValidationContext;
 
@@ -210,24 +210,20 @@ impl Algo {
     /// Runs one commit pass as one owner operation of the current identity.
     async fn commit_pass(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
         let _pass = probe::time!("tx.commit_pass");
-        let operation = self.identities.begin_pass(tx)?;
-        let result = self.commit_inner(tx).await;
-        self.observe_pass(tx, &result);
-        self.identities
-            .end_pass("commit", tx, operation, result)
-            .await
+        let mut pass = self.identities.begin_pass(tx)?;
+        let result = self.commit_inner(&mut pass).await;
+        self.observe_pass(pass.tx, &result);
+        pass.finish("commit", result).await
     }
 
     /// Runs one read-only commit pass as one owner operation of the current
     /// identity.
     async fn validation_pass(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
         let _pass = probe::time!("tx.validation_pass");
-        let operation = self.identities.begin_pass(tx)?;
-        let result = self.validate_handle_reads(tx).await;
-        self.observe_pass(tx, &result);
-        self.identities
-            .end_pass("validation", tx, operation, result)
-            .await
+        let mut pass = self.identities.begin_pass(tx)?;
+        let result = self.validate_handle_reads(&mut pass).await;
+        self.observe_pass(pass.tx, &result);
+        pass.finish("validation", result).await
     }
 
     /// Replays the body when a stale-collection error follows changed directory observations.
@@ -257,21 +253,21 @@ impl Algo {
         Ok(BodyDecision::ReplayBody)
     }
 
-    async fn commit_inner(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        if !tx.accesses.has_writes() && !tx.collections.has_writes() {
-            if tx.state.should_lock_reads() {
-                self.validate_coordination_keys(&tx.accesses)?;
-                let outcome = self.commit_locked(tx).await;
+    async fn commit_inner(&self, pass: &mut TxPass<'_>) -> Result<PassOutcome, TransError> {
+        if !pass.tx.accesses.has_writes() && !pass.tx.collections.has_writes() {
+            if pass.tx.state.should_lock_reads() {
+                self.validate_coordination_keys(&pass.tx.accesses)?;
+                let outcome = self.commit_locked(pass).await;
                 if matches!(outcome, Ok(PassOutcome::Complete)) {
-                    self.validator.raise_floor_after_locks(&tx.bounds);
+                    self.validator.raise_floor_after_locks(&pass.tx.bounds);
                 }
                 return outcome;
             }
-            self.certify_reads(tx).await?;
-            tx.commit();
+            self.certify_reads(pass.tx).await?;
+            pass.tx.mark_committed();
             return Ok(PassOutcome::Complete);
         }
-        self.validate_coordination_keys(&tx.accesses)?;
+        self.validate_coordination_keys(&pass.tx.accesses)?;
         // Try direct commit first: a complete point transaction whose
         // dependencies share one leaf and whose outputs fit inline commits in
         // one leaf CAS with no transaction record (ADR-061). It writes nothing
@@ -281,19 +277,20 @@ impl Algo {
         // a locked commit releases and finalizes.
         // A direct commit validates no directory read, so every directory
         // read must be a covered binding read (ADR-092).
-        if !tx.state.needs_abort()
-            && !tx.collections.has_writes()
-            && tx
+        if !pass.tx.state.needs_abort()
+            && !pass.tx.collections.has_writes()
+            && pass
+                .tx
                 .collections
                 .accesses()
-                .without_covered_reads(&tx.accesses)
+                .without_covered_reads(&pass.tx.accesses)
                 .reads
                 .is_empty()
         {
             let direct = {
                 let _phase = probe::time!("tx.direct_commit");
                 self.direct_commit
-                    .try_commit(&tx.id, &tx.accesses, &mut tx.state)
+                    .try_commit(&pass.tx.id, &pass.tx.accesses, &mut pass.tx.state)
                     .await?
             };
             match direct {
@@ -307,7 +304,7 @@ impl Algo {
                 DirectOutcome::Locked => {}
             }
         }
-        self.commit_locked(tx).await
+        self.commit_locked(pass).await
     }
 
     /// Reports a commit or validation pass that ended with `outcome` to the
@@ -318,20 +315,23 @@ impl Algo {
         }
     }
 
-    async fn validate_handle_reads(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        if tx.accesses.has_writes() || tx.collections.has_writes() {
+    async fn validate_handle_reads(
+        &self,
+        pass: &mut TxPass<'_>,
+    ) -> Result<PassOutcome, TransError> {
+        if pass.tx.accesses.has_writes() || pass.tx.collections.has_writes() {
             return Err(TransError::other(
                 "cannot validate only reads when writes are present",
             ));
         }
-        if tx.state.should_lock_reads() {
-            let outcome = self.validate_locked_reads(tx).await;
+        if pass.tx.state.should_lock_reads() {
+            let outcome = self.validate_locked_reads(pass).await;
             if matches!(outcome, Ok(PassOutcome::Complete)) {
-                self.validator.raise_floor_after_locks(&tx.bounds);
+                self.validator.raise_floor_after_locks(&pass.tx.bounds);
             }
             return outcome;
         }
-        self.certify_reads(tx).await?;
+        self.certify_reads(pass.tx).await?;
         Ok(PassOutcome::Complete)
     }
 
@@ -370,14 +370,14 @@ impl Algo {
 
     /// Locked commit for read-write transactions and read-only transactions that
     /// escalated to locked validation.
-    async fn commit_locked(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        let Some(pass) = self
+    async fn commit_locked(&self, pass: &mut TxPass<'_>) -> Result<PassOutcome, TransError> {
+        let Some(lock_pass) = self
             .locks
             .begin_pass(
-                &tx.id,
-                &tx.accesses,
-                tx.collections.accesses(),
-                &mut tx.locks,
+                &pass.tx.id,
+                &pass.tx.accesses,
+                pass.tx.collections.accesses(),
+                &mut pass.tx.locks,
             )
             .await
         else {
@@ -387,13 +387,20 @@ impl Algo {
         };
         let _phase = probe::time!("tx.commit_locked");
         self.collection_commit
-            .reconcile_replay(&tx.id, &mut tx.collections)
+            .reconcile_replay(&pass.tx.id, &mut pass.tx.collections)
             .await?;
-        self.identities.engage(tx).await?;
-        self.collection_commit.prepare(&mut tx.collections).await?;
+        pass.engage().await?;
+        self.collection_commit
+            .prepare(&mut pass.tx.collections)
+            .await?;
         let mut held = match self
             .locks
-            .acquire(&tx.id, &tx.accesses, &mut tx.locks, pass)
+            .acquire(
+                &pass.tx.id,
+                &pass.tx.accesses,
+                &mut pass.tx.locks,
+                lock_pass,
+            )
             .await?
         {
             Acquired::Locked(held) => held,
@@ -405,8 +412,8 @@ impl Algo {
             .backup
             .take_side(
                 &held.keys,
-                tx.locks.directories(),
-                tx.collections.accesses(),
+                pass.tx.locks.directories(),
+                pass.tx.collections.accesses(),
             )
             .await?;
         held.keys.set_after_instant(after_instant);
@@ -417,10 +424,10 @@ impl Algo {
         if !self
             .validator
             .validate(
-                &tx.accesses,
+                &pass.tx.accesses,
                 &held.directory,
                 ValidationContext::LocksHeldBy {
-                    tx_id: &tx.id,
+                    tx_id: &pass.tx.id,
                     locked: &held.keys,
                 },
                 held.barrier,
@@ -431,11 +438,11 @@ impl Algo {
         }
 
         self.collection_commit
-            .fence(&tx.id, &mut tx.collections)
+            .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
 
-        self.identities.commit(tx, &held).await?;
-        self.identities.write_back(tx, held).await;
+        pass.commit(&held).await?;
+        pass.write_back(held).await;
         Ok(PassOutcome::Complete)
     }
 
@@ -443,15 +450,18 @@ impl Algo {
     /// error after escalating to locked validation. The caller will abort
     /// through [`Algo::end`] after a successful validation, so this deliberately
     /// does not commit the handle.
-    async fn validate_locked_reads(&self, tx: &mut Handle) -> Result<PassOutcome, TransError> {
-        self.validate_coordination_keys(&tx.accesses)?;
-        let Some(pass) = self
+    async fn validate_locked_reads(
+        &self,
+        pass: &mut TxPass<'_>,
+    ) -> Result<PassOutcome, TransError> {
+        self.validate_coordination_keys(&pass.tx.accesses)?;
+        let Some(lock_pass) = self
             .locks
             .begin_pass(
-                &tx.id,
-                &tx.accesses,
-                tx.collections.accesses(),
-                &mut tx.locks,
+                &pass.tx.id,
+                &pass.tx.accesses,
+                pass.tx.collections.accesses(),
+                &mut pass.tx.locks,
             )
             .await
         else {
@@ -459,10 +469,15 @@ impl Algo {
                 pending_writes: false,
             });
         };
-        self.identities.engage(tx).await?;
+        pass.engage().await?;
         let held = match self
             .locks
-            .acquire(&tx.id, &tx.accesses, &mut tx.locks, pass)
+            .acquire(
+                &pass.tx.id,
+                &pass.tx.accesses,
+                &mut pass.tx.locks,
+                lock_pass,
+            )
             .await?
         {
             Acquired::Locked(held) => held,
@@ -473,10 +488,10 @@ impl Algo {
         if self
             .validator
             .validate(
-                &tx.accesses,
+                &pass.tx.accesses,
                 &held.directory,
                 ValidationContext::LocksHeldBy {
-                    tx_id: &tx.id,
+                    tx_id: &pass.tx.id,
                     locked: &held.keys,
                 },
                 held.barrier,

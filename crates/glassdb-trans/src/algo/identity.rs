@@ -93,8 +93,8 @@ impl Handle {
         self.bounds.next_view_read()
     }
 
-    /// Marks the transaction committed.
-    pub(super) fn commit(&mut self) {
+    /// Marks the transaction committed, without a write.
+    pub(super) fn mark_committed(&mut self) {
         self.state.commit();
         self.locks.end_admission();
     }
@@ -166,87 +166,14 @@ impl TxIdentities {
         }
     }
 
-    /// Opens the owner operation of one commit or validation pass, which
-    /// [`Self::end_pass`] settles.
-    pub(super) fn begin_pass(&self, tx: &Handle) -> Result<OwnerOperation, TransError> {
-        self.retirement.mon.begin_owner_operation(&tx.id)
-    }
-
-    /// Settles the owner operation of the pass named `name`, and returns the
-    /// end of the pass. A pass that failed because a peer wounded the identity
-    /// and reclaimed its resources ends with [`TransError::Wounded`].
-    pub(super) async fn end_pass(
-        &self,
-        name: &'static str,
-        tx: &Handle,
-        operation: OwnerOperation,
-        result: Result<PassOutcome, TransError>,
-    ) -> Result<PassOutcome, TransError> {
-        let result = self.resolve_reclaimed_resources(tx, result).await;
-        trace_pass(name, tx, &result);
-        // Completing the guard proves that no old-identity write can land
-        // after retirement. Leaving it unresolved records the opposite fact.
-        operation.settle(pass_has_pending_writes(&result));
-        result
-    }
-
-    /// Engages the identity of `tx` for a locked pass, before the pass takes a
-    /// lock. The record is durable first if the body changes collections,
-    /// because its recovery manifest names their objects.
-    pub(super) async fn engage(&self, tx: &mut Handle) -> Result<(), TransError> {
-        let is_new = tx.state.engage();
-        if tx.collections.has_writes() {
-            let persisted = self
-                .retirement
-                .collection_commit
-                .persist_manifest(&tx.id, is_new, &tx.collections)
-                .await;
-            return match persisted {
-                Err(TransError::AlreadyFinalized) => Err(TransError::Wounded),
-                persisted => persisted,
-            };
-        }
-        if is_new {
-            self.retirement.mon.begin_tx(&tx.id);
-        }
-        Ok(())
-    }
-
-    /// Commits `tx`, which holds `held`. This is the commit point:
-    /// create-or-flip the transaction record to committed.
-    pub(super) async fn commit(&self, tx: &mut Handle, held: &HeldLocks) -> Result<(), TransError> {
-        match self.write_record(tx, held).await {
-            Ok(()) => {
-                tx.commit();
-                Ok(())
-            }
-            // An abort-side final status won between locking and commit.
-            Err(TransError::AlreadyFinalized) => Err(TransError::Wounded),
-            Err(error) => Err(error.context(format!("committing writes for tx {}", tx.id))),
-        }
-    }
-
-    /// Writes back the committed `tx`, releases its locks, and deletes the
-    /// collections that it no longer needs. It is best effort: a failure only
-    /// delays the work, and never changes the result of the commit.
-    pub(super) async fn write_back(&self, tx: &Handle, held: HeldLocks) {
-        // Best effort from cache. A stale result can skip a directory, and GC
-        // writes back the remaining directories under its own bound.
-        if let Err(error) = self
-            .locker
-            .collections()
-            .write_back(
-                &tx.id,
-                &tx.collections.accesses().changes,
-                &held.recorded,
-                Requirement::ANY,
-            )
-            .await
-        {
-            tracing::debug!(%error, "collection-directory write-back deferred");
-        }
-        self.write_back_keys(&tx.id, held.keys).await;
-        self.reclaim_obsolete(tx.collections.obsolete()).await;
+    /// Opens a commit or validation pass of the current identity of `tx`.
+    pub(super) fn begin_pass<'a>(&'a self, tx: &'a mut Handle) -> Result<TxPass<'a>, TransError> {
+        let operation = self.retirement.mon.begin_owner_operation(&tx.id)?;
+        Ok(TxPass {
+            identities: self,
+            tx,
+            operation,
+        })
     }
 
     /// Aborts a non-committed, engaged transaction, acknowledging it when safe
@@ -297,27 +224,6 @@ impl TxIdentities {
         tx.renew();
     }
 
-    /// Resolves commit failures caused by a wounded owner's reclaimed resources.
-    async fn resolve_reclaimed_resources(
-        &self,
-        tx: &Handle,
-        result: Result<PassOutcome, TransError>,
-    ) -> Result<PassOutcome, TransError> {
-        if tx.state.needs_abort()
-            && matches!(
-                result,
-                Err(TransError::Storage(StorageError::NotFound | StorageError::StaleCollection)
-                    | TransError::StaleCollection)
-            )
-            // Local Pending status cannot rule out a peer's wound. Keep the
-            // owner operation active until this check also completes.
-            && self.retirement.mon.is_wounded(&tx.id).await?
-        {
-            return Err(TransError::Wounded);
-        }
-        result
-    }
-
     async fn end_inner(&self, tx: &mut Handle) -> Result<(), TransError> {
         if !tx.state.needs_abort() {
             return Ok(());
@@ -341,7 +247,7 @@ impl TxIdentities {
                 | OwnerAbortOutcome::CommitOutcomePreserved
                 | OwnerAbortOutcome::AlreadyFinished
         ) {
-            tx.commit();
+            tx.mark_committed();
         }
         Ok(())
     }
@@ -424,6 +330,125 @@ impl TxIdentities {
                     .await
             }
         }
+    }
+}
+
+/// One open commit or validation pass of an identity. Its owner operation
+/// covers every write of the pass, so an abort is acknowledged only when none
+/// of them can still land.
+///
+/// Dropping the pass without [`Self::finish`], for example when a future is
+/// cancelled, leaves the owner operation unresolved, and a later abort pinned.
+#[must_use = "dropping a pass leaves its owner operation unresolved"]
+pub(super) struct TxPass<'a> {
+    identities: &'a TxIdentities,
+    /// The transaction of the pass. Do not end or renew its identity while the
+    /// pass is open.
+    pub(super) tx: &'a mut Handle,
+    operation: OwnerOperation,
+}
+
+impl TxPass<'_> {
+    /// Engages the identity for a locked pass, before the pass takes a
+    /// lock. The record is durable first if the body changes collections,
+    /// because its recovery manifest names their objects.
+    pub(super) async fn engage(&mut self) -> Result<(), TransError> {
+        let is_new = self.tx.state.engage();
+        if self.tx.collections.has_writes() {
+            let persisted = self
+                .identities
+                .retirement
+                .collection_commit
+                .persist_manifest(&self.tx.id, is_new, &self.tx.collections)
+                .await;
+            return match persisted {
+                Err(TransError::AlreadyFinalized) => Err(TransError::Wounded),
+                persisted => persisted,
+            };
+        }
+        if is_new {
+            self.identities.retirement.mon.begin_tx(&self.tx.id);
+        }
+        Ok(())
+    }
+
+    /// Commits the transaction, which holds `held`. This is the commit point:
+    /// create-or-flip the transaction record to committed.
+    pub(super) async fn commit(&mut self, held: &HeldLocks) -> Result<(), TransError> {
+        match self.identities.write_record(self.tx, held).await {
+            Ok(()) => {
+                self.tx.mark_committed();
+                Ok(())
+            }
+            // An abort-side final status won between locking and commit.
+            Err(TransError::AlreadyFinalized) => Err(TransError::Wounded),
+            Err(error) => Err(error.context(format!("committing writes for tx {}", self.tx.id))),
+        }
+    }
+
+    /// Writes back the committed transaction, releases its locks, and deletes the
+    /// collections that it no longer needs. It is best effort: a failure only
+    /// delays the work, and never changes the result of the commit.
+    pub(super) async fn write_back(&self, held: HeldLocks) {
+        // Best effort from cache. A stale result can skip a directory, and GC
+        // writes back the remaining directories under its own bound.
+        if let Err(error) = self
+            .identities
+            .locker
+            .collections()
+            .write_back(
+                &self.tx.id,
+                &self.tx.collections.accesses().changes,
+                &held.recorded,
+                Requirement::ANY,
+            )
+            .await
+        {
+            tracing::debug!(%error, "collection-directory write-back deferred");
+        }
+        self.identities
+            .write_back_keys(&self.tx.id, held.keys)
+            .await;
+        self.identities
+            .reclaim_obsolete(self.tx.collections.obsolete())
+            .await;
+    }
+
+    /// Settles the owner operation of the pass from its `result`, and returns
+    /// the end of the pass. `name` is the kind of pass, for the trace. A pass
+    /// that failed because a peer wounded the identity and reclaimed its
+    /// resources ends with [`TransError::Wounded`].
+    pub(super) async fn finish(
+        self,
+        name: &'static str,
+        result: Result<PassOutcome, TransError>,
+    ) -> Result<PassOutcome, TransError> {
+        let result = self.resolve_reclaimed_resources(result).await;
+        trace_pass(name, self.tx, &result);
+        // Completing the guard proves that no old-identity write can land
+        // after retirement. Leaving it unresolved records the opposite fact.
+        self.operation.settle(pass_has_pending_writes(&result));
+        result
+    }
+
+    /// Resolves commit failures caused by a wounded owner's reclaimed resources.
+    async fn resolve_reclaimed_resources(
+        &self,
+        result: Result<PassOutcome, TransError>,
+    ) -> Result<PassOutcome, TransError> {
+        if self.tx.state.needs_abort()
+            && matches!(
+                result,
+                Err(TransError::Storage(StorageError::NotFound | StorageError::StaleCollection)
+                    | TransError::StaleCollection)
+            )
+            // Local Pending status cannot rule out a peer's wound. Keep the
+            // owner operation active until this check also completes.
+            && self.identities.retirement.mon.is_wounded(&self.tx.id).await?
+        {
+            return Err(TransError::Wounded);
+        }
+        result
     }
 }
 
