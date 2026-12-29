@@ -25,7 +25,7 @@ fn monitor_over(backend: Arc<dyn Backend>) -> (Monitor, Arc<Background>) {
         Arc::downgrade(&background),
         RetryTiming::uniform(RetrySchedule::default()),
         ProtocolTiming::default(),
-        crate::gc::GcHints::default(),
+        crate::gc_hints::GcHints::default(),
     );
     (monitor, background)
 }
@@ -569,7 +569,7 @@ async fn a_reclaimed_committed_holder_is_dropped_at_once_only_under_a_cas() {
         Arc::downgrade(&background),
         RetryTiming::uniform(RetrySchedule::default()),
         ProtocolTiming::default(),
-        crate::gc::GcHints::default(),
+        crate::gc_hints::GcHints::default(),
     ));
     let key = LogicalKey::new(CollectionAddress::root("db"), b"key");
     let predecessor = TxId::with_priority(1, b"previous");

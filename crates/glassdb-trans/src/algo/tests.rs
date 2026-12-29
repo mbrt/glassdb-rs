@@ -8,7 +8,7 @@ use crate::collections::{
     CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
 };
 use crate::engine::{AssemblyFixture, Engine, EngineConfig, EngineFixture, engine_fixture};
-use crate::gc::GcHints;
+use crate::gc_hints::GcHints;
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::monitor::{Monitor, ProtocolTiming, TxRecoveryManifest};

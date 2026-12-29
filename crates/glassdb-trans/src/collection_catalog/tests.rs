@@ -35,7 +35,7 @@ fn new_catalog() -> (
         Arc::downgrade(&background),
         RetryTiming::uniform(RetrySchedule::default()),
         crate::monitor::ProtocolTiming::default(),
-        crate::gc::GcHints::default(),
+        crate::gc_hints::GcHints::default(),
     );
     let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
     let state = CollectionStateResolver::new(

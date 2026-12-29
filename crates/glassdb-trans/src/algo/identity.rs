@@ -19,7 +19,7 @@ use crate::collection_commit::{
 };
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
-use crate::gc::GcHints;
+use crate::gc_hints::GcHints;
 use crate::monitor::{Monitor, OwnerAbortOutcome, OwnerOperation};
 use crate::tlocker::{LockedTx, Locker};
 

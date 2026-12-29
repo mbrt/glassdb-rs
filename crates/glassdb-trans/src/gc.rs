@@ -20,10 +20,10 @@ use glassdb_concurr::{Background, RetrySchedule, ScanCadence, probe, rt};
 use glassdb_data::TxId;
 use glassdb_storage::StorageError;
 use glassdb_storage::transaction::{TxListPage, TxRecordStore};
-use tokio::sync::Notify;
 
 use crate::backup::InstantBodyCleanup;
 use crate::error::TransError;
+use crate::gc_hints::{DEFAULT_CAPACITY, GcHints};
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
 use reclaim::GcOutcome;
@@ -40,8 +40,6 @@ const MAX_CANDIDATES: usize = 65_536;
 // GC raises its concurrency above this only while its checks write. Checks that
 // only read, of records that stay live, need no more.
 const READ_ONLY_CONCURRENCY: usize = 8;
-// The default limit of reports that wait for admission.
-const PENDING_HINT_CAPACITY: usize = 4096;
 const ADMISSION_BATCH: usize = 64;
 
 /// GC limits for one database instance.
@@ -78,7 +76,7 @@ pub struct GcLimits {
 impl Default for GcLimits {
     fn default() -> Self {
         Self {
-            max_pending_hints: PENDING_HINT_CAPACITY,
+            max_pending_hints: DEFAULT_CAPACITY,
             max_hint_candidates: MAX_CANDIDATES,
             max_scan_candidates: MAX_CANDIDATES,
             base_write_rate: budget::DEFAULT_BASE_RATE,
@@ -326,6 +324,8 @@ pub(crate) struct Gc {
     tx_records: TxRecordStore,
     reclaimer: Reclaimer,
     hints: GcHints,
+    limits: GcLimits,
+    counters: Arc<Counters>,
     max_checks: NonZeroUsize,
     writes: Option<WriteMeter>,
     // Paces the in-place retries of a LIST of a full GC.
@@ -337,20 +337,25 @@ pub(crate) struct Gc {
 impl Gc {
     /// Creates GC with bounded candidate admission and adaptive scans. The
     /// write budget of background GC follows the writes that `writes` counts,
-    /// and allows only the base rate of the hint limits without a meter.
+    /// and allows only the base rate of `limits` without a meter.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         tx_records: TxRecordStore,
         reclaimer: Reclaimer,
         hints: GcHints,
+        limits: GcLimits,
         max_checks: NonZeroUsize,
         writes: Option<WriteMeter>,
         retry: RetrySchedule,
         cleanup: InstantBodyCleanup,
     ) -> Self {
+        let counters = Arc::new(Counters::default());
         Self {
             tx_records,
-            reclaimer: reclaimer.counting_into(hints.counters.background_writes.clone()),
+            reclaimer: reclaimer.counting_into(counters.background_writes.clone()),
             hints,
+            limits,
+            counters,
             max_checks,
             writes,
             retry,
@@ -359,11 +364,19 @@ impl Gc {
     }
 
     pub(crate) fn stats_and_reset(&self) -> GcStats {
-        self.hints.counters.take()
+        let mut stats = self.counters.take();
+        let dropped = self.hints.dropped();
+        // The maximum keeps concurrent snapshots from reporting a drop twice.
+        let reported = self
+            .counters
+            .reported_hint_drops
+            .fetch_max(dropped, Ordering::Relaxed);
+        stats.dropped_candidates += dropped.saturating_sub(reported);
+        stats
     }
 
     pub(crate) fn diagnostics(&self) -> GcDiagnostics {
-        self.hints.counters.diagnostics()
+        self.counters.diagnostics()
     }
 
     /// Starts background GC checks and scans.
@@ -378,7 +391,7 @@ impl Gc {
         let full_gc = Self {
             reclaimer: self
                 .reclaimer
-                .counting_into(self.hints.counters.full_gc_writes.clone()),
+                .counting_into(self.counters.full_gc_writes.clone()),
             ..self.clone()
         };
         let mut report = full_gc.collect_inner(parallelism).await?;
@@ -429,7 +442,7 @@ impl Gc {
                     }
                 }
                 Some((tid, outcome)) = checks.next(), if !checks.is_idle() => {
-                    let counters = &self.hints.counters;
+                    let counters = &self.counters;
                     counters.count_check(&outcome);
                     match outcome {
                         Ok(GcOutcome::Reclaimed) => {
@@ -467,7 +480,7 @@ impl Gc {
         let mut scheduler = Scheduler::new(&self);
         loop {
             let now = rt::Instant::now();
-            let local_work = scheduler.admit_candidates(&self.hints, now);
+            let local_work = scheduler.admit_candidates(now);
             scheduler.start_checks(&self, now);
             let deadline = scheduler.deadline(now);
             scheduler.start_listing(now);
@@ -484,7 +497,7 @@ impl Gc {
                     scheduler.complete_check(tid, result);
                 }
                 _ = std::future::ready(()), if local_work => {}
-                _ = self.hints.wake.notified() => {}
+                _ = self.hints.reported() => {}
                 _ = rt::sleep(deadline.saturating_duration_since(rt::Instant::now())) => {}
             }
             // GC admission must yield to transaction tasks even on an in-memory backend.
@@ -499,7 +512,7 @@ impl Gc {
         let mut backoff = self.retry.backoff();
         let mut retries = 0;
         loop {
-            self.hints.counters.lists.fetch_add(1, Ordering::Relaxed);
+            self.counters.lists.fetch_add(1, Ordering::Relaxed);
             match self
                 .tx_records
                 .scan_transaction_ids(0, 0, cursor.as_ref(), ListLimit::new(PAGE_SIZE).unwrap())
@@ -533,6 +546,7 @@ struct Scheduler {
     retry_delay: Duration,
     counters: Arc<Counters>,
     budget: WriteBudget,
+    hints: GcHints,
     // The dropped hints at the last completed LIST.
     dropped_hints: u64,
     // The checks that completed in the current round of decisions, and those
@@ -545,13 +559,9 @@ impl Scheduler {
     fn new(gc: &Gc) -> Self {
         let timing = gc.reclaimer.timing();
         let retry_delay = timing.pending_timeout();
-        let counters = gc.hints.counters.clone();
+        let counters = gc.counters.clone();
         Self {
-            candidates: Candidates::new(
-                timing.retention_period(),
-                gc.hints.limits,
-                counters.clone(),
-            ),
+            candidates: Candidates::new(timing.retention_period(), gc.limits, counters.clone()),
             scanned: VecDeque::new(),
             checks: CheckPipeline::new(gc.reclaimer.clone(), NonZeroUsize::MIN),
             concurrency: 1,
@@ -572,20 +582,21 @@ impl Scheduler {
             retry_delay,
             budget: WriteBudget::new(
                 gc.writes.clone(),
-                gc.hints.limits.base_write_rate,
+                gc.limits.base_write_rate,
                 counters.background_writes.clone(),
                 counters.full_gc_writes.clone(),
                 rt::Instant::now(),
             ),
-            dropped_hints: counters.dropped_hints.load(Ordering::Relaxed),
+            hints: gc.hints.clone(),
+            dropped_hints: gc.hints.dropped() + counters.dropped_hints.load(Ordering::Relaxed),
             round_checks: 0,
             round_writes: 0,
             counters,
         }
     }
 
-    fn admit_candidates(&mut self, hints: &GcHints, now: rt::Instant) -> bool {
-        let (reports, more_hints) = hints.drain();
+    fn admit_candidates(&mut self, now: rt::Instant) -> bool {
+        let (reports, more_hints) = self.hints.drain(ADMISSION_BATCH);
         for tid in reports {
             self.candidates.admit(tid, false, now);
         }
@@ -715,7 +726,8 @@ impl Scheduler {
                 // are dropped (ADR-078). Otherwise scans slow down when most of
                 // their checks find nothing to do, for example because other
                 // instances reclaim the same records first.
-                let dropped_hints = self.counters.dropped_hints.load(Ordering::Relaxed);
+                let dropped_hints =
+                    self.hints.dropped() + self.counters.dropped_hints.load(Ordering::Relaxed);
                 let useful = if dropped_hints > self.dropped_hints {
                     1.0
                 } else if self.scan_checks == 0 {
@@ -791,69 +803,6 @@ impl Scheduler {
             self.candidates
                 .defer(tid, candidate, rt::Instant::now() + delay);
         }
-    }
-}
-
-/// Reports GC candidates without waiting for GC or queue capacity.
-#[derive(Clone, Default)]
-pub(crate) struct GcHints {
-    limits: GcLimits,
-    queue: Arc<Mutex<VecDeque<TxId>>>,
-    wake: Arc<Notify>,
-    counters: Arc<Counters>,
-}
-
-impl GcHints {
-    /// Creates a candidate feed with shared producer and admission limits.
-    pub(crate) fn new(limits: GcLimits) -> Self {
-        Self {
-            limits,
-            ..Self::default()
-        }
-    }
-
-    /// Reports one transaction record for a GC check.
-    pub(crate) fn schedule(&self, tid: TxId) {
-        self.schedule_all([tid]);
-    }
-
-    /// Reports transaction records for GC checks.
-    pub(crate) fn schedule_all(&self, tids: impl IntoIterator<Item = TxId>) {
-        for tid in tids {
-            if self.limits.max_pending_hints == 0 {
-                self.counters.drop_candidate(false);
-                continue;
-            }
-            // A busy consumer must not put a writer behind the GC queue lock.
-            let Ok(mut queue) = self.queue.try_lock() else {
-                self.counters.drop_candidate(false);
-                continue;
-            };
-            if queue.len() == self.limits.max_pending_hints {
-                queue.pop_front();
-                self.counters.drop_candidate(false);
-            }
-            let wake = queue.is_empty();
-            queue.push_back(tid);
-            drop(queue);
-            if wake {
-                self.wake.notify_one();
-            }
-        }
-    }
-
-    // Probe: the GC admits hints in the background, so the queue is the only
-    // signal that a test can read at a fixed point.
-    #[cfg(test)]
-    pub(crate) fn pending(&self) -> Vec<TxId> {
-        self.queue.lock().unwrap().iter().cloned().collect()
-    }
-
-    fn drain(&self) -> (Vec<TxId>, bool) {
-        let mut queue = self.queue.lock().unwrap();
-        let count = queue.len().min(ADMISSION_BATCH);
-        let reports = queue.drain(..count).collect();
-        (reports, !queue.is_empty())
     }
 }
 
@@ -941,10 +890,12 @@ pub struct GcDiagnostics {
 
 #[derive(Default)]
 struct Counters {
-    // The hints dropped since GC started. Unlike `dropped_candidates`, a stats
-    // snapshot does not reset it, so the scan cadence can measure its own
-    // intervals.
+    // The hints that the candidate limit dropped since GC started. Unlike
+    // `dropped_candidates`, a stats snapshot does not reset it, so the scan
+    // cadence can measure its own intervals.
     dropped_hints: AtomicU64,
+    // The drops of `GcHints` that the last stats snapshot reported.
+    reported_hint_drops: AtomicU64,
     // The estimated writes of every full GC of this instance.
     full_gc_writes: Arc<AtomicU64>,
     dropped_candidates: AtomicU64,

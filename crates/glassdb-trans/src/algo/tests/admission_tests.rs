@@ -1,7 +1,7 @@
 use futures::FutureExt;
 
 use super::*;
-use crate::tlocker::{LeafAdmission, LockAdmission};
+use crate::lock_admission::{LeafAdmission, LockAdmission};
 
 /// Longer than any commit pass of these tests that does not wait for a lock
 /// admission. Time is paused, so a pass that waits for one forever ends the

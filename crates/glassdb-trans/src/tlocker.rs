@@ -51,17 +51,10 @@ use crate::leaf_coord::{
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::listed_backups::MarkIds;
+use crate::lock_admission::{AdmissionLimit, LeafAdmission, LockAdmission, WaitReporter};
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
-
-mod admission;
-
-use admission::AdmissionLimit;
-// Fixture: the standalone directory locker of the tests has its own limit.
-#[cfg(test)]
-pub(crate) use admission::AdmissionLimit as StandaloneAdmissionLimit;
-pub(crate) use admission::{LeafAdmission, LockAdmission, WaitMark, WaitReporter};
 
 /// Rounds a release absorbs a contended leaf before returning it to its caller.
 const RELEASE_CONTENTION_ROUNDS: usize = 8;

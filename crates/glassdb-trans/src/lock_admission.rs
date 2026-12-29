@@ -27,7 +27,7 @@
 //! limit, and a wait on a holder of another instance counts as a wait. Waits
 //! on key locks and on directory locks count alike.
 //!
-//! The [`Locker`](super::Locker) owns the limits and gives the lock admissions.
+//! The [`Locker`](crate::tlocker::Locker) owns the limits and gives the lock admissions.
 //! The key locker and the collection locker only report waits, through a
 //! [`WaitReporter`].
 //!

@@ -11,6 +11,7 @@
 mod body_cleanup;
 mod copy;
 mod instant;
+mod leaf_marker;
 mod record_marker;
 
 use std::num::NonZeroUsize;
@@ -26,7 +27,7 @@ use glassdb_storage::{
     Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, LeafMarker};
+use crate::backup_marks::BackupMarks;
 use crate::error::TransError;
 use crate::listed_backups::{ListedBackups, RunningBackup};
 use crate::monitor::{Monitor, TxRecoveryManifest};
@@ -34,6 +35,7 @@ use crate::tlocker::Locker;
 pub(crate) use body_cleanup::InstantBodyCleanup;
 use copy::CopyStores;
 use instant::BackupInstants;
+pub(crate) use leaf_marker::LeafMarker;
 use record_marker::RecordMarker;
 
 /// What one backup did.

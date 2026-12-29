@@ -20,15 +20,18 @@ use crate::algo::{
     Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{BackupSource, BackupStats, Backups, InstantBodyCleanup, backup_name};
-use crate::backup_marks::{BackupMarks, LeafMarker};
+use crate::backup::{
+    BackupSource, BackupStats, Backups, InstantBodyCleanup, LeafMarker, backup_name,
+};
+use crate::backup_marks::BackupMarks;
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, DirectorySnapshot};
 use crate::error::TransError;
-use crate::gc::{Gc, GcDiagnostics, GcHints, GcLimits, GcReport, GcStats, Reclaimer};
+use crate::gc::{Gc, GcDiagnostics, GcLimits, GcReport, GcStats, Reclaimer};
+use crate::gc_hints::GcHints;
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
@@ -453,7 +456,7 @@ impl AssemblyFoundation {
         let tx_records = TxRecordStore::new(objects.clone(), db_prefix.clone());
         let instant_bodies = InstantBodyStore::new(objects.clone());
         let background = Arc::new(Background::new());
-        let gc_hints = GcHints::new(config.gc_limits);
+        let gc_hints = GcHints::new(config.gc_limits.max_pending_hints);
         let monitor = Monitor::with_config(
             tx_records.clone(),
             timeline.clone(),
@@ -616,6 +619,7 @@ impl DormantEngine {
             inline_policy,
             topology_policy,
             parallelism,
+            gc_limits,
             collection_reservation_limit,
             ..
         } = config;
@@ -756,6 +760,7 @@ impl DormantEngine {
             tx_records.clone(),
             reclaimer,
             gc_hints.clone(),
+            gc_limits,
             parallelism.gc,
             Some(backend.write_meter()),
             retry.wait,

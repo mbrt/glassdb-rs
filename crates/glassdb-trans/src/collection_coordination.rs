@@ -19,8 +19,8 @@ use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::HolderWait;
 use crate::listed_backups::MarkIds;
+use crate::lock_admission::{LockAdmission, WaitReporter};
 use crate::monitor::{Monitor, TxFinalStatus};
-use crate::tlocker::{LockAdmission, WaitReporter};
 
 /// The directory locks of a transaction identity, with their lock types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -742,14 +742,14 @@ impl CollectionStateResolver {
 #[cfg(test)]
 pub(crate) struct StandaloneCollectionLocker {
     locker: CollectionLocker,
-    admissions: crate::tlocker::StandaloneAdmissionLimit,
+    admissions: crate::lock_admission::AdmissionLimit,
 }
 
 // Fixture: see `StandaloneCollectionLocker`.
 #[cfg(test)]
 impl StandaloneCollectionLocker {
     pub(crate) fn new(state: CollectionStateResolver) -> Self {
-        let admissions = crate::tlocker::StandaloneAdmissionLimit::new();
+        let admissions = crate::lock_admission::AdmissionLimit::new();
         Self {
             locker: CollectionLocker::new(state, NonZeroUsize::MIN, admissions.waits()),
             admissions,
@@ -816,7 +816,7 @@ mod tests {
             Arc::downgrade(&background),
             RetryTiming::uniform(RetrySchedule::default()),
             ProtocolTiming::default(),
-            crate::gc::GcHints::default(),
+            crate::gc_hints::GcHints::default(),
         );
         let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
@@ -1319,7 +1319,7 @@ mod tests {
             Arc::downgrade(&background),
             RetryTiming::default(),
             ProtocolTiming::default(),
-            crate::gc::GcHints::default(),
+            crate::gc_hints::GcHints::default(),
         );
         let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(

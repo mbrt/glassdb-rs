@@ -7,12 +7,13 @@ use crate::collections::{CollectionLifecycle, TopologySettler};
 use crate::engine::{AssemblyFixture, EngineConfig};
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{LeafCoordinator, NoStructuralHints};
+use crate::lock_admission::LockAdmission;
 use crate::monitor::{Monitor, OwnerAbortOutcome, ProtocolTiming};
 use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;
 use crate::retry_timing::RetryTiming;
 use crate::structural::TopologyMembership;
-use crate::tlocker::{LockAdmission, LockOutcome, Locker};
+use crate::tlocker::{LockOutcome, Locker};
 use async_trait::async_trait;
 use glassdb_backend as backend;
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend};
@@ -369,6 +370,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         tx_records.clone(),
         reclaimer,
         hints.clone(),
+        GcLimits::default(),
         Parallelism::default().gc,
         None,
         RetrySchedule::default(),
@@ -562,7 +564,7 @@ async fn wait_for_epoch(ctx: &Ctx) {
 async fn check_hints_and_scan_page(ctx: &Ctx) {
     let mut candidates = Vec::new();
     loop {
-        let (batch, more) = ctx.hints.drain();
+        let (batch, more) = ctx.hints.drain(ADMISSION_BATCH);
         candidates.extend(batch);
         if !more {
             break;
@@ -3934,8 +3936,8 @@ async fn reference_checks_follow_candidate_filtering() {
     record.status = TxCommitStatus::Pending;
     ctx.tx_records.set(&record).await.unwrap();
     store_entry(&ctx, b"k", writer_entry(b"k", &tx(3))).await;
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
     hooked.set_before({
         let path = ObjectPath::Transaction {
             db_prefix: DbPrefix::try_from("db").unwrap(),
@@ -4030,8 +4032,8 @@ async fn a_barrier_follows_the_status_read_that_it_serves() {
     record.status = TxCommitStatus::Pending;
     ctx.tx_records.set(&record).await.unwrap();
     store_entry(&ctx, b"k", writer_entry(b"k", &tx(23))).await;
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
     hooked.set_before({
         let path = ObjectPath::Transaction {
             db_prefix: DbPrefix::try_from("db").unwrap(),
@@ -4169,7 +4171,7 @@ async fn a_ready_hint_queue_does_not_starve_the_scan() {
         .unwrap();
     let reclaimed_with_ready_hints = Arc::new(AtomicBool::new(false));
     backend.set_before({
-        let counters = ctx.hints.counters.clone();
+        let counters = ctx.gc.counters.clone();
         let reclaimed_with_ready_hints = reclaimed_with_ready_hints.clone();
         move |op| {
             if matches!(op, BackendOp::DeleteIf { .. }) {
@@ -4200,29 +4202,6 @@ async fn a_ready_hint_queue_does_not_starve_the_scan() {
     assert!(is_gone(&ctx.tx_records, &id).await);
     assert!(reclaimed_with_ready_hints.load(Ordering::SeqCst));
     bg.shutdown().await;
-}
-
-#[test]
-fn hint_producers_share_capacity_and_keep_the_latest_reports() {
-    for capacity in [0, 1, 3] {
-        let hints = GcHints::new(GcLimits {
-            max_pending_hints: capacity,
-            max_hint_candidates: 0,
-            ..GcLimits::default()
-        });
-        let clone = hints.clone();
-        let ids: Vec<_> = (0..5).map(tx).collect();
-        hints.schedule_all(ids[..2].iter().cloned());
-        clone.schedule_all(ids[2..].iter().cloned());
-        let (reports, more) = hints.drain();
-        assert_eq!(reports, ids[ids.len() - capacity..]);
-        assert!(!more);
-        assert_eq!(
-            hints.counters.take().dropped_candidates,
-            (ids.len() - capacity) as u64
-        );
-        assert!(clone.drain().0.is_empty());
-    }
 }
 
 #[test]
@@ -4492,14 +4471,15 @@ async fn scans_slow_down_when_few_scan_checks_make_progress() {
 async fn concurrency_rises_above_the_read_only_limit_only_while_checks_write() {
     let ctx = new_ctx().await;
     // A large base rate keeps the write budget from limiting the checks.
-    let hints = GcHints::new(GcLimits {
+    let limits = GcLimits {
         base_write_rate: 1e9,
         ..GcLimits::default()
-    });
+    };
     let gc = Gc::new(
         ctx.tx_records.clone(),
         ctx.gc.reclaimer.clone(),
-        hints,
+        GcHints::default(),
+        limits,
         NonZeroUsize::new(64).unwrap(),
         None,
         RetrySchedule::default(),
@@ -4569,24 +4549,28 @@ async fn concurrency_rises_above_the_read_only_limit_only_while_checks_write() {
 async fn dropped_hints_keep_scans_fast() {
     for drop_hints in [false, true] {
         let ctx = new_ctx().await;
+        // Without capacity, the queue drops each report, as a full queue or a
+        // locked one does.
+        let hints = GcHints::new(0);
+        let gc = Gc::new(
+            ctx.tx_records.clone(),
+            ctx.gc.reclaimer.clone(),
+            hints.clone(),
+            GcLimits::default(),
+            Parallelism::default().gc,
+            None,
+            RetrySchedule::default(),
+            ctx.gc.cleanup.clone(),
+        );
         let bg = Arc::new(glassdb_concurr::Background::new());
-        ctx.gc.start(&bg);
+        gc.start(&bg);
         let mut next = 0u64;
         // The first scan starts after the pending timeout.
-        tokio::time::advance(ctx.gc.reclaimer.timing().pending_timeout()).await;
-        let before = ctx.gc.stats_and_reset().lists;
+        tokio::time::advance(gc.reclaimer.timing().pending_timeout()).await;
+        let before = gc.stats_and_reset().lists;
         for _ in 0..120 {
             if drop_hints {
-                // A zero-capacity producer drops each report, as a full queue
-                // or a locked one does.
-                let producer = GcHints {
-                    limits: GcLimits {
-                        max_pending_hints: 0,
-                        ..GcLimits::default()
-                    },
-                    ..ctx.hints.clone()
-                };
-                producer.schedule(TxId::with_priority(0, &next.to_be_bytes()));
+                hints.schedule(TxId::with_priority(0, &next.to_be_bytes()));
                 next += 1;
             }
             tokio::time::advance(Duration::from_secs(1)).await;
@@ -4594,7 +4578,10 @@ async fn dropped_hints_keep_scans_fast() {
                 rt::yield_now().await;
             }
         }
-        let lists = ctx.gc.stats_and_reset().lists + before;
+        let stats = gc.stats_and_reset();
+        assert_eq!(stats.dropped_candidates, next);
+        assert_eq!(gc.stats_and_reset().dropped_candidates, 0);
+        let lists = stats.lists + before;
         bg.shutdown().await;
 
         if drop_hints {

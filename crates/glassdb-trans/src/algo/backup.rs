@@ -2,7 +2,8 @@
 
 use glassdb_data::TxId;
 
-use crate::backup_marks::{BackupMarks, LeafMarker, MarkState};
+use crate::backup::LeafMarker;
+use crate::backup_marks::{BackupMarks, MarkState};
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;

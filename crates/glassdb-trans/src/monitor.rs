@@ -22,7 +22,7 @@ use hashlink::{LinkedHashMap, LinkedHashSet};
 use tokio::sync::oneshot;
 
 use crate::error::TransError;
-use crate::gc::GcHints;
+use crate::gc_hints::GcHints;
 use crate::retry_timing::RetryTiming;
 
 mod final_status;
@@ -3613,7 +3613,7 @@ mod tests {
             Arc::downgrade(&bg),
             retry,
             timing,
-            crate::gc::GcHints::default(),
+            crate::gc_hints::GcHints::default(),
         );
         (
             mon,
