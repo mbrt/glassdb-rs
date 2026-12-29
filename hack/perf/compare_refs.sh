@@ -27,7 +27,7 @@ for key in sys.argv[2:]:
 print(value)
 PY
 }
-# As in CI, a side that fails still gets a report, with a warning.
+# A side that fails still gets a report, with a warning. CI writes none.
 warnings=()
 for side in main pr; do
   if ! make bench PERFBENCH="$(field "$side" perfbench)" \

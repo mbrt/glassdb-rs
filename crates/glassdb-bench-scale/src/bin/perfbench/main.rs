@@ -14,6 +14,7 @@ mod time;
 
 // The experiments of the CI comparison use 15% to 30% less CPU than with the
 // allocator of the system. In virtual time, CPU time does not change a result.
+// In real time it does, so do not compare results of different allocators.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
