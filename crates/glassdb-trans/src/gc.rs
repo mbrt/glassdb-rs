@@ -349,7 +349,7 @@ impl Gc {
         retry: RetrySchedule,
         cleanup: InstantBodyCleanup,
     ) -> Self {
-        let counters = Arc::new(Counters::new(hints.dropped().clone()));
+        let counters = Arc::new(Counters::default());
         Self {
             tx_records,
             reclaimer: reclaimer.counting_into(counters.background_writes.clone()),
@@ -364,7 +364,15 @@ impl Gc {
     }
 
     pub(crate) fn stats_and_reset(&self) -> GcStats {
-        self.counters.take()
+        let mut stats = self.counters.take();
+        let dropped = self.hints.dropped();
+        // The maximum keeps concurrent snapshots from reporting a drop twice.
+        let reported = self
+            .counters
+            .reported_hint_drops
+            .fetch_max(dropped, Ordering::Relaxed);
+        stats.dropped_candidates += dropped.saturating_sub(reported);
+        stats
     }
 
     pub(crate) fn diagnostics(&self) -> GcDiagnostics {
@@ -472,7 +480,7 @@ impl Gc {
         let mut scheduler = Scheduler::new(&self);
         loop {
             let now = rt::Instant::now();
-            let local_work = scheduler.admit_candidates(&self.hints, now);
+            let local_work = scheduler.admit_candidates(now);
             scheduler.start_checks(&self, now);
             let deadline = scheduler.deadline(now);
             scheduler.start_listing(now);
@@ -538,6 +546,7 @@ struct Scheduler {
     retry_delay: Duration,
     counters: Arc<Counters>,
     budget: WriteBudget,
+    hints: GcHints,
     // The dropped hints at the last completed LIST.
     dropped_hints: u64,
     // The checks that completed in the current round of decisions, and those
@@ -578,15 +587,16 @@ impl Scheduler {
                 counters.full_gc_writes.clone(),
                 rt::Instant::now(),
             ),
-            dropped_hints: counters.dropped_hints.load(Ordering::Relaxed),
+            hints: gc.hints.clone(),
+            dropped_hints: gc.hints.dropped() + counters.dropped_hints.load(Ordering::Relaxed),
             round_checks: 0,
             round_writes: 0,
             counters,
         }
     }
 
-    fn admit_candidates(&mut self, hints: &GcHints, now: rt::Instant) -> bool {
-        let (reports, more_hints) = hints.drain(ADMISSION_BATCH);
+    fn admit_candidates(&mut self, now: rt::Instant) -> bool {
+        let (reports, more_hints) = self.hints.drain(ADMISSION_BATCH);
         for tid in reports {
             self.candidates.admit(tid, false, now);
         }
@@ -716,7 +726,8 @@ impl Scheduler {
                 // are dropped (ADR-078). Otherwise scans slow down when most of
                 // their checks find nothing to do, for example because other
                 // instances reclaim the same records first.
-                let dropped_hints = self.counters.dropped_hints.load(Ordering::Relaxed);
+                let dropped_hints =
+                    self.hints.dropped() + self.counters.dropped_hints.load(Ordering::Relaxed);
                 let useful = if dropped_hints > self.dropped_hints {
                     1.0
                 } else if self.scan_checks == 0 {
@@ -879,14 +890,15 @@ pub struct GcDiagnostics {
 
 #[derive(Default)]
 struct Counters {
-    // The hints that `GcHints` or GC dropped since GC started. A stats snapshot
-    // does not reset it, so the scan cadence can measure its own intervals.
-    dropped_hints: Arc<AtomicU64>,
-    // The hints of `dropped_hints` that the last stats snapshot reported.
-    reported_hints: AtomicU64,
-    dropped_scans: AtomicU64,
+    // The hints that the candidate limit dropped since GC started. Unlike
+    // `dropped_candidates`, a stats snapshot does not reset it, so the scan
+    // cadence can measure its own intervals.
+    dropped_hints: AtomicU64,
+    // The drops of `GcHints` that the last stats snapshot reported.
+    reported_hint_drops: AtomicU64,
     // The estimated writes of every full GC of this instance.
     full_gc_writes: Arc<AtomicU64>,
+    dropped_candidates: AtomicU64,
     failures: AtomicU64,
     progress: AtomicU64,
     lists: AtomicU64,
@@ -907,31 +919,18 @@ struct Counters {
 }
 
 impl Counters {
-    fn new(dropped_hints: Arc<AtomicU64>) -> Self {
-        Self {
-            dropped_hints,
-            ..Self::default()
-        }
-    }
-
     /// Counts a dropped candidate. Only a dropped hint is also scan demand: a
     /// dropped scan candidate is a record that the next scan pass finds again.
     fn drop_candidate(&self, from_scan: bool) {
-        let dropped = if from_scan {
-            &self.dropped_scans
-        } else {
-            &*self.dropped_hints
-        };
-        dropped.fetch_add(1, Ordering::Relaxed);
+        self.dropped_candidates.fetch_add(1, Ordering::Relaxed);
+        if !from_scan {
+            self.dropped_hints.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn take(&self) -> GcStats {
         GcStats {
-            dropped_candidates: {
-                let hints = self.dropped_hints.load(Ordering::Relaxed);
-                self.dropped_scans.swap(0, Ordering::Relaxed)
-                    + hints.saturating_sub(self.reported_hints.swap(hints, Ordering::Relaxed))
-            },
+            dropped_candidates: self.dropped_candidates.swap(0, Ordering::Relaxed),
             failures: self.failures.swap(0, Ordering::Relaxed),
             progress: self.progress.swap(0, Ordering::Relaxed),
             lists: self.lists.swap(0, Ordering::Relaxed),

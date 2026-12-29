@@ -4578,7 +4578,10 @@ async fn dropped_hints_keep_scans_fast() {
                 rt::yield_now().await;
             }
         }
-        let lists = gc.stats_and_reset().lists + before;
+        let stats = gc.stats_and_reset();
+        assert_eq!(stats.dropped_candidates, next);
+        assert_eq!(gc.stats_and_reset().dropped_candidates, 0);
+        let lists = stats.lists + before;
         bg.shutdown().await;
 
         if drop_hints {

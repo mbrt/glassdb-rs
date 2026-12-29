@@ -238,11 +238,14 @@ fn the_modules_of_glassdb_trans_have_no_import_cycle() {
     };
     let modules: BTreeSet<_> = sources.iter().map(module).collect();
     let mut imports = BTreeMap::new();
+    let mut unknown = Vec::new();
     for source in &sources {
         let from = module(source);
         for (line_number, line) in code_lines(source) {
             for to in crate_paths(line) {
-                if to != from && modules.contains(to) {
+                if !modules.contains(to) {
+                    unknown.push(format!("{}:{line_number}", source.path.display()));
+                } else if to != from {
                     imports
                         .entry((from.clone(), to.to_string()))
                         .or_insert_with(|| format!("{}:{line_number}", source.path.display()));
@@ -251,6 +254,11 @@ fn the_modules_of_glassdb_trans_have_no_import_cycle() {
         }
     }
     assert!(!imports.is_empty(), "the test found no import");
+    assert_no_violations(
+        unknown,
+        "each `crate::` path in glassdb-trans names one top-level module, so \
+         that this test sees each import",
+    );
     // An import is on no cycle if its module has no user, or if the imported
     // module imports nothing. Without these imports, only the cycles and the
     // paths between them stay.

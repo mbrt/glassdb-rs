@@ -75,9 +75,9 @@ impl GcHints {
         self.wake.notified().await;
     }
 
-    /// Returns the counter of the dropped reports, which only grows.
-    pub(crate) fn dropped(&self) -> &Arc<AtomicU64> {
-        &self.dropped
+    /// Returns how many reports this queue dropped since its creation.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     // Probe: the GC admits hints in the background, so the queue is the only
@@ -115,10 +115,7 @@ mod tests {
             let (reports, more) = hints.drain(ids.len());
             assert_eq!(reports, ids[ids.len() - capacity..]);
             assert!(!more);
-            assert_eq!(
-                hints.dropped().load(Ordering::Relaxed),
-                (ids.len() - capacity) as u64
-            );
+            assert_eq!(hints.dropped(), (ids.len() - capacity) as u64);
             assert!(clone.drain(ids.len()).0.is_empty());
         }
     }
