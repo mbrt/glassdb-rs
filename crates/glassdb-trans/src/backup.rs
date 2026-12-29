@@ -173,6 +173,27 @@ impl Backups {
     /// Gives the identities of a backup a final status: the instant identity
     /// `instant` that has none yet, and the copy identity `copy`. It also
     /// deletes the instant bodies.
+    ///
+    /// After a cancellation, a write of the backup can still land. The abort is
+    /// clean (`Aborted`, so GC can delete the record) because each late write
+    /// is harmless to the database:
+    ///
+    /// - A mark has no effect, because `copy` is final. GC keeps the record that
+    ///   shows this while the registry lists the backup (ADR-126).
+    /// - No object has a mark when the registry entry can land late. If GC
+    ///   already deleted the record, an instance that reads the entry wounds the
+    ///   identity one pending timeout after its first read. No other backup
+    ///   starts before that.
+    /// - No participant joins a list that opens late, because `copy` is final. A
+    ///   late close only stops participants.
+    /// - A late removal of replaced backups removes only backups that ended and
+    ///   whose marks were replaced.
+    /// - A pending record can land only after GC deleted the final one. It
+    ///   stays, but nothing depends on its status.
+    ///
+    /// The commit of the instant identity is an exception: if it is in flight,
+    /// the abort keeps its result. If it lands late, the marks still have no
+    /// effect. If it never lands, the record stays pending, and GC keeps it.
     async fn retire(&self, copy: &TxId, instant: Option<TxId>) {
         if let Some(instant) = instant {
             abort(&self.monitor, &instant).await;

@@ -1,10 +1,12 @@
 //! Backups and restores (ADR-122, ADR-126).
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use glassdb::backend::Backend;
 use glassdb::backend::memory::MemoryBackend;
+use glassdb::backend::middleware::{BackendOp, HookBackend};
+use glassdb::backend::{Backend, BackendError, Revision};
 use glassdb::{Collection, Database, Error, KeyScan, NodeSizePolicy, Parallelism, restore};
 
 fn small_nodes() -> NodeSizePolicy {
@@ -941,4 +943,389 @@ async fn a_backup_passes_a_leaf_that_a_merge_drained() {
         contents(&target.root_collection()).await,
         contents(&root).await
     );
+}
+
+/// A write that a backup sent to one of its two backends.
+enum SentWrite {
+    Replace(String, Vec<u8>, Revision),
+    Create(String, Vec<u8>),
+    Delete(String, Revision),
+}
+
+impl SentWrite {
+    /// Returns the write that `op` sends, or `None` for a read.
+    fn of(op: &BackendOp<'_>) -> Option<Self> {
+        match *op {
+            BackendOp::WriteIf {
+                path,
+                value,
+                expected,
+            } => Some(Self::Replace(path.into(), value.to_vec(), expected.clone())),
+            BackendOp::WriteIfNotExists { path, value } => {
+                Some(Self::Create(path.into(), value.to_vec()))
+            }
+            BackendOp::DeleteIf { path, expected } => {
+                Some(Self::Delete(path.into(), expected.clone()))
+            }
+            BackendOp::Read { .. } | BackendOp::ReadIfModified { .. } | BackendOp::List { .. } => {
+                None
+            }
+        }
+    }
+
+    fn path(&self) -> &str {
+        let (Self::Replace(path, ..) | Self::Create(path, _) | Self::Delete(path, _)) = self;
+        path
+    }
+
+    /// Returns what the write changes, for the coverage of the test.
+    fn target(&self) -> &'static str {
+        let create = matches!(self, Self::Create(..));
+        match self.path() {
+            path if !path.starts_with("db/") => "destination",
+            "db/_b" => "registry",
+            path if path.starts_with("db/_t/") && create => "new record",
+            path if path.starts_with("db/_t/") => "record",
+            path if path.ends_with("/_r") || path.contains("/_n/") => "leaf mark",
+            path if path.starts_with("db/_v/") => "instant body",
+            _ => "collection mark",
+        }
+    }
+
+    /// Lets the write reach `backend`. Returns whether it changed an object.
+    async fn land(&self, backend: &Arc<dyn Backend>) -> bool {
+        let result = match self {
+            Self::Replace(path, value, expected) => backend
+                .write_if(path, value.clone(), expected)
+                .await
+                .map(drop),
+            Self::Create(path, value) => backend
+                .write_if_not_exists(path, value.clone())
+                .await
+                .map(drop),
+            Self::Delete(path, expected) => backend.delete_if(path, expected).await,
+        };
+        match result {
+            Ok(()) => true,
+            Err(BackendError::Precondition | BackendError::NotFound) => false,
+            Err(error) => panic!("the write failed: {error:?}"),
+        }
+    }
+}
+
+/// When the write that was in flight at the cancellation reaches the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Landing {
+    /// Before the cancellation, but the backup does not see the answer.
+    BeforeCancel,
+    /// After the identities of the backup ended.
+    AfterCleanup,
+    /// After later writes and a GC.
+    AfterGc,
+    /// After the next backup and another GC.
+    AfterNextBackup,
+    /// Not at all.
+    Never,
+}
+
+/// The time in which a backup can start after a registry entry without a
+/// record landed late: one pending timeout, and time to retry.
+const AFTER_LATE_ENTRY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A database with one complete backup, whose instance `backup` then cancels
+/// another one.
+struct Cancelled {
+    store: Arc<dyn Backend>,
+    hooks: Arc<HookBackend>,
+    backup: Database,
+    writer: Database,
+    child: Collection,
+    /// The records that the cancelled backup created.
+    records: Arc<Mutex<Vec<String>>>,
+    /// Makes the values and the backup names of each check different.
+    round: u8,
+}
+
+impl Cancelled {
+    async fn new() -> Self {
+        let store: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let writer = open(store.clone()).await;
+        fill(&writer).await;
+        let child = writer.root_collection().create_collection(b"child").await;
+        let child = child.unwrap();
+        child.write(b"key", b"v").await.unwrap();
+        writer.backup(store.clone(), "first").await.unwrap();
+        let hooks = HookBackend::new(store.clone());
+        let backup = open(Arc::new(hooks.clone())).await;
+        Self {
+            store,
+            hooks,
+            backup,
+            writer,
+            child,
+            records: Arc::default(),
+            round: 0,
+        }
+    }
+
+    /// Cancels a backup at its write number `stage`, counted from 0, and
+    /// returns this write, which did not reach the store. Returns `None` if the
+    /// backup sends fewer writes, so that it completes.
+    async fn cancel_at(&self, stage: usize, landing: Landing) -> Option<SentWrite> {
+        let (sent, mut held) = tokio::sync::mpsc::unbounded_channel();
+        let count = Mutex::new(0);
+        let records = self.records.clone();
+        self.hooks.set_before(move |op| {
+            let mut hold = false;
+            if let Some(write) = SentWrite::of(op) {
+                let mut count = count.lock().unwrap();
+                hold = *count == stage;
+                if write.target() == "new record" {
+                    records.lock().unwrap().push(op.path().to_string());
+                }
+                *count += 1;
+                if hold {
+                    sent.send(write).unwrap();
+                }
+            }
+            Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        });
+        // The backup goes to the same store, so the hook also sees the writes
+        // to the destination.
+        let write = tokio::select! {
+            result = self.backup.backup(self.hooks.clone(), "cancelled") => {
+                result.unwrap();
+                None
+            }
+            write = held.recv() => {
+                let write = write.unwrap();
+                if landing == Landing::BeforeCancel {
+                    assert!(write.land(&self.store).await);
+                }
+                Some(write)
+            }
+        };
+        self.hooks.clear_before();
+        // Let the waited background work end the identities.
+        tokio::time::sleep(SOON).await;
+        write
+    }
+
+    /// Asserts that no write waits for the cancelled backup: a transaction,
+    /// single writes, and the create and the drop of a collection. Also asserts
+    /// that no write is lost.
+    async fn assert_writes_continue(&mut self) {
+        self.round += 1;
+        let value = [self.round];
+        let root = &self.writer.root_collection();
+        tokio::time::timeout(SOON, async {
+            rewrite_all(&self.writer).await.unwrap();
+            for i in (0..FILLED).step_by(2) {
+                let key = format!("k{i:02}");
+                root.write(key.as_bytes(), &value).await.unwrap();
+            }
+            self.child.write(b"key", &value).await.unwrap();
+            let temporary = root.create_collection(&value).await.unwrap();
+            temporary.write(b"key", &value).await.unwrap();
+            temporary.drop_collection().await.unwrap();
+        })
+        .await
+        .expect("a write waits for a cancelled backup");
+        let expected: Vec<_> = (0..FILLED)
+            .map(|i| {
+                let value = if i % 2 == 0 { &value } else { b"w" };
+                (format!("k{i:02}").into_bytes(), value.to_vec())
+            })
+            .collect();
+        assert_eq!(contents(root).await, expected);
+        let child = contents(&self.child).await;
+        assert_eq!(child, [(b"key".to_vec(), value.to_vec())]);
+    }
+
+    /// Asserts that a backup of another instance completes in `limit`, and that
+    /// it has the state of the database.
+    async fn assert_backup(&mut self, limit: std::time::Duration) {
+        self.round += 1;
+        let name = format!("b{}", self.round);
+        let other = open(self.store.clone()).await;
+        tokio::time::timeout(limit, async {
+            // Unavailable: another backup is in progress.
+            while let Err(error) = other.backup(self.store.clone(), &name).await {
+                assert!(matches!(error, Error::Unavailable(_)), "{error:?}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("a backup waits for a cancelled backup");
+        other.shutdown().await;
+        assert_eq!(
+            self.restored(&name).await.unwrap(),
+            self.state(&self.writer).await
+        );
+    }
+
+    /// Returns the keys and values of the root collection and of `child`.
+    async fn state(&self, db: &Database) -> [Vec<(Vec<u8>, Vec<u8>)>; 2] {
+        let root = db.root_collection();
+        let child = root.open_collection(b"child").await.unwrap();
+        [contents(&root).await, contents(&child).await]
+    }
+
+    /// Returns the state in the backup `name`.
+    async fn restored(&self, name: &str) -> Result<[Vec<(Vec<u8>, Vec<u8>)>; 2], Error> {
+        let target = open(Arc::new(MemoryBackend::new())).await;
+        restore(&target, self.store.clone(), name).await?;
+        Ok(self.state(&target).await)
+    }
+
+    /// Asserts that GC deleted the records of the cancelled backup.
+    async fn assert_records_deleted(&self) {
+        let left = objects(&self.store, "db/_t/").await;
+        let records = self.records.lock().unwrap();
+        assert!(!records.is_empty(), "the backup created no record");
+        assert!(
+            records.iter().all(|record| !left.contains(record)),
+            "GC kept a record of the cancelled backup"
+        );
+    }
+
+    /// Runs a full GC past the retention of the final records.
+    async fn collect_garbage(&self) {
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        let parallelism = NonZeroUsize::new(4).unwrap();
+        self.writer.collect_garbage(parallelism).await.unwrap();
+    }
+}
+
+/// Cancels a backup at each of its writes. The write in flight reaches the
+/// store at `landing`. Later writes and backups must not notice it, GC must
+/// delete the records of the cancelled backup, and the cancelled backup must
+/// not restore to a partial state. `lands` names the targets for which at
+/// least one late write must change an object, so that the test covers them.
+///
+/// The cancelled backup has one instant attempt, no backup participant, and no
+/// instant body.
+async fn cancel_at_each_write(landing: Landing, lands: &[&str]) {
+    let mut landed = BTreeSet::new();
+    for stage in 0.. {
+        let mut db = Cancelled::new().await;
+        let state = db.state(&db.writer).await;
+        let Some(late) = db.cancel_at(stage, landing).await else {
+            assert_eq!(db.restored("cancelled").await.unwrap(), state);
+            break;
+        };
+        if matches!(landing, Landing::AfterGc | Landing::AfterNextBackup) {
+            // The other leaves stay as they are, so a late mark can land there.
+            db.writer
+                .root_collection()
+                .write(b"k00", b"x")
+                .await
+                .unwrap();
+            db.collect_garbage().await;
+        }
+        if landing == Landing::AfterNextBackup {
+            db.assert_backup(SOON).await;
+            db.collect_garbage().await;
+        }
+        let changed = match landing {
+            Landing::BeforeCancel => true,
+            Landing::Never => false,
+            _ => late.land(&db.store).await,
+        };
+        if changed {
+            landed.insert(late.target());
+        }
+
+        db.assert_writes_continue().await;
+        // The first write of the registry adds the entry of the backup, before
+        // the instant identity exists. An entry whose record GC already deleted
+        // looks like the entry of a backup that just started.
+        let first_record = db.records.lock().unwrap().len() == 1;
+        let entry_without_record =
+            changed && landing == Landing::AfterGc && late.target() == "registry" && first_record;
+        let limit = if entry_without_record {
+            AFTER_LATE_ENTRY
+        } else {
+            SOON
+        };
+        db.assert_backup(limit).await;
+        db.assert_writes_continue().await;
+        if let Ok(restored) = db.restored("cancelled").await {
+            assert_eq!(restored, state);
+        }
+
+        db.collect_garbage().await;
+        // A record that is created again after GC deleted it stays. The late
+        // write creates it, or a reader does, to wound an entry without one.
+        let created_late =
+            changed && landing != Landing::BeforeCancel && late.target() == "new record";
+        // The abort keeps the result of a commit in flight, so the record stays
+        // pending if the commit never lands. The backup creates the record of the
+        // instant identity last.
+        let commit_lost = landing == Landing::Never
+            && late.target() == "record"
+            && db.records.lock().unwrap().last().unwrap() == late.path();
+        if !(created_late || entry_without_record || commit_lost) {
+            db.assert_records_deleted().await;
+        }
+    }
+    for target in lands {
+        assert!(landed.contains(target), "no late {target}: {landed:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backup_can_be_cancelled_after_each_write() {
+    let all = [
+        "new record",
+        "registry",
+        "collection mark",
+        "leaf mark",
+        "record",
+        "destination",
+    ];
+    cancel_at_each_write(Landing::BeforeCancel, &all).await;
+}
+
+// A cancelled backup ends its identities while a write can still land. The
+// next four tests check that such a write is harmless.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_lands_after_a_cancelled_backup_ended_is_harmless() {
+    let lands = [
+        "registry",
+        "collection mark",
+        "leaf mark",
+        "record",
+        "destination",
+    ];
+    cancel_at_each_write(Landing::AfterCleanup, &lands).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_of_a_cancelled_backup_that_lands_after_a_gc_is_harmless() {
+    let lands = [
+        "new record",
+        "registry",
+        "collection mark",
+        "leaf mark",
+        "record",
+        "destination",
+    ];
+    cancel_at_each_write(Landing::AfterGc, &lands).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_of_a_cancelled_backup_that_lands_after_the_next_backup_is_harmless() {
+    let lands = ["new record", "record", "destination"];
+    cancel_at_each_write(Landing::AfterNextBackup, &lands).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_of_a_cancelled_backup_that_never_lands_is_harmless() {
+    cancel_at_each_write(Landing::Never, &[]).await;
 }
