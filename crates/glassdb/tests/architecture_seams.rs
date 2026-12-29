@@ -205,6 +205,15 @@ fn gc_scheduling_does_not_use_what_it_must_not_know() {
 }
 
 #[test]
+fn a_backup_copy_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names(
+        "InstantCopy",
+        &["crates/glassdb-trans/src/backup/copy.rs"],
+        &["Locker", "LeafMarker", "BackupMarks", "ListedBackups"],
+    );
+}
+
+#[test]
 fn only_listed_backups_uses_the_backup_registry() {
     const USERS: &[&str] = &[
         "crates/glassdb-trans/src/backup/listed.rs",
