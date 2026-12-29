@@ -193,7 +193,8 @@ edges.
 
 The central split is between policy, which decides what must happen, and
 mechanism, which does it. The table gives each component's job and what it must
-not depend on. These limits keep a change to one policy from spreading.
+not depend on. These limits keep a change to one policy from spreading. The
+top-level modules of `glassdb-trans` have no import cycle.
 
 | Component | Decides | Must not know |
 | --- | --- | --- |
