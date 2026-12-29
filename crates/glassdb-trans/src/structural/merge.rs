@@ -14,8 +14,9 @@ use glassdb_storage::{
     NodeSizePolicy, NodeStore, Requirement, StorageError, Timeline, TreeRouter,
 };
 
-use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
+use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
+use crate::listed_backups::MarkIds;
 use crate::monitor::Monitor;
 
 use super::change::{Applied, ParentRoute, Prepared};

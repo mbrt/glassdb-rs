@@ -1,0 +1,243 @@
+//! How a backup takes its instant: it marks each object, stops the backup
+//! participants, and commits the instant identity (ADR-126, ADR-132).
+
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use glassdb_concurr::{map_all_bounded, probe, rt};
+use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
+use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
+use glassdb_storage::{NodeStore, Requirement, Timeline};
+
+use super::abort;
+use super::record_marker::RecordMarker;
+use crate::backup_marks::LeafMarker;
+use crate::error::TransError;
+use crate::listed_backups::{MarkIds, RunningBackup};
+use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
+
+/// The backup instants that a backup tries before it fails, when the lease of
+/// its instant identity expires before the commit, or when a participant does
+/// not acknowledge its wound.
+const INSTANT_ATTEMPTS: u32 = 3;
+
+/// The time between two checks for the acknowledgement of a participant. It is
+/// about one round trip to an object store.
+const ACKNOWLEDGEMENT_POLL: Duration = Duration::from_millis(50);
+
+/// Takes backup instants of one database.
+#[derive(Clone)]
+pub(super) struct BackupInstants {
+    pub(super) db_prefix: DbPrefix,
+    pub(super) nodes: NodeStore,
+    pub(super) record_marker: RecordMarker,
+    pub(super) leaf_marker: LeafMarker,
+    pub(super) tx_records: TxRecordStore,
+    pub(super) monitor: Monitor,
+    pub(super) timeline: Timeline,
+    pub(super) parallelism: NonZeroUsize,
+}
+
+impl BackupInstants {
+    /// Takes the instant of `backup`. Returns the identities of the marks and
+    /// the time from the first mark to the instant. `slot` holds the instant
+    /// identity while it has no final status, so that the caller can end it
+    /// after a cancellation.
+    pub(super) async fn take(
+        &self,
+        backup: &RunningBackup,
+        slot: &Mutex<Option<TxId>>,
+    ) -> Result<(MarkIds, Duration), TransError> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            // The last attempt has no participants, so an instance that stops
+            // cannot make it fail (ADR-132).
+            let participants = attempts < INSTANT_ATTEMPTS;
+            match self.try_take(backup, slot, participants).await {
+                // The lease of the instant identity expired, for example in an
+                // outage, or a participant did not acknowledge its wound. The
+                // marks of that identity have no effect, so the backup marks
+                // again with a new identity. Each new mark is a CAS, which
+                // fences the direct commits of the old participants.
+                Err(TransError::Wounded) if attempts < INSTANT_ATTEMPTS => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Marks each object and commits a new instant identity: the backup
+    /// instant. Returns the identities of the marks and the time from the
+    /// first mark to the instant. `slot` holds the instant identity while it
+    /// has no final status. `participants` tells whether other instances can
+    /// join as backup participants, so that their direct commits stay direct.
+    async fn try_take(
+        &self,
+        backup: &RunningBackup,
+        slot: &Mutex<Option<TxId>>,
+        participants: bool,
+    ) -> Result<(MarkIds, Duration), TransError> {
+        let instant = TxId::new_at(rt::WallTime::now());
+        *slot.lock().unwrap() = Some(instant);
+        let ids = MarkIds {
+            instant,
+            copy: *backup.copy(),
+        };
+        // The record names the copy identity, so GC keeps it while marks can
+        // name it, and writers can read its status.
+        let recovery = TxRecoveryManifest {
+            backup_copy: Some(ids.copy),
+            ..TxRecoveryManifest::default()
+        };
+        self.monitor.begin_persisted_tx(&instant, recovery).await?;
+        self.monitor.start_refresh_tx(&instant);
+        let first_mark = rt::Instant::now();
+        let ready = async {
+            if participants {
+                backup.open(instant).await?;
+            }
+            self.mark_all(&ids).await?;
+            if participants {
+                self.stop_participants(backup).await?;
+            }
+            Ok(())
+        };
+        if let Err(error) = ready.await {
+            abort(&self.monitor, &instant).await;
+            *slot.lock().unwrap() = None;
+            return Err(error);
+        }
+        let _commit = probe::time!("backup.commit");
+        let committed = self.monitor.finish_persisted_tx(&instant).await;
+        if committed.is_err() {
+            abort(&self.monitor, &instant).await;
+        }
+        *slot.lock().unwrap() = None;
+        match committed? {
+            TxFinalStatus::Committed => {
+                backup.forget_replaced().await;
+                Ok((ids, first_mark.elapsed()))
+            }
+            TxFinalStatus::Aborted => Err(TransError::Wounded),
+        }
+    }
+
+    /// Lets no further participant join `backup`, wounds each one that joined,
+    /// and waits until all of them acknowledge. After that, no direct commit
+    /// from before the instant is in flight (ADR-132). Returns
+    /// [`TransError::Wounded`] if one does not acknowledge in time.
+    async fn stop_participants(&self, backup: &RunningBackup) -> Result<(), TransError> {
+        let _stop = probe::time!("backup.participants");
+        let participants = backup.close().await?;
+        map_all_bounded(participants, self.parallelism, |participant| async move {
+            self.stop_participant(&participant).await
+        })
+        .await
+        .into_iter()
+        .collect()
+    }
+
+    /// Wounds `participant` and waits until it acknowledges, for at most one
+    /// pending timeout: a longer silence is the same as an expired lease.
+    async fn stop_participant(&self, participant: &TxId) -> Result<(), TransError> {
+        let started = rt::Instant::now();
+        let timeout = self.monitor.protocol_timing().pending_timeout();
+        // Every direct commit on a marked leaf waits for this answer, so the
+        // interval does not grow.
+        let poll = ACKNOWLEDGEMENT_POLL.min(timeout / 8);
+        loop {
+            // A wound of a wounded identity changes nothing. A transient error
+            // uses only a part of the time.
+            let status = match self.monitor.preempt_tx(participant).await {
+                Ok(_) => {
+                    let read = self.tx_records.commit_status_at(participant, self.fresh());
+                    read.await.ok().and_then(|status| status.status())
+                }
+                Err(_) => None,
+            };
+            // Only the owner writes this status, after its last CAS (ADR-059).
+            if status == Some(TxCommitStatus::Aborted) {
+                return Ok(());
+            }
+            if started.elapsed() >= timeout {
+                tracing::debug!(
+                    target: "glassdb::backup",
+                    %participant,
+                    "a backup participant did not acknowledge"
+                );
+                return Err(TransError::Wounded);
+            }
+            rt::sleep(poll).await;
+        }
+    }
+
+    /// Puts the marks of `ids` on each collection record, parents first, and
+    /// then on each leaf.
+    async fn mark_all(&self, ids: &MarkIds) -> Result<(), TransError> {
+        let records = probe::time!("backup.records");
+        let collections = self.mark_records(ids).await?;
+        drop(records);
+        let _leaves = probe::time!("backup.leaves");
+        let mut paths = Vec::new();
+        for collection in &collections {
+            paths.push(ObjectPath::tree_node(collection, None));
+            // Proof: publication and lifecycle (created before seen, nodes
+            // outlive links). A node that the listing does not show is new:
+            // the mark of the node that links it finds it.
+            for node in self.nodes.list_node_ids(collection).await? {
+                paths.push(ObjectPath::tree_node(collection, Some(&node)));
+            }
+        }
+        let mut seen: BTreeSet<ObjectPath> = paths.iter().cloned().collect();
+        // A split that the listing does not show links its new node from a
+        // node that the listing shows, or from another new node.
+        while !paths.is_empty() {
+            let linked = map_all_bounded(paths, self.parallelism, |path| async move {
+                let _leaf = probe::time!("backup.leaf");
+                self.leaf_marker.mark_node(&path, ids).await
+            })
+            .await;
+            paths = Vec::new();
+            for linked in linked {
+                for path in linked? {
+                    if seen.insert(path.clone()) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the record of each collection, one level of the hierarchy at a
+    /// time, parents first. Returns the collections.
+    async fn mark_records(&self, ids: &MarkIds) -> Result<Vec<CollectionAddress>, TransError> {
+        let root = CollectionAddress::from_db_prefix(self.db_prefix.clone(), CollectionId::root());
+        let mut level = vec![root];
+        let mut collections = Vec::new();
+        while !level.is_empty() {
+            let children = map_all_bounded(level.clone(), self.parallelism, |address| async move {
+                self.record_marker.mark(&address, ids).await
+            })
+            .await;
+            let mut next = Vec::new();
+            for children in children {
+                next.extend(
+                    children?.into_iter().map(|child| {
+                        CollectionAddress::from_db_prefix(self.db_prefix.clone(), child)
+                    }),
+                );
+            }
+            collections.extend(level);
+            level = next;
+        }
+        Ok(collections)
+    }
+
+    fn fresh(&self) -> Requirement {
+        // Barrier: fresh state (an acknowledgement of a participant).
+        Requirement::after(self.timeline.currentness_barrier())
+    }
+}

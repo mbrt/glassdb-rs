@@ -11,7 +11,7 @@ use glassdb_storage::{
 
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
-use crate::backup_marks::{KnownSide, MarkIds, MarkState};
+use crate::backup_marks::{KnownSide, MarkState};
 use crate::backup_participants::{BackupParticipants, DirectPermit};
 use crate::error::TransError;
 use crate::gc::GcHints;
@@ -20,6 +20,7 @@ use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ReloadCause,
     ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
+use crate::listed_backups::MarkIds;
 use crate::node_locking::{GateAcquisition, NodeLockReconciler, leaf_collection};
 use crate::structural::StructuralHintSink;
 

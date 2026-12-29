@@ -14,10 +14,11 @@ use glassdb_storage::{
     Observation, Requirement, StorageError, Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, KnownSide, MarkIds};
+use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::HolderWait;
+use crate::listed_backups::MarkIds;
 use crate::monitor::{Monitor, TxFinalStatus};
 use crate::tlocker::{LockAdmission, WaitReporter};
 

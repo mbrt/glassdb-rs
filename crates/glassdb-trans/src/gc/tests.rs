@@ -335,30 +335,8 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
     );
     // The monitor reports wounds to the same hints that this GC drains.
     let hints = foundation.gc_hints.clone();
-    let registry = foundation.backup_registry.clone();
-    let backups = Backups::new(
-        DbPrefix::try_from("db").unwrap(),
-        records.clone(),
-        nodes.clone(),
-        tx_records.clone(),
-        registry.clone(),
-        foundation.instant_bodies.clone(),
-        foundation.marks.clone(),
-        crate::backup_marks::LeafMarker::new(
-            nodes.clone(),
-            coord.clone(),
-            foundation.marks.clone(),
-            mon.clone(),
-            timeline.clone(),
-            RetrySchedule::default(),
-        ),
-        locker.clone(),
-        mon.clone(),
-        timeline.clone(),
-        RetrySchedule::default(),
-        std::num::NonZeroUsize::MIN,
-        std::sync::Weak::new(),
-    );
+    let registry = BackupRegistryStore::new(foundation.objects.clone());
+    let backups = foundation.listed_backups.clone();
     let topology = TopologyMembership::new(
         records.clone(),
         mon.clone(),
@@ -394,7 +372,13 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         Parallelism::default().gc,
         None,
         RetrySchedule::default(),
-        backups,
+        crate::backup::InstantBodyCleanup::new(
+            DbPrefix::try_from("db").unwrap(),
+            glassdb_storage::InstantBodyStore::new(foundation.objects.clone()),
+            backups,
+            timeline.clone(),
+            NonZeroUsize::MIN,
+        ),
     );
     Ctx {
         gc,
@@ -4519,7 +4503,7 @@ async fn concurrency_rises_above_the_read_only_limit_only_while_checks_write() {
         NonZeroUsize::new(64).unwrap(),
         None,
         RetrySchedule::default(),
-        ctx.gc.backups.clone(),
+        ctx.gc.cleanup.clone(),
     );
     let mut scheduler = Scheduler::new(&gc);
     // Aborted records past their retention period are deleted, which is a

@@ -17,6 +17,7 @@ mod holder_wait;
 mod key_resolver;
 mod key_state_resolver;
 mod leaf_coord;
+mod listed_backups;
 mod monitor;
 mod node_locking;
 mod parallelism;

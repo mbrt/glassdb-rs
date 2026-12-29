@@ -16,12 +16,11 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use glassdb_concurr::{RetrySchedule, probe, rt};
-use glassdb_data::{CollectionAddress, DbPrefix, InstantObject, ObjectPath, TxId};
+use glassdb_data::{CollectionAddress, InstantObject, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    BackupMark, BackupRegistry, BackupRegistryStore, CollectionRecord, InstantBody,
-    InstantBodyStore, LeafObservation, Node, NodeLocks, NodeStore, Requirement, StorageError,
-    Timeline,
+    BackupMark, CollectionRecord, InstantBody, InstantBodyStore, LeafObservation, Node, NodeLocks,
+    NodeStore, Requirement, StorageError, Timeline,
 };
 
 use crate::error::TransError;
@@ -29,23 +28,8 @@ use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
     StageAdmission, StagedLeaf, Step,
 };
+use crate::listed_backups::{ListedBackups, MarkIds};
 use crate::monitor::Monitor;
-
-/// The identities that a mark names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct MarkIds {
-    pub(crate) instant: TxId,
-    pub(crate) copy: TxId,
-}
-
-impl MarkIds {
-    pub(crate) fn of(mark: &BackupMark) -> Self {
-        Self {
-            instant: *mark.instant(),
-            copy: *mark.copy(),
-        }
-    }
-}
 
 /// What this database instance knows of a mark, without backend I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,25 +68,15 @@ impl KnownSide {
 pub(crate) struct BackupMarks {
     monitor: Monitor,
     bodies: InstantBodyStore,
-    registry: BackupRegistryStore,
-    db_prefix: DbPrefix,
-    timeline: Timeline,
+    backups: ListedBackups,
 }
 
 impl BackupMarks {
-    pub(crate) fn new(
-        monitor: Monitor,
-        bodies: InstantBodyStore,
-        registry: BackupRegistryStore,
-        db_prefix: DbPrefix,
-        timeline: Timeline,
-    ) -> Self {
+    pub(crate) fn new(monitor: Monitor, bodies: InstantBodyStore, backups: ListedBackups) -> Self {
         Self {
             monitor,
             bodies,
-            registry,
-            db_prefix,
-            timeline,
+            backups,
         }
     }
 
@@ -146,47 +120,7 @@ impl BackupMarks {
         if self.monitor.known_final_status(&ids.copy).is_some() {
             return Ok(false);
         }
-        self.listed(&ids.copy).await
-    }
-
-    /// Reports whether a mark can name an identity of the backup of the copy
-    /// identity `copy`: the registry lists the backup from before its first
-    /// mark until the instant of a later backup replaces its marks.
-    pub(crate) async fn listed(&self, copy: &TxId) -> Result<bool, TransError> {
-        Ok(self.read_registry().await?.lists(copy))
-    }
-
-    /// Reports whether a backup participant can join the instant identity of
-    /// `ids` (ADR-132).
-    pub(crate) async fn accepts_participants(&self, ids: &MarkIds) -> Result<bool, TransError> {
-        Ok(self.read_registry().await?.is_open(&ids.copy, &ids.instant))
-    }
-
-    /// Adds the backup participant `participant` to the instant identity of
-    /// `ids`. Returns `false` if the backup accepts no participant for it. The
-    /// participant can be listed after an error.
-    pub(crate) async fn add_participant(
-        &self,
-        ids: &MarkIds,
-        participant: TxId,
-    ) -> Result<bool, TransError> {
-        let registry = self
-            .registry
-            .change(&self.db_prefix, |registry| {
-                registry.join(&ids.copy, &ids.instant, participant)
-            })
-            .await?;
-        Ok(registry.is_open(&ids.copy, &ids.instant))
-    }
-
-    async fn read_registry(&self) -> Result<BackupRegistry, TransError> {
-        // Barrier: fresh state. The registry lists a backup before its first
-        // mark, and a stale state can miss the entry.
-        let requirement = Requirement::after(self.timeline.currentness_barrier());
-        // The box hides the type of the registry read. Without it, the futures
-        // of a commit nest too deep for the compiler to prove that they are
-        // `Send`.
-        Ok(futures::FutureExt::boxed(self.registry.read(&self.db_prefix, requirement)).await?)
+        self.backups.lists(&ids.copy).await
     }
 
     /// Returns the state of the mark `ids`. It reads at a fresh barrier the
@@ -292,9 +226,7 @@ pub(crate) fn marks_fixture(
     BackupMarks::new(
         monitor.clone(),
         InstantBodyStore::new(objects.clone()),
-        BackupRegistryStore::new(objects.clone()),
-        DbPrefix::try_from("db").unwrap(),
-        timeline.clone(),
+        crate::listed_backups::listed_fixture(monitor, objects, timeline),
     )
 }
 
@@ -759,13 +691,7 @@ mod tests {
             ProtocolTiming::default(),
             GcHints::default(),
         );
-        let marks = BackupMarks::new(
-            monitor,
-            InstantBodyStore::new(objects),
-            registry.clone(),
-            DbPrefix::try_from("db").unwrap(),
-            timeline,
-        );
+        let marks = marks_fixture(&monitor, &objects, &timeline);
         Ctx {
             marks,
             tx_records,
