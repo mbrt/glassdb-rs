@@ -333,6 +333,10 @@ impl TxIdentities {
     }
 }
 
+/// The locks of a transaction whose commit point landed. Only
+/// [`TxPass::commit`] makes one, so a write-back cannot come before the commit.
+pub(super) struct CommittedLocks(HeldLocks);
+
 /// One open commit or validation pass of an identity. Its owner operation
 /// covers every write of the pass, so an abort is acknowledged only when none
 /// of them can still land.
@@ -373,12 +377,13 @@ impl TxPass<'_> {
     }
 
     /// Commits the transaction, which holds `held`. This is the commit point:
-    /// create-or-flip the transaction record to committed.
-    pub(super) async fn commit(&mut self, held: &HeldLocks) -> Result<(), TransError> {
-        match self.identities.write_record(self.tx, held).await {
+    /// create-or-flip the transaction record to committed. Returns the locks
+    /// that [`Self::write_back`] can now release.
+    pub(super) async fn commit(&mut self, held: HeldLocks) -> Result<CommittedLocks, TransError> {
+        match self.identities.write_record(self.tx, &held).await {
             Ok(()) => {
                 self.tx.mark_committed();
-                Ok(())
+                Ok(CommittedLocks(held))
             }
             // An abort-side final status won between locking and commit.
             Err(TransError::AlreadyFinalized) => Err(TransError::Wounded),
@@ -389,7 +394,7 @@ impl TxPass<'_> {
     /// Writes back the committed transaction, releases its locks, and deletes the
     /// collections that it no longer needs. It is best effort: a failure only
     /// delays the work, and never changes the result of the commit.
-    pub(super) async fn write_back(&self, held: HeldLocks) {
+    pub(super) async fn write_back(&self, CommittedLocks(held): CommittedLocks) {
         // Best effort from cache. A stale result can skip a directory, and GC
         // writes back the remaining directories under its own bound.
         if let Err(error) = self

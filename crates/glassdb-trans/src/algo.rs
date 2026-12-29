@@ -441,8 +441,8 @@ impl Algo {
             .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
 
-        pass.commit(&held).await?;
-        pass.write_back(held).await;
+        let committed = pass.commit(held).await?;
+        pass.write_back(committed).await;
         Ok(PassOutcome::Complete)
     }
 
