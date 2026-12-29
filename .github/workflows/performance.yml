@@ -3,25 +3,52 @@ name: Performance comparison
 on:
   pull_request:
     branches: [main]
+  # Only one build runs, to save the cache for the pull requests. A cache that a
+  # pull request saves is not visible to other pull requests.
+  push:
+    branches: [main]
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
-  group: performance-${{ github.event.pull_request.number }}
+  group: performance-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  PERF_RESULTS: target/performance/results/ci
 
 jobs:
-  compare:
-    name: Compare to main
+  test:
+    name: Test benchmarks and tools
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 135
-    env:
-      PERF_RESULTS: ${{ github.workspace }}/target/performance/results/ci
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v6
+
+    - name: Test benchmarks and tools
+      run: make test-bench
+
+  # Build and measure each side in its own job. The runs use virtual time, so
+  # the host does not change their results.
+  side:
+    name: Measure ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      pull-requests: read
+    strategy:
+      matrix:
+        side: ${{ fromJSON(github.event_name == 'push' && '["pr"]' || '["main", "pr"]') }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -31,29 +58,25 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
 
     - uses: Swatinem/rust-cache@v2
+      id: cache
       with:
-        workspaces: |
-          . -> target/performance/main
-          . -> target/performance/pr
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@v6
-
-    - name: Test benchmarks and tools
-      run: make test-bench
+        workspaces: . -> target/performance/build
+        shared-key: performance
+        save-if: ${{ github.event_name == 'push' }}
 
     - name: Build harness
-      id: build
+      if: github.event_name == 'pull_request' || steps.cache.outputs.cache-hit != 'true'
       env:
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        SIDE: ${{ matrix.side }}
       # Compare the PR head to its fork point, not to the moving tip of main or
       # to the synthetic merge commit that is checked out, so that unrelated
       # changes on main do not count as changes of the PR.
       run: |
         MERGE_BASE=$(git merge-base "$HEAD_SHA" "$BASE_SHA")
         python3 hack/ci/perf_compare.py --base "$MERGE_BASE" \
-          --candidate "$HEAD_SHA" --output "$PERF_RESULTS"
+          --candidate "$HEAD_SHA" --side "$SIDE" --output "$PERF_RESULTS"
 
     # A PR that changes performance, or that asks for it, also compares the
     # experiments with the tag ci/extended. The labels come from the API, not
@@ -61,6 +84,7 @@ jobs:
     # label starts no run, because a skipped run would replace the result of
     # the last comparison on the PR.
     - name: Select experiments
+      if: github.event_name == 'pull_request'
       env:
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -74,48 +98,74 @@ jobs:
         fi
 
     - name: Measure workloads
-      id: measure
+      if: github.event_name == 'pull_request'
       timeout-minutes: 90
-      # Each revision runs `make bench` with the binary and the experiments that
-      # the build step records in its manifest: the counter experiments three
-      # times, and the timing experiments 32 times, on virtual time, with the
-      # runs in parallel. On 4 vCPUs, the timing process takes about 6 minutes,
-      # and about 25 minutes with EXTENDED. The timeout of this step also stops
-      # a process that hangs, such as a CPU livelock that virtual time cannot
-      # see.
+      # The job of main also measures pr if it built both sides with the harness
+      # of the base. The timeout of this step also stops a process that hangs,
+      # such as a CPU livelock that virtual time cannot see.
       run: |
         manifest="$PERF_RESULTS/manifest.json"
         # The log of each side goes to a file, which the artifact keeps, so
         # that it does not fill the log of the job. A failed side shows the
         # end of its log here.
-        for side in main pr; do
+        for side in $(jq -r '("main", "pr") as $side | select(has($side)) | $side' "$manifest"); do
           log="$PERF_RESULTS/$side.log"
           make bench PERFBENCH="$(jq -r ".$side.perfbench" "$manifest")" \
             EXPERIMENTS_DIR="$(jq -r .experiments "$manifest")" \
             OUT="$PERF_RESULTS/$side" > "$log" 2>&1 || { tail -n 50 "$log"; exit 1; }
         done
 
-    - name: Compare
-      if: ${{ always() && steps.build.outcome == 'success' }}
-      env:
-        MEASURE_OUTCOME: ${{ steps.measure.outcome }}
+    - name: Upload results
+      if: ${{ always() && github.event_name == 'pull_request' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: performance-results-${{ matrix.side }}
+        path: |
+          ${{ env.PERF_RESULTS }}
+          !${{ env.PERF_RESULTS }}/bin/**
+        if-no-files-found: warn
+        retention-days: 7
+
+  compare:
+    name: Compare to main
+    needs: side
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+    # A skipped job would count as a success.
+    - name: Check measurements
+      if: needs.side.result != 'success'
       run: |
-        warnings=()
-        if [ "$MEASURE_OUTCOME" != success ]; then
-          warnings+=("--warning=The measurement step failed ($MEASURE_OUTCOME); see the <side>.log files in the performance-results artifact.")
-        fi
+        echo 'A side of the performance comparison failed. See the logs of its job.' >> "$GITHUB_STEP_SUMMARY"
+        exit 1
+
+    - uses: actions/checkout@v4
+
+    - name: Download results of pr
+      uses: actions/download-artifact@v4
+      with:
+        name: performance-results-pr
+        path: ${{ env.PERF_RESULTS }}
+
+    # After the results of pr: if the job of main measured both sides, its
+    # results replace those of the other job. The manifest is also from main,
+    # because it has the warnings about the harness.
+    - name: Download results of main
+      uses: actions/download-artifact@v4
+      with:
+        name: performance-results-main
+        path: ${{ env.PERF_RESULTS }}
+
+    - name: Compare
+      run: |
         python3 hack/ci/perf_report.py --manifest "$PERF_RESULTS/manifest.json" \
           --base "$PERF_RESULTS/main" --candidate "$PERF_RESULTS/pr" \
-          "${warnings[@]}" --output "$PERF_RESULTS/report.md"
-
-    - name: Render job summary
-      if: ${{ always() }}
-      run: |
-        if [ -f "$PERF_RESULTS/report.md" ]; then
-          cat "$PERF_RESULTS/report.md" >> "$GITHUB_STEP_SUMMARY"
-        else
-          echo 'Performance comparison failed before measurements. See build logs.' >> "$GITHUB_STEP_SUMMARY"
-        fi
+          --output "$PERF_RESULTS/report.md"
+        cat "$PERF_RESULTS/report.md" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Hide old comments
       if: >-
@@ -158,14 +208,3 @@ jobs:
       run: >-
         gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
         --body-file "$PERF_RESULTS/report.md"
-
-    - name: Upload results
-      if: ${{ always() }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: performance-results
-        path: |
-          ${{ env.PERF_RESULTS }}
-          !${{ env.PERF_RESULTS }}/bin/**
-        if-no-files-found: warn
-        retention-days: 7

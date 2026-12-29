@@ -52,6 +52,8 @@ aws-sdk-s3 = { version = "1.137.0", default-features = false, features = [
 # (`--http-pool`); the TLS variant for real S3 lives in glassdb-backend-s3.
 aws-smithy-http-client = { version = "1.1.13", default-features = false, features = ["default-client"] }
 aws-smithy-runtime-api = "1"
+# The allocator of perfbench, and of backendbench on musl.
+mimalloc = "0.1.52"
 
 [features]
 # Compiles in the probes of the engine, and writes their values to the
@@ -60,6 +62,3 @@ probe = ["glassdb/probe"]
 
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["test-util"] }
-
-[target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = "0.1.52"

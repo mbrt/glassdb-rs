@@ -139,6 +139,15 @@ The build step copies the harness of the candidate into a snapshot of the base,
 so both binaries and both runs use the same benchmark code and experiments, and
 only the engine differs.
 
+In CI, each side has its own job, which builds and measures it
+(`perf_compare.py --side`). The runs use virtual time, so the sides can run on
+different hosts. If the harness of the candidate does not build against the
+base, the job of `main` builds and measures both sides. `make test-bench` has its
+own job, and the comparison does not wait for it.
+
+A push to `main` builds one side to save the cache of the dependencies, which
+the pull requests only read.
+
 `make bench` runs two perfbench processes: `--tag=ci/counters
 --latency-jitter=false --runs=5` and `--tag=ci/timing --latency-jitter=true
 --runs=32`. The Makefile is the only place that has their options. By default it
@@ -301,11 +310,10 @@ The current source tree is not changed.
 CI excludes the experiments with the tag `ci/extended`, unless the PR has the
 label `perf` or `perf:extended`. A PR that changes performance has the label
 `perf`. To compare the extended experiments for another PR, add the label
-`perf:extended`. A new label starts no comparison: to compare with it, run the
-jobs of the last comparison again, or push a commit. The title of a report
-that compares them is `Performance comparison [extended]`. The comparison
-takes about 25 minutes, and about 1 hour with the extended experiments. For
-`compare_refs.sh`, set `EXTENDED=1` in the environment.
+`perf:extended`. A new label starts no comparison: to compare with it, run all
+jobs of the last comparison again, or push a commit. The title of a report that
+compares them is `Performance comparison [extended]`. For `compare_refs.sh`,
+set `EXTENDED=1` in the environment.
 
 If the candidate's harness does not build against the base engine, for example
 because it uses an API that the base does not have, both sides use the harness

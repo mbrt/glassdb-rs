@@ -4,6 +4,11 @@
 The CI comparison builds both binaries with this script, runs `make bench`
 with each binary, and compares the results with perf_report.py. Only the
 engine differs between the two binaries.
+
+With `--side`, it builds only one side, so that CI can build and measure each
+side in its own job. If the harness of the candidate does not build against the
+base, `--side main` builds both sides with the harness of the base, and the
+results of its job replace those of the job with `--side pr`.
 """
 
 from __future__ import annotations
@@ -134,7 +139,14 @@ def build(
     return result
 
 
-def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
+def prepare(
+    repo: Path,
+    output: Path,
+    base: str,
+    candidate: str | None,
+    side: str | None = None,
+) -> dict:
+    """Build both sides, or only `side`, and write the manifest to `output`."""
     output.mkdir(parents=True, exist_ok=False)
     manifest: dict[str, Any] = {
         "schemaVersion": MANIFEST_VERSION,
@@ -156,11 +168,19 @@ def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
             repo, snapshots / "pr", manifest["candidateCommit"] if candidate else None
         )
         manifest["harnessSha256"] = use_harness(snapshots / "pr", snapshots / "main")
+        # Cargo gives the crates of the two snapshots the same artifact names,
+        # so in one target directory it would reuse the engine of the other
+        # side. The jobs of CI build one side each, and share the name of the
+        # directory so that they can share a cache.
         targets = repo / "target/performance"
+        target = {name: targets / name for name in ("main", "pr")}
+        if side:
+            target[side] = targets / "build"
         try:
-            manifest["main"] = build(
-                snapshots / "main", targets / "main", output, "main", "main-shared"
-            )
+            if side != "pr":
+                manifest["main"] = build(
+                    snapshots / "main", target["main"], output, "main", "main-shared"
+                )
         except RuntimeError as error:
             # The candidate harness needs APIs that the base lacks. Measure both
             # engines with the base harness, so that the sides stay comparable.
@@ -176,8 +196,11 @@ def prepare(repo: Path, output: Path, base: str, candidate: str | None) -> dict:
                 f"The candidate harness does not build against {base}; "
                 "both revisions were measured with the harness of the base."
             )
-            manifest["main"] = build(snapshots / "main", targets / "main", output, "main")
-        manifest["pr"] = build(snapshots / "pr", targets / "pr", output, "pr")
+            manifest["main"] = build(
+                snapshots / "main", target["main"], output, "main"
+            )
+        if side != "main" or "harness" in manifest:
+            manifest["pr"] = build(snapshots / "pr", target["pr"], output, "pr")
         # The candidate snapshot has the harness that both sides use, and the
         # measurement reads its experiment files after the snapshots are gone.
         harness = output.resolve() / "harness"
@@ -198,10 +221,11 @@ def main() -> int:
     parser.add_argument("--base", default="main")
     parser.add_argument("--candidate")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--side", choices=("main", "pr"), help="build only this side")
     args = parser.parse_args()
     repo = Path(capture(["git", "rev-parse", "--show-toplevel"], Path.cwd()).strip())
     try:
-        prepare(repo, args.output.resolve(), args.base, args.candidate)
+        prepare(repo, args.output.resolve(), args.base, args.candidate, args.side)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
