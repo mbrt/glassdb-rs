@@ -150,12 +150,13 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         .unwrap_or_else(|_| panic!("validation waited for the drop, scans: {scans}"))
         .unwrap();
         locked.keys.set_after_instant(None);
-        let committed = pass.commit(&locked).await;
+        let committed = pass.commit(locked).await;
 
         assert!(valid, "scans: {scans}");
         assert!(
             matches!(committed, Err(TransError::Wounded)),
-            "scans: {scans}, {committed:?}"
+            "scans: {scans}, {:?}",
+            committed.err()
         );
         assert_eq!(
             tctx.tmon.tx_status(drop.id()).await.unwrap(),
