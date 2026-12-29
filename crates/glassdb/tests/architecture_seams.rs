@@ -219,7 +219,7 @@ fn listed_backups_does_not_use_what_it_must_not_know() {
     assert_forbidden_names(
         "ListedBackups",
         &["crates/glassdb-trans/src/listed_backups.rs"],
-        &["backup_marks", "Backups"],
+        &["crate::backup", "crate::backup_marks"],
     );
 }
 
