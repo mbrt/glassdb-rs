@@ -41,6 +41,7 @@ class HarnessTest(unittest.TestCase):
         build of `pr` alone has no experiment file."""
         built = []
         self.events = []
+        self.targets = {}
 
         def fake_snapshot(repo, destination, revision):
             self.events.append(("snapshot", destination.name))
@@ -56,6 +57,7 @@ class HarnessTest(unittest.TestCase):
         def fake_build(source, target, output, side, log=None):
             harness = (source / "crates/glassdb-bench-scale/main.rs").read_text()
             built.append((side, harness))
+            self.targets.setdefault(side, set()).add(target.name)
             self.events.append(("build", side))
             if fail_candidate_harness and side == "main" and harness == "pr":
                 raise RuntimeError("unsupported comparison")
@@ -124,6 +126,18 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(manifest["harness"], "base")
         self.assertIn("pr", manifest)
         self.assertEqual(experiment, "main")
+
+    def test_the_sides_never_share_a_target_directory(self):
+        # Cargo would reuse the engine of one side for the other side.
+        for side, fail in ((None, False), (None, True), ("main", True)):
+            with self.subTest(side=side, fail=fail):
+                self.prepare_with(fail, side=side)
+                self.assertFalse(self.targets["main"] & self.targets["pr"])
+
+    def test_the_jobs_that_build_one_side_use_the_cached_target_directory(self):
+        for side in ("main", "pr"):
+            self.prepare_with(False, side=side)
+            self.assertEqual(self.targets, {side: {"build"}})
 
     def test_a_base_harness_without_experiment_files_is_unsupported(self):
         with self.assertRaisesRegex(RuntimeError, "harness has no"):

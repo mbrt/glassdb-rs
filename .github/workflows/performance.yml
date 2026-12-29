@@ -120,7 +120,7 @@ jobs:
         name: performance-build-${{ matrix.side }}
         path: ${{ env.PERF_RESULTS }}
         if-no-files-found: warn
-        retention-days: 1
+        retention-days: 7
 
   measure:
     name: Measure ${{ matrix.part }}
@@ -182,6 +182,10 @@ jobs:
             PERFBENCH="$(jq -r ".$side.perfbench" "$manifest")" \
             EXPERIMENTS_DIR="$(jq -r .experiments "$manifest")" \
             OUT="$PERF_RESULTS/$side" > "$log" 2>&1 || { tail -n 50 "$log"; exit 1; }
+        done
+        # The report needs the same runs of both sides, so a job in which one
+        # side fails uploads only its logs.
+        for side in main pr; do
           mkdir "$PERF_RESULTS/measured/$side"
           mv "$PERF_RESULTS/$side/$kind.json" "$PERF_RESULTS/measured/$side/$PART.json"
         done
@@ -190,10 +194,12 @@ jobs:
       if: ${{ always() }}
       uses: actions/upload-artifact@v4
       with:
-        name: performance-measured-${{ matrix.part }}
+        # The number of runs, so that the report does not read the parts of an
+        # earlier attempt that divided the runs in another way.
+        name: performance-measured-${{ needs.plan.outputs.runs }}-${{ matrix.part }}
         path: ${{ env.PERF_RESULTS }}/measured
         if-no-files-found: warn
-        retention-days: 1
+        retention-days: 7
 
   compare:
     name: Compare to main
@@ -220,7 +226,7 @@ jobs:
     - name: Download measurements
       uses: actions/download-artifact@v4
       with:
-        pattern: performance-measured-*
+        pattern: performance-measured-${{ needs.plan.outputs.runs }}-*
         merge-multiple: true
         path: ${{ env.PERF_RESULTS }}
 

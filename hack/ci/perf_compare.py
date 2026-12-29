@@ -168,15 +168,21 @@ def prepare(
             repo, snapshots / "pr", manifest["candidateCommit"] if candidate else None
         )
         manifest["harnessSha256"] = use_harness(snapshots / "pr", snapshots / "main")
-        # The sides share the artifacts of their dependencies.
-        target = repo / "target/performance/build"
+        # Cargo gives the crates of the two snapshots the same artifact names,
+        # so in one target directory it would reuse the engine of the other
+        # side. The jobs of CI build one side each, and share the name of the
+        # directory so that they can share a cache.
+        targets = repo / "target/performance"
+        target = {name: targets / name for name in ("main", "pr")}
+        if side:
+            target[side] = targets / "build"
         if side == "pr":
-            manifest["pr"] = build(snapshots / "pr", target, output, "pr")
+            manifest["pr"] = build(snapshots / "pr", target["pr"], output, "pr")
             write_manifest(output, manifest)
             return manifest
         try:
             manifest["main"] = build(
-                snapshots / "main", target, output, "main", "main-shared"
+                snapshots / "main", target["main"], output, "main", "main-shared"
             )
         except RuntimeError as error:
             # The candidate harness needs APIs that the base lacks. Measure both
@@ -193,9 +199,11 @@ def prepare(
                 f"The candidate harness does not build against {base}; "
                 "both revisions were measured with the harness of the base."
             )
-            manifest["main"] = build(snapshots / "main", target, output, "main")
+            manifest["main"] = build(
+                snapshots / "main", target["main"], output, "main"
+            )
         if side is None or "harness" in manifest:
-            manifest["pr"] = build(snapshots / "pr", target, output, "pr")
+            manifest["pr"] = build(snapshots / "pr", target["pr"], output, "pr")
         # The candidate snapshot has the harness that both sides use, and the
         # measurement reads its experiment files after the snapshots are gone.
         harness = output.resolve() / "harness"
