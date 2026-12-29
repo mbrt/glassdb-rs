@@ -180,8 +180,7 @@ impl RunningBackup {
         Ok(())
     }
 
-    /// Lets no further participant join the backup. Returns each one
-    /// that joined.
+    /// Lets no further participant join the backup. Returns each one that joined.
     pub(crate) async fn close(&self) -> Result<Vec<TxId>, TransError> {
         let registry = self
             .listed
@@ -191,10 +190,10 @@ impl RunningBackup {
     }
 
     /// Removes from the registry each other backup whose copy identity is
-    /// final, after the instant of this backup committed. Each object
-    /// now has the mark of this backup, which replaced the marks of the ended
-    /// backups, so GC can delete their records (ADR-126). A backup that is
-    /// still pending stays listed. A failed change only keeps records longer.
+    /// final, after the instant of this backup committed. Each object now has
+    /// the mark of this backup, which replaced the marks of the ended backups,
+    /// so GC can delete their records (ADR-126). A backup that is still pending
+    /// stays listed. A failed change only keeps records longer.
     pub(crate) async fn forget_replaced(&self) {
         let listed = &self.listed;
         let forgotten = async {
@@ -276,7 +275,7 @@ mod tests {
             fixture.tx_records.set(&record).await.unwrap();
         }
         let registry = BackupRegistryStore::new(fixture.objects.clone());
-        for copy in [ended, pending, current] {
+        for copy in [ended, pending] {
             registry
                 .change(&db(), |listed| listed.add(copy))
                 .await

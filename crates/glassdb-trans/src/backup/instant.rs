@@ -41,10 +41,10 @@ pub(super) struct BackupInstants {
 }
 
 impl BackupInstants {
-    /// Takes the instant of `backup`. Returns the identities of the marks and the time from
-    /// the first mark to the instant. `slot` holds the instant identity while
-    /// it has no final status, so that the caller can end it after a
-    /// cancellation.
+    /// Takes the instant of `backup`. Returns the identities of the marks and
+    /// the time from the first mark to the instant. `slot` holds the instant
+    /// identity while it has no final status, so that the caller can end it
+    /// after a cancellation.
     pub(super) async fn take(
         &self,
         backup: &RunningBackup,
@@ -124,9 +124,9 @@ impl BackupInstants {
         }
     }
 
-    /// Lets no further participant join `backup`, wounds each one
-    /// that joined, and waits until all of them acknowledge. After that, no
-    /// direct commit from before the instant is in flight (ADR-132). Returns
+    /// Lets no further participant join `backup`, wounds each one that joined,
+    /// and waits until all of them acknowledge. After that, no direct commit
+    /// from before the instant is in flight (ADR-132). Returns
     /// [`TransError::Wounded`] if one does not acknowledge in time.
     async fn stop_participants(&self, backup: &RunningBackup) -> Result<(), TransError> {
         let _stop = probe::time!("backup.participants");
