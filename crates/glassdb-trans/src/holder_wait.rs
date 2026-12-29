@@ -9,8 +9,8 @@ use glassdb_data::TxId;
 use glassdb_storage::transaction::TxCommitStatus;
 
 use crate::error::TransError;
+use crate::lock_admission::{WaitMark, WaitReporter};
 use crate::monitor::{Monitor, TxFinalStatus};
-use crate::tlocker::{WaitMark, WaitReporter};
 
 /// Result of applying wound-wait to one live holder.
 pub(crate) enum Reclaim {

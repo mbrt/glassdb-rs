@@ -179,7 +179,7 @@ These rules add the problems that reviews of GlassDB found most often.
   that the test fails. Name the change that you made in the PR description.
 - Check that CI has every dependency of a new check. A check that passes only
   because a package is installed on your machine fails in CI.
-- For benchmark changes, check the "Compare to main" job in
+- For benchmark changes, check the "Measure main" job in
   `.github/workflows/performance.yml`. It runs the harness against the
   merge-base of the PR, which does not have new APIs.
 - Check config files with the standard linter for their format.

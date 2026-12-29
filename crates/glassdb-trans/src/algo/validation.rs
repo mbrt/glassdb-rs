@@ -5,16 +5,19 @@
 //! It decides whether the reads hold, from leaf states, collection records,
 //! and transaction statuses.
 
+use std::time::Duration;
+
 use glassdb_concurr::probe;
 use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
     CollectionRecord, CollectionStore, CurrentnessBarrier, LeafObservation, LeafObservationCheck,
-    LockType, MonotonicFloor, NodeStore, Observation, Requirement, StalenessCutoff, StorageError,
-    Timeline,
+    LockType, MonotonicFloor, NodeSizePolicy, NodeStore, Observation, Requirement, StalenessCutoff,
+    StorageError, Timeline, ViewRead,
 };
 
 use crate::access::{AccessSet, LeafCoverage, ReadAccess};
+use crate::collection_catalog::CollectionCatalog;
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::key_resolver::KeyResolver;
@@ -51,8 +54,45 @@ impl<'a> ValidationContext<'a> {
     }
 }
 
+/// Which cut points a read-only pass of one transaction can use, and how the
+/// body of a stale read-only transaction reads. It does not change with an
+/// identity renewal.
+pub(super) struct ReadBounds {
+    /// The staleness cutoff of the cut point of a read-only pass, captured
+    /// when the transaction starts (ADR-097, ADR-099).
+    cutoff: StalenessCutoff,
+    /// The monotonic floor of the stale view that runs the transaction. A
+    /// certified read-only pass uses and raises it. Only a stale read-only
+    /// transaction has one (ADR-099, ADR-102).
+    floor: Option<MonotonicFloor>,
+    /// How the body of a stale read-only transaction of a stale view reads:
+    /// the first execution at the floor, when the floor is within the bound at
+    /// the start of the transaction (ADR-103).
+    view_read: Option<ViewRead>,
+}
+
+impl ReadBounds {
+    /// Returns how the next body execution reads, for a stale read-only
+    /// transaction of a stale view. Only the first execution reads at the
+    /// floor: a replay follows a cut that the floor could not give, so it
+    /// reads the latest states and the floor moves (ADR-103).
+    pub(super) fn next_view_read(&mut self) -> Option<ViewRead> {
+        let view_read = self.view_read;
+        self.view_read = view_read.map(ViewRead::for_replay);
+        view_read
+    }
+
+    /// Raises the monotonic floor of the stale view after its transaction
+    /// validated its reads at `barrier` (ADR-097, ADR-102).
+    fn raise_floor(&self, barrier: CurrentnessBarrier) {
+        if let Some(floor) = &self.floor {
+            floor.raise_to_barrier(barrier);
+        }
+    }
+}
+
 /// How a read-only pass certifies its reads.
-pub(super) enum ReadCertification {
+enum ReadCertification {
     /// A cut point covers every read (ADR-097).
     AtCutPoint,
     /// Optimistic validation must certify the reads at this barrier.
@@ -150,6 +190,8 @@ pub(crate) struct ReadValidator {
     /// The collection records behind the directory reads of a cut.
     records: CollectionStore,
     resolver: KeyResolver,
+    catalog: CollectionCatalog,
+    node_size_policy: NodeSizePolicy,
     mon: Monitor,
     timeline: Timeline,
 }
@@ -159,6 +201,8 @@ impl ReadValidator {
         nodes: NodeStore,
         records: CollectionStore,
         resolver: KeyResolver,
+        catalog: CollectionCatalog,
+        node_size_policy: NodeSizePolicy,
         mon: Monitor,
         timeline: Timeline,
     ) -> Self {
@@ -166,9 +210,102 @@ impl ReadValidator {
             nodes,
             records,
             resolver,
+            catalog,
+            node_size_policy,
             mon,
             timeline,
         }
+    }
+
+    /// Returns the bounds of a transaction that starts now. Its read-only
+    /// passes can use a cut point that follows this call (ADR-099).
+    pub(super) fn bounds(&self) -> ReadBounds {
+        ReadBounds {
+            cutoff: self.timeline.staleness_cutoff(Duration::ZERO),
+            floor: None,
+            view_read: None,
+        }
+    }
+
+    /// Returns the bounds of a stale read-only transaction that starts now. It
+    /// accepts a cut point no older than `max_staleness` before this call
+    /// (ADR-097), and not before `floor`, the monotonic floor of its stale
+    /// view (ADR-102).
+    pub(super) fn stale_bounds(
+        &self,
+        max_staleness: Duration,
+        floor: MonotonicFloor,
+    ) -> ReadBounds {
+        let cutoff = self.timeline.staleness_cutoff(max_staleness);
+        ReadBounds {
+            cutoff,
+            view_read: Some(floor.view_read(cutoff)),
+            floor: Some(floor),
+        }
+    }
+
+    /// Reports whether the reads of a read-only pass hold, without locks: at
+    /// a cut point, or else at a validation barrier. Raises the monotonic
+    /// floor of a stale view when they hold.
+    pub(super) async fn certify(
+        &self,
+        accesses: &AccessSet,
+        catalog: &CatalogAccesses,
+        bounds: &ReadBounds,
+    ) -> Result<bool, TransError> {
+        let certification = {
+            let _phase = probe::time!("tx.certify_at_cut");
+            self.certify_at_cut(accesses, catalog, bounds).await?
+        };
+        let barrier = match certification {
+            ReadCertification::AtCutPoint => return Ok(true),
+            ReadCertification::ValidateAt(barrier) => barrier,
+        };
+        let _phase = probe::time!("tx.optimistic_validation");
+        let valid = self
+            .validate(accesses, catalog, ValidationContext::Optimistic, barrier)
+            .await?;
+        if valid {
+            bounds.raise_floor(barrier);
+        }
+        Ok(valid)
+    }
+
+    /// Reports whether the key accesses and the directory accesses of a body
+    /// still hold at `barrier`, which follows the body.
+    ///
+    /// With locks held, `catalog` has only the directory reads that the key
+    /// locks do not cover (ADR-092).
+    pub(super) async fn validate(
+        &self,
+        accesses: &AccessSet,
+        catalog: &CatalogAccesses,
+        context: ValidationContext<'_>,
+        barrier: CurrentnessBarrier,
+    ) -> Result<bool, TransError> {
+        Ok(self.validate_keys(accesses, context, barrier).await?
+            && self
+                .validate_directories(catalog, context.own_lock_holder(), barrier)
+                .await?)
+    }
+
+    /// Reports whether the directory reads of a body still hold now, without
+    /// its directory changes.
+    pub(super) async fn directory_reads_hold(
+        &self,
+        catalog: &CatalogAccesses,
+    ) -> Result<bool, TransError> {
+        // Barrier: after the work (the body, and what its caller did after it).
+        let barrier = self.timeline.currentness_barrier();
+        self.validate_directories(&catalog.clone().into_read_only(), None, barrier)
+            .await
+    }
+
+    /// Raises the monotonic floor of a stale view after a pass validated its
+    /// reads under locks (ADR-097, ADR-102).
+    pub(super) fn raise_floor_after_locks(&self, bounds: &ReadBounds) {
+        // Barrier: after the work (the validation).
+        bounds.raise_floor(self.timeline.currentness_barrier());
     }
 
     /// Certifies the reads of a read-only pass at a cut point, or returns the
@@ -177,13 +314,13 @@ impl ReadValidator {
     /// A pass whose planned cut finds a changed state validates at the barrier
     /// of that cut, so the states that the cut search already checked need no
     /// second check.
-    pub(super) async fn certify_at_cut(
+    async fn certify_at_cut(
         &self,
         accesses: &AccessSet,
         catalog: &CatalogAccesses,
-        cutoff: StalenessCutoff,
-        floor: Option<&MonotonicFloor>,
+        bounds: &ReadBounds,
     ) -> Result<ReadCertification, TransError> {
+        let floor = bounds.floor.as_ref();
         // Barrier: after the work (the body).
         let fresh = || {
             Ok(ReadCertification::ValidateAt(
@@ -217,7 +354,7 @@ impl ReadValidator {
             nodes.add_leaves(&mut search, &leaves)?;
         }
         self.records.add_records_to_cut(&mut search, &records)?;
-        let Some(target) = search.plan(cutoff, floor) else {
+        let Some(target) = search.plan(bounds.cutoff, floor) else {
             probe::count!("cut.no_target");
             return fresh();
         };
@@ -245,7 +382,27 @@ impl ReadValidator {
         Ok(ReadCertification::AtCutPoint)
     }
 
-    /// Reports whether the transaction's snapshot still holds: every read's
+    /// Reports whether the directory accesses of a body hold at `barrier`: its
+    /// reads, and the preconditions of its changes. `own_lock_holder` is the
+    /// transaction when it holds its directory locks.
+    async fn validate_directories(
+        &self,
+        catalog: &CatalogAccesses,
+        own_lock_holder: Option<&TxId>,
+        barrier: CurrentnessBarrier,
+    ) -> Result<bool, TransError> {
+        self.catalog
+            .validate(
+                own_lock_holder,
+                &catalog.reads,
+                &catalog.changes,
+                barrier,
+                &self.node_size_policy,
+            )
+            .await
+    }
+
+    /// Reports whether the key reads of the body still hold: every read's
     /// effective writer is unchanged (ADR-024) **and** every range scan's
     /// membership dependencies are unchanged (ADR-032 phantom prevention).
     /// When locks are already held, scan resolution ignores this transaction's
@@ -256,7 +413,7 @@ impl ReadValidator {
     /// validation compares the observed writer or membership against current
     /// state satisfying the same pre-lock bound; evidence advanced by another
     /// operation can therefore avoid I/O without deciding logical validity.
-    pub(super) async fn validate(
+    async fn validate_keys(
         &self,
         accesses: &AccessSet,
         context: ValidationContext<'_>,

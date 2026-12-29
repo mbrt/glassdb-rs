@@ -20,9 +20,10 @@ use glassdb_data::{ObjectPath, TxId};
 use glassdb_storage::{Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
-use crate::backup_marks::{BackupMarks, MarkIds, MarkState};
+use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
 use crate::leaf_coord::LeafCoordinator;
+use crate::listed_backups::{ListedBackups, MarkIds};
 use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// The longest time between two checks of a participant for the wound of its
@@ -44,6 +45,7 @@ pub(crate) struct BackupParticipants {
 
 struct Inner {
     marks: BackupMarks,
+    backups: ListedBackups,
     coord: LeafCoordinator,
     monitor: Monitor,
     timeline: Timeline,
@@ -140,8 +142,10 @@ impl Drop for DirectPermit {
 impl BackupParticipants {
     /// Creates the participants of one database instance. Without
     /// `background`, the instance joins no backup.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         marks: BackupMarks,
+        backups: ListedBackups,
         coord: LeafCoordinator,
         monitor: Monitor,
         timeline: Timeline,
@@ -152,6 +156,7 @@ impl BackupParticipants {
         Self {
             inner: Arc::new(Inner {
                 marks,
+                backups,
                 coord,
                 monitor,
                 timeline,
@@ -212,7 +217,7 @@ impl BackupParticipants {
     async fn join(&self, ids: &MarkIds) -> Result<Option<OwnerOperation>, TransError> {
         let inner = &self.inner;
         if inner.marks.refreshed(ids).await? != MarkState::Unknown
-            || !inner.marks.accepts_participants(ids).await?
+            || !inner.backups.accepts_participants(ids).await?
         {
             return Ok(None);
         }
@@ -230,8 +235,7 @@ impl BackupParticipants {
                 .monitor
                 .begin_persisted_tx(&participant, recovery)
                 .await?;
-            inner.monitor.start_refresh_tx(&participant);
-            inner.marks.add_participant(ids, participant).await
+            inner.backups.add_participant(ids, participant).await
         };
         match joined.await {
             Ok(true) => Ok(Some(operation)),

@@ -54,7 +54,7 @@ async fn resolver_over(
         Arc::downgrade(&bg),
         RetryTiming::uniform(RetrySchedule::default()),
         crate::monitor::ProtocolTiming::default(),
-        crate::gc::GcHints::default(),
+        crate::gc_hints::GcHints::default(),
     );
     let nodes = NodeStore::new(objects, std::num::NonZeroUsize::MIN);
     nodes

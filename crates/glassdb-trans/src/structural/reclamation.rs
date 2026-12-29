@@ -5,7 +5,7 @@ use std::sync::Arc;
 use glassdb_data::TxId;
 use glassdb_storage::{LeafBody, LeafEntry, Node};
 
-use crate::gc::GcHints;
+use crate::gc_hints::GcHints;
 
 use super::stats::Stats;
 

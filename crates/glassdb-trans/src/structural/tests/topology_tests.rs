@@ -105,16 +105,14 @@ async fn finalize_acknowledges_a_wound_of_the_participant() {
         RetryTiming::default().contention,
     );
     let participant = tx_id(b"participant");
-    topology
-        .begin(&collection(), None, &participant)
-        .await
-        .unwrap();
+    let joining = topology.open(&participant).unwrap();
+    topology.begin(&collection(), None, &joining).await.unwrap();
     assert_eq!(
         peer_mon.preempt_tx(&participant).await.unwrap(),
         TxFinalStatus::Aborted
     );
 
-    topology.finalize(&participant).await;
+    joining.end(&Ok::<(), TransError>(())).await;
 
     // Only the owner can change the pinned wound, and GC deletes the record
     // only after that change (ADR-059).
@@ -154,10 +152,8 @@ async fn a_failed_finalize_hands_the_participant_to_the_owner_abort() {
         RetryTiming::default().contention,
     );
     let participant = tx_id(b"participant");
-    topology
-        .begin(&collection(), None, &participant)
-        .await
-        .unwrap();
+    let joining = topology.open(&participant).unwrap();
+    topology.begin(&collection(), None, &joining).await.unwrap();
     hooks.set_before({
         let record = ObjectPath::Transaction {
             db_prefix: db_prefix("db"),
@@ -175,7 +171,7 @@ async fn a_failed_finalize_hands_the_participant_to_the_owner_abort() {
         }
     });
 
-    topology.finalize(&participant).await;
+    joining.end(&Ok::<(), TransError>(())).await;
 
     hooks.clear_before();
     // Probe: no public signal shows that this instance owns an identity.
@@ -202,17 +198,17 @@ async fn a_local_waiter_sees_a_final_status_after_an_abandoned_participant_abort
         RetryTiming::default().contention,
     );
     let participant = tx_id(b"participant");
-    let attempt = topology.begin_attempt(&participant).unwrap();
-    topology
-        .begin(&collection(), None, &participant)
-        .await
-        .unwrap();
-    attempt.settle(true);
+    let attempt = topology.open(&participant).unwrap();
+    topology.begin(&collection(), None, &attempt).await.unwrap();
 
     // The abort and its retries fail until the monitor drops the local
     // owner state at lease expiry.
     let failed = crate::monitor::testing::fail_record_writes_while_owned(&hook, &mon, participant);
-    topology.abandon_in_doubt(&participant).await;
+    attempt
+        .end(&Err::<(), _>(TransError::MutationInDoubt(
+            "injected".into(),
+        )))
+        .await;
     assert!(
         failed.load(Ordering::SeqCst),
         "no write failed while the abort ran"
@@ -253,7 +249,7 @@ async fn admission_reads_past_a_cached_absence() {
     let record = CollectionRecord::new();
     assert!(a.records.create_record(&collection, &record).await.unwrap());
     let participant = tx_id(b"participant");
-    let joining = topology.begin_attempt(&participant).unwrap();
+    let joining = topology.open(&participant).unwrap();
 
     topology.join(&collection, &[&joining]).await.unwrap();
     joining.complete();

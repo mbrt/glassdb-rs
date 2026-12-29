@@ -42,7 +42,7 @@ use glassdb_storage::{
 };
 
 use crate::access::{AccessSet, ScanAccess, WriteOp};
-use crate::backup_marks::{KnownSide, MarkIds};
+use crate::backup_marks::KnownSide;
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
@@ -50,17 +50,11 @@ use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
+use crate::listed_backups::MarkIds;
+use crate::lock_admission::{AdmissionLimit, LeafAdmission, LockAdmission, WaitReporter};
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
-
-mod admission;
-
-use admission::AdmissionLimit;
-// Fixture: the standalone directory locker of the tests has its own limit.
-#[cfg(test)]
-pub(crate) use admission::AdmissionLimit as StandaloneAdmissionLimit;
-pub(crate) use admission::{LeafAdmission, LockAdmission, WaitMark, WaitReporter};
 
 /// Rounds a release absorbs a contended leaf before returning it to its caller.
 const RELEASE_CONTENTION_ROUNDS: usize = 8;
@@ -280,9 +274,19 @@ impl LockedTx {
             .collect()
     }
 
-    /// Records the backup side of the commit, for the write-back.
+    /// Records the backup side of the commit, for its record and its
+    /// write-back.
     pub(crate) fn set_after_instant(&mut self, after_instant: Option<TxId>) {
         self.side = KnownSide::Known { after_instant };
+    }
+
+    /// Returns the instant identity of the backup instant that the commit is
+    /// after. Panics if the commit did not take its backup side.
+    pub(crate) fn after_instant(&self) -> Option<TxId> {
+        match self.side {
+            KnownSide::Known { after_instant } => after_instant,
+            KnownSide::Unknown => panic!("a locked commit takes its backup side first"),
+        }
     }
 
     /// The typed entry and leaf locks that this acquisition holds. The owner

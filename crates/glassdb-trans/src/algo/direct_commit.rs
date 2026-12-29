@@ -11,15 +11,16 @@ use glassdb_storage::{
 
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
-use crate::backup_marks::{KnownSide, MarkIds, MarkState};
+use crate::backup_marks::{KnownSide, MarkState};
 use crate::backup_participants::{BackupParticipants, DirectPermit};
 use crate::error::TransError;
-use crate::gc::GcHints;
+use crate::gc_hints::GcHints;
 use crate::key_state_resolver::HolderResolution;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ReloadCause,
     ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
+use crate::listed_backups::MarkIds;
 use crate::node_locking::{GateAcquisition, NodeLockReconciler, leaf_collection};
 use crate::structural::StructuralHintSink;
 
@@ -63,7 +64,7 @@ struct DirectCommitCounters {
 
 /// Owns the direct same-leaf commit subprotocol.
 #[derive(Clone)]
-pub(super) struct DirectCommit {
+pub(crate) struct DirectCommit {
     router: TreeRouter,
     coord: LeafCoordinator,
     inline_policy: InlinePolicy,
@@ -75,7 +76,7 @@ pub(super) struct DirectCommit {
 
 impl DirectCommit {
     /// Creates direct commit over the engine's shared collaborators.
-    pub(super) fn new(
+    pub(crate) fn new(
         router: TreeRouter,
         coord: LeafCoordinator,
         inline_policy: InlinePolicy,

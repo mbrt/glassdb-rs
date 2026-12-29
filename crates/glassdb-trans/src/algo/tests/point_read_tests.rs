@@ -30,7 +30,12 @@ async fn opaque_point_read_evidence_tracks_validation() {
     let barrier = tctx.timeline.currentness_barrier();
     assert!(
         tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "opaque evidence accepts its current value"
@@ -41,7 +46,12 @@ async fn opaque_point_read_evidence_tracks_validation() {
     let barrier = tctx.timeline.currentness_barrier();
     assert!(
         !tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "opaque evidence rejects a superseded value"
@@ -71,7 +81,12 @@ async fn unmarked_absence_validates_representation_churn_but_not_membership_aba(
     assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
     assert!(
         tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "representing an unrelated absence does not change membership"
@@ -92,7 +107,12 @@ async fn unmarked_absence_validates_representation_churn_but_not_membership_aba(
     assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
     assert!(
         !tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "create-delete-reclaim returning to unmarked absence changes its generation"
@@ -144,7 +164,12 @@ async fn tombstone_read_is_invalidated_when_its_exact_marker_is_reclaimed() {
 
     assert!(
         !tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap()
     );
@@ -171,7 +196,7 @@ async fn readonly_replay_locks_its_complete_point_read_set() {
             AccessSet::new(vec![ra.clone(), rb.clone()], Vec::new(), Vec::new()),
         );
         assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
-        assert_eq!(h.should_lock_reads(), failures == LOCKED_READS_AFTER);
+        assert_eq!(h.state.should_lock_reads(), failures == LOCKED_READS_AFTER);
         for key in [b"a".as_slice(), b"b"] {
             assert_eq!(
                 entry(&tctx, key).await.unwrap().lock_type(),

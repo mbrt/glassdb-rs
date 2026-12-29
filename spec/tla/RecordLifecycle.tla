@@ -396,7 +396,8 @@ Land(m) ==
     /\ UNCHANGED <<budget, peer, env, rd, hp>>
 
 -----------------------------------------------------------------------------
-(* The owner lifecycle: OwnerLifecycle in glassdb-trans/src/monitor.rs.    *)
+(* The owner lifecycle: OwnerLifecycle in                                   *)
+(* glassdb-trans/src/monitor/owner.rs.                                      *)
 
 \* @type: (Str, $own) => Bool;
 SetOwn(t, o) == own' = [own EXCEPT ![t] = o]
@@ -576,7 +577,7 @@ OwnerNextPass(t) ==
                  ELSE [own[t] EXCEPT !.pc = "reload", !.active = TRUE, !.stage = 1])
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, ref, pre, peer, gc, hist, env, rd, hp>>
 
-\* Algo::write_back, from the current leaf.
+\* TxPass::write_back, from the current leaf.
 OwnerWriteBack(t) ==
     LET o == own[t] IN
     /\ o.pc = "wb"
@@ -594,9 +595,10 @@ OwnerWriteBackEnd(t) ==
     /\ StopWaiting(OwnTag(t))
 
 -----------------------------------------------------------------------------
-(* Claim owner: a gated worker. begin_owned_worker, begin_gated_worker,    *)
-(* end_worker, and finalize_worker in structural/nodes.rs; acquire_gate    *)
-(* and release_gate in node_locking.rs.                                     *)
+(* Claim owner: a gated worker. begin_owned_worker and begin_gated_worker   *)
+(* in structural/nodes.rs; persist_and_open, end, and finalize in           *)
+(* structural/identity.rs; acquire_gate and release_gate in                 *)
+(* node_locking.rs.                                                         *)
 
 \* begin_persisted_tx: create the pending record with the gate in its
 \* manifest, before the gate CAS. A create that can land stays in the count
@@ -719,10 +721,10 @@ WorkerReleaseEnd(t) ==
     /\ UNCHANGED <<leaf, node, rec, budget, ref, pre, peer, gc, hist, env, rd, hp>>
     /\ StopWaiting(OwnTag(t))
 
-\* end_worker: settle the owner operation. A claim that can land keeps it
-\* unresolved, and the worker aborts. Otherwise it commits its record with
-\* the manifest (finish_persisted_tx). Without the fix of #196, an in-doubt
-\* claim opens an owner operation only now (abandon_in_doubt), and only if
+\* StructuralIdentity::end: settle the owner operation. A claim that can
+\* land keeps it unresolved, and the worker aborts. Otherwise it commits
+\* its record with the manifest (finish_persisted_tx). Without the fix of
+\* #196, an in-doubt claim opens an owner operation only now, and only if
 \* admission is still open.
 WorkerEnd(t) ==
     LET o == own[t]
@@ -739,7 +741,8 @@ WorkerEnd(t) ==
 
 -----------------------------------------------------------------------------
 (* Commit and abort, shared by both kinds of owner: commit_tx,              *)
-(* persist_committed_record, close_and_abort_owned_tx in monitor.rs.       *)
+(* close_and_abort_owned_tx in monitor.rs, and persist_committed_record in  *)
+(* monitor/record_writes.rs.                                                *)
 
 \* commit_tx: stop the refresh, then begin_commit_write. Closed admission,
 \* or a pending create that can still land (ADR-111), refuses the commit.
@@ -760,8 +763,8 @@ OwnerCommit(t) ==
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
 \* The end of persist_committed_record, and of the commit pass. After a commit
-\* that ends in doubt, the owner aborts (Algo::end, finalize_worker), which
-\* keeps a commit that can have landed.
+\* that ends in doubt, the owner aborts (Algo::end, finalize in
+\* structural/identity.rs), which keeps a commit that can have landed.
 \* @type: ($own, Str, Str, Str) => $own;
 CommitEnd(o, outcome, write, next) ==
     [o EXCEPT !.pc = next, !.outcome = outcome, !.commitWrite = write,
@@ -865,11 +868,11 @@ OwnerAbortEnd(t) ==
     /\ StopWaiting(OwnTag(t))
 
 -----------------------------------------------------------------------------
-(* Local preemption: preempt_tx and preemption_plan in monitor.rs. An      *)
-(* older transaction on the owner's instance wounds t, while the owner of  *)
-(* t keeps running. More preemptions can follow, one after the other, also *)
-(* during the owner abort. When the owner is done, a wound from its        *)
-(* instance is the same as the wound of a peer.                            *)
+(* Local preemption: preempt_tx and preemption_plan in monitor.rs. An older *)
+(* transaction on the owner's instance wounds t, while the owner of t keeps *)
+(* running. More preemptions can follow, one after the other, also during   *)
+(* the owner abort. When the owner is done, a wound from its instance is    *)
+(* the same as the wound of a peer.                                         *)
 
 \* OwnerLifecycle::close with OwnerCloseReason::Preemption. While the commit
 \* write is in flight, commit recovery can still read the record, so it does
@@ -913,8 +916,8 @@ PreEnd(t) ==
 
 -----------------------------------------------------------------------------
 (* Lease refresher of a key owner: refresh_pending and write_pending in    *)
-(* monitor.rs. It creates the pending record. A refresh of the timestamp  *)
-(* is not modelled.                                                        *)
+(* monitor/record_writes.rs. It creates the pending record. A refresh of    *)
+(* the timestamp is not modelled.                                           *)
 
 RefCreate(t) ==
     /\ ref[t].pc = "run"
@@ -1300,9 +1303,9 @@ HpHelp ==
     /\ UNCHANGED <<leaf, node, rec, own, ref, pre, peer, gc, hist, env, rd>>
 
 -----------------------------------------------------------------------------
-(* GC: filter_candidate, reclaim_committed, reclaim_aborted, release_locks *)
-(* in gc.rs. The retention period does not count for safety, so GC can     *)
-(* check at any step (ADR-079).                                            *)
+(* GC: check, reclaim_committed, reclaim_aborted, release_locks            *)
+(* in gc/reclaim.rs. The retention period does not count for safety, so GC *)
+(* can check at any step (ADR-079).                                        *)
 
 \* Read the status. Only a Committed or Aborted record is a candidate.
 GcRead(t) ==
@@ -1312,7 +1315,7 @@ GcRead(t) ==
     /\ UNCHANGED <<leaf, node, rec, msgs, budget, own, ref, pre, peer, hist, env, rd, hp>>
 
 \* A pinned identity: its owner abort ended with a wound, and the owner's
-\* instance keeps its lock set for GC (finish_pinned_tx).
+\* instance keeps its lock set for GC (LocalTxs::finish).
 \* @type: (Str) => Bool;
 Pinned(t) ==
     /\ own[t].pc = "done"

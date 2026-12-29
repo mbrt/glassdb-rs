@@ -578,6 +578,12 @@ pub struct YieldRequest {
 pub struct BackupRegistry {
     #[prost(message, repeated, tag = "1")]
     pub backups: ::prost::alloc::vec::Vec<ListedBackup>,
+    /// Changes on each change of the registry, from a random start at each
+    /// creation. Each replace stores the expected value plus one, wrapping, so a
+    /// state of the registry never repeats, as for a collection record (ADR-106,
+    /// ADR-109).
+    #[prost(uint32, tag = "2")]
+    pub registry_sequence: u32,
 }
 /// One listed backup.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -33,11 +33,14 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual((root / "base/crates/glassdb/lib.rs").read_text(), "base")
             self.assertEqual((root / "base/Cargo.lock").read_text(), "base")
 
-    def prepare_with(self, fail_candidate_harness, base_has_experiments=True):
+    def prepare_with(
+        self, fail_candidate_harness, base_has_experiments=True, side=None
+    ):
         """Prepare a comparison of fake snapshots, and return what the sides
         built, the manifest, and the experiment file that both sides read."""
         built = []
         self.events = []
+        self.targets = {}
 
         def fake_snapshot(repo, destination, revision):
             self.events.append(("snapshot", destination.name))
@@ -53,6 +56,7 @@ class HarnessTest(unittest.TestCase):
         def fake_build(source, target, output, side, log=None):
             harness = (source / "crates/glassdb-bench-scale/main.rs").read_text()
             built.append((side, harness))
+            self.targets.setdefault(side, set()).add(target.name)
             self.events.append(("build", side))
             if fail_candidate_harness and side == "main" and harness == "pr":
                 raise RuntimeError("unsupported comparison")
@@ -64,7 +68,7 @@ class HarnessTest(unittest.TestCase):
             perf_compare, "snapshot", fake_snapshot
         ), mock.patch.object(perf_compare, "build", fake_build):
             output = Path(directory).resolve() / "out"
-            manifest = perf_compare.prepare(Path(directory), output, "main", None)
+            manifest = perf_compare.prepare(Path(directory), output, "main", None, side)
             experiments = output / "harness" / perf_compare.EXPERIMENTS
             self.assertEqual(manifest["experiments"], str(experiments))
             experiment = (experiments / "read-warm.toml").read_text()
@@ -99,6 +103,38 @@ class HarnessTest(unittest.TestCase):
                 ("build", "pr"),
             ],
         )
+
+    def test_each_side_builds_alone_with_the_candidate_harness(self):
+        built, main, experiment = self.prepare_with(False, side="main")
+        self.assertEqual(built, [("main", "pr")])
+        self.assertEqual(experiment, "pr")
+        self.assertNotIn("pr", main)
+        built, pr, experiment = self.prepare_with(False, side="pr")
+        self.assertEqual(built, [("pr", "pr")])
+        self.assertEqual(experiment, "pr")
+        self.assertNotIn("main", pr)
+
+    def test_the_main_side_builds_both_when_the_candidate_harness_fails(self):
+        # The job of the other side cannot know that this build failed.
+        built, manifest, experiment = self.prepare_with(True, side="main")
+        self.assertEqual(
+            built, [("main", "pr"), ("main", "main"), ("pr", "main")]
+        )
+        self.assertEqual(manifest["harness"], "base")
+        self.assertIn("pr", manifest)
+        self.assertEqual(experiment, "main")
+
+    def test_the_sides_never_share_a_target_directory(self):
+        # Cargo would reuse the engine of one side for the other side.
+        for side, fail in ((None, False), (None, True), ("main", True)):
+            with self.subTest(side=side, fail=fail):
+                self.prepare_with(fail, side=side)
+                self.assertFalse(self.targets["main"] & self.targets["pr"])
+
+    def test_the_jobs_that_build_one_side_use_the_cached_target_directory(self):
+        for side in ("main", "pr"):
+            self.prepare_with(False, side=side)
+            self.assertEqual(self.targets, {side: {"build"}})
 
     def test_a_base_harness_without_experiment_files_is_unsupported(self):
         with self.assertRaisesRegex(RuntimeError, "harness has no"):

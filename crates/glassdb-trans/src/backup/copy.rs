@@ -1,0 +1,793 @@
+//! The copy of the state of a database at one backup instant (ADR-126).
+//!
+//! The marks of the backup name the instant bodies that writers keep, and the
+//! records of the holders tell which side of the instant they are on. The copy
+//! changes no stored state of the database, but it can wound a holder that is
+//! still pending.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use futures::StreamExt;
+use glassdb_concurr::{map_all_bounded, probe};
+use glassdb_data::{
+    CollectionAddress, CollectionId, CollectionName, DbPrefix, InstantObject, LogicalKey, NodeId,
+    ObjectPath, TxId,
+};
+use glassdb_storage::transaction::{TxCollectionOp, TxCommitStatus, TxRecord, TxRecordStore};
+use glassdb_storage::{
+    BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, CollectionStore,
+    CurrentState, InstantBody, InstantBodyStore, LeafBody, LeafEntry, LockType, Node, NodeStore,
+    Requirement, SharedExclusiveLock, StorageError, Timeline,
+};
+
+use super::BackupStats;
+use crate::error::TransError;
+use crate::holder_wait::Reclaim;
+use crate::listed_backups::MarkIds;
+use crate::monitor::{CommittedValue, Monitor};
+
+/// The encoded size after which a backup starts a new chunk.
+const CHUNK_BYTES: usize = 4 << 20;
+/// The entries of the copied leaves that the copy collects before it reads
+/// their values. More entries than the parallelism of the backup keep its
+/// reads in flight while the slowest reads end. The entries hold only inline
+/// values, and the copy writes each value that it reads at once, so the
+/// memory of the copy holds at most the parallelism of the backup in read
+/// values.
+const PENDING_ENTRIES: usize = 4096;
+
+/// One collection of the backup.
+struct CopiedCollection {
+    address: CollectionAddress,
+    entry: BackupCollection,
+}
+
+/// The state of a leaf at the backup instant.
+enum InstantView<'a> {
+    /// The instant body that a change after the instant kept.
+    Kept(Arc<InstantBody>),
+    /// The current node, which no change after the instant changed.
+    Current(&'a Node),
+}
+
+impl InstantView<'_> {
+    fn high_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Kept(body) => match body.as_ref() {
+                InstantBody::Leaf(leaf) => leaf.high_key.as_deref(),
+                InstantBody::Directory(_) => None,
+            },
+            Self::Current(node) => node.high_key(),
+        }
+    }
+
+    fn right_sibling(&self) -> Option<NodeId> {
+        match self {
+            Self::Kept(body) => match body.as_ref() {
+                InstantBody::Leaf(leaf) => leaf.right_sibling,
+                InstantBody::Directory(_) => None,
+            },
+            Self::Current(node) => node.right_sibling(),
+        }
+    }
+
+    /// Returns the entries, or `None` if the state is not a leaf.
+    fn leaf(&self) -> Option<&LeafBody> {
+        match self {
+            Self::Kept(body) => match body.as_ref() {
+                InstantBody::Leaf(leaf) => Some(&leaf.leaf),
+                InstantBody::Directory(_) => None,
+            },
+            Self::Current(node) => node.as_leaf(),
+        }
+    }
+}
+
+/// The children of an index node that the copy visits, in order. The copy
+/// loads them in batches of the parallelism of the backup, and loads a batch
+/// only when it visited the batch before. Each load ends before the copy
+/// goes down a level, so no request waits for the copy of a subtree.
+struct Frame {
+    paths: std::vec::IntoIter<ObjectPath>,
+    loaded: VecDeque<Loaded>,
+}
+
+/// A node that the copy loaded, with the instant body that its mark names.
+type Loaded = (ObjectPath, Arc<Node>, Option<Arc<InstantBody>>);
+
+impl Frame {
+    fn new(paths: Vec<ObjectPath>) -> Self {
+        Self {
+            paths: paths.into_iter(),
+            loaded: VecDeque::new(),
+        }
+    }
+}
+
+/// What a copy reads.
+#[derive(Clone)]
+pub(super) struct CopyStores {
+    pub(super) db_prefix: DbPrefix,
+    pub(super) records: CollectionStore,
+    pub(super) nodes: NodeStore,
+    pub(super) tx_records: TxRecordStore,
+    pub(super) bodies: InstantBodyStore,
+    pub(super) monitor: Monitor,
+    pub(super) timeline: Timeline,
+    pub(super) parallelism: NonZeroUsize,
+}
+
+impl CopyStores {
+    /// Returns the copy of the backup that put the marks of `ids`.
+    pub(super) fn of(&self, ids: MarkIds) -> InstantCopy<'_> {
+        InstantCopy { stores: self, ids }
+    }
+}
+
+/// The copy of one backup, whose instant identity committed.
+pub(super) struct InstantCopy<'a> {
+    stores: &'a CopyStores,
+    ids: MarkIds,
+}
+
+impl InstantCopy<'_> {
+    /// Writes the state at the backup instant to `dest`, the manifest last.
+    ///
+    /// Returns [`TransError::Wounded`] if the copy identity got a final status
+    /// before the last read, because GC can then have deleted a record.
+    pub(super) async fn write_to(&self, dest: &BackupObjects) -> Result<BackupStats, TransError> {
+        let mut stats = BackupStats::default();
+        let manifest = match self.copy_all(dest, &mut stats).await {
+            Ok(manifest) => manifest,
+            // A read of a record that GC deleted after a wound of the copy
+            // identity fails. The wound is the cause.
+            Err(error) => {
+                self.check_pending().await?;
+                return Err(error);
+            }
+        };
+        // A wound is final. So if the copy identity is still pending now, it
+        // was pending during each read above: each mark had its effect, and GC
+        // kept each record that the copy read.
+        self.check_pending().await?;
+        dest.write_manifest(&manifest).await?;
+        Ok(stats)
+    }
+
+    async fn copy_all(
+        &self,
+        dest: &BackupObjects,
+        stats: &mut BackupStats,
+    ) -> Result<BackupManifest, TransError> {
+        let collections = self.instant_collections().await?;
+        stats.collections = collections.len() as u64;
+        let mut manifest = BackupManifest::default();
+        for collection in collections {
+            let chunks = self.copy_collection(&collection, dest, stats).await?;
+            manifest.collections.push(BackupCollection {
+                chunks,
+                ..collection.entry
+            });
+        }
+        Ok(manifest)
+    }
+
+    /// Returns the collections at the backup instant, parents first.
+    async fn instant_collections(&self) -> Result<Vec<CopiedCollection>, TransError> {
+        let root =
+            CollectionAddress::from_db_prefix(self.stores.db_prefix.clone(), CollectionId::root());
+        let mut level = vec![CopiedCollection {
+            address: root,
+            entry: BackupCollection {
+                id: 0,
+                parent: 0,
+                name: Vec::new(),
+                chunks: 0,
+            },
+        }];
+        let mut collections = Vec::new();
+        let mut last_id = 0;
+        while !level.is_empty() {
+            let addresses: Vec<_> = level.iter().map(|c| c.address.clone()).collect();
+            let children =
+                map_all_bounded(addresses, self.stores.parallelism, |address| async move {
+                    self.instant_children(&address).await
+                })
+                .await;
+            let mut next = Vec::new();
+            for (collection, children) in level.into_iter().zip(children) {
+                for (name, child) in children? {
+                    last_id += 1;
+                    next.push(CopiedCollection {
+                        address: CollectionAddress::from_db_prefix(
+                            self.stores.db_prefix.clone(),
+                            child,
+                        ),
+                        entry: BackupCollection {
+                            id: last_id,
+                            parent: collection.entry.id,
+                            name: name.as_bytes().to_vec(),
+                            chunks: 0,
+                        },
+                    });
+                }
+                collections.push(collection);
+            }
+            level = next;
+        }
+        Ok(collections)
+    }
+
+    /// Returns the children of `collection` at the backup instant, in name
+    /// order.
+    async fn instant_children(
+        &self,
+        collection: &CollectionAddress,
+    ) -> Result<BTreeMap<CollectionName, CollectionId>, TransError> {
+        // Barrier: fresh state. A cached record can miss the instant body of
+        // a change after the instant.
+        let (record, _) = self
+            .stores
+            .records
+            .load_record(collection, self.fresh())
+            .await?;
+        let Some(mark) = record
+            .backup_mark()
+            .filter(|mark| MarkIds::of(mark) == self.ids)
+        else {
+            return Err(TransError::other(format!(
+                "a collection of the backup instant has no mark: {collection:?}"
+            )));
+        };
+        let (mut children, lock): (BTreeMap<_, _>, SharedExclusiveLock) = match mark.instant_body()
+        {
+            Some(sequence) => {
+                let body = self
+                    .read_instant_body(collection, InstantObject::Record, sequence)
+                    .await?;
+                let InstantBody::Directory(directory) = body.as_ref() else {
+                    return Err(TransError::other(
+                        "an instant body of a record is not a directory",
+                    ));
+                };
+                (directory.children.clone(), directory.directory_lock.clone())
+            }
+            None => (
+                record
+                    .children()
+                    .map(|(name, id)| (name.clone(), id))
+                    .collect(),
+                record.directory_lock().clone(),
+            ),
+        };
+        if lock.lock_type() != LockType::Write {
+            return Ok(children);
+        }
+        for holder in lock.holders() {
+            self.settle(holder).await?;
+            let Some(record) = self.before_instant(holder).await? else {
+                continue;
+            };
+            for change in record
+                .collection_changes
+                .iter()
+                .filter(|change| &change.parent == collection)
+            {
+                match change.op {
+                    TxCollectionOp::Create => {
+                        children.insert(change.name.clone(), change.collection.id());
+                    }
+                    TxCollectionOp::Drop => {
+                        children.remove(&change.name);
+                    }
+                }
+            }
+        }
+        Ok(children)
+    }
+
+    /// Returns the record of `holder`, if it committed before the backup
+    /// instant. The holder has a final status.
+    async fn before_instant(&self, holder: &TxId) -> Result<Option<TxRecord>, TransError> {
+        if self.stores.monitor.tx_status(holder).await? != TxCommitStatus::Committed {
+            return Ok(None);
+        }
+        // Proof: stable fact (final committed contents).
+        let observed = self
+            .stores
+            .tx_records
+            .get_at(holder, Requirement::ANY)
+            .await?;
+        let record = observed
+            .value()
+            .ok_or_else(|| TransError::other("a record of the backup instant is gone"))?;
+        Ok((record.after_instant != Some(self.ids.instant)).then(|| record.as_ref().clone()))
+    }
+
+    /// Writes the keys of `collection` at the backup instant, and returns the
+    /// number of chunks.
+    ///
+    /// It walks the current index nodes in key order and reads the children
+    /// of each in parallel. The leaves at the instant follow each other in
+    /// that order. A node with a low key below the high key of the last leaf
+    /// is new since the instant: a split keeps the state of its keys in the
+    /// instant body of its source. A leaf that the index nodes do not link
+    /// yet is read through the right sibling at the instant.
+    async fn copy_collection(
+        &self,
+        collection: &CopiedCollection,
+        dest: &BackupObjects,
+        stats: &mut BackupStats,
+    ) -> Result<u64, TransError> {
+        let address = &collection.address;
+        let mut chunks = ChunkWriter::new(dest, collection.entry.id);
+        let mut chain = Chain::default();
+        let mut pending = Vec::new();
+        let root = ObjectPath::tree_node(address, None);
+        let mut stack = vec![Frame::new(vec![root])];
+        while let Some(frame) = stack.last_mut() {
+            let Some((path, node, kept)) = self.next_in_order(frame).await? else {
+                stack.pop();
+                continue;
+            };
+            // A root that a split made an index after the instant keeps the
+            // whole leaf at the instant as its instant body.
+            if let Some(index) = node.as_index()
+                && !self.names_instant_body(&node)
+            {
+                let children = index
+                    .children()
+                    .map(|(_, child)| ObjectPath::tree_node(address, Some(&child)))
+                    .collect();
+                stack.push(Frame::new(children));
+                continue;
+            }
+            let mut copy = LeafCopy {
+                chain: &mut chain,
+                collection: address,
+                chunks: &mut chunks,
+                pending: &mut pending,
+                stats,
+            };
+            self.visit(&mut copy, &path, &node, kept).await?;
+        }
+        // The leaves that no index node links yet.
+        while let Some(next) = chain.expected.clone() {
+            let node = self.load_fresh(&next).await?;
+            let kept = self.kept_body(&next, &node).await?;
+            let mut copy = LeafCopy {
+                chain: &mut chain,
+                collection: address,
+                chunks: &mut chunks,
+                pending: &mut pending,
+                stats,
+            };
+            self.visit(&mut copy, &next, &node, kept).await?;
+        }
+        if chain.high.is_some() {
+            return Err(gap(address));
+        }
+        self.write_entries(address, &mut pending, &mut chunks, stats)
+            .await?;
+        chunks.finish().await
+    }
+
+    /// Copies `node` if it is the next leaf of the chain at the backup
+    /// instant. First it copies the leaves of the chain that the walk did not
+    /// reach yet.
+    async fn visit(
+        &self,
+        copy: &mut LeafCopy<'_, '_>,
+        path: &ObjectPath,
+        node: &Node,
+        kept: Option<Arc<InstantBody>>,
+    ) -> Result<(), TransError> {
+        // A node that a merge drained before the marks.
+        if node.is_drained() {
+            if copy.chain.expected.as_ref() == Some(path) {
+                copy.chain.expected = node
+                    .right_sibling()
+                    .map(|next| ObjectPath::tree_node(copy.collection, Some(&next)));
+            }
+            return Ok(());
+        }
+        loop {
+            let Some(high) = copy.chain.high.as_deref() else {
+                // The chain ended: each later node is new since the instant.
+                return Ok(());
+            };
+            match node.low_key().cmp(high) {
+                // The next leaf of the chain starts at its end while merges
+                // wait. After the backup loses its lease, the last leaf can
+                // merge into the next one, and the chain is lost.
+                std::cmp::Ordering::Less if copy.chain.expected.as_ref() == Some(path) => {
+                    return Err(gap(copy.collection));
+                }
+                std::cmp::Ordering::Less => return Ok(()),
+                std::cmp::Ordering::Equal => {
+                    // After a merge, the last leaf can still link the drained
+                    // leaf, while the index nodes link only the merge target.
+                    let Some(next) = copy.chain.expected.as_ref().filter(|next| *next != path)
+                    else {
+                        break;
+                    };
+                    let skipped = self.load_fresh(next).await?;
+                    if !skipped.is_drained() {
+                        return Err(gap(copy.collection));
+                    }
+                    copy.chain.expected = skipped
+                        .right_sibling()
+                        .map(|next| ObjectPath::tree_node(copy.collection, Some(&next)));
+                }
+                std::cmp::Ordering::Greater => {
+                    // The index nodes do not link the next leaf yet.
+                    let next = copy
+                        .chain
+                        .expected
+                        .clone()
+                        .ok_or_else(|| gap(copy.collection))?;
+                    let skipped = self.load_fresh(&next).await?;
+                    let kept = self.kept_body(&next, &skipped).await?;
+                    Box::pin(self.visit(copy, &next, &skipped, kept)).await?;
+                }
+            }
+        }
+        let view = self.instant_view(node, kept);
+        let leaf = view.as_ref().and_then(InstantView::leaf).ok_or_else(|| {
+            TransError::other(format!("a leaf of the backup instant has no mark: {path}"))
+        })?;
+        copy.pending.extend(leaf.entries().cloned());
+        if copy.pending.len() >= PENDING_ENTRIES {
+            self.write_entries(copy.collection, copy.pending, copy.chunks, copy.stats)
+                .await?;
+        }
+        copy.stats.leaves += 1;
+        let view = view.expect("a view with a leaf");
+        copy.chain.high = view.high_key().map(<[u8]>::to_vec);
+        copy.chain.expected = view
+            .right_sibling()
+            .map(|next| ObjectPath::tree_node(copy.collection, Some(&next)));
+        if copy.chain.high.is_none() && copy.chain.expected.is_some() {
+            return Err(gap(copy.collection));
+        }
+        Ok(())
+    }
+
+    /// Returns the next node of `frame`, with the instant body that its mark
+    /// of this copy names, or `None` after the last node. The copy keeps in
+    /// memory only one batch of nodes for each level.
+    async fn next_in_order(&self, frame: &mut Frame) -> Result<Option<Loaded>, TransError> {
+        if frame.loaded.is_empty() {
+            let batch: Vec<_> = frame
+                .paths
+                .by_ref()
+                .take(self.stores.parallelism.get())
+                .collect();
+            let nodes = map_all_bounded(batch, self.stores.parallelism, |path| async move {
+                let node = self.load_fresh(&path).await?;
+                let kept = self.kept_body(&path, &node).await?;
+                Ok::<_, TransError>((path, node, kept))
+            })
+            .await;
+            for loaded in nodes {
+                frame.loaded.push_back(loaded?);
+            }
+        }
+        Ok(frame.loaded.pop_front())
+    }
+
+    /// Reads the instant body that the mark of this copy on the node at `path`
+    /// names, if it names one.
+    async fn kept_body(
+        &self,
+        path: &ObjectPath,
+        node: &Node,
+    ) -> Result<Option<Arc<InstantBody>>, TransError> {
+        let Some(sequence) = self.mark_on(node).and_then(BackupMark::instant_body) else {
+            return Ok(None);
+        };
+        let (collection, id) = match path {
+            ObjectPath::TreeRoot { collection } => (collection, None),
+            ObjectPath::Node { collection, id } => (collection, Some(*id)),
+            _ => return Err(TransError::other("a backup mark target is not a tree node")),
+        };
+        let body = self
+            .read_instant_body(collection, InstantObject::Node(id), sequence)
+            .await?;
+        Ok(Some(body))
+    }
+
+    /// Reads the instant body of `object` of `collection` that a mark of
+    /// this copy names with `sequence`.
+    async fn read_instant_body(
+        &self,
+        collection: &CollectionAddress,
+        object: InstantObject,
+        sequence: u32,
+    ) -> Result<Arc<InstantBody>, TransError> {
+        let path = ObjectPath::InstantBody {
+            collection: collection.clone(),
+            instant: self.ids.instant,
+            object,
+            sequence,
+        };
+        // Barrier: fresh state, for a body that this instance saw absent.
+        Ok(self.stores.bodies.read(path, self.fresh()).await?)
+    }
+
+    async fn load_fresh(&self, path: &ObjectPath) -> Result<Arc<Node>, TransError> {
+        // Barrier: fresh state. A cached node can miss the instant body of a
+        // change after the instant.
+        let observed = self
+            .stores
+            .nodes
+            .reads()
+            .load_node_at_state(path, self.fresh())
+            .await?;
+        Ok(observed.value().ok_or(StorageError::NotFound)?.clone())
+    }
+
+    /// Writes the keys of the `pending` entries and their values at the
+    /// backup instant to `chunks`, in order, with at most the parallelism of
+    /// the backup in flight. It writes each value when its read and the reads
+    /// before it end.
+    async fn write_entries(
+        &self,
+        collection: &CollectionAddress,
+        pending: &mut Vec<LeafEntry>,
+        chunks: &mut ChunkWriter<'_>,
+        stats: &mut BackupStats,
+    ) -> Result<(), TransError> {
+        let entries = std::mem::take(pending);
+        let mut values = futures::stream::iter(entries)
+            .map(|entry| async move {
+                let key = LogicalKey::new(collection.clone(), &entry.key);
+                let value = self.instant_value(&key, &entry).await?;
+                Ok::<_, TransError>(value.map(|value| (entry.key, value.to_vec())))
+            })
+            .buffered(self.stores.parallelism.get());
+        while let Some(value) = values.next().await {
+            let Some((key, value)) = value? else {
+                continue;
+            };
+            stats.keys += 1;
+            stats.bytes += (key.len() + value.len()) as u64;
+            chunks.push(key, value).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns the value of `entry` of `key` at the backup instant, or `None`
+    /// for an absent key.
+    async fn instant_value(
+        &self,
+        key: &LogicalKey,
+        entry: &LeafEntry,
+    ) -> Result<Option<Arc<[u8]>>, TransError> {
+        let holder = match entry.lock_type() {
+            LockType::Write | LockType::Create => entry.lock_holders().first(),
+            _ => None,
+        };
+        if let Some(holder) = holder {
+            self.settle(holder).await?;
+            if let Some(value) = self.written_value(key, holder).await? {
+                return Ok(value);
+            }
+        }
+        match &entry.current {
+            CurrentState::Absent | CurrentState::Tombstone { .. } => Ok(None),
+            CurrentState::Inline { value, .. } => Ok(Some(value.clone())),
+            CurrentState::External { writer } => match self.written_value(key, writer).await? {
+                Some(value) => Ok(value),
+                None => Err(TransError::other(
+                    "the writer of a backup value did not commit it",
+                )),
+            },
+        }
+    }
+
+    /// Gives `holder` a final status: the copy identity wounds it, or
+    /// waits for it.
+    async fn settle(&self, holder: &TxId) -> Result<(), TransError> {
+        let wait = self.stores.monitor.holder_wait().of(&self.ids.copy);
+        loop {
+            if self.stores.monitor.tx_status(holder).await?.is_final() {
+                return Ok(());
+            }
+            probe::count!("backup.leaf_writer");
+            match wait.wound(holder).await? {
+                Reclaim::Wounded => return Ok(()),
+                Reclaim::Wait => {
+                    if wait.final_status(holder).await?.is_some() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the value of `key` that `writer` committed before the backup
+    /// instant: `Some(None)` for a delete, and `None` if `writer` did not
+    /// commit a write of `key` before the instant. `writer` has a final
+    /// status.
+    async fn written_value(
+        &self,
+        key: &LogicalKey,
+        writer: &TxId,
+    ) -> Result<Option<Option<Arc<[u8]>>>, TransError> {
+        // Proof: shared local knowledge (same cache) for a final status. A
+        // cached record can be older than the final status of its writer.
+        let mut requirement = Requirement::ANY;
+        loop {
+            match self
+                .stores
+                .monitor
+                .committed_value(key, writer, requirement)
+                .await?
+            {
+                CommittedValue::Known(committed) => match committed.status {
+                    TxCommitStatus::Committed
+                        if committed.value.not_written
+                            || committed.after_instant == Some(self.ids.instant) =>
+                    {
+                        return Ok(None);
+                    }
+                    TxCommitStatus::Committed if committed.value.deleted => return Ok(Some(None)),
+                    TxCommitStatus::Committed => return Ok(Some(Some(committed.value.value))),
+                    TxCommitStatus::Aborted | TxCommitStatus::Wounded => return Ok(None),
+                    TxCommitStatus::Pending if requirement == Requirement::ANY => {
+                        // Barrier: fresh state. The writer has a final status.
+                        requirement = self.fresh();
+                    }
+                    status => {
+                        return Err(TransError::other(format!(
+                            "a writer of the backup instant has the status {status:?}"
+                        )));
+                    }
+                },
+                CommittedValue::NoValueAfter {
+                    status: TxCommitStatus::BlindWounded,
+                    ..
+                } => return Ok(None),
+                // GC keeps each record with writes while the copy runs, so a
+                // record that is gone is a broken backup, not a stale read.
+                CommittedValue::NoValueAfter { .. } => {
+                    return Err(TransError::other(
+                        "a record that holds a value of the backup instant is gone",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Returns [`TransError::Wounded`] if the copy identity is no longer
+    /// pending.
+    async fn check_pending(&self) -> Result<(), TransError> {
+        let status = self
+            .stores
+            .tx_records
+            .commit_status_at(&self.ids.copy, self.fresh())
+            .await?;
+        if status.status() != Some(TxCommitStatus::Pending) {
+            return Err(TransError::Wounded);
+        }
+        Ok(())
+    }
+
+    /// Returns the state at the backup instant of `node`, which has the mark of
+    /// this copy: `kept`, the instant body that the mark names, or else the
+    /// current node. A node without that mark has none.
+    fn instant_view<'n>(
+        &self,
+        node: &'n Node,
+        kept: Option<Arc<InstantBody>>,
+    ) -> Option<InstantView<'n>> {
+        self.mark_on(node)?;
+        Some(match kept {
+            Some(body) => InstantView::Kept(body),
+            None => InstantView::Current(node),
+        })
+    }
+
+    /// Reports whether `node` has the mark of this copy with an instant body.
+    fn names_instant_body(&self, node: &Node) -> bool {
+        self.mark_on(node)
+            .and_then(BackupMark::instant_body)
+            .is_some()
+    }
+
+    /// Returns the mark of this copy on `node`.
+    fn mark_on<'n>(&self, node: &'n Node) -> Option<&'n BackupMark> {
+        node.locks()
+            .backup_mark()
+            .filter(|mark| MarkIds::of(mark) == self.ids)
+    }
+
+    fn fresh(&self) -> Requirement {
+        // Barrier: fresh state (a holder that can have left the object).
+        Requirement::after(self.stores.timeline.currentness_barrier())
+    }
+}
+
+/// The position of the copy in the chain of leaves at the backup instant.
+struct Chain {
+    /// The low key of the next leaf. `None` means that the chain ended.
+    high: Option<Vec<u8>>,
+    /// The next leaf, when a leaf before it named it.
+    expected: Option<ObjectPath>,
+}
+
+impl Default for Chain {
+    fn default() -> Self {
+        Self {
+            high: Some(Vec::new()),
+            expected: None,
+        }
+    }
+}
+
+/// The state of the copy of one collection.
+struct LeafCopy<'c, 'd> {
+    chain: &'c mut Chain,
+    collection: &'c CollectionAddress,
+    chunks: &'c mut ChunkWriter<'d>,
+    /// The entries of the copied leaves whose values the copy did not read yet.
+    pending: &'c mut Vec<LeafEntry>,
+    stats: &'c mut BackupStats,
+}
+
+/// Collects the keys of one collection into chunks.
+struct ChunkWriter<'a> {
+    dest: &'a BackupObjects,
+    collection: u64,
+    chunk: Vec<BackupEntry>,
+    bytes: usize,
+    chunks: u64,
+}
+
+impl<'a> ChunkWriter<'a> {
+    fn new(dest: &'a BackupObjects, collection: u64) -> Self {
+        Self {
+            dest,
+            collection,
+            chunk: Vec::new(),
+            bytes: 0,
+            chunks: 0,
+        }
+    }
+
+    async fn push(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), TransError> {
+        self.bytes += key.len() + value.len();
+        self.chunk.push((key, value));
+        if self.bytes >= CHUNK_BYTES {
+            self.write().await?;
+        }
+        Ok(())
+    }
+
+    async fn write(&mut self) -> Result<(), TransError> {
+        self.dest
+            .write_chunk(self.collection, self.chunks, &self.chunk)
+            .await?;
+        self.chunks += 1;
+        self.chunk.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+
+    /// Writes the last chunk, and returns the number of chunks.
+    async fn finish(mut self) -> Result<u64, TransError> {
+        if !self.chunk.is_empty() {
+            self.write().await?;
+        }
+        Ok(self.chunks)
+    }
+}
+
+fn gap(collection: &CollectionAddress) -> TransError {
+    TransError::other(format!(
+        "backup found a gap in the leaves of {collection:?}"
+    ))
+}

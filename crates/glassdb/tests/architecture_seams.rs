@@ -5,6 +5,7 @@
 
 pub mod integration_support;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use integration_support::rust_sources::{self, RustSource};
@@ -154,10 +155,8 @@ fn only_listed_files_write_nodes_outside_the_coordinator_round() {
     );
 }
 
-/// The files of `Algo` and the storage names that they must not use, from
-/// its "Must not know" column: leaf routing, caching, and how reads are
-/// certified. `TreeRouter` is not here: `Algo::new` only passes it on to
-/// `DirectCommit`.
+/// The files of `Algo` and the names that they must not use, from its "Must
+/// not know" column.
 const ALGO_FILES: &[&str] = &[
     "crates/glassdb-trans/src/algo.rs",
     "crates/glassdb-trans/src/algo/handle_state.rs",
@@ -168,23 +167,176 @@ const ALGO_FORBIDDEN: &[&str] = &[
     "KeyResolver",
     "CutSearch",
     "CachedStore",
+    "TreeRouter",
+    "Monitor",
+    "Timeline",
+    "CurrentnessBarrier",
+    "BackupMarks",
+    "LeafMarker",
+    "Background",
+    "GcHints",
 ];
 
 #[test]
 fn algo_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names("Algo", ALGO_FILES, ALGO_FORBIDDEN);
+}
+
+/// The files that schedule GC, and the names that they must not use, because
+/// `Reclaimer` checks and reclaims a record.
+const GC_FILES: &[&str] = &[
+    "crates/glassdb-trans/src/gc.rs",
+    "crates/glassdb-trans/src/gc/budget.rs",
+    "crates/glassdb-trans/src/gc/pipeline.rs",
+    "crates/glassdb-trans/src/gc/scan.rs",
+];
+const GC_FORBIDDEN: &[&str] = &[
+    "NodeStore",
+    "StructuralIntentStore",
+    "CollectionLifecycle",
+    "TreeRouter",
+    "Locker",
+    "TopologyMembership",
+    "Monitor",
+];
+
+#[test]
+fn gc_scheduling_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names("Gc", GC_FILES, GC_FORBIDDEN);
+}
+
+#[test]
+fn a_backup_copy_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names(
+        "InstantCopy",
+        &["crates/glassdb-trans/src/backup/copy.rs"],
+        &["Locker", "LeafMarker", "BackupMarks", "ListedBackups"],
+    );
+}
+
+/// `LocalTxs` and its parts change their state in atomic steps under a lock, so
+/// they do no backend I/O and start no task.
+#[test]
+fn local_transaction_state_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names(
+        "LocalTxs",
+        &[
+            "crates/glassdb-trans/src/monitor/final_status.rs",
+            "crates/glassdb-trans/src/monitor/local_history.rs",
+            "crates/glassdb-trans/src/monitor/local_txs.rs",
+            "crates/glassdb-trans/src/monitor/owner.rs",
+        ],
+        &[
+            "TxRecordStore",
+            "async",
+            "await",
+            "spawn",
+            "Background",
+            "ProtocolTiming",
+        ],
+    );
+}
+
+/// Returns the names that follow `crate::` in `line`.
+fn crate_paths(line: &str) -> impl Iterator<Item = &str> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices("crate::")
+        .filter_map(move |(start, path)| {
+            let name = &line[start + path.len()..];
+            let end = name.find(|c| !is_ident(c)).unwrap_or(name.len());
+            (!line[..start].ends_with(is_ident)).then_some(&name[..end])
+        })
+}
+
+// It reads the paths that start with `crate::`, which is how the modules name
+// each other.
+#[test]
+fn the_modules_of_glassdb_trans_have_no_import_cycle() {
+    let root = Path::new("crates/glassdb-trans/src");
+    let sources = production_sources(&["crates/glassdb-trans/src"]);
+    let module = |source: &RustSource| {
+        let path = source.path.strip_prefix(root).expect("a crate source");
+        let top = Path::new(path.iter().next().expect("a file name"));
+        top.file_stem().unwrap().to_str().unwrap().to_string()
+    };
+    let modules: BTreeSet<_> = sources.iter().map(module).collect();
+    let mut imports = BTreeMap::new();
+    let mut unknown = Vec::new();
+    for source in &sources {
+        let from = module(source);
+        for (line_number, line) in code_lines(source) {
+            for to in crate_paths(line) {
+                if !modules.contains(to) {
+                    unknown.push(format!("{}:{line_number}", source.path.display()));
+                } else if to != from {
+                    imports
+                        .entry((from.clone(), to.to_string()))
+                        .or_insert_with(|| format!("{}:{line_number}", source.path.display()));
+                }
+            }
+        }
+    }
+    assert!(!imports.is_empty(), "the test found no import");
+    assert_no_violations(
+        unknown,
+        "each `crate::` path in glassdb-trans names one top-level module, so \
+         that this test sees each import",
+    );
+    // An import is on no cycle if its module has no user, or if the imported
+    // module imports nothing. Without these imports, only the cycles and the
+    // paths between them stay.
+    loop {
+        let users: BTreeSet<_> = imports.keys().map(|(from, _)| from.clone()).collect();
+        let used: BTreeSet<_> = imports.keys().map(|(_, to)| to.clone()).collect();
+        let before = imports.len();
+        imports.retain(|(from, to), _| used.contains(from) && users.contains(to));
+        if imports.len() == before {
+            break;
+        }
+    }
+    assert_no_violations(
+        imports
+            .iter()
+            .map(|((from, to), place)| format!("{place}: `{from}` imports `{to}`"))
+            .collect(),
+        "the top-level modules of glassdb-trans import each other in a cycle \
+         (docs/architecture.md, \"Separate policy from mechanism\")",
+    );
+}
+
+#[test]
+fn only_listed_backups_uses_the_backup_registry() {
+    const USERS: &[&str] = &[
+        "crates/glassdb-trans/src/listed_backups.rs",
+        // Creates the store.
+        "crates/glassdb-trans/src/engine.rs",
+    ];
     let mut violations = Vec::new();
-    for source in production_sources(&[
-        "crates/glassdb-trans/src/algo.rs",
-        "crates/glassdb-trans/src/algo",
-    ]) {
-        if !ALGO_FILES.iter().any(|file| source.path == Path::new(file)) {
+    for source in production_sources(&["crates/glassdb-trans/src"]) {
+        if USERS.iter().any(|file| source.path == Path::new(file)) {
             continue;
         }
         for (line_number, line) in code_lines(&source) {
-            for name in ALGO_FORBIDDEN
-                .iter()
-                .filter(|name| contains_word(line, name))
-            {
+            if contains_word(line, "BackupRegistryStore") {
+                violations.push(format!("{}:{line_number}", source.path.display()));
+            }
+        }
+    }
+    assert_no_violations(
+        violations,
+        "ListedBackups owns the backup registry (docs/architecture.md, \
+         \"Separate policy from mechanism\")",
+    );
+}
+
+fn assert_forbidden_names(component: &str, files: &[&str], forbidden: &[&str]) {
+    let mut violations = Vec::new();
+    for source in production_sources(&["crates/glassdb-trans/src"]) {
+        if !files.iter().any(|file| source.path == Path::new(file)) {
+            continue;
+        }
+        for (line_number, line) in code_lines(&source) {
+            for name in forbidden.iter().filter(|name| contains_word(line, name)) {
                 violations.push(format!(
                     "{}:{line_number} uses `{name}`",
                     source.path.display()
@@ -194,8 +346,10 @@ fn algo_does_not_use_what_it_must_not_know() {
     }
     assert_no_violations(
         violations,
-        "Algo uses a name from its \"Must not know\" column \
-         (docs/architecture.md, \"Separate policy from mechanism\")",
+        &format!(
+            "{component} uses a name from its \"Must not know\" column \
+             (docs/architecture.md, \"Separate policy from mechanism\")"
+        ),
     );
 }
 

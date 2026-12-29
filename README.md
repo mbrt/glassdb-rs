@@ -336,8 +336,8 @@ make test       # format checks, linting, ordinary tests, and simulation tests
 make test-bench # benchmark tests and Python CI comparison-tool tests
 ```
 
-Performance CI runs `make test-bench` before building and measuring the
-comparison. Run it locally for changes to benchmarks or CI comparison tools.
+Performance CI runs `make test-bench` in a separate job, beside the comparison.
+Run it locally for changes to benchmarks or CI comparison tools.
 
 Updating `glassdb-proto` protos require the Protocol Buffers compiler
 (`protoc`).
