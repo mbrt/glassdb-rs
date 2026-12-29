@@ -661,7 +661,7 @@ mod tests {
     use glassdb_storage::{BackupRegistryStore, CachedStore, Requirement, StorageError, Timeline};
 
     use super::*;
-    use crate::gc::GcHints;
+    use crate::gc_hints::GcHints;
     use crate::monitor::ProtocolTiming;
     use crate::retry_timing::RetryTiming;
 

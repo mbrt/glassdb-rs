@@ -13,6 +13,7 @@ mod collections;
 mod engine;
 mod error;
 mod gc;
+mod gc_hints;
 mod holder_wait;
 mod key_resolver;
 mod key_state_resolver;

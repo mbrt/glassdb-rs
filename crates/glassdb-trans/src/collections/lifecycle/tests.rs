@@ -122,7 +122,7 @@ fn monitor_over(store: &TestStore) -> (Monitor, Arc<Background>) {
         Arc::downgrade(&background),
         RetryTiming::default(),
         crate::monitor::ProtocolTiming::default(),
-        crate::gc::GcHints::default(),
+        crate::gc_hints::GcHints::default(),
     );
     (monitor, background)
 }

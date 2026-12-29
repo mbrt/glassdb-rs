@@ -14,7 +14,7 @@ use crate::access::{AccessSet, ReadPredicate, WriteOp};
 use crate::backup_marks::{KnownSide, MarkState};
 use crate::backup_participants::{BackupParticipants, DirectPermit};
 use crate::error::TransError;
-use crate::gc::GcHints;
+use crate::gc_hints::GcHints;
 use crate::key_state_resolver::HolderResolution;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ReloadCause,

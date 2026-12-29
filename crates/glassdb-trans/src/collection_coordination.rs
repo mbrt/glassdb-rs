@@ -816,7 +816,7 @@ mod tests {
             Arc::downgrade(&background),
             RetryTiming::uniform(RetrySchedule::default()),
             ProtocolTiming::default(),
-            crate::gc::GcHints::default(),
+            crate::gc_hints::GcHints::default(),
         );
         let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
@@ -1319,7 +1319,7 @@ mod tests {
             Arc::downgrade(&background),
             RetryTiming::default(),
             ProtocolTiming::default(),
-            crate::gc::GcHints::default(),
+            crate::gc_hints::GcHints::default(),
         );
         let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
