@@ -317,9 +317,9 @@ label `perf` or `perf:extended`. A PR that changes performance has the label
 `perf`. To compare the extended experiments for another PR, add the label
 `perf:extended`. A new label starts no comparison: to compare with it, run the
 jobs of the last comparison again, or push a commit. The title of a report that
-compares them is `Performance comparison [extended]`. The comparison takes
-about 6 minutes in CI, and about 7 minutes with the extended experiments. For
-`compare_refs.sh`, set `EXTENDED=1` in the environment.
+compares them is `Performance comparison [extended]`. With a cold build cache,
+the comparison takes about 10 minutes in CI, with or without the extended
+experiments. For `compare_refs.sh`, set `EXTENDED=1` in the environment.
 
 If the candidate's harness does not build against the base engine, for example
 because it uses an API that the base does not have, both sides use the harness
