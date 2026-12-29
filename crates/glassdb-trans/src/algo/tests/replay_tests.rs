@@ -214,8 +214,8 @@ async fn a_replayed_body_does_not_wait_for_a_pending_drop() {
         },
     );
     let drop_id = *drop.id();
-    tm.mon.begin_tx(&drop_id);
-    drop.engage(tm.locker.admit_outside_limit(drop.id()));
+    tctx.tmon.begin_tx(&drop_id);
+    engage(&tctx, &mut drop);
     tm.collection_commit
         .fence(&drop_id, &mut drop.collections)
         .await
@@ -291,19 +291,30 @@ async fn a_replayed_drop_does_not_wait_for_its_own_intent() {
         },
     );
     let id = *handle.id();
-    tm.mon
-        .begin_persisted_tx(&id, TxRecoveryManifest::default())
+    let mut pass = tm.identities.begin_pass(&mut handle).unwrap();
+    let lock_pass = tm
+        .locks
+        .begin_pass(
+            &id,
+            &pass.tx.accesses,
+            pass.tx.collections.accesses(),
+            &mut pass.tx.locks,
+        )
         .await
         .unwrap();
-    handle.engage(tm.locker.admit_outside_limit(&id));
-    let directory_locks = DirectoryLocks::needed(&[], &handle.collections.accesses().changes);
-    tm.lock_directories(&mut handle, directory_locks)
+    pass.engage().await.unwrap();
+    let acquired = tm
+        .locks
+        .acquire(&id, &pass.tx.accesses, &mut pass.tx.locks, lock_pass)
         .await
         .unwrap();
+    assert!(matches!(acquired, Acquired::Locked(_)));
     tm.collection_commit
-        .fence(&id, &mut handle.collections)
+        .fence(&id, &mut pass.tx.collections)
         .await
         .unwrap();
+    let ended = pass.finish("commit", Err(TransError::Retry)).await;
+    assert!(matches!(ended, Err(TransError::Retry)));
 
     let decision = rt::timeout(Duration::from_secs(60), tm.commit(&mut handle))
         .await

@@ -10,7 +10,7 @@ async fn wound_renews_the_identity_before_body_replay() {
         AccessSet::new(Vec::new(), vec![wa(&keyp, &value)], Vec::new()),
     );
     let old_id = *h.id();
-    h.engage(tm.locker.admit_outside_limit(h.id()));
+    engage(&tctx, &mut h);
     tctx.tmon.begin_tx(&old_id);
     tctx.tmon.preempt_tx(&old_id).await.unwrap();
 
@@ -35,12 +35,12 @@ async fn repeated_wounds_keep_parallel_acquisition() {
     );
     for _ in 0..=SERIAL_FALLBACK_AFTER {
         let id = *h.id();
-        h.engage(tm.locker.admit_outside_limit(&id));
+        engage(&tctx, &mut h);
         tctx.tmon.begin_tx(&id);
         tctx.tmon.preempt_tx(&id).await.unwrap();
         assert_eq!(tm.commit(&mut h).await.unwrap(), BodyDecision::ReplayBody);
         assert_ne!(*h.id(), id);
-        assert!(!h.should_acquire_serially());
+        assert!(!h.locks.is_serial());
     }
 
     tm.end(&mut h).await.unwrap();
@@ -66,7 +66,7 @@ async fn a_wounded_transaction_replays_before_its_acknowledgement_lands() {
         AccessSet::new(Vec::new(), vec![wa(&keyp, &value)], Vec::new()),
     );
     let old_id = *h.id();
-    h.engage(tm.locker.admit_outside_limit(h.id()));
+    engage(&tctx, &mut h);
     tctx.tmon.begin_tx(&old_id);
     let (_peer, peer_ctx) = new_algo_from_backend(backend.clone()).await;
     peer_ctx.tmon.preempt_tx(&old_id).await.unwrap();
@@ -143,8 +143,8 @@ async fn a_background_wound_acknowledgement_reclaims_prepared_collections() {
         .await
         .unwrap();
     let old_id = *handle.id();
-    tm.mon.begin_tx(&old_id);
-    handle.engage(tm.locker.admit_outside_limit(handle.id()));
+    tctx.tmon.begin_tx(&old_id);
+    engage(&tctx, &mut handle);
     tctx.tmon.preempt_tx(&old_id).await.unwrap();
     tctx.records
         .load_record(&prepared, Requirement::ANY)
@@ -272,8 +272,8 @@ async fn a_background_wound_acknowledgement_clears_drop_intents() {
         },
     );
     let old_id = *handle.id();
-    tm.mon.begin_tx(&old_id);
-    handle.engage(tm.locker.admit_outside_limit(handle.id()));
+    tctx.tmon.begin_tx(&old_id);
+    engage(&tctx, &mut handle);
     tm.collection_commit
         .fence(&old_id, &mut handle.collections)
         .await

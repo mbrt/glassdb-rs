@@ -127,6 +127,9 @@ flowchart TD
     Algo["Algo<br/>commit policy"]
     Reader["Reader / KeyResolver<br/>reads"]
     Validator["ReadValidator<br/>read certification and validation"]
+    Acquisition["LockAcquisition<br/>lock order and conflict policy"]
+    Identities["TxIdentities<br/>identity life and commit point"]
+    Backup["CommitBackup<br/>side of a backup instant"]
     Locker["Locker<br/>lock policy"]
     Direct["DirectCommit"]
     Monitor["Monitor<br/>transaction-record lifecycle"]
@@ -139,15 +142,21 @@ flowchart TD
     Engine -->|"transaction lifecycle"| Algo
     Engine -->|"reads · scans · snapshots"| Reader
     Accesses --> Algo
-    Accesses --> Locker
+    Accesses --> Acquisition
     Accesses --> Direct
     Algo -->|"certify · validate"| Validator
     Validator -->|"resolve again"| Reader
     Validator -->|"status"| Monitor
-    Algo -->|"lock access set"| Locker
-    Algo -->|"status"| Monitor
+    Algo -->|"take all locks"| Acquisition
+    Algo -->|"engage · commit · renew"| Identities
+    Algo -->|"after the locks"| Backup
+    Acquisition -->|"lock access set"| Locker
+    Acquisition -->|"wounds · lock set"| Monitor
+    Identities -->|"write-back"| Locker
+    Identities -->|"status"| Monitor
+    Backup -->|"marks of held locks"| Locker
     Algo -->|"direct candidate"| Direct
-    Algo --> Hints
+    Identities --> Hints
     Direct --> Hints
     Restructurer --> Hints
     Hints -->|"candidates · wake"| Gc
@@ -188,8 +197,11 @@ not depend on. These limits keep a change to one policy from spreading.
 | `glassdb` (`tx_impl`) | admission, body execution, body replay, public handles and errors | stores, locks, nodes, transaction records, identity renewal |
 | `Engine` | runtime construction, lifetime, shutdown order, read entry points | transaction bodies, body-replay policy |
 | `AccessSet` | normalization, deterministic order, merged point facts, direct-commit shape | routing, locking, I/O, commit policy |
-| `Algo` | identity lifecycle, direct or locked commit, commit orchestration, when to validate and with which locks, conflict policy | leaf routing, CAS details, caching, how reads are certified, GC execution |
-| `ReadValidator` | whether reads hold at a cut point or at a validation barrier | when to certify or validate, locks, commit policy |
+| `Algo` | direct or locked commit, the order of the commit phases, when to validate and with which locks, when to replay the body or renew the identity | leaf routing, CAS details, caching, barriers, how reads are certified, transaction records, backup marks, GC |
+| `LockAcquisition` | lock admission of an identity, order of directory and key locks, conflict policy, when an identity must be renewed for its locks | how a lock is taken, identity renewal, validation, commit policy |
+| `TxIdentities` | how an identity engages, commits, aborts, and is renewed, and the work after its commit | when to commit or renew, lock acquisition, validation |
+| `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
+| `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
 | `Locker` | the admission limits for key and directory locks | key routing, directory semantics |
@@ -223,9 +235,9 @@ These rules are not visible from any one module:
   transaction runs its independent point work with one bounded parallelism
   value. Backend adapters own queues, connections, retries, and throttling
   ([ADR-064](adr/064-bounded-parallel-point-leaf-work.md)).
-- **Only `Algo` changes from parallel to serial acquisition.** It ends the old
-  identity and waits for a durable abort-side status before it renews the
-  identity. The new identity keeps its priority and cannot publish until the
+- **Serial acquisition needs a new identity.** `LockAcquisition` asks for the
+  change. `Algo` then ends the old identity, and waits for a durable abort-side
+  status before it renews the identity. The new identity keeps its priority and cannot publish until the
   old identity has a final status. Point and range work continue without a body
   replay. Collection changes need a body replay, because their physical
   resources belonged to the old identity
@@ -267,23 +279,23 @@ round of each leaf
 
 ### Keep physical state out of the lock boundary
 
-The calls between `Algo` and `Locker` carry only logical data:
+The calls between `LockAcquisition` and `Locker` carry only logical data:
 
 - **Down:** the key view gets the access set, the serial flag, and the
   validation bound. The collection view gets directory reads and binding
   changes, and derives a stable lock order.
 - **Up:** the result is a locked-transaction handle or a conflict. A normal
   conflict causes a body replay under the same identity, and the transaction
-  keeps the leaf locks that it has. After sustained parallel conflict, `Algo`
-  renews the identity and changes to serial acquisition.
+  keeps the leaf locks that it has. After sustained parallel conflict, `LockAcquisition`
+  asks `Algo` to renew the identity, and changes to serial acquisition.
 
 Validation is not part of this boundary. After locking, `Algo` asks
 `ReadValidator` to resolve the effective writer of each read again and compare
 it with what the body saw. Optimistic validation uses the same routine, so
 validation logic exists in one place only. The deadlock timeout, the serial
-fallback, and backoff are also policy and stay in `Algo`. The locker has only an
-internal CAS retry budget, and it reports sustained contention as a conflict
-instead of retrying without limit.
+fallback, and backoff are also policy and stay in `LockAcquisition`. The locker
+has only an internal CAS retry budget, and it reports sustained contention as a
+conflict instead of retrying without limit.
 
 ## Backend contract
 
@@ -1333,7 +1345,7 @@ mark-sweep ([ADR-022](adr/022-garbage-collection-mark-sweep.md)):
   node: a structural change names a node before it creates it. So when GC
   lists the nodes of a dropped collection, it reads a cached absence again
   under its barrier.
-- **GC hints.** `Algo`, `DirectCommit`, and `Restructurer` report candidates
+- **GC hints.** `TxIdentities`, `DirectCommit`, and `Restructurer` report candidates
   through `GcHints`. A report never waits for queue space, the backend, or GC. A
   full queue drops the report and counts the loss. A hint wakes GC but does not
   start a LIST. GC scans find the records that dropped hints miss.

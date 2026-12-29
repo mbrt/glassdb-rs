@@ -14,6 +14,7 @@ use glassdb_storage::{
 use super::ValidationContext;
 use crate::access::AccessSet;
 use crate::algo::tests::*;
+use crate::collections::CatalogAccesses;
 use crate::tlocker::LockOutcome;
 
 #[tokio::test]
@@ -68,7 +69,12 @@ async fn point_read_re_resolves_writer_at_validation_barrier() {
     );
     assert!(
         !tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "writer resolution at the validation barrier observes the committed holder"
@@ -118,7 +124,12 @@ async fn point_read_accepts_aborted_holder_at_validation_barrier() {
     );
     assert!(
         tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap()
     );
@@ -294,7 +305,12 @@ async fn newer_shared_evidence_runs_logical_validation_without_io() {
     );
     assert!(
         tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "logical validation accepts the unchanged writer"

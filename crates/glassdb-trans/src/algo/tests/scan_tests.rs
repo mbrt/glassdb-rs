@@ -83,7 +83,12 @@ async fn opaque_scan_evidence_tracks_validation() {
     let barrier = tctx.timeline.currentness_barrier();
     assert!(
         tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "opaque evidence accepts its current membership"
@@ -93,7 +98,12 @@ async fn opaque_scan_evidence_tracks_validation() {
     let barrier = tctx.timeline.currentness_barrier();
     assert!(
         !tm.validator
-            .validate(&accesses, ValidationContext::Optimistic, barrier)
+            .validate(
+                &accesses,
+                &CatalogAccesses::default(),
+                ValidationContext::Optimistic,
+                barrier
+            )
             .await
             .unwrap(),
         "opaque evidence rejects a changed membership"
@@ -130,7 +140,7 @@ async fn scan_detects_racing_create() {
             BodyDecision::ReplayBody
         );
         assert_eq!(
-            stale.should_lock_reads(),
+            stale.state.should_lock_reads(),
             failures == LOCKED_READS_AFTER,
             "scan body replays escalate to read locks at the bound"
         );

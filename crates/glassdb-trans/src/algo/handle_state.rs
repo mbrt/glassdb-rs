@@ -15,17 +15,10 @@ enum ReadValidationMode {
     Locked,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcquisitionMode {
-    Parallel,
-    ForcedSerial,
-}
-
 /// Correlated lifecycle state for one transaction handle.
 pub(super) struct HandleState {
     phase: IdentityPhase,
     validation_mode: ReadValidationMode,
-    acquisition_mode: AcquisitionMode,
     renewals: usize,
     failed_optimistic_validations: usize,
 }
@@ -35,7 +28,6 @@ impl HandleState {
         HandleState {
             phase: IdentityPhase::New,
             validation_mode: ReadValidationMode::Optimistic,
-            acquisition_mode: AcquisitionMode::Parallel,
             renewals: 0,
             failed_optimistic_validations: 0,
         }
@@ -81,21 +73,7 @@ impl HandleState {
         }
     }
 
-    /// Forces all later lock acquisition for this identity and its renewals
-    /// to use the sorted serial order.
-    pub(super) fn force_serial_acquisition(&mut self) {
-        match self.phase {
-            IdentityPhase::New | IdentityPhase::Engaged => {
-                self.acquisition_mode = AcquisitionMode::ForcedSerial;
-            }
-            IdentityPhase::Committed => {
-                panic!("cannot change lock acquisition for a committed transaction")
-            }
-        }
-    }
-
-    /// Starts a fresh identity while preserving locked validation and lock
-    /// acquisition mode.
+    /// Starts a fresh identity while preserving locked validation.
     pub(super) fn renew(&mut self) {
         match self.phase {
             // The engine renewal boundary historically accepts any active
@@ -116,10 +94,6 @@ impl HandleState {
 
     pub(super) fn should_lock_reads(&self) -> bool {
         self.validation_mode == ReadValidationMode::Locked
-    }
-
-    pub(super) fn should_acquire_serially(&self) -> bool {
-        self.acquisition_mode == AcquisitionMode::ForcedSerial
     }
 
     pub(super) fn assert_resettable(&self) {
@@ -144,7 +118,6 @@ mod tests {
         direct.commit();
         assert!(!direct.needs_abort());
         assert!(!direct.should_lock_reads());
-        assert!(!direct.should_acquire_serially());
 
         let mut replayed = HandleState::new();
         for _ in 1..LOCKED_READS_AFTER {
@@ -164,7 +137,6 @@ mod tests {
         engaged.renew();
         assert!(!engaged.needs_abort());
         assert!(engaged.should_lock_reads());
-        assert!(!engaged.should_acquire_serially());
         assert_eq!(engaged.renewals(), 1);
         // The renewed identity is new, so its first engagement is reported.
         assert!(engaged.engage());
@@ -180,12 +152,6 @@ mod tests {
         assert!(committed.should_lock_reads());
         assert_eq!(committed.renewals(), 1);
         assert!(committed.engage());
-
-        let mut serial = HandleState::new();
-        serial.engage();
-        serial.force_serial_acquisition();
-        serial.renew();
-        assert!(serial.should_acquire_serially());
     }
 
     #[test]

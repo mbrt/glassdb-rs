@@ -16,7 +16,10 @@ use glassdb_storage::{
 };
 
 use crate::access::AccessSet;
-use crate::algo::{Algo, BodyDecision, DirectCommitStats, Handle, ReadValidator};
+use crate::algo::{
+    Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
+    ReadValidator, TxIdentities,
+};
 use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_marks::{BackupMarks, LeafMarker};
 use crate::backup_participants::BackupParticipants;
@@ -742,22 +745,25 @@ impl DormantEngine {
             retry.wait,
             backups.clone(),
         );
-        let collection_commit = CollectionCommit::new(
-            collection_catalog.clone(),
-            collection_lifecycle,
-            monitor.clone(),
-            node_size_policy,
+        let backup = CommitBackup::new(
+            locker.clone(),
+            collection_lifecycle.clone(),
+            marker,
+            marks.clone(),
         );
+        let collection_commit = CollectionCommit::new(collection_lifecycle, monitor.clone());
         let validator = ReadValidator::new(
             nodes,
             records,
             resolver.clone(),
+            collection_catalog.clone(),
+            node_size_policy,
             monitor.clone(),
             timeline.clone(),
         );
         let background_weak = managed_retirement.then_some(background_weak);
         let participants = BackupParticipants::new(
-            marks.clone(),
+            marks,
             coord.clone(),
             monitor.clone(),
             timeline.clone(),
@@ -765,25 +771,38 @@ impl DormantEngine {
             retry.contention,
             parallelism.transaction_leaf,
         );
-        let algo = Algo::new(
-            validator,
+        let locks = LockAcquisition::new(
+            locker.clone(),
+            restructurer.landed_splits(),
+            monitor.clone(),
             timeline,
             retry.wait,
-            locker.clone(),
-            coord.clone(),
+        );
+        let identities = TxIdentities::new(
             monitor.clone(),
-            collection_commit,
-            gc_hints,
+            locker.clone(),
+            collection_commit.clone(),
+            gc_hints.clone(),
             background_weak,
-            router,
-            node_size_policy,
             collection_reservation_limit,
+        );
+        let direct_commit = DirectCommit::new(
+            router,
+            coord.clone(),
             inline_policy,
             restructurer.hint_sink(),
-            restructurer.landed_splits(),
-            marker,
-            marks,
+            gc_hints,
             participants,
+        );
+        let algo = Algo::new(
+            validator,
+            direct_commit,
+            locks,
+            identities,
+            collection_commit,
+            backup,
+            restructurer.hint_sink(),
+            node_size_policy,
         );
         let engine = Engine {
             backend,
