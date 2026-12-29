@@ -42,8 +42,9 @@ const MAX_RETIRED_WITHOUT_RECORD: usize = 65_536;
 const MAX_PINNED_LOCK_SETS: usize = 4_096;
 
 /// The transactions that one database instance tracks and the final statuses
-/// that it knows. Each method is one atomic change or read of the state of an
-/// identity, and none of them does backend I/O.
+/// that it knows. Each method changes or reads the runtime entry of an identity
+/// in one atomic step, and none of them does backend I/O. The final-status
+/// cache has its own lock, so it can change before the runtime entry.
 pub(super) struct LocalTxs {
     timeline: Timeline,
     final_status: Mutex<FinalStatusCache>,
@@ -810,13 +811,14 @@ impl State {
         &mut self,
         tid: &TxId,
     ) -> Result<(&mut OwnerLifecycle, &mut TxStatusEntry), TransError> {
-        let owned = self
-            .owned_mut(tid)
-            .ok_or_else(|| TransError::other("pending transaction is not owned"))?;
-        let record = owned
-            .record
-            .as_mut()
-            .ok_or_else(|| TransError::other("pending transaction was not begun"))?;
+        if self.is_foreign(tid) {
+            return Err(TransError::other(
+                "pending transaction is tracked as foreign",
+            ));
+        }
+        let not_begun = || TransError::other("pending transaction was not begun");
+        let owned = self.owned_mut(tid).ok_or_else(not_begun)?;
+        let record = owned.record.as_mut().ok_or_else(not_begun)?;
         Ok((&mut owned.lifecycle, record))
     }
 

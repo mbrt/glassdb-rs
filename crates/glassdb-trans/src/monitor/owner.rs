@@ -246,7 +246,7 @@ pub(super) struct OwnedTxRuntime {
     pub(super) record: Option<TxStatusEntry>,
     pub(super) lifecycle: OwnerLifecycle,
     /// An owner abort failed, and the `Monitor` retries it in the background
-    /// (see [`Monitor::abort_owned_tx`]).
+    /// (see [`super::Monitor::abort_owned_tx`]).
     pub(super) abort_retrying: bool,
 }
 

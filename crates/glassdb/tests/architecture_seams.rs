@@ -214,8 +214,8 @@ fn a_backup_copy_does_not_use_what_it_must_not_know() {
     );
 }
 
-/// `LocalTxs` changes its state in atomic steps under one lock, so it does no
-/// backend I/O and starts no task.
+/// `LocalTxs` changes a runtime entry in one atomic step under a lock, so it
+/// does no backend I/O and starts no task.
 #[test]
 fn local_transaction_state_does_not_use_what_it_must_not_know() {
     assert_forbidden_names(

@@ -377,7 +377,7 @@ impl RecordWrites {
         }
     }
 
-    /// Sends a pending write from [`Self::pending_write_snapshot`]. A create
+    /// Sends a pending write from [`LocalTxs::pending_write_snapshot`]. A create
     /// leaves the count of creates that can land only when it landed or was
     /// rejected.
     async fn write_pending(
@@ -528,7 +528,7 @@ impl CommitAttempts {
 /// final record, and during a commit the only final record that GC can delete
 /// is this owner's own `Committed` record from an earlier attempt that was in
 /// doubt. A peer writes a wound, which GC keeps. No acknowledgement as `Aborted`
-/// lands during the commit write: [`OwnerLifecycle::close`] refuses it to a
+/// lands during the commit write: [`super::owner::OwnerLifecycle::close`] refuses it to a
 /// preemption, and the owner aborts only after its commit recovery ends.
 ///
 /// A blind wound landed at an empty path (ADR-104). If the owner saw its own
