@@ -11,7 +11,8 @@ use glassdb_concurr::rt;
 use glassdb_data::TxId;
 use glassdb_storage::{CurrentnessBarrier, Observation, transaction::TxRecord};
 
-use super::{Gc, GcEligibility, GcOutcome, PAGE_SIZE};
+use super::PAGE_SIZE;
+use super::reclaim::{GcEligibility, GcOutcome, Reclaimer};
 use crate::error::TransError;
 use crate::monitor::ProtocolTiming;
 
@@ -55,7 +56,7 @@ struct Reclaimable {
 /// its own (ADR-131). A caller that waits for the outcomes, and has no more
 /// candidates, calls [`CheckPipeline::flush`].
 pub(super) struct CheckPipeline {
-    gc: Gc,
+    reclaimer: Reclaimer,
     limit: NonZeroUsize,
     /// The longest wait of a forming epoch.
     pub(super) epoch_wait: Duration,
@@ -70,10 +71,10 @@ pub(super) struct CheckPipeline {
 }
 
 impl CheckPipeline {
-    pub(super) fn new(gc: Gc, limit: NonZeroUsize) -> Self {
+    pub(super) fn new(reclaimer: Reclaimer, limit: NonZeroUsize) -> Self {
         Self {
-            epoch_wait: epoch_wait(gc.timing),
-            gc,
+            epoch_wait: epoch_wait(reclaimer.timing()),
+            reclaimer,
             limit,
             queued: VecDeque::new(),
             flushed: false,
@@ -162,7 +163,7 @@ impl CheckPipeline {
                             // Barrier: after the proving read (the status read).
                             // A leaf state from after it shows each reference
                             // of this record (ADR-079).
-                            let barrier = self.gc.timeline.currentness_barrier();
+                            let barrier = self.reclaimer.timeline.currentness_barrier();
                             self.forming.push(Reclaimable { tid, observation, barrier });
                             continue;
                         }
@@ -218,7 +219,7 @@ impl CheckPipeline {
         while self.status_reads.len() + self.reference_checks.len() < self.limit.get()
             && let Some(candidate) = self.sealed.pop_front()
         {
-            let gc = self.gc.clone();
+            let reclaimer = self.reclaimer.clone();
             self.reference_checks.push(
                 async move {
                     let Reclaimable {
@@ -230,7 +231,7 @@ impl CheckPipeline {
                     // that satisfy the barrier; otherwise GC adds backend reads
                     // for leaves those writers are already refreshing.
                     rt::yield_now().await;
-                    let result = gc.try_reclaim(&tid, &observation, barrier).await;
+                    let result = reclaimer.try_reclaim(&tid, &observation, barrier).await;
                     (tid, result)
                 }
                 .boxed(),
@@ -244,7 +245,7 @@ impl CheckPipeline {
             && self.forming.len() + self.status_reads.len() < MAX_EPOCH
             && let Some(tid) = self.queued.pop_front()
         {
-            let gc = self.gc.clone();
+            let reclaimer = self.reclaimer.clone();
             self.status_reads.push(
                 async move {
                     // Barrier: fresh state (the status of a candidate). A cached
@@ -253,8 +254,8 @@ impl CheckPipeline {
                     // states that can change: a stale absence would report the
                     // candidate missing, and a stale pending or wounded state
                     // would decide its outcome.
-                    let barrier = gc.timeline.currentness_barrier();
-                    let result = gc.filter_candidate(&tid, barrier).await;
+                    let barrier = reclaimer.timeline.currentness_barrier();
+                    let result = reclaimer.filter_candidate(&tid, barrier).await;
                     (tid, result)
                 }
                 .boxed(),

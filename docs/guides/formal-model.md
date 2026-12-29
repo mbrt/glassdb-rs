@@ -84,7 +84,7 @@ GC deletes the record of each other writer that no leaf names.
 | Reader | Load `kw` from the leaf cache or at a fresh barrier. Resolve the holder, then the writer, through the final-status cache. Load again at a fresh barrier after `ValidateRetry`, or after a writer that GC reclaimed. The cache entry can be evicted. | `Reader::resolve_value` in `glassdb-trans/src/reader.rs`; `KeyResolver::resolve_key` in `key_resolver.rs`; `resolve_effective`, `require_no_value` in `key_state_resolver.rs`; `committed_value`, `final_record` in `monitor.rs`; `FinalStatusCache` in `monitor/final_status.rs` |
 | Directory locker | Observe the node, learn the holder as committed in a separate step, and help it: read the record, and remove the holder, or load again if the record is reclaimed. | `help_committed_write_back` in `glassdb-trans/src/collection_coordination.rs` |
 | Other writer | Write `kw` when it is free. | (environment) |
-| GC | Read the status, check the leaf after the status read, release the listed leaf locks and the listed gate, and delete the record. For a pinned identity, release its kept lock set once, and keep the wound. | `filter_candidate`, `reclaim_committed`, `reclaim_aborted`, `entries_referenced`, `release_locks` in `glassdb-trans/src/gc.rs` |
+| GC | Read the status, check the leaf after the status read, release the listed leaf locks and the listed gate, and delete the record. For a pinned identity, release its kept lock set once, and keep the wound. | `filter_candidate`, `reclaim_committed`, `reclaim_aborted`, `entries_referenced`, `release_locks` in `glassdb-trans/src/gc/reclaim.rs` |
 
 Each model action is one backend call or one local decision, with one
 exception. An action can read an object and send a mutation that expects the

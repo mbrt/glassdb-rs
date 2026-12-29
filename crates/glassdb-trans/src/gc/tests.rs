@@ -1,17 +1,18 @@
+use super::reclaim::GcEligibility;
 use super::*;
 use crate::collection_coordination::{
     CollectionLocker, CollectionStateResolver, DirectoryLocks, StandaloneCollectionLocker,
 };
-use crate::collections::TopologySettler;
+use crate::collections::{CollectionLifecycle, TopologySettler};
 use crate::engine::{AssemblyFixture, EngineConfig};
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{LeafCoordinator, NoStructuralHints};
-use crate::monitor::{Monitor, OwnerAbortOutcome};
+use crate::monitor::{Monitor, OwnerAbortOutcome, ProtocolTiming};
 use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;
 use crate::retry_timing::RetryTiming;
-use crate::tlocker::LockAdmission;
-use crate::tlocker::LockOutcome;
+use crate::structural::TopologyMembership;
+use crate::tlocker::{LockAdmission, LockOutcome, Locker};
 use async_trait::async_trait;
 use glassdb_backend as backend;
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture, OpLog, RecordingBackend};
@@ -25,7 +26,7 @@ use glassdb_storage::transaction::{
 };
 use glassdb_storage::{
     BackupRegistryStore, CollectionRecord, CollectionStore, CurrentState, IndexNode, LeafBody,
-    LeafEntry, LockType, Node, Requirement, Timeline, TreeRouter,
+    LeafEntry, LockType, Node, NodeStore, Requirement, Timeline, TreeRouter,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -110,6 +111,8 @@ struct Ctx {
     timeline: Timeline,
     coord: LeafCoordinator,
     locker: Locker,
+    topology: TopologyMembership,
+    collection_lifecycle: CollectionLifecycle,
     mon: Monitor,
     registry: BackupRegistryStore,
 }
@@ -333,57 +336,66 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
     // The monitor reports wounds to the same hints that this GC drains.
     let hints = foundation.gc_hints.clone();
     let registry = foundation.backup_registry.clone();
-    let gc = Gc::new(
+    let backups = Backups::new(
+        DbPrefix::try_from("db").unwrap(),
+        records.clone(),
+        nodes.clone(),
+        tx_records.clone(),
+        registry.clone(),
+        foundation.instant_bodies.clone(),
+        foundation.marks.clone(),
+        crate::backup_marks::LeafMarker::new(
+            nodes.clone(),
+            coord.clone(),
+            foundation.marks.clone(),
+            mon.clone(),
+            timeline.clone(),
+            RetrySchedule::default(),
+        ),
+        locker.clone(),
+        mon.clone(),
+        timeline.clone(),
+        RetrySchedule::default(),
+        std::num::NonZeroUsize::MIN,
+        std::sync::Weak::new(),
+    );
+    let topology = TopologyMembership::new(
+        records.clone(),
+        mon.clone(),
+        timeline.clone(),
+        RetrySchedule::default(),
+    );
+    let collection_lifecycle = CollectionLifecycle::new(
+        records.clone(),
+        nodes.clone(),
+        foundation.yield_requests.clone(),
+        mon.clone(),
+        foundation.marks.clone(),
+        timeline.clone(),
+        RetrySchedule::default(),
+        crate::Parallelism::default().transaction_leaf,
+        Arc::new(UnexpectedTopologySettler),
+    );
+    let reclaimer = Reclaimer::new(
         tx_records.clone(),
         nodes.clone(),
         structural_intents,
         timeline.clone(),
         locker.clone(),
-        TopologyMembership::new(
-            records.clone(),
-            mon.clone(),
-            timeline.clone(),
-            RetrySchedule::default(),
-        ),
-        CollectionLifecycle::new(
-            records.clone(),
-            nodes.clone(),
-            foundation.yield_requests.clone(),
-            mon.clone(),
-            foundation.marks.clone(),
-            timeline.clone(),
-            RetrySchedule::default(),
-            crate::Parallelism::default().transaction_leaf,
-            Arc::new(UnexpectedTopologySettler),
-        ),
+        topology.clone(),
+        collection_lifecycle.clone(),
         mon.clone(),
+        backups.clone(),
+        &hints,
+    );
+    let gc = Gc::new(
+        tx_records.clone(),
+        reclaimer,
         hints.clone(),
         Parallelism::default().gc,
         None,
         RetrySchedule::default(),
-        Backups::new(
-            DbPrefix::try_from("db").unwrap(),
-            records.clone(),
-            nodes.clone(),
-            tx_records.clone(),
-            registry.clone(),
-            foundation.instant_bodies.clone(),
-            foundation.marks.clone(),
-            crate::backup_marks::LeafMarker::new(
-                nodes.clone(),
-                coord.clone(),
-                foundation.marks.clone(),
-                mon.clone(),
-                timeline.clone(),
-                RetrySchedule::default(),
-            ),
-            locker.clone(),
-            mon.clone(),
-            timeline.clone(),
-            RetrySchedule::default(),
-            std::num::NonZeroUsize::MIN,
-            std::sync::Weak::new(),
-        ),
+        backups,
     );
     Ctx {
         gc,
@@ -394,6 +406,8 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         timeline,
         coord,
         locker,
+        topology,
+        collection_lifecycle,
         mon,
         registry,
     }
@@ -499,7 +513,7 @@ impl Gc {
         tids: Vec<TxId>,
         limit: NonZeroUsize,
     ) -> Vec<(TxId, Result<GcOutcome, TransError>)> {
-        let mut checks = pipeline::CheckPipeline::new(self, limit);
+        let mut checks = pipeline::CheckPipeline::new(self.reclaimer, limit);
         for tid in &tids {
             checks.push(*tid);
         }
@@ -519,11 +533,14 @@ impl Gc {
 
 async fn check_candidate(gc: &Gc, tid: &TxId) -> Result<GcOutcome, TransError> {
     let status = gc
-        .filter_candidate(tid, gc.timeline.currentness_barrier())
+        .reclaimer
+        .filter_candidate(tid, gc.reclaimer.timeline.currentness_barrier())
         .await?;
-    let barrier = gc.timeline.currentness_barrier();
+    let barrier = gc.reclaimer.timeline.currentness_barrier();
     match status {
-        GcEligibility::Ready(observation) => gc.try_reclaim(tid, &observation, barrier).await,
+        GcEligibility::Ready(observation) => {
+            gc.reclaimer.try_reclaim(tid, &observation, barrier).await
+        }
         GcEligibility::Deferred(delay) => Ok(GcOutcome::Deferred(delay)),
         GcEligibility::Retained => Ok(GcOutcome::Retained),
         GcEligibility::Missing => Ok(GcOutcome::Missing),
@@ -552,7 +569,10 @@ async fn wait_for_hint_deadline(ctx: &Ctx) {
     for _ in 0..64 {
         rt::yield_now().await;
     }
-    tokio::time::advance(ctx.gc.timing.pending_timeout() + ctx.gc.timing.max_clock_skew()).await;
+    tokio::time::advance(
+        ctx.gc.reclaimer.timing().pending_timeout() + ctx.gc.reclaimer.timing().max_clock_skew(),
+    )
+    .await;
     for _ in 0..64 {
         rt::yield_now().await;
     }
@@ -560,7 +580,7 @@ async fn wait_for_hint_deadline(ctx: &Ctx) {
 
 /// Lets the forming epoch of background GC seal, and its checks complete.
 async fn wait_for_epoch(ctx: &Ctx) {
-    tokio::time::advance(pipeline::epoch_wait(ctx.gc.timing)).await;
+    tokio::time::advance(pipeline::epoch_wait(ctx.gc.reclaimer.timing())).await;
     for _ in 0..64 {
         rt::yield_now().await;
     }
@@ -1534,14 +1554,24 @@ async fn aborted_entry_release_refreshes_leaves_without_refreshing_indexes() {
                 })
             }
         });
-        assert!(ctx.gc.try_reclaim(&id, &observed, barrier).await.is_err());
+        assert!(
+            ctx.gc
+                .reclaimer
+                .try_reclaim(&id, &observed, barrier)
+                .await
+                .is_err()
+        );
         assert!(!is_gone(&ctx.tx_records, &id).await);
         hooks.clear_before();
         // Use a new pass's bound: the failed attempt may have refreshed indexes.
         let barrier = ctx.timeline.currentness_barrier();
         operations.lock().unwrap().clear();
         assert_eq!(
-            ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+            ctx.gc
+                .reclaimer
+                .try_reclaim(&id, &observed, barrier)
+                .await
+                .unwrap(),
             GcOutcome::Reclaimed
         );
         assert!(is_gone(&ctx.tx_records, &id).await);
@@ -1886,7 +1916,11 @@ async fn reclaim_membership_only(committed: bool, cached_holder: bool) {
     let barrier = ctx.timeline.currentness_barrier();
     operations.lock().unwrap().clear();
     assert_eq!(
-        ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+        ctx.gc
+            .reclaimer
+            .try_reclaim(&id, &observed, barrier)
+            .await
+            .unwrap(),
         GcOutcome::Reclaimed
     );
     assert!(is_gone(&ctx.tx_records, &id).await);
@@ -2065,13 +2099,23 @@ async fn reclaim_directory(typ: LockType, case: DirectoryReclamation) {
                 })
             }
         });
-        assert!(ctx.gc.try_reclaim(&id, &observed, barrier).await.is_err());
+        assert!(
+            ctx.gc
+                .reclaimer
+                .try_reclaim(&id, &observed, barrier)
+                .await
+                .is_err()
+        );
         assert!(!is_gone(&ctx.tx_records, &id).await);
         hooks.clear_before();
     }
     operations.lock().unwrap().clear();
     assert_eq!(
-        ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+        ctx.gc
+            .reclaimer
+            .try_reclaim(&id, &observed, barrier)
+            .await
+            .unwrap(),
         GcOutcome::Reclaimed
     );
     assert!(is_gone(&ctx.tx_records, &id).await);
@@ -2202,7 +2246,11 @@ async fn committed_directory_gc_reuses_removal_after_cache_eviction() {
     let barrier = ctx.timeline.currentness_barrier();
     operations.lock().unwrap().clear();
     assert_eq!(
-        ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+        ctx.gc
+            .reclaimer
+            .try_reclaim(&id, &observed, barrier)
+            .await
+            .unwrap(),
         GcOutcome::Reclaimed
     );
     assert!(is_gone(&ctx.tx_records, &id).await);
@@ -2360,7 +2408,7 @@ async fn committed_directory_removal_does_not_prove_other_records_clear() {
             });
         }
         operations.lock().unwrap().clear();
-        let result = ctx.gc.try_reclaim(&id, &observed, barrier).await;
+        let result = ctx.gc.reclaimer.try_reclaim(&id, &observed, barrier).await;
         if fail_check {
             assert!(result.is_err());
         } else {
@@ -2559,6 +2607,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         }
         let reclaimed = ctx
             .gc
+            .reclaimer
             .try_reclaim(&id, &observed, ctx.timeline.currentness_barrier())
             .await;
         if applied {
@@ -2591,6 +2640,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         operations.lock().unwrap().clear();
         let outcome = ctx
             .gc
+            .reclaimer
             .try_reclaim(&id, &observed, ctx.timeline.currentness_barrier())
             .await
             .unwrap();
@@ -2600,6 +2650,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
             // Each GC pass captures a new bound. A live value must continue to
             // bypass bounded directory completion after owner write-back.
             ctx.gc
+                .reclaimer
                 .try_reclaim(&id, &observed, ctx.timeline.currentness_barrier())
                 .await
                 .unwrap();
@@ -2846,7 +2897,11 @@ async fn reclaim_topology(committed: bool, case: TopologyReclamation) {
     if matches!(case, TopologyReclamation::IntentRemaining) {
         operations.lock().unwrap().clear();
         assert_eq!(
-            ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+            ctx.gc
+                .reclaimer
+                .try_reclaim(&id, &observed, barrier)
+                .await
+                .unwrap(),
             GcOutcome::Retained
         );
         assert!(!is_gone(&ctx.tx_records, &id).await);
@@ -2871,13 +2926,23 @@ async fn reclaim_topology(committed: bool, case: TopologyReclamation) {
                 })
             }
         });
-        assert!(ctx.gc.try_reclaim(&id, &observed, barrier).await.is_err());
+        assert!(
+            ctx.gc
+                .reclaimer
+                .try_reclaim(&id, &observed, barrier)
+                .await
+                .is_err()
+        );
         assert!(!is_gone(&ctx.tx_records, &id).await);
         hooks.clear_before();
     }
     operations.lock().unwrap().clear();
     assert_eq!(
-        ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+        ctx.gc
+            .reclaimer
+            .try_reclaim(&id, &observed, barrier)
+            .await
+            .unwrap(),
         GcOutcome::Reclaimed
     );
     assert!(is_gone(&ctx.tx_records, &id).await);
@@ -2910,8 +2975,7 @@ async fn reclaim_topology(committed: bool, case: TopologyReclamation) {
     assert_eq!(calls, expected);
     operations.lock().unwrap().clear();
     assert!(
-        !ctx.gc
-            .topology
+        !ctx.topology
             .leave(&collection(), &[id], Requirement::after(barrier))
             .await
             .unwrap()
@@ -3198,7 +3262,13 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
                 })
             }
         });
-        assert!(ctx.gc.try_reclaim(&id, &observed, barrier).await.is_err());
+        assert!(
+            ctx.gc
+                .reclaimer
+                .try_reclaim(&id, &observed, barrier)
+                .await
+                .is_err()
+        );
         assert!(!is_gone(&ctx.tx_records, &id).await);
         hooks.clear_before();
     }
@@ -3206,7 +3276,11 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
     // these pre-fence cache entries.
     operations.lock().unwrap().clear();
     assert_eq!(
-        ctx.gc.try_reclaim(&id, &observed, barrier).await.unwrap(),
+        ctx.gc
+            .reclaimer
+            .try_reclaim(&id, &observed, barrier)
+            .await
+            .unwrap(),
         GcOutcome::Reclaimed
     );
     assert!(is_gone(&ctx.tx_records, &id).await);
@@ -3266,8 +3340,7 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
     assert_eq!(record_calls, record_expected);
     operations.lock().unwrap().clear();
     assert!(
-        !ctx.gc
-            .collection_lifecycle
+        !ctx.collection_lifecycle
             .clear_aborted_drops(&id, &[target], Requirement::after(barrier))
             .await
             .unwrap()
@@ -3708,7 +3781,8 @@ async fn hinted_candidates_wait_without_restarting_the_deadline() {
     }
     assert!(!is_gone(&ctx.tx_records, &id).await);
     assert_eq!(ctx.gc.diagnostics().deferred, 1);
-    let delay = ctx.gc.timing.pending_timeout() + ctx.gc.timing.max_clock_skew();
+    let delay =
+        ctx.gc.reclaimer.timing().pending_timeout() + ctx.gc.reclaimer.timing().max_clock_skew();
     tokio::time::advance(delay / 2).await;
     for _ in 0..64 {
         rt::yield_now().await;
@@ -4003,7 +4077,7 @@ async fn a_barrier_follows_the_status_read_that_it_serves() {
     entered.notified().await;
     // The early record's status read completed, so its epoch seals at the end
     // of its wait, while the late read waits.
-    tokio::time::advance(pipeline::epoch_wait(ctx.gc.timing)).await;
+    tokio::time::advance(pipeline::epoch_wait(ctx.gc.reclaimer.timing())).await;
     for _ in 0..64 {
         rt::yield_now().await;
     }
@@ -4124,7 +4198,9 @@ async fn a_ready_hint_queue_does_not_starve_the_scan() {
         rt::yield_now().await;
     }
     tokio::time::advance(
-        ctx.gc.timing.pending_timeout() + ctx.gc.timing.max_clock_skew() + Duration::from_millis(1),
+        ctx.gc.reclaimer.timing().pending_timeout()
+            + ctx.gc.reclaimer.timing().max_clock_skew()
+            + Duration::from_millis(1),
     )
     .await;
     for _ in 0..64 {
@@ -4269,7 +4345,8 @@ async fn only_a_hint_during_a_check_requests_a_delayed_follow_up() {
     assert_eq!(scheduler.candidates.take_ready(), Some(id));
     scheduler.candidates.admit(id, false, now);
     scheduler.complete_check(id, Ok(GcOutcome::Retained));
-    let delay = ctx.gc.timing.pending_timeout() + ctx.gc.timing.max_clock_skew();
+    let delay =
+        ctx.gc.reclaimer.timing().pending_timeout() + ctx.gc.reclaimer.timing().max_clock_skew();
     let due = now + delay;
     assert_eq!(scheduler.candidates.next_due(), Some(due));
     scheduler
@@ -4313,7 +4390,7 @@ async fn ready_candidates_wake_gc_within_an_epoch_wait() {
     assert!(!scheduler.can_list());
     assert_eq!(
         scheduler.deadline(now),
-        now + pipeline::epoch_wait(ctx.gc.timing)
+        now + pipeline::epoch_wait(ctx.gc.reclaimer.timing())
     );
 }
 
@@ -4426,12 +4503,17 @@ async fn scans_slow_down_when_few_scan_checks_make_progress() {
 async fn concurrency_rises_above_the_read_only_limit_only_while_checks_write() {
     let ctx = new_ctx().await;
     // A large base rate keeps the write budget from limiting the checks.
+    let hints = GcHints::new(GcLimits {
+        base_write_rate: 1e9,
+        ..GcLimits::default()
+    });
     let gc = Gc {
         max_checks: NonZeroUsize::new(64).unwrap(),
-        hints: GcHints::new(GcLimits {
-            base_write_rate: 1e9,
-            ..GcLimits::default()
-        }),
+        reclaimer: ctx
+            .gc
+            .reclaimer
+            .counting_into(hints.counters.background_writes.clone()),
+        hints,
         ..ctx.gc.clone()
     };
     let mut scheduler = Scheduler::new(&gc);
@@ -4502,7 +4584,7 @@ async fn dropped_hints_keep_scans_fast() {
         ctx.gc.start(&bg);
         let mut next = 0u64;
         // The first scan starts after the pending timeout.
-        tokio::time::advance(ctx.gc.timing.pending_timeout()).await;
+        tokio::time::advance(ctx.gc.reclaimer.timing().pending_timeout()).await;
         let before = ctx.gc.stats_and_reset().lists;
         for _ in 0..120 {
             if drop_hints {

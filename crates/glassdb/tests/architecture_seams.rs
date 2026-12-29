@@ -178,19 +178,40 @@ const ALGO_FORBIDDEN: &[&str] = &[
 
 #[test]
 fn algo_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names("Algo", ALGO_FILES, ALGO_FORBIDDEN);
+}
+
+/// The files that schedule GC, and the names that they must not use, because
+/// `Reclaimer` checks and reclaims a record.
+const GC_FILES: &[&str] = &[
+    "crates/glassdb-trans/src/gc.rs",
+    "crates/glassdb-trans/src/gc/budget.rs",
+    "crates/glassdb-trans/src/gc/pipeline.rs",
+    "crates/glassdb-trans/src/gc/scan.rs",
+];
+const GC_FORBIDDEN: &[&str] = &[
+    "NodeStore",
+    "StructuralIntentStore",
+    "CollectionLifecycle",
+    "TreeRouter",
+    "Locker",
+    "TopologyMembership",
+    "Monitor",
+];
+
+#[test]
+fn gc_scheduling_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names("Gc", GC_FILES, GC_FORBIDDEN);
+}
+
+fn assert_forbidden_names(component: &str, files: &[&str], forbidden: &[&str]) {
     let mut violations = Vec::new();
-    for source in production_sources(&[
-        "crates/glassdb-trans/src/algo.rs",
-        "crates/glassdb-trans/src/algo",
-    ]) {
-        if !ALGO_FILES.iter().any(|file| source.path == Path::new(file)) {
+    for source in production_sources(&["crates/glassdb-trans/src"]) {
+        if !files.iter().any(|file| source.path == Path::new(file)) {
             continue;
         }
         for (line_number, line) in code_lines(&source) {
-            for name in ALGO_FORBIDDEN
-                .iter()
-                .filter(|name| contains_word(line, name))
-            {
+            for name in forbidden.iter().filter(|name| contains_word(line, name)) {
                 violations.push(format!(
                     "{}:{line_number} uses `{name}`",
                     source.path.display()
@@ -200,8 +221,10 @@ fn algo_does_not_use_what_it_must_not_know() {
     }
     assert_no_violations(
         violations,
-        "Algo uses a name from its \"Must not know\" column \
-         (docs/architecture.md, \"Separate policy from mechanism\")",
+        &format!(
+            "{component} uses a name from its \"Must not know\" column \
+             (docs/architecture.md, \"Separate policy from mechanism\")"
+        ),
     );
 }
 

@@ -214,7 +214,8 @@ not depend on. These limits keep a change to one policy from spreading.
 | `TopologyMembership` | topology participant admission and departure | structural intents, GC eligibility |
 | `StructuralRecovery` | structural intent lifecycle, fencing, orphan cleanup | split and merge planning, maintenance causes |
 | `Monitor` | transaction status, wounds, lease refresh, waits | leaves |
-| `Gc` | GC queues, GC checks, retention period, reclamation | commit policy, structural recovery |
+| `Gc` | GC hints, scans, queues, write budget, check concurrency | how one record is checked or reclaimed |
+| `Reclaimer` | the check and reclamation of one record, retention period | hints, scans, budgets, commit policy, structural recovery |
 
 These rules are not visible from any one module:
 
