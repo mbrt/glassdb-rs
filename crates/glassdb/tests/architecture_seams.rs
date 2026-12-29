@@ -214,6 +214,29 @@ fn a_backup_copy_does_not_use_what_it_must_not_know() {
     );
 }
 
+/// `LocalTxs` and its parts change their state in atomic steps under a lock, so
+/// they do no backend I/O and start no task.
+#[test]
+fn local_transaction_state_does_not_use_what_it_must_not_know() {
+    assert_forbidden_names(
+        "LocalTxs",
+        &[
+            "crates/glassdb-trans/src/monitor/final_status.rs",
+            "crates/glassdb-trans/src/monitor/local_history.rs",
+            "crates/glassdb-trans/src/monitor/local_txs.rs",
+            "crates/glassdb-trans/src/monitor/owner.rs",
+        ],
+        &[
+            "TxRecordStore",
+            "async",
+            "await",
+            "spawn",
+            "Background",
+            "ProtocolTiming",
+        ],
+    );
+}
+
 /// Returns the names that follow `crate::` in `line`.
 fn crate_paths(line: &str) -> impl Iterator<Item = &str> {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';

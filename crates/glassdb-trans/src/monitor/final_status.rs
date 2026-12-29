@@ -1,12 +1,16 @@
 //! The final statuses that one database instance knows, and what it observed
 //! about them.
 
+use std::sync::Mutex;
+
 use glassdb_data::TxId;
-use glassdb_storage::Requirement;
-use glassdb_storage::transaction::TxCommitStatus;
+use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
+use glassdb_storage::{Observation, Requirement, Timeline};
 use hashlink::LinkedHashMap;
 
 use super::MonitorStats;
+
+const FINAL_STATUS_CACHE_SIZE: usize = 16384;
 
 /// A durable final status. Only owner acknowledgement can change it, from
 /// a wound to aborted, and each of them means that the identity cannot commit.
@@ -27,7 +31,7 @@ enum FinalStatus {
 /// cannot name the identity as a holder of a key that the identity wrote
 /// (ADR-104). The constructors allow only these two cases to have one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KnownFinal {
+struct KnownFinal {
     status: FinalStatus,
     no_value_after: Option<Requirement>,
 }
@@ -36,7 +40,7 @@ impl KnownFinal {
     /// Returns what a durable observation of `status` shows, or `None` for a
     /// status that is not final. A blind wound needs the requirement after its
     /// observation, so it comes from [`KnownFinal::blind_wound`].
-    pub(super) fn observed(status: TxCommitStatus) -> Option<Self> {
+    fn observed(status: TxCommitStatus) -> Option<Self> {
         let status = match status {
             TxCommitStatus::Committed => FinalStatus::Committed,
             TxCommitStatus::Wounded => FinalStatus::Wounded,
@@ -52,7 +56,7 @@ impl KnownFinal {
     }
 
     /// A blind wound that this instance observed before `after`.
-    pub(super) fn blind_wound(after: Requirement) -> Self {
+    fn blind_wound(after: Requirement) -> Self {
         Self {
             status: FinalStatus::BlindWounded,
             no_value_after: Some(after),
@@ -61,14 +65,14 @@ impl KnownFinal {
 
     /// A committed identity whose record this instance found reclaimed before
     /// `after`.
-    pub(super) fn reclaimed(after: Requirement) -> Self {
+    fn reclaimed(after: Requirement) -> Self {
         Self {
             status: FinalStatus::Committed,
             no_value_after: Some(after),
         }
     }
 
-    pub(super) fn status(self) -> TxCommitStatus {
+    fn status(self) -> TxCommitStatus {
         match self.status {
             FinalStatus::Committed => TxCommitStatus::Committed,
             FinalStatus::Wounded => TxCommitStatus::Wounded,
@@ -79,21 +83,106 @@ impl KnownFinal {
 
     /// The first requirement at which a leaf observation shows no value of the
     /// identity, when that is not every observation.
-    pub(super) fn no_value_after(self) -> Option<Requirement> {
+    fn no_value_after(self) -> Option<Requirement> {
         self.no_value_after
     }
 }
 
-/// The final statuses that this instance knows, bounded by count, with the
-/// least recently used entry evicted first.
-pub(super) struct FinalStatusCache {
+/// The final statuses that one database instance knows. It has its own lock,
+/// and its capacity is for the whole instance.
+pub(super) struct FinalStatuses {
+    timeline: Timeline,
+    cache: Mutex<FinalStatusCache>,
+}
+
+impl FinalStatuses {
+    pub(super) fn new(timeline: Timeline) -> Self {
+        Self {
+            timeline,
+            cache: Mutex::new(FinalStatusCache::new(FINAL_STATUS_CACHE_SIZE)),
+        }
+    }
+
+    /// Returns final-status cache activity since the previous sample.
+    pub(super) fn take_stats(&self) -> MonitorStats {
+        self.cache.lock().unwrap().take_stats()
+    }
+
+    /// Returns the final status of `tid`, and counts the lookup.
+    pub(super) fn get(&self, tid: &TxId) -> Option<TxCommitStatus> {
+        self.cache.lock().unwrap().get(tid).map(KnownFinal::status)
+    }
+
+    /// Keeps the final status in the record `observed`, if it has one.
+    pub(super) fn remember(&self, tid: &TxId, observed: &Observation<TxRecord>) {
+        let Some(stored) = observed.value() else {
+            return;
+        };
+        let known = match stored.status {
+            TxCommitStatus::BlindWounded => KnownFinal::blind_wound(self.current_requirement()),
+            status => {
+                let Some(known) = KnownFinal::observed(status) else {
+                    return;
+                };
+                known
+            }
+        };
+        self.cache.lock().unwrap().insert(*tid, known);
+    }
+
+    /// Notes that `tid` committed and that GC reclaimed its record. Returns the
+    /// requirement at which an observation shows no value of `tid`.
+    pub(super) fn note_reclaimed(&self, tid: &TxId) -> Requirement {
+        let now = self.current_requirement();
+        self.cache.lock().unwrap().note_reclaimed(*tid, now)
+    }
+
+    /// Returns the requirement that a leaf observation must reach to show no
+    /// value of `tid`, for a blind wound or a reclaimed committed record.
+    /// `observed` is the record that the caller resolved its status from.
+    pub(super) fn no_value_after(
+        &self,
+        tid: &TxId,
+        observed: Option<&Observation<TxRecord>>,
+    ) -> Option<Requirement> {
+        if let Some(observed) = observed {
+            // A fresh observation recorded its requirement in the cache. The
+            // cache can have evicted it since, and then this call records it.
+            self.remember(tid, observed);
+        }
+        self.cache.lock().unwrap().no_value_after(tid)
+    }
+
+    /// See [`super::Monitor::no_value_requirement`].
+    pub(super) fn no_value_requirement(&self, tid: &TxId) -> Requirement {
+        self.cache
+            .lock()
+            .unwrap()
+            .no_value_after(tid)
+            .unwrap_or_else(|| self.current_requirement())
+    }
+
+    /// Starts a transaction-record poll after all status evidence already seen by
+    /// this instance. Unlike transaction validation, a remote-holder poll has no
+    /// preceding CAS or validation barrier to reuse, so this creates the lower
+    /// bound itself.
+    pub(super) fn current_requirement(&self) -> Requirement {
+        // Barrier: fresh state (the record of a holder that another instance
+        // can change).
+        Requirement::after(self.timeline.currentness_barrier())
+    }
+}
+
+/// The entries of [`FinalStatuses`], bounded by count, with the least recently
+/// used entry evicted first.
+struct FinalStatusCache {
     capacity: usize,
     entries: LinkedHashMap<TxId, KnownFinal>,
     stats: MonitorStats,
 }
 
 impl FinalStatusCache {
-    pub(super) fn new(capacity: usize) -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
             capacity,
             entries: LinkedHashMap::new(),
@@ -102,7 +191,7 @@ impl FinalStatusCache {
     }
 
     /// Looks up `tid`, and counts the lookup.
-    pub(super) fn get(&mut self, tid: &TxId) -> Option<KnownFinal> {
+    fn get(&mut self, tid: &TxId) -> Option<KnownFinal> {
         let known = self.entries.to_back(tid).copied();
         if known.is_some() {
             self.stats.hits += 1;
@@ -113,13 +202,13 @@ impl FinalStatusCache {
     }
 
     /// Returns the no-value requirement of `tid`, without counting a lookup.
-    pub(super) fn no_value_after(&self, tid: &TxId) -> Option<Requirement> {
+    fn no_value_after(&self, tid: &TxId) -> Option<Requirement> {
         self.entries
             .get(tid)
             .and_then(|known| known.no_value_after())
     }
 
-    pub(super) fn insert(&mut self, tid: TxId, known: KnownFinal) {
+    fn insert(&mut self, tid: TxId, known: KnownFinal) {
         let known = match self.entries.get(&tid) {
             // An older observation of an acknowledged wound must not hide the
             // acknowledgement.
@@ -159,12 +248,12 @@ impl FinalStatusCache {
     /// Notes that the committed record of `tid` was reclaimed before `now`, and
     /// returns the requirement that a leaf observation must reach to show no
     /// value of it.
-    pub(super) fn note_reclaimed(&mut self, tid: TxId, now: Requirement) -> Requirement {
+    fn note_reclaimed(&mut self, tid: TxId, now: Requirement) -> Requirement {
         self.insert(tid, KnownFinal::reclaimed(now));
         self.no_value_after(&tid).unwrap_or(now)
     }
 
-    pub(super) fn take_stats(&mut self) -> MonitorStats {
+    fn take_stats(&mut self) -> MonitorStats {
         std::mem::take(&mut self.stats)
     }
 }

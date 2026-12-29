@@ -222,7 +222,10 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `Restructurer` | split and merge scheduling, planning, and node writes | durable intent phases, recovery classification |
 | `TopologyMembership` | topology participant admission and departure | structural intents, GC eligibility |
 | `StructuralRecovery` | structural intent lifecycle, fencing, orphan cleanup | split and merge planning, maintenance causes |
-| `Monitor` | transaction status, wounds, lease refresh, waits | leaves |
+| `Monitor` | the lifecycle of an identity: commit, abort, wound, wait, value lookup | leaves |
+| `LocalTxs` | what one database instance knows of identities: owner state, final statuses, waiters, and what stays known of an ended identity | backend I/O, tasks, when a lease expires |
+| `RecordWrites` | commit, abort, and pending writes of transaction records, their in-doubt results | when to commit or abort, liveness |
+| `PeerStatus` | the status and the liveness of foreign identities, the wound after an expired lease | the lifecycle of owned identities |
 | `Gc` | GC hints, scans, queues, write budget, check concurrency | how one record is checked or reclaimed |
 | `Reclaimer` | the check and reclamation of one record, retention period | hints, scans, budgets, commit policy, structural recovery |
 
