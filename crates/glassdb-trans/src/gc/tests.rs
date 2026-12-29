@@ -4255,6 +4255,28 @@ fn candidate_capacity_is_preserved_across_deferrals_and_completion() {
     }
 }
 
+// Regression: a snapshot that read the writes before another snapshot, and
+// reported them after it, made the next one report the same writes again.
+#[test]
+fn concurrent_snapshots_report_each_write_once() {
+    const SNAPSHOTS: usize = 100_000;
+    let counters = Counters::default();
+    let mut reported: u64 = std::thread::scope(|scope| {
+        let threads = [(); 2].map(|()| {
+            scope.spawn(|| {
+                let snapshot = |_| {
+                    counters.background_writes.fetch_add(1, Ordering::Relaxed);
+                    counters.take().writes
+                };
+                (0..SNAPSHOTS).map(snapshot).sum::<u64>()
+            })
+        });
+        threads.map(|thread| thread.join().unwrap()).iter().sum()
+    });
+    reported += counters.take().writes;
+    assert_eq!(reported, 2 * SNAPSHOTS as u64);
+}
+
 #[test]
 fn scan_reports_preserve_candidates_in_each_scheduling_state() {
     let now = rt::Instant::now();

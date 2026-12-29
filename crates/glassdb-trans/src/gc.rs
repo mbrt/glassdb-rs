@@ -939,7 +939,10 @@ impl Counters {
             writes: {
                 let writes = self.background_writes.load(Ordering::Relaxed)
                     + self.full_gc_writes.load(Ordering::Relaxed);
-                writes.saturating_sub(self.reported_writes.swap(writes, Ordering::Relaxed))
+                // The maximum keeps concurrent snapshots from reporting a write
+                // twice.
+                let reported = self.reported_writes.fetch_max(writes, Ordering::Relaxed);
+                writes.saturating_sub(reported)
             },
         }
     }
