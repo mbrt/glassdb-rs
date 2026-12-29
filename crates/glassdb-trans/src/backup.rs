@@ -155,7 +155,6 @@ impl Backups {
             ..TxRecoveryManifest::default()
         };
         self.monitor.begin_persisted_tx(&copy, recovery).await?;
-        self.monitor.start_refresh_tx(&copy);
         let result = match self.listed.register(copy).await {
             Ok(backup) => self.run(&backup, &dest, &retirement.instant).await,
             Err(error) => Err(error),

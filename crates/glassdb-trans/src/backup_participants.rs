@@ -235,7 +235,6 @@ impl BackupParticipants {
                 .monitor
                 .begin_persisted_tx(&participant, recovery)
                 .await?;
-            inner.monitor.start_refresh_tx(&participant);
             inner.backups.add_participant(ids, participant).await
         };
         match joined.await {

@@ -595,9 +595,10 @@ OwnerWriteBackEnd(t) ==
     /\ StopWaiting(OwnTag(t))
 
 -----------------------------------------------------------------------------
-(* Claim owner: a gated worker. begin_owned_worker, begin_gated_worker,    *)
-(* end_worker, and finalize_worker in structural/nodes.rs; acquire_gate    *)
-(* and release_gate in node_locking.rs.                                     *)
+(* Claim owner: a gated worker. begin_owned_worker and begin_gated_worker   *)
+(* in structural/nodes.rs; persist_and_open, end, and finalize in           *)
+(* structural/identity.rs; acquire_gate and release_gate in                 *)
+(* node_locking.rs.                                                         *)
 
 \* begin_persisted_tx: create the pending record with the gate in its
 \* manifest, before the gate CAS. A create that can land stays in the count
@@ -720,10 +721,10 @@ WorkerReleaseEnd(t) ==
     /\ UNCHANGED <<leaf, node, rec, budget, ref, pre, peer, gc, hist, env, rd, hp>>
     /\ StopWaiting(OwnTag(t))
 
-\* end_worker: settle the owner operation. A claim that can land keeps it
-\* unresolved, and the worker aborts. Otherwise it commits its record with
-\* the manifest (finish_persisted_tx). Without the fix of #196, an in-doubt
-\* claim opens an owner operation only now (abandon_in_doubt), and only if
+\* StructuralIdentity::end: settle the owner operation. A claim that can
+\* land keeps it unresolved, and the worker aborts. Otherwise it commits
+\* its record with the manifest (finish_persisted_tx). Without the fix of
+\* #196, an in-doubt claim opens an owner operation only now, and only if
 \* admission is still open.
 WorkerEnd(t) ==
     LET o == own[t]
@@ -762,8 +763,8 @@ OwnerCommit(t) ==
     /\ UNCHANGED <<leaf, node, rec, pre, peer, gc, hist, env, rd, hp>>
 
 \* The end of persist_committed_record, and of the commit pass. After a commit
-\* that ends in doubt, the owner aborts (Algo::end, finalize_worker), which
-\* keeps a commit that can have landed.
+\* that ends in doubt, the owner aborts (Algo::end, finalize in
+\* structural/identity.rs), which keeps a commit that can have landed.
 \* @type: ($own, Str, Str, Str) => $own;
 CommitEnd(o, outcome, write, next) ==
     [o EXCEPT !.pc = next, !.outcome = outcome, !.commitWrite = write,

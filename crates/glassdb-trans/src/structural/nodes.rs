@@ -10,8 +10,10 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
-use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
+use crate::monitor::Monitor;
 use crate::node_locking::{GateAcquisition, GateLocker, NODE_CAS_ATTEMPTS};
+
+use super::identity::StructuralIdentity;
 
 /// Shares structural-node mutation primitives between structural changes,
 /// parent reconciliation, and recovery.
@@ -34,79 +36,18 @@ impl StructuralNodeAccess {
 
     /// Starts the worker `id`, which gates the node `node_id` of
     /// `collection`. The record of the worker lists the gate before the gate
-    /// CAS (ADR-117). The worker runs under its owner operation, which
-    /// [`Self::end_worker`] settles. A worker that cannot start is finalized
-    /// at once.
+    /// CAS (ADR-117). [`StructuralIdentity::end`] ends the worker.
     pub(super) async fn begin_owned_worker(
         &self,
         id: &TxId,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-    ) -> Result<OwnerOperation, TransError> {
-        let manifest = TxRecoveryManifest {
-            locks: vec![TxLock::StructuralGate {
-                collection: collection.clone(),
-                node: node_id.copied(),
-            }],
-            ..TxRecoveryManifest::default()
+    ) -> Result<StructuralIdentity, TransError> {
+        let gate = TxLock::StructuralGate {
+            collection: collection.clone(),
+            node: node_id.copied(),
         };
-        let started = match self.mon.begin_persisted_tx(id, manifest).await {
-            Ok(()) => self.mon.begin_owner_operation(id),
-            Err(error) => Err(error),
-        };
-        if started.is_err() {
-            self.finalize_worker(id).await;
-        }
-        started
-    }
-
-    /// Settles the owner operation of a worker from
-    /// [`Self::begin_owned_worker`] after its work ended with `result`, and
-    /// finalizes its record. If a gate CAS of the worker can still land, the
-    /// worker is aborted as pinned, so that GC keeps its record (ADR-117).
-    pub(super) async fn end_worker<T>(
-        &self,
-        owner: OwnerOperation,
-        result: &Result<T, TransError>,
-    ) {
-        let id = *owner.id();
-        let may_land = result.as_ref().is_err_and(TransError::write_may_land);
-        owner.settle(may_land);
-        if !may_land {
-            self.finalize_worker(&id).await;
-            return;
-        }
-        if let Err(error) = self.mon.abort_owned_tx(&id).await {
-            tracing::debug!(
-                target: "glassdb::restructurer",
-                error = %error,
-                "abandoning structural worker failed"
-            );
-        }
-    }
-
-    /// Gives the record of the worker `id` its final status, with its gate
-    /// claim, so that GC releases the gate before it deletes the record. If
-    /// the final write fails, the worker hands `id` to the owner abort, as a
-    /// transaction does.
-    async fn finalize_worker(&self, id: &TxId) {
-        let Err(error) = self.mon.finish_persisted_tx(id).await else {
-            return;
-        };
-        tracing::debug!(
-            target: "glassdb::restructurer",
-            identity = %id,
-            error = %error,
-            "finalizing structural worker failed"
-        );
-        if let Err(error) = self.mon.abort_owned_tx(id).await {
-            tracing::debug!(
-                target: "glassdb::restructurer",
-                identity = %id,
-                error = %error,
-                "aborting structural worker failed"
-            );
-        }
+        StructuralIdentity::persist_and_open(&self.mon, id, vec![gate]).await
     }
 
     /// Registers a new worker identity and acquires one node's structural gate
@@ -120,17 +61,17 @@ impl StructuralNodeAccess {
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-    ) -> Result<Option<(OwnerOperation, Node, LeafObservation)>, TransError> {
+    ) -> Result<Option<(StructuralIdentity, Node, LeafObservation)>, TransError> {
         let id = TxId::new_at(rt::WallTime::now());
-        let owner = self.begin_owned_worker(&id, collection, node_id).await?;
+        let worker = self.begin_owned_worker(&id, collection, node_id).await?;
         let acquired = self
             .gates
             .acquire_gate(collection, node_id, &id, GateAcquisition::WoundWait)
             .await;
         match acquired {
-            Ok(Some((node, observation))) => Ok(Some((owner, node, observation))),
+            Ok(Some((node, observation))) => Ok(Some((worker, node, observation))),
             acquired => {
-                self.end_worker(owner, &acquired).await;
+                worker.end(&acquired).await;
                 acquired.map(|_| None)
             }
         }
@@ -204,17 +145,16 @@ impl StructuralNodeAccess {
         &self,
         collection: &CollectionAddress,
         node_id: Option<&NodeId>,
-        owner: OwnerOperation,
+        worker: StructuralIdentity,
     ) -> Result<(), TransError> {
-        let id = *owner.id();
         // Proof: shared local knowledge (same cache, one acquisition). The
         // worker acquired the gate through this cache.
         let release = self
             .gates
-            .release_gate(collection, node_id, &id, Requirement::ANY)
+            .release_gate(collection, node_id, worker.id(), Requirement::ANY)
             .await
             .map(|_| ());
-        self.end_worker(owner, &release).await;
+        worker.end(&release).await;
         release
     }
 

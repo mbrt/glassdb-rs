@@ -92,7 +92,6 @@ impl BackupInstants {
             ..TxRecoveryManifest::default()
         };
         self.monitor.begin_persisted_tx(&instant, recovery).await?;
-        self.monitor.start_refresh_tx(&instant);
         let first_mark = rt::Instant::now();
         let ready = async {
             if participants {
