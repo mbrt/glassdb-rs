@@ -1329,3 +1329,101 @@ async fn a_write_of_a_cancelled_backup_that_lands_after_the_next_backup_is_harml
 async fn a_write_of_a_cancelled_backup_that_never_lands_is_harmless() {
     cancel_at_each_write(Landing::Never, &[]).await;
 }
+
+/// A backend that parks the first CAS on a tree root.
+struct ParkedRootWrite {
+    backend: Arc<dyn Backend>,
+    parked: tokio::sync::oneshot::Receiver<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl ParkedRootWrite {
+    fn new(inner: Arc<dyn Backend>) -> Self {
+        use glassdb::backend::middleware::HookFuture;
+
+        let backend = HookBackend::new(inner);
+        let (arrived, parked) = tokio::sync::oneshot::channel();
+        let arrived = Mutex::new(Some(arrived));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        backend.set_before({
+            let release = release.clone();
+            move |op| {
+                let root_write =
+                    matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_r"));
+                let arrived = root_write.then(|| arrived.lock().unwrap().take()).flatten();
+                let release = release.clone();
+                let future: HookFuture = Box::pin(async move {
+                    if let Some(arrived) = arrived {
+                        let _ = arrived.send(());
+                        // The release closes the semaphore.
+                        let _ = release.acquire().await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        Self {
+            backend: Arc::new(backend),
+            parked,
+            release,
+        }
+    }
+}
+
+// A drop holds its directory lock before the instant, and installs its drop
+// intents after it. A write of the collection and of another key commits between
+// the two. The write is after the instant, and the drop is after the write, so
+// the backup has neither.
+#[tokio::test(start_paused = true)]
+async fn a_drop_that_follows_a_write_after_the_instant_is_not_in_the_backup() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    let root = writer.root_collection();
+    let gone = root.create_collection(b"gone").await.unwrap();
+    gone.write(b"key", b"old").await.unwrap();
+    root.write(b"kept", b"old").await.unwrap();
+
+    // The first CAS of a drop on a tree root is its drop intent.
+    let intent = ParkedRootWrite::new(memory.clone());
+    let dropper = open(intent.backend.clone()).await;
+    let dropped = dropper.root_collection().open_collection(b"gone").await;
+    let dropped = dropped.unwrap();
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (started, dropping) = tokio::sync::oneshot::channel();
+    let before = async {
+        let task = tokio::spawn(async move { dropped.drop_collection().await });
+        intent.parked.await.unwrap();
+        started.send(task).unwrap();
+    };
+    let after = async {
+        let (root, gone) = (&root, &gone);
+        writer
+            .tx(|tx| async move {
+                tx.write(gone, b"key", b"new")?;
+                tx.write(root, b"kept", b"new")
+            })
+            .await
+            .unwrap();
+        intent.release.close();
+        dropping.await.unwrap().await.unwrap().unwrap();
+    };
+    backup_around_instant(&mut park, &db, dest.clone(), before, after)
+        .await
+        .unwrap();
+    assert!(!root.collection_exists(b"gone").await.unwrap());
+
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(
+        contents(&restored).await,
+        vec![(b"kept".to_vec(), b"old".to_vec())]
+    );
+    let gone = restored.open_collection(b"gone").await.unwrap();
+    assert_eq!(
+        contents(&gone).await,
+        vec![(b"key".to_vec(), b"old".to_vec())]
+    );
+}

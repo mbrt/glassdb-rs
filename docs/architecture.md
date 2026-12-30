@@ -1282,17 +1282,17 @@ identities:
   the marked objects name. Only one copy runs at a time.
 
 A writer on a marked object takes a backup side. A locked commit reads the
-status of the instant identity after it holds all its locks, and its record
-keeps the side. A direct commit on a marked leaf stays direct before the instant
-if its instance joined the backup with a backup participant
-([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Else it
-takes the locked commit until it knows that the instant identity committed. Before
-the instant, the backup closes the list of participants, wounds each one, and waits
-for its acknowledgement. Each change of the registry changes its sequence, so a
-late CAS cannot open the closed list again. If a participant stays silent, the backup marks again with a new
-instant identity. Merges and drops wait for a
-mark until the copy ends. Splits and creates continue: a new node or
-collection gets the mark of its source or parent.
+status of the instant identity after it holds all its locks and drop intents,
+and its record keeps the side. A direct commit on a marked leaf stays direct
+before the instant if its instance joined the backup with a backup participant
+([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Else
+it takes the locked commit until it knows that the instant identity committed.
+Before the instant, the backup closes the list of participants, wounds each
+one, and waits for its acknowledgement. Each change of the registry changes its
+sequence, so a late CAS cannot open the closed list again. If a participant
+stays silent, the backup marks again with a new instant identity. Merges and
+drops wait for a mark until the copy ends. Splits and creates continue: a new
+node or collection gets the mark of its source or parent.
 
 The first change of a marked object after the instant creates its instant
 body, with create-if-absent, before its CAS. The body is a separate object at

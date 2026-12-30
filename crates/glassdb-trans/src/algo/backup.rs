@@ -34,14 +34,20 @@ impl CommitBackup {
         }
     }
 
-    /// Takes the backup side of a locked commit that holds all its locks,
-    /// before its validation (ADR-126). Returns the instant identity of the
-    /// backup instant that the commit is after. `locked` and `directories` are
-    /// its key and directory locks, and `catalog` its directory accesses.
+    /// Takes the backup side of a locked commit that holds all its locks and
+    /// drop intents (ADR-126). Returns the instant identity of the backup
+    /// instant that the commit is after. `locked` and `directories` are its key
+    /// and directory locks, and `catalog` its directory accesses.
     ///
-    /// The locks keep the commit in its place from this read to its commit. A
-    /// commit that locked no marked object took each lock before the last
-    /// mark, so it is before the instant.
+    /// The locks and the intents keep the commit from following a writer that
+    /// takes its side later. Before its intents land, a drop can still follow a
+    /// writer of its collection that is after the instant. A read-only
+    /// transaction that does not wait for a pending create or drop (ADR-120,
+    /// ADR-127) can still order such a writer before this commit.
+    ///
+    /// A commit that locked no marked object took each lock before the last
+    /// mark, so it is before the instant. A drop that locked the parent record
+    /// before its mark ends before that mark lands.
     pub(super) async fn take_side(
         &self,
         locked: &LockedTx,

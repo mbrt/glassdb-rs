@@ -408,15 +408,6 @@ impl Algo {
                 return Ok(PassOutcome::Renew { pending_writes });
             }
         };
-        let after_instant = self
-            .backup
-            .take_side(
-                &held.keys,
-                pass.tx.locks.directories(),
-                pass.tx.collections.accesses(),
-            )
-            .await?;
-        held.keys.set_after_instant(after_instant);
 
         // Validate point reads and scans after their entry/predicate locks are
         // held. An invalidated read replays the body under the same id while the
@@ -440,6 +431,16 @@ impl Algo {
         self.collection_commit
             .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
+
+        let after_instant = self
+            .backup
+            .take_side(
+                &held.keys,
+                pass.tx.locks.directories(),
+                pass.tx.collections.accesses(),
+            )
+            .await?;
+        held.keys.set_after_instant(after_instant);
 
         let committed = pass.commit(held).await?;
         pass.write_back(committed).await;
