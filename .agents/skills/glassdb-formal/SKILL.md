@@ -28,7 +28,7 @@ There are two levels of check:
 
 | Check | Command | Time | When |
 | --- | --- | --- | --- |
-| Bounded | `make test-formal` | about 8 minutes on 4 cores | Each time that you change the model or bring it in sync |
+| Bounded | `make test-formal` | about 15 minutes on 4 cores | Each time that you change the model or bring it in sync |
 | Full proof | `make test-formal-proof` | about 3 minutes on 4 cores | Each time that you change the model or its lemmas, before a release, or when the user asks |
 
 `make test-formal-all` runs both.

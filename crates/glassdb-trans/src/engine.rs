@@ -766,13 +766,8 @@ impl DormantEngine {
             retry.wait,
             body_cleanup,
         );
-        let backup = CommitBackup::new(
-            locker.clone(),
-            collection_lifecycle.clone(),
-            marker,
-            marks.clone(),
-        );
-        let collection_commit = CollectionCommit::new(collection_lifecycle, monitor.clone());
+        let collection_commit =
+            CollectionCommit::new(collection_lifecycle.clone(), monitor.clone());
         let validator = ReadValidator::new(
             nodes,
             records,
@@ -784,7 +779,7 @@ impl DormantEngine {
         );
         let background_weak = managed_retirement.then_some(background_weak);
         let participants = BackupParticipants::new(
-            marks,
+            marks.clone(),
             listed_backups,
             coord.clone(),
             monitor.clone(),
@@ -792,6 +787,13 @@ impl DormantEngine {
             background_weak.clone(),
             retry.contention,
             parallelism.transaction_leaf,
+        );
+        let backup = CommitBackup::new(
+            locker.clone(),
+            collection_lifecycle,
+            marker,
+            marks,
+            participants.clone(),
         );
         let locks = LockAcquisition::new(
             locker.clone(),

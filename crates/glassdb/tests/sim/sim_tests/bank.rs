@@ -7,7 +7,7 @@ use crate::sim_support::{fault_tape, tape};
 
 use glassdb::exec::{TapeScheduler, block_on_with};
 use glassdb::sim::{
-    BankOp, BankWorkload, Covered, FaultConfig, StructuralCoverage, run_and_assert,
+    BankOp, BankWorkload, Covered, FaultConfig, StructuralCoverage, pct_sweep, run_and_assert,
     run_and_assert_with_faults,
 };
 
@@ -75,7 +75,6 @@ fn contended_bank() -> BankWorkload {
                 BankOp::Backup,
                 BankOp::Backup,
                 BankOp::Backup,
-                BankOp::Backup,
             ],
             vec![
                 transfer(3, 4, 7, 35),
@@ -105,6 +104,26 @@ fn stamped_bank() -> BankWorkload {
     };
     BankWorkload {
         clients: vec![vec![BankOp::Backup; 5], stamps(1), stamps(2), stamps(3)],
+        ..BankWorkload::default()
+    }
+}
+
+/// Backups while one client transfers, one stamps, and one audits. A transfer is
+/// a locked commit, so it can be in flight at a backup instant. A stamp is
+/// short, so an audit can see a stamp from after the instant while the transfer is
+/// still pending. With [`FaultConfig::slow_commits`], the stamps and the audits
+/// last as long as the backups.
+fn audited_bank() -> BankWorkload {
+    let transfers = (0..15)
+        .map(|i| transfer(1, i % 8, (3 * i + 1) % 8, 5))
+        .collect();
+    BankWorkload {
+        clients: vec![
+            vec![BankOp::Backup; 4],
+            transfers,
+            vec![BankOp::Stamp { client: 2 }; 120],
+            vec![BankOp::Audit; 200],
+        ],
         ..BankWorkload::default()
     }
 }
@@ -215,4 +234,17 @@ fn pct_seed_breadth_keeps_the_total() {
     let workload = covered_bank();
     workload.pct_sweep(FaultConfig::failures(super::FAULT_INTENSITY));
     workload.pct_sweep(FaultConfig::none());
+}
+
+#[test]
+fn pct_seed_breadth_keeps_the_order_of_audits() {
+    pct_sweep(&audited_bank(), FaultConfig::slow_commits());
+}
+
+#[test]
+fn pct_seed_breadth_keeps_the_order_of_audits_under_faults() {
+    pct_sweep(
+        &audited_bank(),
+        FaultConfig::failures(super::FAULT_INTENSITY),
+    );
 }

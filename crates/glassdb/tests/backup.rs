@@ -382,11 +382,12 @@ async fn shutdown_stops_a_running_backup() {
         .unwrap();
 }
 
-/// A backend that parks the commit of the instant identity of a backup twice:
-/// before the write, and after the write but before the backup sees it.
+/// A backend that parks a backup twice: after its last mark, and after the commit
+/// of its instant identity but before the backup sees it.
 struct ParkedInstant {
     backend: Arc<dyn Backend>,
-    /// Fires when the commit is about to be written.
+    /// Fires when every object has its mark, and the backup is about to close
+    /// its list of participants.
     before: tokio::sync::oneshot::Receiver<()>,
     release_before: Arc<tokio::sync::Semaphore>,
     /// Fires when the commit is written.
@@ -429,6 +430,17 @@ impl ParkedInstant {
                     if created.lock().unwrap().get(1).is_some_and(|instant| instant == path))
             }
         };
+        // The backup opens its list of participants after it creates the instant
+        // identity, and then closes it.
+        let is_close = {
+            let created = created.clone();
+            let changes = std::sync::atomic::AtomicUsize::new(0);
+            move |op: &BackendOp<'_>| {
+                matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_b"))
+                    && created.lock().unwrap().len() == 2
+                    && changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            }
+        };
         let (before_tx, before) = oneshot::channel();
         let before_tx = Mutex::new(Some(before_tx));
         let release_before = Arc::new(Semaphore::new(0));
@@ -436,7 +448,6 @@ impl ParkedInstant {
         let after_tx = Mutex::new(Some(after_tx));
         let release_after = Arc::new(Semaphore::new(0));
         backend.set_before({
-            let is_commit = is_commit.clone();
             let release = release_before.clone();
             move |op| {
                 if let BackendOp::WriteIfNotExists { path, .. } = op
@@ -444,7 +455,7 @@ impl ParkedInstant {
                 {
                     created.lock().unwrap().push(path.to_string());
                 }
-                if is_commit(op) {
+                if is_close(op) {
                     return park(&before_tx, &release);
                 }
                 Box::pin(async { Ok(()) })
@@ -1328,4 +1339,102 @@ async fn a_write_of_a_cancelled_backup_that_lands_after_the_next_backup_is_harml
 #[tokio::test(start_paused = true)]
 async fn a_write_of_a_cancelled_backup_that_never_lands_is_harmless() {
     cancel_at_each_write(Landing::Never, &[]).await;
+}
+
+/// A backend that parks the first CAS on a tree root.
+struct ParkedRootWrite {
+    backend: Arc<dyn Backend>,
+    parked: tokio::sync::oneshot::Receiver<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl ParkedRootWrite {
+    fn new(inner: Arc<dyn Backend>) -> Self {
+        use glassdb::backend::middleware::HookFuture;
+
+        let backend = HookBackend::new(inner);
+        let (arrived, parked) = tokio::sync::oneshot::channel();
+        let arrived = Mutex::new(Some(arrived));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        backend.set_before({
+            let release = release.clone();
+            move |op| {
+                let root_write =
+                    matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_r"));
+                let arrived = root_write.then(|| arrived.lock().unwrap().take()).flatten();
+                let release = release.clone();
+                let future: HookFuture = Box::pin(async move {
+                    if let Some(arrived) = arrived {
+                        let _ = arrived.send(());
+                        // The release closes the semaphore.
+                        let _ = release.acquire().await;
+                    }
+                    Ok(())
+                });
+                future
+            }
+        });
+        Self {
+            backend: Arc::new(backend),
+            parked,
+            release,
+        }
+    }
+}
+
+// A drop holds its directory lock before the instant, and installs its drop
+// intents after it. A write of the collection and of another key commits between
+// the two. The write is after the instant, and the drop is after the write, so
+// the backup has neither.
+#[tokio::test(start_paused = true)]
+async fn a_drop_that_follows_a_write_after_the_instant_is_not_in_the_backup() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    let root = writer.root_collection();
+    let gone = root.create_collection(b"gone").await.unwrap();
+    gone.write(b"key", b"old").await.unwrap();
+    root.write(b"kept", b"old").await.unwrap();
+
+    // The first CAS of a drop on a tree root is its drop intent.
+    let intent = ParkedRootWrite::new(memory.clone());
+    let dropper = open(intent.backend.clone()).await;
+    let dropped = dropper.root_collection().open_collection(b"gone").await;
+    let dropped = dropped.unwrap();
+    let mut park = ParkedInstant::new(memory.clone());
+    let db = open(park.backend.clone()).await;
+
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (started, dropping) = tokio::sync::oneshot::channel();
+    let before = async {
+        let task = tokio::spawn(async move { dropped.drop_collection().await });
+        intent.parked.await.unwrap();
+        started.send(task).unwrap();
+    };
+    let after = async {
+        let (root, gone) = (&root, &gone);
+        writer
+            .tx(|tx| async move {
+                tx.write(gone, b"key", b"new")?;
+                tx.write(root, b"kept", b"new")
+            })
+            .await
+            .unwrap();
+        intent.release.close();
+        dropping.await.unwrap().await.unwrap().unwrap();
+    };
+    backup_around_instant(&mut park, &db, dest.clone(), before, after)
+        .await
+        .unwrap();
+    assert!(!root.collection_exists(b"gone").await.unwrap());
+
+    let restored = restored(dest).await.root_collection();
+    assert_eq!(
+        contents(&restored).await,
+        vec![(b"kept".to_vec(), b"old".to_vec())]
+    );
+    let gone = restored.open_collection(b"gone").await.unwrap();
+    assert_eq!(
+        contents(&gone).await,
+        vec![(b"key".to_vec(), b"old".to_vec())]
+    );
 }

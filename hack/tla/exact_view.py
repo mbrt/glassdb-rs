@@ -5,10 +5,8 @@ Usage: exact_view.py OUTPUT < TLC_OUTPUT
 
 A view is exact if all states with the same view have the same next views. A
 step that keeps the view does not count. hack/tla/check.sh runs TLC without
-the view, and the operators PrintState and PrintStep of the model print:
-
-  - each state and its view;
-  - for each step, the state, its view, and the next view.
+the view, and PrintNext of the model prints each state and its view, and then
+the next view of each of its steps.
 
 The script copies the other lines of TLC to OUTPUT and prints the number of
 views. If the view is not exact, it writes two states with the same view to
@@ -53,7 +51,7 @@ def main():
                 output.write(line)
 
         if not any(next_views.values()):
-            output.write("No step to compare: does the config have PrintStep?\n")
+            output.write("No step to compare: does the config have PrintNext?\n")
             print(0)
             return 1
 

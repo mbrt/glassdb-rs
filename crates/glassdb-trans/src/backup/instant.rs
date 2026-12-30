@@ -1,15 +1,16 @@
 //! How a backup takes its instant: it marks each object, stops the backup
-//! participants, and commits the instant identity (ADR-126, ADR-132).
+//! participants, and commits the instant identity (ADR-126, ADR-132, ADR-134).
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use glassdb_concurr::{map_all_bounded, probe, rt};
+use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
-use glassdb_storage::{NodeStore, Requirement, Timeline};
+use glassdb_storage::{NodeStore, Requirement, StorageError, Timeline};
 
 use super::abort;
 use super::leaf_marker::LeafMarker;
@@ -23,6 +24,12 @@ use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 /// not acknowledge its wound.
 const INSTANT_ATTEMPTS: u32 = 3;
 
+/// The attempts of one step of the marks while the backend is unavailable. The
+/// marks before the step can have taken hours, so a few attempts cover a short
+/// failure of its reads and waits. An outage still ends the backup. In each
+/// attempt, a leaf mark also retries its own CAS round.
+const STEP_ATTEMPTS: u32 = 8;
+
 /// The time between two checks for the acknowledgement of a participant. It is
 /// about one round trip to an object store.
 const ACKNOWLEDGEMENT_POLL: Duration = Duration::from_millis(50);
@@ -34,6 +41,7 @@ pub(super) struct BackupInstants {
     pub(super) nodes: NodeStore,
     pub(super) record_marker: RecordMarker,
     pub(super) leaf_marker: LeafMarker,
+    pub(super) retry: RetrySchedule,
     pub(super) tx_records: TxRecordStore,
     pub(super) monitor: Monitor,
     pub(super) timeline: Timeline,
@@ -53,15 +61,13 @@ impl BackupInstants {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            // The last attempt has no participants, so an instance that stops
-            // cannot make it fail (ADR-132).
-            let participants = attempts < INSTANT_ATTEMPTS;
-            match self.try_take(backup, slot, participants).await {
+            match self.try_take(backup, slot).await {
                 // The lease of the instant identity expired, for example in an
                 // outage, or a participant did not acknowledge its wound. The
                 // marks of that identity have no effect, so the backup marks
                 // again with a new identity. Each new mark is a CAS, which
-                // fences the direct commits of the old participants.
+                // fences the direct commits of the old participants, and finds
+                // the locks of their locked commits.
                 Err(TransError::Wounded) if attempts < INSTANT_ATTEMPTS => {}
                 result => return result,
             }
@@ -71,13 +77,11 @@ impl BackupInstants {
     /// Marks each object and commits a new instant identity: the backup
     /// instant. Returns the identities of the marks and the time from the
     /// first mark to the instant. `slot` holds the instant identity while it
-    /// has no final status. `participants` tells whether other instances can
-    /// join as backup participants, so that their direct commits stay direct.
+    /// has no final status.
     async fn try_take(
         &self,
         backup: &RunningBackup,
         slot: &Mutex<Option<TxId>>,
-        participants: bool,
     ) -> Result<(MarkIds, Duration), TransError> {
         let instant = TxId::new_at(rt::WallTime::now());
         *slot.lock().unwrap() = Some(instant);
@@ -94,14 +98,9 @@ impl BackupInstants {
         self.monitor.begin_persisted_tx(&instant, recovery).await?;
         let first_mark = rt::Instant::now();
         let ready = async {
-            if participants {
-                backup.open(instant).await?;
-            }
+            backup.open(instant).await?;
             self.mark_all(&ids).await?;
-            if participants {
-                self.stop_participants(backup).await?;
-            }
-            Ok(())
+            self.stop_participants(backup).await
         };
         if let Err(error) = ready.await {
             abort(&self.monitor, &instant).await;
@@ -124,8 +123,8 @@ impl BackupInstants {
     }
 
     /// Lets no further participant join `backup`, wounds each one that joined,
-    /// and waits until all of them acknowledge. After that, no direct commit
-    /// from before the instant is in flight (ADR-132). Returns
+    /// and waits until all of them acknowledge. After that, no commit with a
+    /// permit is in flight (ADR-132, ADR-134). Returns
     /// [`TransError::Wounded`] if one does not acknowledge in time.
     async fn stop_participants(&self, backup: &RunningBackup) -> Result<(), TransError> {
         let _stop = probe::time!("backup.participants");
@@ -143,7 +142,7 @@ impl BackupInstants {
     async fn stop_participant(&self, participant: &TxId) -> Result<(), TransError> {
         let started = rt::Instant::now();
         let timeout = self.monitor.protocol_timing().pending_timeout();
-        // Every direct commit on a marked leaf waits for this answer, so the
+        // Every commit on a marked object waits for this answer, so the
         // interval does not grow.
         let poll = ACKNOWLEDGEMENT_POLL.min(timeout / 8);
         loop {
@@ -185,7 +184,10 @@ impl BackupInstants {
             // Proof: publication and lifecycle (created before seen, nodes
             // outlive links). A node that the listing does not show is new:
             // the mark of the node that links it finds it.
-            for node in self.nodes.list_node_ids(collection).await? {
+            let nodes = self
+                .retry_step(|| async move { Ok(self.nodes.list_node_ids(collection).await?) })
+                .await?;
+            for node in nodes {
                 paths.push(ObjectPath::tree_node(collection, Some(&node)));
             }
         }
@@ -195,7 +197,7 @@ impl BackupInstants {
         while !paths.is_empty() {
             let linked = map_all_bounded(paths, self.parallelism, |path| async move {
                 let _leaf = probe::time!("backup.leaf");
-                self.leaf_marker.mark_node(&path, ids).await
+                self.retry_step(|| self.mark_leaf(&path, ids)).await
             })
             .await;
             paths = Vec::new();
@@ -210,6 +212,23 @@ impl BackupInstants {
         Ok(())
     }
 
+    /// Marks the node at `path`, and returns the nodes that it links. It waits
+    /// for each writer that held a lock on the leaf when the mark landed. Such
+    /// a writer does not know of the mark, so without this wait it can commit
+    /// after the instant, and count as before it (ADR-134).
+    async fn mark_leaf(
+        &self,
+        path: &ObjectPath,
+        ids: &MarkIds,
+    ) -> Result<Vec<ObjectPath>, TransError> {
+        let marked = self.leaf_marker.mark_node(path, ids).await?;
+        for writer in &marked.writers {
+            // The wait wounds a writer whose lease expired.
+            self.monitor.await_tx_final(writer).await?;
+        }
+        Ok(marked.linked)
+    }
+
     /// Marks the record of each collection, one level of the hierarchy at a
     /// time, parents first. Returns the collections.
     async fn mark_records(&self, ids: &MarkIds) -> Result<Vec<CollectionAddress>, TransError> {
@@ -218,7 +237,8 @@ impl BackupInstants {
         let mut collections = Vec::new();
         while !level.is_empty() {
             let children = map_all_bounded(level.clone(), self.parallelism, |address| async move {
-                self.record_marker.mark(&address, ids).await
+                self.retry_step(|| self.record_marker.mark(&address, ids))
+                    .await
             })
             .await;
             let mut next = Vec::new();
@@ -233,6 +253,23 @@ impl BackupInstants {
             level = next;
         }
         Ok(collections)
+    }
+
+    /// Runs the idempotent `step`, and again while the backend is unavailable.
+    async fn retry_step<T, F>(&self, step: impl Fn() -> F) -> Result<T, TransError>
+    where
+        F: Future<Output = Result<T, TransError>>,
+    {
+        let mut backoff = self.retry.backoff();
+        for _ in 1..STEP_ATTEMPTS {
+            match step().await {
+                Err(TransError::Storage(StorageError::Unavailable(_))) => {
+                    rt::sleep(backoff.next_delay()).await;
+                }
+                result => return result,
+            }
+        }
+        step().await
     }
 
     fn fresh(&self) -> Requirement {

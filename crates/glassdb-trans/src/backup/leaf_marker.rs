@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use glassdb_concurr::{RetrySchedule, probe, rt};
 use glassdb_data::{CollectionAddress, ObjectPath, TxId};
 use glassdb_storage::{
-    BackupMark, LeafObservation, Node, NodeStore, Requirement, StorageError, Timeline,
+    BackupMark, LeafObservation, LockType, Node, NodeStore, Requirement, StorageError, Timeline,
 };
 
 use crate::backup_marks::{BackupMarks, MarkState};
@@ -167,6 +167,17 @@ impl LeafOperation for MarkLeaf {
 /// outage still ends it.
 const MARK_ATTEMPTS: u32 = 8;
 
+/// What the mark of a backup found on one node.
+#[derive(Default)]
+pub(super) struct MarkedNode {
+    /// The nodes that the node links: the children of an index node, or the
+    /// right sibling of a leaf.
+    pub(super) linked: Vec<ObjectPath>,
+    /// The writers that hold a key lock of the leaf together with the mark. One
+    /// that locked its keys before the mark can commit without a permit.
+    pub(super) writers: BTreeSet<TxId>,
+}
+
 /// Puts the marks of a backup on the leaves of a tree, through the leaf
 /// coordinator (ADR-126).
 #[derive(Clone)]
@@ -198,7 +209,8 @@ impl LeafMarker {
         }
     }
 
-    /// Puts the mark of `ids` on each leaf of the tree of `collection`.
+    /// Puts the mark of `ids` on each leaf of the tree of `collection`, which
+    /// only the caller can see and write.
     pub(crate) async fn mark_tree(
         &self,
         collection: &CollectionAddress,
@@ -207,7 +219,7 @@ impl LeafMarker {
         let mut paths = vec![ObjectPath::tree_node(collection, None)];
         let mut seen: BTreeSet<ObjectPath> = paths.iter().cloned().collect();
         while let Some(path) = paths.pop() {
-            for linked in self.mark_node(&path, ids).await? {
+            for linked in self.mark_node(&path, ids).await?.linked {
                 if seen.insert(linked.clone()) {
                     paths.push(linked);
                 }
@@ -216,25 +228,24 @@ impl LeafMarker {
         Ok(())
     }
 
-    /// Puts the mark of `ids` on the leaf at `path`. Returns the paths of the
-    /// nodes that the node links: the children of an index node, or the right
-    /// sibling of a leaf. A missing node links nothing.
+    /// Puts the mark of `ids` on the leaf at `path`. A missing node
+    /// links nothing and has no writers.
     ///
     /// The mark goes through the leaf coordinator, so it shares the CAS of the
     /// writers of the leaf. It waits for a structural gate and for a merge
     /// reservation, so that it does not land between the writes of a split or
     /// a merge.
-    pub(crate) async fn mark_node(
+    pub(super) async fn mark_node(
         &self,
         path: &ObjectPath,
         ids: &MarkIds,
-    ) -> Result<Vec<ObjectPath>, TransError> {
+    ) -> Result<MarkedNode, TransError> {
         let collection = match path {
             ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. } => collection,
             _ => return Err(TransError::other("a backup mark target is not a tree node")),
         };
-        let linked = |node: &Node| -> Vec<ObjectPath> {
-            match node.as_index() {
+        let marked_node = |node: &Node| -> MarkedNode {
+            let linked = match node.as_index() {
                 Some(index) => index
                     .children()
                     .map(|(_, child)| ObjectPath::tree_node(collection, Some(&child)))
@@ -244,7 +255,15 @@ impl LeafMarker {
                     .map(|next| ObjectPath::tree_node(collection, Some(&next)))
                     .into_iter()
                     .collect(),
-            }
+            };
+            let writers = node
+                .as_leaf()
+                .into_iter()
+                .flat_map(|leaf| leaf.entries())
+                .filter(|entry| matches!(entry.lock_type(), LockType::Write | LockType::Create))
+                .flat_map(|entry| entry.lock_holders().iter().copied())
+                .collect();
+            MarkedNode { linked, writers }
         };
         let wait = self.monitor.holder_wait().of(&ids.copy);
         let rules = &self.marks;
@@ -262,10 +281,10 @@ impl LeafMarker {
                 .load_node_at_state(path, requirement)
                 .await?;
             let Some(node) = observed.value() else {
-                return Ok(Vec::new());
+                return Ok(MarkedNode::default());
             };
             if node.as_index().is_some() || node.is_drained() {
-                return Ok(linked(node));
+                return Ok(marked_node(node));
             }
             probe::count!("backup.leaf_decide");
             // Barrier: fresh state (a mark, a holder, or a split that the last
@@ -279,7 +298,9 @@ impl LeafMarker {
                 Ok(marked) => marked,
                 // A merge or a drop deleted the node after the load. The node
                 // that absorbed its keys, or nothing, is linked.
-                Err(TransError::Storage(StorageError::NotFound)) => return Ok(Vec::new()),
+                Err(TransError::Storage(StorageError::NotFound)) => {
+                    return Ok(MarkedNode::default());
+                }
                 Err(
                     TransError::Storage(StorageError::Unavailable(_))
                     | TransError::Retry
@@ -295,7 +316,7 @@ impl LeafMarker {
                 LeafMarked::Marked(observation) => {
                     return Ok(observation
                         .value()
-                        .map(|node| linked(node))
+                        .map(|node| marked_node(node))
                         .unwrap_or_default());
                 }
                 LeafMarked::Wait(holder) => {

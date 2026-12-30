@@ -201,5 +201,6 @@ View ==
 \* the same text.
 PrintSorted(v) == LET w == TLCEval(v) IN w = w /\ PrintT(ToString(w))
 PrintState == PrintSorted(<<"state", vars>>) /\ PrintSorted(<<"view", View>>)
-PrintStep == PrintState /\ PrintSorted(<<"next", View'>>)
+\* TLC runs the parts in order, so it prints a state one time before all its steps.
+PrintNext == PrintState /\ Next /\ PrintSorted(<<"next", View'>>)
 =============================================================================

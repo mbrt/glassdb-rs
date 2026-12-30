@@ -1,9 +1,11 @@
-//! The side of a backup instant that a locked commit is on (ADR-126).
+//! The side of a backup instant that a locked commit is on (ADR-126,
+//! ADR-134).
 
 use glassdb_data::TxId;
 
 use crate::backup::LeafMarker;
 use crate::backup_marks::{BackupMarks, MarkState};
+use crate::backup_participants::{Admitted, BackupParticipants, CommitPermit};
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
@@ -17,6 +19,29 @@ pub(crate) struct CommitBackup {
     lifecycle: CollectionLifecycle,
     marker: LeafMarker,
     marks: BackupMarks,
+    participants: BackupParticipants,
+}
+
+/// The backup side of a locked commit.
+#[derive(Default)]
+pub(super) struct BackupSide {
+    /// The instant identity of the backup instant that the commit is after.
+    pub(super) after_instant: Option<TxId>,
+    /// The permits for the pending instants that the commit is before.
+    permits: Vec<CommitPermit>,
+}
+
+impl BackupSide {
+    /// Ends the side with the result of the write of the committed record.
+    pub(super) fn end<T>(self, committed: &Result<T, TransError>) {
+        // After any other error, the record can still land. The dropped permits
+        // then make the participant fence it.
+        if matches!(committed, Ok(_) | Err(TransError::Wounded)) {
+            for permit in self.permits {
+                permit.settle();
+            }
+        }
+    }
 }
 
 impl CommitBackup {
@@ -25,29 +50,41 @@ impl CommitBackup {
         lifecycle: CollectionLifecycle,
         marker: LeafMarker,
         marks: BackupMarks,
+        participants: BackupParticipants,
     ) -> Self {
         Self {
             locker,
             lifecycle,
             marker,
             marks,
+            participants,
         }
     }
 
-    /// Takes the backup side of a locked commit that holds all its locks,
-    /// before its validation (ADR-126). Returns the instant identity of the
-    /// backup instant that the commit is after. `locked` and `directories` are
-    /// its key and directory locks, and `catalog` its directory accesses.
+    /// Takes the backup side of the locked commit `id`, which holds all its
+    /// locks and drop intents. `locked` and `directories` are its key and
+    /// directory locks, and `catalog` its directory accesses.
     ///
-    /// The locks keep the commit in its place from this read to its commit. A
-    /// commit that locked no marked object took each lock before the last
-    /// mark, so it is before the instant.
+    /// A commit is before an instant only if its committed record lands before
+    /// it (ADR-134). A read-only transaction that does not wait for the commit
+    /// can order it after each transaction that committed before it, so no later
+    /// rule keeps it before the instant. The caller writes the committed record
+    /// while it holds the returned side.
+    ///
+    /// A commit that locked no marked object is before the instant: the marks
+    /// wait for the writers that hold locks when they land. A commit without
+    /// writes is on no side: a backup holds nothing of it, and its locks prove
+    /// that it read the current state.
     pub(super) async fn take_side(
         &self,
+        id: &TxId,
         locked: &LockedTx,
         directories: &DirectoryLocks,
         catalog: &CatalogAccesses,
-    ) -> Result<Option<TxId>, TransError> {
+    ) -> Result<BackupSide, TransError> {
+        if !locked.has_writes() && !catalog.has_writes() {
+            return Ok(BackupSide::default());
+        }
         let records = self.locker.collections().backup_marks(directories).await?;
         let mut marks = locked.backup_marks();
         marks.extend(records.values().copied());
@@ -70,6 +107,18 @@ impl CommitBackup {
                 marked.insert(change.collection.clone(), ids);
             }
         }
-        self.marks.side(marks).await
+        // The permits come last, because the backup waits for them.
+        let (mut after, mut permits) = (Vec::new(), Vec::new());
+        for ids in marks {
+            match self.participants.admit_locked(&ids, id).await? {
+                Admitted::Unaffected => {}
+                Admitted::Before(permit) => permits.push(permit),
+                Admitted::After => after.push(ids),
+            }
+        }
+        Ok(BackupSide {
+            after_instant: self.marks.running(after).await?,
+            permits,
+        })
     }
 }
