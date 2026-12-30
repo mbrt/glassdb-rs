@@ -1,31 +1,31 @@
-//! The marks of a backup on the leaves of a tree (ADR-126).
+//! The marks of a backup or a snapshot on leaves (ADR-126, ADR-133).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use glassdb_concurr::{RetrySchedule, probe, rt};
 use glassdb_data::{CollectionAddress, ObjectPath, TxId};
 use glassdb_storage::{
-    BackupMark, LeafObservation, LockType, Node, NodeStore, Requirement, StorageError, Timeline,
+    InstantMark, LeafObservation, LockType, MarkIds, MarkKind, Node, NodeStore, Requirement,
+    StorageError, Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
     StageAdmission, StagedLeaf, Step,
 };
-use crate::listed_backups::MarkIds;
+use crate::mark_rules::MarkRules;
 use crate::monitor::Monitor;
 
-/// Puts the mark of a backup on one leaf, in the CAS rounds of the leaf
-/// coordinator, so that the mark shares the CAS of the writers of the leaf
-/// (ADR-028).
+/// Puts a mark on one leaf, in the CAS rounds of the leaf coordinator, so that
+/// the mark shares the CAS of the writers of the leaf (ADR-028).
 struct MarkLeaf {
     path: ObjectPath,
     ids: MarkIds,
-    /// The mark of another backup that the caller read as ended.
-    ended: Option<MarkIds>,
+    /// The instant identities of other marks that the caller read as ended.
+    ended: Vec<TxId>,
 }
 
 /// What a [`MarkLeaf`] did.
@@ -36,17 +36,19 @@ enum LeafMarked {
     /// mark out.
     Wait(TxId),
     /// The mark did not land, and the leaf can still take it: the leaf has a
-    /// merge reservation, the mark of another backup that the caller did not
-    /// read as ended, or no room, or the CAS round used all of its attempts.
-    /// The caller reads that mark, or tries again later.
+    /// merge reservation, or too many marks that the caller did not read as
+    /// ended, or the CAS round used all of its attempts. The caller reads those
+    /// marks, or tries again later.
     Blocked,
+    /// The leaf has no room for the bytes of the mark until it splits.
+    Full,
     /// The leaf is no longer a leaf, or the CAS can still land. The caller
     /// loads the node again.
     Reload,
 }
 
 impl MarkLeaf {
-    fn new(path: ObjectPath, ids: MarkIds, ended: Option<MarkIds>) -> Self {
+    fn new(path: ObjectPath, ids: MarkIds, ended: Vec<TxId>) -> Self {
         Self { path, ids, ended }
     }
 }
@@ -55,20 +57,20 @@ impl MarkLeaf {
 impl MemberPolicy for MarkLeaf {
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
         let mut draft = staged.draft();
-        if let Some(found) = draft.locks().backup_mark().map(MarkIds::of) {
-            if found == self.ids {
-                return Ok(Step::Skip {
-                    outcome: MemberOutcome::Marked,
-                });
-            }
-            // Only one copy runs at a time, so the copy of an old mark ended
-            // unless another backup runs. The caller reads its status.
-            if self.ended != Some(found) && ctx.marks.known(&found) != MarkState::Ended {
-                return Ok(Step::Skip {
-                    outcome: MemberOutcome::Conflict,
-                });
-            }
-            draft.locks_mut().remove_backup_mark(&found.instant);
+        let marks = draft.locks_mut().marks_mut();
+        if marks.get(&self.ids.instant).is_some() {
+            return Ok(Step::Skip {
+                outcome: MemberOutcome::Marked,
+            });
+        }
+        ctx.marks.prune(marks);
+        for ended in &self.ended {
+            marks.remove(ended);
+        }
+        if !marks.install(InstantMark::new(self.ids)) {
+            return Ok(Step::Skip {
+                outcome: MemberOutcome::Conflict,
+            });
         }
         // A mark does not land between the writes of a split or a merge.
         if let Some(holder) = draft.locks().structural_gate().holders().first().copied() {
@@ -87,11 +89,6 @@ impl MemberPolicy for MarkLeaf {
                 outcome: MemberOutcome::Conflict,
             });
         }
-        assert!(
-            draft
-                .locks_mut()
-                .install_backup_mark(BackupMark::new(self.ids.instant, self.ids.copy))
-        );
         Ok(draft.stage(StageAdmission::ExistingKeys, MemberOutcome::Marked))
     }
 
@@ -103,7 +100,7 @@ impl MemberPolicy for MarkLeaf {
     /// A mark is idempotent: the caller loads the leaf again.
     fn exhausted_outcome(&self, in_doubt: bool) -> MemberOutcome {
         if in_doubt {
-            MemberOutcome::InDoubt("the backup mark CAS can still land".into())
+            MemberOutcome::InDoubt("the CAS of the mark can still land".into())
         } else {
             MemberOutcome::Conflict
         }
@@ -144,18 +141,17 @@ impl LeafOperation for MarkLeaf {
 
     fn complete(&self, outcome: Option<CoordinatedOutcome>) -> Result<LeafMarked, TransError> {
         let Some(CoordinatedOutcome { outcome, evidence }) = outcome else {
-            return Err(TransError::other(
-                "coordinator shut down during a backup mark",
-            ));
+            return Err(TransError::other("coordinator shut down during a mark"));
         };
         Ok(match outcome {
             MemberOutcome::Marked => LeafMarked::Marked(
                 evidence
-                    .ok_or_else(|| TransError::other("a backup mark has no evidence"))?
+                    .ok_or_else(|| TransError::other("a mark has no evidence"))?
                     .into_observation(),
             ),
             MemberOutcome::Wait(holder) => LeafMarked::Wait(holder),
-            MemberOutcome::Conflict | MemberOutcome::LeafFull => LeafMarked::Blocked,
+            MemberOutcome::Conflict => LeafMarked::Blocked,
+            MemberOutcome::LeafFull => LeafMarked::Full,
             _ => LeafMarked::Reload,
         })
     }
@@ -167,24 +163,52 @@ impl LeafOperation for MarkLeaf {
 /// outage still ends it.
 const MARK_ATTEMPTS: u32 = 8;
 
-/// What the mark of a backup found on one node.
-#[derive(Default)]
-pub(super) struct MarkedNode {
-    /// The nodes that the node links: the children of an index node, or the
-    /// right sibling of a leaf.
-    pub(super) linked: Vec<ObjectPath>,
-    /// The writers that hold a key lock of the leaf together with the mark. One
-    /// that locked its keys before the mark can commit without a permit.
-    pub(super) writers: BTreeSet<TxId>,
+/// What [`LeafMarker::mark_node`] did.
+pub(crate) enum Marking {
+    /// The node has the mark, or it needs none: an index node, or a drained
+    /// leaf. `None` means that the node is missing.
+    Marked(Option<Arc<Node>>),
+    /// The leaf cannot take the mark: too many others can still have an effect,
+    /// or the leaf of a snapshot is full.
+    NoRoom,
 }
 
-/// Puts the marks of a backup on the leaves of a tree, through the leaf
-/// coordinator (ADR-126).
+/// Returns the nodes that `node` at `path` links: the children of an index node,
+/// or the right sibling of a leaf.
+pub(crate) fn linked_nodes(path: &ObjectPath, node: &Node) -> Vec<ObjectPath> {
+    let (ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. }) = path else {
+        return Vec::new();
+    };
+    match node.as_index() {
+        Some(index) => index
+            .children()
+            .map(|(_, child)| ObjectPath::tree_node(collection, Some(&child)))
+            .collect(),
+        None => node
+            .right_sibling()
+            .map(|next| ObjectPath::tree_node(collection, Some(&next)))
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Returns the writers that hold a key lock of `node`. One that locked its keys
+/// before a mark does not know of the mark.
+pub(crate) fn key_writers(node: &Node) -> BTreeSet<TxId> {
+    node.as_leaf()
+        .into_iter()
+        .flat_map(|leaf| leaf.entries())
+        .filter(|entry| matches!(entry.lock_type(), LockType::Write | LockType::Create))
+        .flat_map(|entry| entry.lock_holders().iter().copied())
+        .collect()
+}
+
+/// Puts marks on the leaves of a tree, through the leaf coordinator (ADR-126).
 #[derive(Clone)]
 pub(crate) struct LeafMarker {
     nodes: NodeStore,
     coord: LeafCoordinator,
-    marks: BackupMarks,
+    marks: MarkRules,
     monitor: Monitor,
     timeline: Timeline,
     retry: RetrySchedule,
@@ -194,7 +218,7 @@ impl LeafMarker {
     pub(crate) fn new(
         nodes: NodeStore,
         coord: LeafCoordinator,
-        marks: BackupMarks,
+        marks: MarkRules,
         monitor: Monitor,
         timeline: Timeline,
         retry: RetrySchedule,
@@ -219,7 +243,13 @@ impl LeafMarker {
         let mut paths = vec![ObjectPath::tree_node(collection, None)];
         let mut seen: BTreeSet<ObjectPath> = paths.iter().cloned().collect();
         while let Some(path) = paths.pop() {
-            for linked in self.mark_node(&path, ids).await?.linked {
+            let Marking::Marked(node) = self.mark_node(&path, ids).await? else {
+                return Err(TransError::other(
+                    "a created collection has no room for a mark",
+                ));
+            };
+            let node = node.iter();
+            for linked in node.flat_map(|node| linked_nodes(&path, node)) {
                 if seen.insert(linked.clone()) {
                     paths.push(linked);
                 }
@@ -228,43 +258,17 @@ impl LeafMarker {
         Ok(())
     }
 
-    /// Puts the mark of `ids` on the leaf at `path`. A missing node
-    /// links nothing and has no writers.
+    /// Puts the mark of `ids` on the leaf at `path`.
     ///
     /// The mark goes through the leaf coordinator, so it shares the CAS of the
     /// writers of the leaf. It waits for a structural gate and for a merge
     /// reservation, so that it does not land between the writes of a split or
     /// a merge.
-    pub(super) async fn mark_node(
+    pub(crate) async fn mark_node(
         &self,
         path: &ObjectPath,
         ids: &MarkIds,
-    ) -> Result<MarkedNode, TransError> {
-        let collection = match path {
-            ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. } => collection,
-            _ => return Err(TransError::other("a backup mark target is not a tree node")),
-        };
-        let marked_node = |node: &Node| -> MarkedNode {
-            let linked = match node.as_index() {
-                Some(index) => index
-                    .children()
-                    .map(|(_, child)| ObjectPath::tree_node(collection, Some(&child)))
-                    .collect(),
-                None => node
-                    .right_sibling()
-                    .map(|next| ObjectPath::tree_node(collection, Some(&next)))
-                    .into_iter()
-                    .collect(),
-            };
-            let writers = node
-                .as_leaf()
-                .into_iter()
-                .flat_map(|leaf| leaf.entries())
-                .filter(|entry| matches!(entry.lock_type(), LockType::Write | LockType::Create))
-                .flat_map(|entry| entry.lock_holders().iter().copied())
-                .collect();
-            MarkedNode { linked, writers }
-        };
+    ) -> Result<Marking, TransError> {
         let wait = self.monitor.holder_wait().of(&ids.copy);
         let rules = &self.marks;
         let mut backoff = self.retry.backoff();
@@ -273,7 +277,7 @@ impl LeafMarker {
         // drained leaf is one-way state, and a node that a split links later
         // has the mark of its source.
         let mut requirement = Requirement::ANY;
-        let mut ended = None;
+        let mut ended = Vec::new();
         loop {
             let observed = self
                 .nodes
@@ -281,25 +285,25 @@ impl LeafMarker {
                 .load_node_at_state(path, requirement)
                 .await?;
             let Some(node) = observed.value() else {
-                return Ok(MarkedNode::default());
+                return Ok(Marking::Marked(None));
             };
             if node.as_index().is_some() || node.is_drained() {
-                return Ok(marked_node(node));
+                return Ok(Marking::Marked(Some(node.clone())));
             }
-            probe::count!("backup.leaf_decide");
+            probe::count!("mark.leaf_decide");
             // Barrier: fresh state (a mark, a holder, or a split that the last
             // load can miss).
             requirement = Requirement::after(self.timeline.currentness_barrier());
             let marked = match self
                 .coord
-                .coordinate(MarkLeaf::new(path.clone(), *ids, ended))
+                .coordinate(MarkLeaf::new(path.clone(), *ids, ended.clone()))
                 .await
             {
                 Ok(marked) => marked,
                 // A merge or a drop deleted the node after the load. The node
                 // that absorbed its keys, or nothing, is linked.
                 Err(TransError::Storage(StorageError::NotFound)) => {
-                    return Ok(MarkedNode::default());
+                    return Ok(Marking::Marked(None));
                 }
                 Err(
                     TransError::Storage(StorageError::Unavailable(_))
@@ -314,27 +318,35 @@ impl LeafMarker {
             };
             match marked {
                 LeafMarked::Marked(observation) => {
-                    return Ok(observation
-                        .value()
-                        .map(|node| marked_node(node))
-                        .unwrap_or_default());
+                    return Ok(Marking::Marked(observation.value().cloned()));
                 }
                 LeafMarked::Wait(holder) => {
-                    probe::count!("backup.leaf_wait");
+                    probe::count!("mark.leaf_wait");
                     wait.final_status(&holder).await?;
                 }
                 LeafMarked::Blocked => {
-                    probe::count!("backup.leaf_wait");
-                    match node.locks().backup_mark().map(MarkIds::of) {
-                        Some(found) if found != *ids && ended != Some(found) => {
-                            if rules.refreshed(&found).await? != MarkState::Ended {
-                                return Err(TransError::BackupInProgress);
-                            }
-                            ended = Some(found);
-                        }
-                        _ => rt::sleep(backoff.next_delay()).await,
+                    probe::count!("mark.leaf_wait");
+                    let mut marks = node.locks().marks().clone();
+                    for ended in &ended {
+                        marks.remove(ended);
                     }
+                    let before = marks.clone();
+                    if !rules.make_room(&mut marks, ids).await? {
+                        return Ok(Marking::NoRoom);
+                    }
+                    let removed = before.iter().map(|mark| mark.ids().instant);
+                    let removed: Vec<_> =
+                        removed.filter(|other| marks.get(other).is_none()).collect();
+                    if removed.is_empty() {
+                        // The leaf has room, so something else blocks the mark.
+                        rt::sleep(backoff.next_delay()).await;
+                    }
+                    ended.extend(removed);
                 }
+                LeafMarked::Full if ids.kind == MarkKind::Snapshot => {
+                    return Ok(Marking::NoRoom);
+                }
+                LeafMarked::Full => rt::sleep(backoff.next_delay()).await,
                 // The next load shows whether the mark landed, or the index
                 // that the leaf became.
                 LeafMarked::Reload => {}
@@ -350,20 +362,21 @@ mod tests {
     // A reload has no wait, so a leaf that stays full would make the mark read
     // it again and again.
     #[test]
-    fn a_mark_that_does_not_fit_its_leaf_waits() {
+    fn a_mark_that_does_not_fit_its_leaf_is_not_a_reload() {
         let path = ObjectPath::TreeRoot {
             collection: CollectionAddress::root("db"),
         };
         let ids = MarkIds {
+            kind: MarkKind::Backup,
             instant: TxId::from_bytes([1; 16]),
             copy: TxId::from_bytes([2; 16]),
         };
-        let marked = MarkLeaf::new(path, ids, None)
+        let marked = MarkLeaf::new(path, ids, Vec::new())
             .complete(Some(CoordinatedOutcome {
                 outcome: MemberOutcome::LeafFull,
                 evidence: None,
             }))
             .unwrap();
-        assert!(matches!(marked, LeafMarked::Blocked));
+        assert!(matches!(marked, LeafMarked::Full));
     }
 }

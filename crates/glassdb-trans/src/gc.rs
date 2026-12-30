@@ -21,9 +21,9 @@ use glassdb_data::TxId;
 use glassdb_storage::StorageError;
 use glassdb_storage::transaction::{TxListPage, TxRecordStore};
 
-use crate::backup::InstantBodyCleanup;
 use crate::error::TransError;
 use crate::gc_hints::{DEFAULT_CAPACITY, GcHints};
+use crate::instant_body_cleanup::InstantBodyCleanup;
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
 use reclaim::GcOutcome;
@@ -395,7 +395,7 @@ impl Gc {
             ..self.clone()
         };
         let mut report = full_gc.collect_inner(parallelism).await?;
-        match self.cleanup.delete_all().await {
+        match self.cleanup.delete_ended().await {
             Ok(deleted) => report.instant_bodies = deleted as u64,
             Err(error) => {
                 tracing::debug!(target: "glassdb::gc", %error, "deleting instant bodies failed");

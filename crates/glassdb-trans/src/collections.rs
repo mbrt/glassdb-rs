@@ -74,6 +74,15 @@ impl CatalogAccesses {
         !self.changes.is_empty()
     }
 
+    /// Returns the collections that the transaction drops.
+    pub(crate) fn dropped(&self) -> impl Iterator<Item = &CollectionAddress> {
+        let drops = self
+            .changes
+            .iter()
+            .filter(|change| change.op == CollectionOp::Drop);
+        drops.map(|change| &change.collection)
+    }
+
     /// Retains only durable directory observations used to validate an error outcome.
     pub fn into_read_only(mut self) -> Self {
         let created = self

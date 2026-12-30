@@ -8,10 +8,8 @@
 //! the instant when they change it after the instant, and the copy reads that
 //! state.
 
-mod body_cleanup;
 mod copy;
 mod instant;
-mod leaf_marker;
 mod record_marker;
 
 use std::num::NonZeroUsize;
@@ -27,15 +25,15 @@ use glassdb_storage::{
     Timeline,
 };
 
-use crate::backup_marks::BackupMarks;
 use crate::error::TransError;
+use crate::instant_body_cleanup::InstantBodyCleanup;
+use crate::leaf_marker::LeafMarker;
 use crate::listed_backups::{ListedBackups, RunningBackup};
+use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxRecoveryManifest};
 use crate::tlocker::Locker;
-pub(crate) use body_cleanup::InstantBodyCleanup;
 use copy::CopyStores;
 use instant::BackupInstants;
-pub(crate) use leaf_marker::LeafMarker;
 use record_marker::RecordMarker;
 
 /// What one backup did.
@@ -78,7 +76,7 @@ impl Backups {
         listed: ListedBackups,
         cleanup: InstantBodyCleanup,
         bodies: InstantBodyStore,
-        marks: BackupMarks,
+        marks: MarkRules,
         marker: LeafMarker,
         locker: Locker,
         monitor: Monitor,
@@ -99,7 +97,7 @@ impl Backups {
         };
         let record_marker = RecordMarker {
             records,
-            marks,
+            rules: marks,
             tx_records: tx_records.clone(),
             locker,
             monitor: monitor.clone(),
@@ -152,7 +150,7 @@ impl Backups {
             armed: true,
         };
         let recovery = TxRecoveryManifest {
-            backup_copy: Some(copy),
+            copy_identity: Some(copy),
             ..TxRecoveryManifest::default()
         };
         self.monitor.begin_persisted_tx(&copy, recovery).await?;
@@ -205,7 +203,7 @@ impl Backups {
         // After the abort, writers stop to create instant bodies once they
         // read the status of `copy`. The next backup or a full GC deletes a
         // body that one creates later, or that a failed delete leaves.
-        if let Err(error) = self.cleanup.delete_all().await {
+        if let Err(error) = self.cleanup.delete_ended().await {
             tracing::debug!(target: "glassdb::backup", %error, "deleting instant bodies failed");
         }
     }

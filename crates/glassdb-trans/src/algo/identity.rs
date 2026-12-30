@@ -257,7 +257,7 @@ impl TxIdentities {
     /// carries its full recovery manifest for the GC check (ADR-022).
     async fn write_record(&self, tx: &Handle, held: &HeldLocks) -> Result<(), TransError> {
         let mut record = TxRecord::new(tx.id, TxCommitStatus::Committed);
-        record.after_instant = held.keys.after_instant();
+        record.after_instants = held.keys.after_instants();
         for w in tx.accesses.final_writes() {
             let (value, deleted): (Arc<[u8]>, bool) = match w.operation() {
                 WriteOp::Put(value) => (value.clone(), false),

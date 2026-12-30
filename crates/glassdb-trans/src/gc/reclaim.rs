@@ -45,7 +45,7 @@ use crate::tlocker::Locker;
 // Each check repeats the reference check, so a short delay repeats work
 // during a long copy. A long delay keeps the records for longer after the
 // copy ends. 2 s is short compared to the retention period.
-const BACKUP_PIN_DELAY: Duration = Duration::from_secs(2);
+const COPY_PIN_DELAY: Duration = Duration::from_secs(2);
 
 /// Result of the status read of a candidate.
 pub(super) enum Checked {
@@ -237,13 +237,18 @@ impl Reclaimer {
         let record = observed
             .value()
             .ok_or_else(|| StorageError::other("GC candidate has no transaction record"))?;
-        // Marks name the identities of a backup, and they stay after its copy
-        // ends (ADR-126). So, as for a lock, the record stays while an object
-        // can name it.
-        if let Some(copy) = &record.backup_copy
-            && self.backups.lists(copy).await?
-        {
-            return Ok(GcOutcome::Retained);
+        if let Some(copy) = &record.copy_identity {
+            // Marks name the identities of a backup, and they stay after its
+            // copy ends (ADR-126). So, as for a lock, the record stays while an
+            // object can name it.
+            if self.backups.lists(copy).await? {
+                return Ok(GcOutcome::Retained);
+            }
+            // A missing record of a snapshot identity means that the snapshot
+            // ended (ADR-133), so its instant record stays until then.
+            if copy != tid && !self.monitor.persisted_status(copy).await?.is_final() {
+                return Ok(GcOutcome::Deferred(COPY_PIN_DELAY));
+            }
         }
         match record.status {
             TxCommitStatus::Committed => {
@@ -421,7 +426,7 @@ impl Reclaimer {
         // fresh registry read among them.
         let copy_reads = !record.writes.is_empty() || !record.collection_changes.is_empty();
         if copy_reads && self.backups.copy_in_progress().await? {
-            return Ok(GcOutcome::Deferred(BACKUP_PIN_DELAY));
+            return Ok(GcOutcome::Deferred(COPY_PIN_DELAY));
         }
         self.tx_records.delete(observation).await?;
         self.count_writes(1);

@@ -10,15 +10,14 @@ use glassdb_concurr::{RetrySchedule, map_all_bounded};
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    BackupMark, CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced,
-    LeafBody, Node, NodeStore, Requirement, StorageError, Timeline, YieldRequestStore,
+    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, InstantMark,
+    LeafBody, MarkIds, Node, NodeStore, Requirement, StorageError, Timeline, YieldRequestStore,
 };
 
 use super::{CollectionChange, CollectionOp};
-use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
 use crate::holder_wait::RequesterWait;
-use crate::listed_backups::MarkIds;
+use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxFinalStatus};
 
 /// Completes the structural recovery a topology participant with a final status left
@@ -46,7 +45,7 @@ pub struct CollectionLifecycle {
     nodes: NodeStore,
     yield_requests: YieldRequestStore,
     monitor: Monitor,
-    marks: BackupMarks,
+    marks: MarkRules,
     timeline: Timeline,
     retry: RetrySchedule,
     fence_parallelism: NonZeroUsize,
@@ -64,7 +63,7 @@ impl CollectionLifecycle {
         nodes: NodeStore,
         yield_requests: YieldRequestStore,
         monitor: Monitor,
-        marks: BackupMarks,
+        marks: MarkRules,
         timeline: Timeline,
         retry: RetrySchedule,
         fence_parallelism: NonZeroUsize,
@@ -145,10 +144,9 @@ impl CollectionLifecycle {
                 CasRetries::Unbounded(self.retry),
                 |mut record, _| {
                     ready(Ok::<_, TransError>(
-                        if record.backup_mark().map(MarkIds::of) == Some(*ids) {
+                        if record.marks().get(&ids.instant).is_some() {
                             Decision::Done(())
-                        } else if record.install_backup_mark(BackupMark::new(ids.instant, ids.copy))
-                        {
+                        } else if record.marks_mut().install(InstantMark::new(*ids)) {
                             Decision::Write(record, ())
                         } else {
                             Decision::Stop(())
@@ -230,8 +228,8 @@ impl CollectionLifecycle {
 
     /// Reclaims the objects of dropped collections, as [`Self::reclaim`]
     /// does. Returns [`TransError::Retry`] while the record of one of them has
-    /// a backup mark that can still have an effect: the copy of that backup
-    /// can read the collection (ADR-126).
+    /// a mark that can still have an effect: the copy of that backup or the
+    /// reads of that snapshot can need the collection (ADR-126, ADR-133).
     pub(crate) async fn reclaim_dropped(
         &self,
         collections: &[CollectionAddress],
@@ -242,10 +240,9 @@ impl CollectionLifecycle {
                 .records
                 .load_record_state(collection, requirement)
                 .await?;
-            let Some(mark) = observed.value().and_then(|record| record.backup_mark()) else {
-                continue;
-            };
-            if self.marks.refreshed(&MarkIds::of(mark)).await? != MarkState::Ended {
+            if let Some(record) = observed.value()
+                && self.marks.any_running(record.marks()).await?
+            {
                 return Err(TransError::Retry);
             }
         }

@@ -12,16 +12,16 @@ pub struct TransactionRecord {
     pub collection_changes: ::prost::alloc::vec::Vec<CollectionChange>,
     #[prost(bytes = "vec", repeated, tag = "5")]
     pub prepared_collection_ids: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// The instant identity of a backup whose instant this transaction is
-    /// ordered after (ADR-126). Empty means none.
-    #[prost(bytes = "vec", tag = "6")]
-    pub after_instant: ::prost::alloc::vec::Vec<u8>,
-    /// The copy identity of the backup that this identity belongs to: the
-    /// identity itself for a copy identity, and the copy identity of its backup
-    /// for an instant identity (ADR-126). GC keeps the record while marks can
-    /// name it. Empty means none.
+    /// The instant identities of the backups and snapshots whose instants this
+    /// transaction is ordered after (ADR-126, ADR-133).
+    #[prost(bytes = "vec", repeated, tag = "6")]
+    pub after_instants: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// The copy identity of the backup or snapshot that this identity belongs
+    /// to: the identity itself for a copy identity, and the copy identity of
+    /// its backup or snapshot for an instant identity (ADR-126, ADR-133). GC
+    /// keeps the record while marks need it. Empty means none.
     #[prost(bytes = "vec", tag = "7")]
-    pub backup_copy: ::prost::alloc::vec::Vec<u8>,
+    pub copy_identity: ::prost::alloc::vec::Vec<u8>,
 }
 /// Nested message and enum types in `TransactionRecord`.
 pub mod transaction_record {
@@ -342,9 +342,9 @@ pub struct Node {
     /// state of the node never repeats (ADR-105, ADR-109).
     #[prost(uint32, tag = "12")]
     pub node_sequence: u32,
-    /// The mark of a backup on this leaf (ADR-126).
-    #[prost(message, optional, tag = "14")]
-    pub backup_mark: ::core::option::Option<BackupMark>,
+    /// The marks of backups and snapshots on this leaf (ADR-126, ADR-133).
+    #[prost(message, repeated, tag = "14")]
+    pub instant_marks: ::prost::alloc::vec::Vec<InstantMark>,
     #[prost(oneof = "node::Body", tags = "3, 4")]
     pub body: ::core::option::Option<node::Body>,
 }
@@ -360,22 +360,25 @@ pub mod node {
         Index(super::IndexNode),
     }
 }
-/// The mark of a backup on a leaf or a collection record (ADR-126). It has an
-/// effect only while its copy identity has no final status.
+/// The mark of a backup or a snapshot on a leaf or a collection record (ADR-126,
+/// ADR-133). It has an effect only while its copy identity has no final status.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct BackupMark {
-    /// The identity whose commit is the backup instant.
+pub struct InstantMark {
+    /// The identity whose commit is the instant.
     #[prost(bytes = "vec", tag = "1")]
     pub instant_identity: ::prost::alloc::vec::Vec<u8>,
-    /// The identity that stays pending while the backup copies.
+    /// The identity that stays pending while the state at the instant is read.
     #[prost(bytes = "vec", tag = "2")]
     pub copy_identity: ::prost::alloc::vec::Vec<u8>,
     /// The sequence number of the body that the first change of the object
     /// after the instant kept as an instant body. Absent means none.
     #[prost(uint32, optional, tag = "5")]
     pub instant_body_sequence: ::core::option::Option<u32>,
+    /// Whether the mark is of a snapshot. Else it is of a backup.
+    #[prost(bool, tag = "6")]
+    pub snapshot: bool,
 }
-/// The body of a leaf at a backup instant, in its own object (ADR-126).
+/// The body of a leaf at an instant, in its own object (ADR-126).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InstantLeaf {
     /// Exclusive upper bound at the instant. Empty means +infinity.
@@ -387,7 +390,7 @@ pub struct InstantLeaf {
     #[prost(message, optional, tag = "3")]
     pub leaf: ::core::option::Option<LeafBody>,
 }
-/// The directory of a collection record at a backup instant, in its own object
+/// The directory of a collection record at an instant, in its own object
 /// (ADR-126).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InstantDirectory {
@@ -536,9 +539,9 @@ pub struct CollectionRecord {
     /// state of the record never repeats (ADR-106, ADR-109).
     #[prost(uint32, tag = "6")]
     pub record_sequence: u32,
-    /// The mark of a backup on this record (ADR-126).
-    #[prost(message, optional, tag = "8")]
-    pub backup_mark: ::core::option::Option<BackupMark>,
+    /// The marks of backups and snapshots on this record (ADR-126, ADR-133).
+    #[prost(message, repeated, tag = "8")]
+    pub instant_marks: ::prost::alloc::vec::Vec<InstantMark>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CollectionDirectoryEntry {

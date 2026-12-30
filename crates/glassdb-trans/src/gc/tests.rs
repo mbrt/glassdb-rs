@@ -364,7 +364,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         topology.clone(),
         collection_lifecycle.clone(),
         mon.clone(),
-        backups.clone(),
+        backups,
     );
     let gc = Gc::new(
         tx_records.clone(),
@@ -374,10 +374,11 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         Parallelism::default().gc,
         None,
         RetrySchedule::default(),
-        crate::backup::InstantBodyCleanup::new(
+        crate::instant_body_cleanup::InstantBodyCleanup::new(
             DbPrefix::try_from("db").unwrap(),
             glassdb_storage::InstantBodyStore::new(foundation.objects.clone()),
-            backups,
+            tx_records.clone(),
+            mon.clone(),
             timeline.clone(),
             NonZeroUsize::MIN,
         ),
@@ -468,8 +469,8 @@ fn committed(id: TxId, offset: Duration, writes: &[&[u8]], locks: &[&[u8]]) -> T
         locks: locks.iter().map(|k| write_lock(k)).collect(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
-        after_instant: None,
-        backup_copy: None,
+        after_instants: Vec::new(),
+        copy_identity: None,
     }
 }
 
@@ -2505,7 +2506,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         } else {
             Vec::new()
         },
-        backup_copy: None,
+        copy_identity: None,
     };
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
     manifest.clone().apply_to(&mut record);
@@ -4890,11 +4891,11 @@ async fn gc_keeps_the_records_of_a_listed_backup() {
     let ctx = new_ctx().await;
     let (instant, copy) = (tx(1), tx(9));
     let mut committed_instant = committed(instant, PAST_HORIZON, &[], &[]);
-    committed_instant.backup_copy = Some(copy);
+    committed_instant.copy_identity = Some(copy);
     ctx.tx_records.set(&committed_instant).await.unwrap();
     let mut aborted_copy = TxRecord::new(copy, TxCommitStatus::Aborted);
     aborted_copy.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
-    aborted_copy.backup_copy = Some(copy);
+    aborted_copy.copy_identity = Some(copy);
     ctx.tx_records.set(&aborted_copy).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();
     ctx.registry
@@ -4919,6 +4920,33 @@ async fn gc_keeps_the_records_of_a_listed_backup() {
         check_candidate(&ctx.gc, &id).await.unwrap();
         assert!(is_gone(&ctx.tx_records, &id).await);
     }
+}
+
+// A missing record of a snapshot identity means that the snapshot ended
+// (ADR-133). So GC keeps the instant record while the copy identity is
+// pending, although no registry lists it.
+#[tokio::test(start_paused = true)]
+async fn gc_keeps_the_instant_record_of_a_pending_snapshot() {
+    let ctx = new_ctx().await;
+    let (instant, copy) = (tx(1), tx(9));
+    let mut committed_instant = committed(instant, PAST_HORIZON, &[], &[]);
+    committed_instant.copy_identity = Some(copy);
+    ctx.tx_records.set(&committed_instant).await.unwrap();
+    let mut record = TxRecord::new(copy, TxCommitStatus::Pending);
+    record.timestamp = Some(rt::WallTime::now());
+    record.copy_identity = Some(copy);
+    let pending = ctx.tx_records.set(&record).await.unwrap();
+
+    assert!(matches!(
+        check_candidate(&ctx.gc, &instant).await,
+        Ok(GcOutcome::Deferred(_))
+    ));
+    assert!(!is_gone(&ctx.tx_records, &instant).await);
+
+    record.status = TxCommitStatus::Aborted;
+    ctx.tx_records.set_if(&record, &pending).await.unwrap();
+    check_candidate(&ctx.gc, &instant).await.unwrap();
+    assert!(is_gone(&ctx.tx_records, &instant).await);
 }
 
 #[tokio::test(start_paused = true)]

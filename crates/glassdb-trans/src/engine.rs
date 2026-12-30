@@ -17,13 +17,10 @@ use glassdb_storage::{
 
 use crate::access::AccessSet;
 use crate::algo::{
-    Algo, BodyDecision, CommitBackup, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
+    Algo, BodyDecision, CommitSides, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{
-    BackupSource, BackupStats, Backups, InstantBodyCleanup, LeafMarker, backup_name,
-};
-use crate::backup_marks::BackupMarks;
+use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
@@ -32,12 +29,15 @@ use crate::collections::{CatalogAccesses, CollectionLifecycle, DirectorySnapshot
 use crate::error::TransError;
 use crate::gc::{Gc, GcDiagnostics, GcLimits, GcReport, GcStats, Reclaimer};
 use crate::gc_hints::GcHints;
+use crate::instant_body_cleanup::InstantBodyCleanup;
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
     CoordinatorConfig, CoordinatorStats, DEFAULT_BATCHING_WINDOW, LeafCoordinator,
 };
+use crate::leaf_marker::LeafMarker;
 use crate::listed_backups::ListedBackups;
+use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, MonitorStats, ProtocolTiming};
 use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;
@@ -434,7 +434,7 @@ struct AssemblyFoundation {
     listed_backups: ListedBackups,
     background: Arc<Background>,
     monitor: Monitor,
-    marks: BackupMarks,
+    marks: MarkRules,
     gc_hints: GcHints,
 }
 
@@ -472,7 +472,7 @@ impl AssemblyFoundation {
             timeline.clone(),
             config.retry.contention,
         );
-        let marks = BackupMarks::new(
+        let marks = MarkRules::new(
             monitor.clone(),
             instant_bodies.clone(),
             listed_backups.clone(),
@@ -511,7 +511,7 @@ pub(crate) struct AssemblyFixture {
     pub(crate) tx_records: TxRecordStore,
     pub(crate) background: Arc<Background>,
     pub(crate) monitor: Monitor,
-    pub(crate) marks: BackupMarks,
+    pub(crate) marks: MarkRules,
     pub(crate) listed_backups: ListedBackups,
     pub(crate) gc_hints: GcHints,
 }
@@ -724,7 +724,8 @@ impl DormantEngine {
         let body_cleanup = InstantBodyCleanup::new(
             db_prefix.clone(),
             instant_bodies.clone(),
-            listed_backups.clone(),
+            tx_records.clone(),
+            monitor.clone(),
             timeline.clone(),
             parallelism.backup,
         );
@@ -788,7 +789,7 @@ impl DormantEngine {
             retry.contention,
             parallelism.transaction_leaf,
         );
-        let backup = CommitBackup::new(
+        let backup = CommitSides::new(
             locker.clone(),
             collection_lifecycle,
             marker,

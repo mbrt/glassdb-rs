@@ -10,16 +10,15 @@ use glassdb_storage::transaction::{
     TxCollectionChange, TxCollectionOp, TxCommitStatus, TxLock, TxRecordStore,
 };
 use glassdb_storage::{
-    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, LockType,
+    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, LockType, MarkIds,
     Observation, Requirement, StorageError, Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::{HolderWait, RequesterWait};
-use crate::listed_backups::MarkIds;
 use crate::lock_admission::{LockAdmission, WaitReporter};
+use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxFinalStatus};
 
 /// The directory locks of a transaction identity, with their lock types.
@@ -41,6 +40,11 @@ impl DirectoryLocks {
             locks.insert(change.parent.clone(), LockType::Write);
         }
         Self { locks }
+    }
+
+    /// Returns the collections whose directory these locks lock.
+    pub(crate) fn collections(&self) -> impl Iterator<Item = &CollectionAddress> {
+        self.locks.keys()
     }
 
     // Fixture: read locks on `parents`, for tests that lock directories.
@@ -122,7 +126,7 @@ pub(crate) struct CollectionStateResolver {
     transactions: TxRecordStore,
     timeline: Timeline,
     monitor: Monitor,
-    marks: BackupMarks,
+    marks: MarkRules,
     retry: RetrySchedule,
 }
 
@@ -181,20 +185,24 @@ impl CollectionLocker {
         Ok(())
     }
 
-    /// Returns the backup marks of the records of `locks`, as this instance
-    /// knows them after it took the locks (ADR-126).
-    pub(crate) async fn backup_marks(
+    /// Returns the marks of the records of `collections`, as this instance
+    /// knows them after it locked the directory or froze the topology of each
+    /// one (ADR-126, ADR-133).
+    pub(crate) async fn marks(
         &self,
-        locks: &DirectoryLocks,
-    ) -> Result<BTreeMap<CollectionAddress, MarkIds>, TransError> {
+        collections: impl IntoIterator<Item = &CollectionAddress>,
+    ) -> Result<BTreeMap<CollectionAddress, Vec<MarkIds>>, TransError> {
         let mut marks = BTreeMap::new();
-        for parent in locks.locks.keys() {
-            // Proof: shared local knowledge (same cache). The lock CAS went
-            // through this cache, so the record is from that CAS or later.
-            let (record, _) = self.records.load_record(parent, Requirement::ANY).await?;
-            if let Some(mark) = record.backup_mark() {
-                marks.insert(parent.clone(), MarkIds::of(mark));
-            }
+        for collection in collections {
+            // Proof: shared local knowledge (same cache). The CAS of the lock
+            // or the freeze went through this cache, so the record is from
+            // that CAS or later.
+            let (record, _) = self
+                .records
+                .load_record(collection, Requirement::ANY)
+                .await?;
+            let found = record.marks().iter().map(|mark| *mark.ids()).collect();
+            marks.insert(collection.clone(), found);
         }
         Ok(marks)
     }
@@ -421,7 +429,7 @@ impl CollectionStateResolver {
         transactions: TxRecordStore,
         timeline: Timeline,
         monitor: Monitor,
-        marks: BackupMarks,
+        marks: MarkRules,
         retry: RetrySchedule,
     ) -> Self {
         Self {
@@ -631,20 +639,15 @@ impl CollectionStateResolver {
                 requirement,
                 CasRetries::Unbounded(self.retry),
                 |mut record, _| async move {
-                    let observed = record.backup_mark().is_some().then(|| record.clone());
+                    let observed = (!record.marks().is_empty()).then(|| record.clone());
                     if !Self::write_back_record(&mut record, id, parent, changes)? {
                         return Ok(Decision::Done(()));
                     }
                     if let Some(observed) = observed {
-                        // The first change of the children after the backup
-                        // instant keeps the instant body (ADR-126).
+                        // The first change of the children after an instant
+                        // keeps the instant body (ADR-126).
                         self.marks
-                            .prepare_record(
-                                parent,
-                                &observed,
-                                &mut record,
-                                std::iter::once(KnownSide::Unknown),
-                            )
+                            .prepare_record(parent, &observed, &mut record)
                             .await?;
                     }
                     Ok::<_, TransError>(Decision::Write(record, ()))
@@ -854,7 +857,7 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc_hints::GcHints::default(),
         );
-        let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
+        let marks = crate::mark_rules::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,
@@ -1390,7 +1393,7 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc_hints::GcHints::default(),
         );
-        let marks = crate::backup_marks::marks_fixture(&monitor, &objects, &timeline);
+        let marks = crate::mark_rules::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,

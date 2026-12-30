@@ -130,6 +130,16 @@ impl FinalStatuses {
         self.cache.lock().unwrap().insert(*tid, known);
     }
 
+    /// Notes that `tid`, whose record no writer committed values with, ended,
+    /// and that GC reclaimed its record.
+    pub(super) fn note_ended(&self, tid: &TxId) {
+        let ended = KnownFinal {
+            status: FinalStatus::Aborted,
+            no_value_after: None,
+        };
+        self.cache.lock().unwrap().insert(*tid, ended);
+    }
+
     /// Notes that `tid` committed and that GC reclaimed its record. Returns the
     /// requirement at which an observation shows no value of `tid`.
     pub(super) fn note_reclaimed(&self, tid: &TxId) -> Requirement {

@@ -171,7 +171,7 @@ const ALGO_FORBIDDEN: &[&str] = &[
     "Monitor",
     "Timeline",
     "CurrentnessBarrier",
-    "BackupMarks",
+    "MarkRules",
     "LeafMarker",
     "Background",
     "GcHints",
@@ -210,7 +210,7 @@ fn a_backup_copy_does_not_use_what_it_must_not_know() {
     assert_forbidden_names(
         "InstantCopy",
         &["crates/glassdb-trans/src/backup/copy.rs"],
-        &["Locker", "LeafMarker", "BackupMarks", "ListedBackups"],
+        &["Locker", "LeafMarker", "MarkRules", "ListedBackups"],
     );
 }
 

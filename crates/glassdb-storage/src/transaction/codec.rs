@@ -66,12 +66,13 @@ impl TxRecordCodec {
                 .iter()
                 .map(|collection| collection.id().as_bytes().to_vec())
                 .collect(),
-            after_instant: record
-                .after_instant
+            after_instants: record
+                .after_instants
+                .iter()
                 .map(|id| id.as_bytes().to_vec())
-                .unwrap_or_default(),
-            backup_copy: record
-                .backup_copy
+                .collect(),
+            copy_identity: record
+                .copy_identity
                 .map(|id| id.as_bytes().to_vec())
                 .unwrap_or_default(),
         };
@@ -99,12 +100,13 @@ impl TxRecordCodec {
             locks,
             collection_changes,
             prepared_collections,
-            after_instant: decode_optional_id(
-                &encoded.after_instant,
-                "transaction record has an invalid instant identity",
-            )?,
-            backup_copy: decode_optional_id(
-                &encoded.backup_copy,
+            after_instants: encoded
+                .after_instants
+                .iter()
+                .map(|id| decode_id(id, "transaction record has an invalid instant identity"))
+                .collect::<Result<_, _>>()?,
+            copy_identity: decode_optional_id(
+                &encoded.copy_identity,
                 "transaction record has an invalid copy identity",
             )?,
         })
@@ -600,8 +602,8 @@ mod tests {
                 },
             ],
             prepared_collections: vec![created, dropped],
-            after_instant: Some(tx_id(b"instant")),
-            backup_copy: Some(tx_id(b"copy")),
+            after_instants: vec![tx_id(b"instant"), tx_id(b"other")],
+            copy_identity: Some(tx_id(b"copy")),
         }
     }
 
@@ -612,8 +614,8 @@ mod tests {
             writes: Vec::new(),
             collection_changes: Vec::new(),
             prepared_collection_ids: Vec::new(),
-            after_instant: Vec::new(),
-            backup_copy: Vec::new(),
+            after_instants: Vec::new(),
+            copy_identity: Vec::new(),
         }
     }
 
@@ -676,8 +678,8 @@ mod tests {
         assert_eq!(decoded.locks, record.locks);
         assert_eq!(decoded.collection_changes, record.collection_changes);
         assert_eq!(decoded.prepared_collections, record.prepared_collections);
-        assert_eq!(decoded.after_instant, record.after_instant);
-        assert_eq!(decoded.backup_copy, record.backup_copy);
+        assert_eq!(decoded.after_instants, record.after_instants);
+        assert_eq!(decoded.copy_identity, record.copy_identity);
     }
 
     #[test]
@@ -784,11 +786,11 @@ mod tests {
         assert_rejected(prepared);
 
         let mut side = encoded_record();
-        side.after_instant = vec![4; 15];
+        side.after_instants.push(vec![4; 15]);
         assert_rejected(side);
 
         let mut copy = encoded_record();
-        copy.backup_copy = vec![5; 15];
+        copy.copy_identity = vec![5; 15];
         assert_rejected(copy);
     }
 

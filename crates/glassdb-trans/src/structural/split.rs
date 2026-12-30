@@ -50,13 +50,13 @@ use std::sync::Arc;
 
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 use glassdb_storage::{
-    BackupMark, IndexNode, LeafObservation, Node, NodeSizePolicy, NodeStore, Requirement,
-    StorageError, Timeline, TreeRouter,
+    IndexNode, LeafObservation, Node, NodeSizePolicy, NodeStore, Requirement, StorageError,
+    Timeline, TreeRouter,
 };
 use tokio::sync::watch;
 
-use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::error::TransError;
+use crate::mark_rules::{KnownSide, MarkRules};
 
 use super::candidates::{CandidateCause, MaintenanceCandidates};
 use super::change::{Applied, ParentRoute, Prepared};
@@ -71,7 +71,7 @@ use super::stats::Stats;
 #[derive(Clone)]
 pub(super) struct Splitter {
     nodes: NodeStore,
-    marks: BackupMarks,
+    marks: MarkRules,
     router: TreeRouter,
     timeline: Timeline,
     // Receives the split outputs that are still over their soft cap.
@@ -201,7 +201,7 @@ impl Splitter {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         nodes: NodeStore,
-        marks: BackupMarks,
+        marks: MarkRules,
         router: TreeRouter,
         timeline: Timeline,
         candidates: MaintenanceCandidates,
@@ -371,18 +371,13 @@ impl Splitter {
                 mut index,
                 reclaimed,
             } => {
-                // The root keeps its mark, and the instant body of the root
-                // is the state of the whole tree at the instant. The children
-                // are new since the instant, so their marks name no body.
-                if let Some(mark) = observation
-                    .value()
-                    .and_then(|root| root.locks().backup_mark())
-                {
-                    let fresh = BackupMark::new(*mark.instant(), *mark.copy());
-                    let locks = left.locks_mut();
-                    locks.remove_backup_mark(mark.instant());
-                    assert!(locks.install_backup_mark(fresh));
-                    assert!(index.locks_mut().install_backup_mark(*mark));
+                // The root keeps its marks, and an instant body of the root is
+                // the state of the whole tree at the instant. The children are
+                // new since the instant, so their marks name no body.
+                if let Some(root) = observation.value() {
+                    let marks = root.locks().marks();
+                    *left.locks_mut().marks_mut() = marks.without_instant_bodies();
+                    *index.locks_mut().marks_mut() = marks.clone();
                 }
                 self.keep_instant_body(&mut index, observation).await?;
                 self.create_node(collection, &left_id, &left).await?;
@@ -601,8 +596,8 @@ impl Splitter {
         }
     }
 
-    /// Keeps the observed source of a split as the instant body that the mark
-    /// on `kept_on` names, if the split is after the backup instant
+    /// Keeps the observed source of a split as the instant body that each mark
+    /// on `kept_on` names, if the split is after the instant of that mark
     /// (ADR-126). A split moves keys, so it changes values of the source.
     pub(super) async fn keep_instant_body(
         &self,
@@ -618,8 +613,7 @@ impl Splitter {
                 observation.path(),
                 observed,
                 &mut locks,
-                true,
-                std::iter::once(KnownSide::Unknown),
+                &[KnownSide::Unknown],
             )
             .await?;
         kept_on.set_locks(locks);
