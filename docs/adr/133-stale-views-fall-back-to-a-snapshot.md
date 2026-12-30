@@ -10,26 +10,11 @@ stale read-only transaction takes a snapshot before it uses read locks. Refines
 [ADR-132](132-direct-commits-stay-direct-while-a-backup-marks.md): an object can
 have the marks of several instants, and an instant can mark only some objects. Applies
 the order rule of [ADR-134](134-a-commit-before-the-backup-instant-lands-before-it.md)
-to snapshots, with wound-wait instead of backup participants. Refines
-[ADR-090](090-directory-holds-last-for-the-identity.md) and
-[ADR-044](044-cas-fenced-structural-gate.md): waits for directory locks
-follow the priority, and the wait for the split of a full leaf changes. Adds a
+to snapshots, with wound-wait instead of backup participants. Relies on
+[ADR-135](135-a-lock-holder-waits-only-by-priority.md) to prevent a deadlock. Adds a
 kind of point to the monotonic floor of
 [ADR-102](102-a-stale-view-orders-its-stale-read-only-transactions.md) and to the
 cut of [ADR-103](103-a-stale-view-keeps-its-cut-point.md).
-
-## Open problems
-
-This draft is not ready. These points are not agreed or not solved:
-
-- **Validation under locks** waits for the topology freeze of a pending drop without a
-  look at the priority. A younger drop can wait for the same transaction, and then both
-  wait forever, also without a snapshot. Proposal: the older transaction wounds the drop.
-- **The split of a full leaf** can wait for a lock of the transaction that waits for the
-  split, for a younger holder, or for a younger drop. Proposal: a transaction releases its
-  locks, with a new identity, before it waits for a split.
-- **The limit of three snapshots** counts expired identities and not wounded ones, but the
-  record of both has the same status. The owner needs a way to tell them apart.
 
 ## Context
 
@@ -76,9 +61,11 @@ by the key ranges of the leaves at the instant. If it needs an object that the
 snapshot does not have, the transaction takes a new snapshot that also has this
 object. The recent leaves are in each snapshot so that two different queries of a
 view do not replace the snapshot of each other all the time. After three
-snapshots that it could not use, for example because an object is missing or an
-identity expired, the transaction uses read locks. A snapshot that a writer wounded does
-not count, because its priority makes sure that it succeeds later. It also uses them if the snapshot is
+snapshots that it could not use, the transaction uses read locks. A snapshot counts if it
+does not have all the objects, or if it failed after more than one pending timeout. So
+each expired identity counts, because a peer lets an identity expire only after one
+pending timeout. A snapshot that a writer wounds earlier does not count, because its
+priority makes sure that it succeeds later. It also uses them if the snapshot is
 too large for its share of the cache, or if an object has no room for its mark.
 
 A leaf can split or merge before its mark lands. So the marks must cover the key
@@ -141,29 +128,16 @@ The identities of the snapshot carry this priority, as a renewed identity carrie
 priority of its transaction. The mark names them, so a writer needs no other data to
 compare.
 
-### Every wait that can reach a snapshot follows the priority
+### Lock holders already wait only by priority
 
-Wound-wait prevents a deadlock only if no older transaction waits for a younger one. Two
-waits break this rule today, and a snapshot can turn both into a deadlock:
+Wound-wait prevents a deadlock only if every transaction that holds locks waits by
+priority. ADR-135 gives this rule. Its exceptions stay correct with snapshots:
 
-- **Directory locks.** A transaction that needs a directory waits for its pending writer,
-  also if that writer is younger. Then a snapshot can wait for an older creator, which waits
-  for a younger creator, which waits for the snapshot. So a wait for a directory writer or a
-  topology freeze now uses wound-wait, as key locks do. Between equal priorities, the
-  address order of ADR-090 still prevents a cycle.
-- **The split of a full leaf.** A writer that finds a full leaf keeps its locks and waits for
-  a split. The split can wait for a younger holder on that leaf, which can wait for a
-  snapshot, which waits for the writer. Only the time limit of the writer ends this, with an
-  error. The solution is open, see above.
-
-Some other waits do not follow the priority, and need no change:
-
-- A writer waits for the structural gate of a leaf, also if the gate is younger. The holder of
-  a gate waits for no lock and for no snapshot.
-- A transaction that waits for a lock admission holds no locks, so no snapshot waits for it.
-- Merges and direct commits wait for no holder. They stop, or change to a locked commit.
-- A backup and its writers wait for each other without wounds. The backup closes its list of
-  participants only after it waited for the writers, so this closes no cycle (ADR-134).
+- The holder of a structural gate waits for no snapshot.
+- A transaction that waits for a lock admission or for the split of a full leaf holds no
+  locks, so no snapshot waits for it.
+- A backup and its writers wait for each other without wounds, and that closes no cycle
+  with a snapshot. `spec/tla/SnapshotInstant.tla` checks this case.
 
 ### The record of a collection orders its drop
 
@@ -263,8 +237,7 @@ time, and merges could wait forever.
   mark the leaves of one query, and on the older writers that the snapshot finds. In
   the measurements, the writers of ten busy leaves paused for less than half a second at
   the median.
-- A snapshot can wound a writer, which then replays its body. An older transaction
-  that needs a directory, also only to list it, now wounds a younger create or drop.
+- A snapshot can wound a writer, which then replays its body.
 - If an instance stops between its marks and its instant, younger writers of these
   leaves wait until the lease of the instant identity expires, as they do for a stopped
   holder of a lock. Older writers wound the identity at once.

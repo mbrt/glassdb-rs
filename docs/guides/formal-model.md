@@ -539,7 +539,8 @@ The model does not check these parts:
 - An expired identity together with a second instant.
 - A new snapshot after a wounded one, the head start, and starvation. The `Ranked`
   configs have only locked writers, and no two equal priorities.
-- The split of a full leaf, and a read-only transaction that locks its reads.
+- The split of a full leaf: a transaction waits for it without locks (ADR-135).
+- A read-only transaction that locks its reads.
 
 ## Drift check
 
