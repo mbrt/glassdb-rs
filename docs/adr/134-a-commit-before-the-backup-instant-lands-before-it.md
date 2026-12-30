@@ -48,7 +48,8 @@ status.
 
 Without an open participant, a locked commit on a marked object waits until its
 instance joined, or until the instant identity has a final status. After the instant,
-it is after it.
+it is after it. A read-only transaction that locks its reads has no side, because a
+backup holds nothing of it, so it does not wait.
 
 **A mark waits for the writers that it finds.** A writer that locked its keys before the
 mark does not know of the backup. So the backup waits for the final status of each

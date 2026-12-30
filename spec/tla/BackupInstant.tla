@@ -119,7 +119,7 @@ VARIABLES
     sawMark,    \* A locked transaction locked a marked leaf.
     joinable,   \* Participants can join the instant identity.
     found,      \* The writers that held a lock on a leaf when its mark landed.
-    part,       \* The participant of each writer: "none", "open", "closing", "acked", or "ended".
+    part,       \* The participant of each writer: "none", "open", "closing", or "acked".
     sent,       \* The sequence that the CAS in flight of each direct transaction expects, or 0.
     attempt,    \* The number of the instant identity.
     after,      \* Ghost: the transactions that finished before each one started.
@@ -479,7 +479,8 @@ Ack(t) ==
 
 \* A participant does not acknowledge, for example because its instance
 \* stopped. The backup tries a new instant identity. The marks of the old one
-\* have no effect, and a commit in flight stays in flight.
+\* have no effect, and a commit in flight stays in flight. Each instance can
+\* join the new identity, also one that was only slow.
 Again ==
     /\ bstat = "pending"
     /\ ~joinable
@@ -490,7 +491,7 @@ Again ==
     /\ found' = {}
     /\ marked' = IF FixRemark THEN {} ELSE marked
     /\ sawMark' = IF FixRemark THEN [t \in Txs |-> FALSE] ELSE sawMark
-    /\ part' = [t \in Txs |-> "ended"]
+    /\ part' = [t \in Txs |-> "none"]
     /\ UNCHANGED <<partRest, seq, cur, pc, side, hist, rec, sent>>
 
 -----------------------------------------------------------------------------
@@ -640,7 +641,10 @@ NoLockedPermit ==
 \* The backup waits for a writer that a mark found.
 NoFoundWriter == \A t \in Txs : ~(t \in found /\ rec[t] = "pending" /\ marked = Leaves)
 \* The instant comes while a CAS from an earlier instant identity did not get a reply.
-NoLateCas == \A t \in Txs : ~(part[t] = "ended" /\ sent[t] # 0 /\ bstat = "committed")
+NoLateCas == \A t \in Txs : ~(part[t] = "none" /\ sent[t] # 0 /\ bstat = "committed")
+\* A commit lands with a permit of the second attempt.
+NoSecondPermit ==
+    \A t \in Txs : ~(attempt = 2 /\ rec[t] = "committed" /\ part[t] = "acked" /\ bstat = "pending")
 
 TypeOK ==
     /\ bstat \in {"pending", "committed"}
@@ -649,7 +653,7 @@ TypeOK ==
     /\ joinable \in BOOLEAN
     /\ found \subseteq Txs
     /\ attempt \in 1..MaxAttempts
-    /\ \A t \in Txs : part[t] \in {"none", "open", "closing", "acked", "ended"}
+    /\ \A t \in Txs : part[t] \in {"none", "open", "closing", "acked"}
     /\ \A t \in Txs : (sent[t] # 0) = (pc[t] = "sent")
     /\ \A l \in Leaves : seq[l] \in Nat /\ markSeq[l] \in 0..seq[l]
     /\ \A t \in Txs, l \in Leaves :

@@ -174,6 +174,18 @@ struct Writer {
     lose_cas: Arc<AtomicBool>,
     /// The leaf CASes that the instance sent.
     sent: Arc<Mutex<Vec<LeafCas>>>,
+    /// Holds every operation on the first transaction record that the instance
+    /// creates while the gate is armed.
+    record: Gate,
+    /// That create.
+    created: Arc<Mutex<Option<NewRecord>>>,
+}
+
+/// The create of a transaction record that the test can send to the store.
+#[derive(Clone)]
+struct NewRecord {
+    path: String,
+    value: Vec<u8>,
 }
 
 /// A leaf CAS that the test can send to the store again.
@@ -189,7 +201,10 @@ impl Writer {
         let (leaf_cas, all) = (Gate::new(), Gate::new());
         let lose_cas = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(Mutex::new(Vec::new()));
+        let record = Gate::new();
+        let created = Arc::new(Mutex::new(None::<NewRecord>));
         hooked.set_before({
+            let (record, created) = (record.clone(), created.clone());
             let (leaf_cas, all) = (leaf_cas.clone(), all.clone());
             let (lose_cas, sent) = (lose_cas.clone(), sent.clone());
             move |op| {
@@ -209,6 +224,20 @@ impl Writer {
                 if all.armed.load(Ordering::SeqCst) {
                     return all.pass(true);
                 }
+                if record.armed.load(Ordering::SeqCst) {
+                    let mut created = created.lock().unwrap();
+                    if let BackendOp::WriteIfNotExists { path, value } = *op
+                        && path.contains("/_t/")
+                    {
+                        created.get_or_insert_with(|| NewRecord {
+                            path: path.to_string(),
+                            value: value.to_vec(),
+                        });
+                    }
+                    if created.as_ref().is_some_and(|new| new.path == op.path()) {
+                        return record.pass(true);
+                    }
+                }
                 if is_leaf_cas(op) && lose_cas.load(Ordering::SeqCst) {
                     return Box::pin(async { Err(BackendError::Unavailable("lost".into())) });
                 }
@@ -221,6 +250,8 @@ impl Writer {
             all,
             lose_cas,
             sent,
+            record,
+            created,
         }
     }
 }
@@ -376,6 +407,43 @@ async fn a_dropped_direct_commit_does_not_stop_the_instant() {
     assert_eq!(s.backup.attempts(), 1);
     assert_fenced(&s.memory, late.into_inner().unwrap()).await;
     assert_eq!(s.restored(5).await, b"v");
+}
+
+// A caller can also drop a locked commit while its committed record is in flight.
+// The participant acknowledges only when the transaction has a final status. So
+// the record that lands late is before the instant, and the backup has the
+// commit.
+#[tokio::test(start_paused = true)]
+async fn the_instant_waits_for_a_dropped_locked_commit() {
+    let s = setup().await;
+    s.backup_with(async {
+        wait_for_direct_commits(&s.writer.db, 5).await;
+        s.writer.record.arm();
+        let root = &s.writer.db.root_collection();
+        // The keys are on two leaves, so the commit is a locked commit.
+        let commit = s.writer.db.tx(|tx| async move {
+            tx.write(root, &key(5), b"dropped")?;
+            tx.write(root, &key(15), b"dropped")
+        });
+        tokio::select! {
+            _ = commit => panic!("the commit passed the gate"),
+            () = s.writer.record.arrival() => {}
+        }
+        s.backup.marks_end.open();
+        // Shorter than a lease, so the backup still waits for the participant.
+        rt::sleep(Duration::from_secs(5)).await;
+        let new = s.writer.created.lock().unwrap().clone().unwrap();
+        s.memory
+            .write_if_not_exists(&new.path, new.value)
+            .await
+            .unwrap();
+        s.writer.record.open();
+    })
+    .await;
+
+    assert_eq!(s.backup.attempts(), 1);
+    assert_eq!(s.restored(5).await, b"dropped");
+    assert_eq!(s.restored(15).await, b"dropped");
 }
 
 // A direct commit can end in doubt, and then its CAS can still land. The

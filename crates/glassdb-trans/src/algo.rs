@@ -432,15 +432,20 @@ impl Algo {
             .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
 
-        let side = self
-            .backup
-            .take_side(
-                &pass.tx.id,
-                &held.keys,
-                pass.tx.locks.directories(),
-                pass.tx.collections.accesses(),
-            )
-            .await?;
+        // Without writes, the transaction is on no side: a backup holds nothing
+        // of it, and its locks prove that it read the current state.
+        let side = if pass.tx.accesses.has_writes() || pass.tx.collections.has_writes() {
+            self.backup
+                .take_side(
+                    &pass.tx.id,
+                    &held.keys,
+                    pass.tx.locks.directories(),
+                    pass.tx.collections.accesses(),
+                )
+                .await?
+        } else {
+            backup::BackupSide::default()
+        };
         held.keys.set_after_instant(side.after_instant);
 
         let committed = pass.commit(held).await;

@@ -2,13 +2,14 @@
 //! read-only transaction (ADR-134).
 #![cfg(not(sim))]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use glassdb::backend::Backend;
 use glassdb::backend::memory::MemoryBackend;
 use glassdb::backend::middleware::{BackendOp, HookBackend, HookFuture};
+use glassdb::backend::{Backend, BackendError};
 use glassdb::{Database, Error, restore};
 use tokio::sync::{Notify, Semaphore};
 
@@ -60,6 +61,43 @@ impl Park {
             Ok(())
         })
     }
+}
+
+/// The failed validations after which a transaction locks its reads.
+const LOCKED_READS_AFTER: usize = 3;
+/// The failed reads of each transaction record in a short failure.
+const FAILED_READS: usize = 3;
+
+/// Returns a backend that fails the first reads of each transaction record that
+/// another instance wrote.
+fn flaky(inner: Arc<dyn Backend>) -> Arc<HookBackend> {
+    let hooked = HookBackend::new(inner);
+    let (own, failed) = (Mutex::new(BTreeSet::new()), Mutex::new(BTreeMap::new()));
+    hooked.set_before(move |op| {
+        let path = op.path();
+        let mut fail = false;
+        match op {
+            BackendOp::WriteIfNotExists { .. } => {
+                own.lock().unwrap().insert(path.to_string());
+            }
+            BackendOp::Read { .. } | BackendOp::ReadIfModified { .. }
+                if path.contains("/_t/") && !own.lock().unwrap().contains(path) =>
+            {
+                let mut failed = failed.lock().unwrap();
+                let count = failed.entry(path.to_string()).or_insert(0);
+                *count += 1;
+                fail = *count <= FAILED_READS;
+            }
+            _ => {}
+        }
+        Box::pin(async move {
+            if fail {
+                return Err(BackendError::Unavailable("a failed read".into()));
+            }
+            Ok(())
+        })
+    });
+    hooked
 }
 
 async fn open(backend: Arc<dyn Backend>) -> Database {
@@ -258,4 +296,117 @@ async fn a_late_commit_that_locked_before_the_marks_has_one_order() {
 #[tokio::test(start_paused = true)]
 async fn a_late_commit_that_locked_after_the_marks_has_one_order() {
     check_each_change(false, LONG).await;
+}
+
+// The marks before a wait can take hours, so a short failure of the status reads
+// must not end the backup.
+#[tokio::test(start_paused = true)]
+async fn a_short_failure_does_not_end_a_backup_that_waits_for_a_writer() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let record = Park::new();
+    let hooked = HookBackend::new(memory.clone());
+    hooked.set_before({
+        let record = record.clone();
+        move |op| {
+            record.pass(
+                matches!(op, BackendOp::WriteIfNotExists { path, .. } if path.contains("/_t/")),
+            )
+        }
+    });
+    let writer = open(hooked).await;
+    for name in [b"a".as_slice(), b"b"] {
+        writer
+            .root_collection()
+            .create_collection(name)
+            .await
+            .unwrap();
+    }
+    record.arm();
+    let changing = tokio::spawn(async move { commit(&writer, Change::Keys).await });
+    record.arrived.notified().await;
+
+    let backup = open(flaky(memory)).await;
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (backed_up, ()) = tokio::join!(backup.backup(dest, "b1"), async {
+        tokio::time::sleep(SHORT).await;
+        record.release.close();
+    });
+    backed_up.unwrap();
+    changing.await.unwrap().unwrap();
+}
+
+// A read-only transaction that locks its reads is on no side of an instant. So
+// it does not wait while the participants stop, although writers do.
+#[tokio::test(start_paused = true)]
+async fn a_read_only_transaction_with_locks_does_not_wait_for_the_instant() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(memory.clone()).await;
+    let writer = &writer;
+    let root = &writer.root_collection();
+    root.write(b"key", b"0").await.unwrap();
+
+    // The backup parks at the commit of its instant identity, after it closed its
+    // list of participants.
+    let instant = Park::new();
+    let hooked = HookBackend::new(memory.clone());
+    hooked.set_before({
+        let instant = instant.clone();
+        move |op| {
+            instant.pass(matches!(op, BackendOp::WriteIf { path, .. } if path.contains("/_t/")))
+        }
+    });
+    let backup = open(hooked).await;
+    instant.arm();
+
+    let reader = open(memory).await;
+    let read_root = &reader.root_collection();
+    let runs = &AtomicUsize::new(0);
+    let (at_instant, reads_can_end) = (&Notify::new(), &Notify::new());
+    let reading = reader.tx(|tx| async move {
+        tx.read(read_root, b"key").await?;
+        let run = runs.fetch_add(1, Ordering::SeqCst);
+        if run < LOCKED_READS_AFTER {
+            // The transaction reads the old value of one key and the new value
+            // of the other one, so its validation fails.
+            let new = &[b'1' + run as u8];
+            writer
+                .tx(|tx| async move {
+                    tx.write(root, b"key", new)?;
+                    tx.write(root, b"second", new)
+                })
+                .await?;
+            read_root.read(b"second").await?;
+        } else {
+            reads_can_end.notify_one();
+            at_instant.notified().await;
+        }
+        tx.read(read_root, b"second").await
+    });
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let backing = async {
+        reads_can_end.notified().await;
+        backup.backup(dest, "b1").await.unwrap();
+    };
+    let check = async {
+        instant.arrived.notified().await;
+        let write = tokio::time::timeout(SHORT / 5, root.write(b"other", b"value"));
+        assert!(write.await.is_err(), "a write waits for the instant");
+        at_instant.notify_one();
+    };
+    let reading = async {
+        tokio::join!(
+            async {
+                tokio::time::timeout(2 * SHORT, reading)
+                    .await
+                    .expect("the reader does not wait for the instant")
+                    .unwrap();
+                instant.release.close();
+            },
+            check
+        )
+    };
+    tokio::time::timeout(LONG, async { tokio::join!(reading, backing) })
+        .await
+        .unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), LOCKED_READS_AFTER + 1);
 }

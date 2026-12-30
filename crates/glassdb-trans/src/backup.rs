@@ -111,6 +111,7 @@ impl Backups {
             nodes,
             record_marker,
             leaf_marker: marker,
+            listed: listed.clone(),
             tx_records,
             monitor: monitor.clone(),
             timeline,

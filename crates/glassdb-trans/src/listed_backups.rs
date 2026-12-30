@@ -12,9 +12,10 @@ use glassdb_storage::{
 use crate::error::TransError;
 use crate::monitor::Monitor;
 
-/// The attempts of a change of the backup registry after a transient error. A
-/// few attempts cover a short failure, and an outage still ends the backup.
-const REGISTRY_ATTEMPTS: u32 = 8;
+/// The attempts of a change of the backup registry, and of a wait for a final
+/// status, after a transient error. A few attempts cover a short failure, and
+/// an outage still ends the backup.
+const BACKUP_ATTEMPTS: u32 = 8;
 
 /// The identities that a mark names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,13 +132,29 @@ impl ListedBackups {
         change: impl Fn(&mut BackupRegistry),
     ) -> Result<BackupRegistry, TransError> {
         let mut backoff = self.retry.backoff();
-        for _ in 1..REGISTRY_ATTEMPTS {
+        for _ in 1..BACKUP_ATTEMPTS {
             match self.registry.change(&self.db_prefix, &change).await {
                 Err(StorageError::Unavailable(_)) => rt::sleep(backoff.next_delay()).await,
                 result => return Ok(result?),
             }
         }
         Ok(self.registry.change(&self.db_prefix, &change).await?)
+    }
+
+    /// Waits for the final status of `id`, which a backup or a commit waits
+    /// for before it goes on (ADR-134). It tries again after a transient error,
+    /// as [`Self::change`] does.
+    pub(crate) async fn await_final(&self, id: &TxId) -> Result<(), TransError> {
+        let mut backoff = self.retry.backoff();
+        for _ in 1..BACKUP_ATTEMPTS {
+            match self.monitor.await_tx_final(id).await {
+                Err(TransError::Storage(StorageError::Unavailable(_))) => {
+                    rt::sleep(backoff.next_delay()).await;
+                }
+                result => return result.map(drop),
+            }
+        }
+        self.monitor.await_tx_final(id).await.map(drop)
     }
 
     async fn read(&self) -> Result<BackupRegistry, TransError> {

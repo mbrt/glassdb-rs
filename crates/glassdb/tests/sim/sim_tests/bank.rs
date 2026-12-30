@@ -7,7 +7,7 @@ use crate::sim_support::{fault_tape, tape};
 
 use glassdb::exec::{TapeScheduler, block_on_with};
 use glassdb::sim::{
-    BankOp, BankWorkload, Covered, FaultConfig, StructuralCoverage, run_and_assert,
+    BankOp, BankWorkload, Covered, FaultConfig, StructuralCoverage, pct_sweep, run_and_assert,
     run_and_assert_with_faults,
 };
 
@@ -111,7 +111,8 @@ fn stamped_bank() -> BankWorkload {
 /// Backups while one client transfers, one stamps, and one audits. A transfer is
 /// a locked commit, so it can be in flight at a backup instant. A stamp is
 /// short, so an audit can see a stamp from after the instant while the transfer is
-/// still pending.
+/// still pending. With [`FaultConfig::slow_commits`], the stamps and the audits
+/// last as long as the backups.
 fn audited_bank() -> BankWorkload {
     let transfers = (0..15)
         .map(|i| transfer(1, i % 8, (3 * i + 1) % 8, 5))
@@ -120,8 +121,8 @@ fn audited_bank() -> BankWorkload {
         clients: vec![
             vec![BankOp::Backup; 4],
             transfers,
-            vec![BankOp::Stamp { client: 2 }; 30],
-            vec![BankOp::Audit; 50],
+            vec![BankOp::Stamp { client: 2 }; 120],
+            vec![BankOp::Audit; 200],
         ],
         ..BankWorkload::default()
     }
@@ -237,7 +238,5 @@ fn pct_seed_breadth_keeps_the_total() {
 
 #[test]
 fn pct_seed_breadth_keeps_the_order_of_audits() {
-    let workload = Covered::new(audited_bank(), StructuralCoverage::default());
-    workload.pct_sweep(FaultConfig::failures(super::FAULT_INTENSITY));
-    workload.pct_sweep(FaultConfig::none());
+    pct_sweep(&audited_bank(), FaultConfig::slow_commits());
 }

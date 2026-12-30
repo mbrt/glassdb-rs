@@ -23,6 +23,7 @@ pub(crate) struct CommitBackup {
 }
 
 /// The backup side of a locked commit.
+#[derive(Default)]
 pub(super) struct BackupSide {
     /// The instant identity of the backup instant that the commit is after.
     pub(super) after_instant: Option<TxId>,

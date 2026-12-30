@@ -473,7 +473,8 @@ impl Database {
     ///
     /// [`Error::InvalidInput`] if `name` is not a valid name, or if `name`
     /// has objects in `dest`. [`Error::Unavailable`] if another backup of the
-    /// database runs, if the backup lost its lease, or if `dest` stays
+    /// database runs, if the backup lost its lease, if other database
+    /// instances stopped in each of its attempts, or if `dest` stays
     /// unavailable, for example in an outage.
     /// [`Error::ShuttingDown`] if [`Database::shutdown`] started. A failed
     /// backup can leave objects under `name` without the manifest. A restore
@@ -495,9 +496,12 @@ impl Database {
             () = self.inner.operations.stopping.cancelled() => return Err(Error::ShuttingDown),
         };
         result.map_err(|error| match error {
-            // The lease of the backup expired, usually in an outage.
+            // The lease of the backup expired, usually in an outage, or an
+            // instance stopped in each attempt (ADR-134).
             TransError::Wounded => Error::Unavailable(
-                "the backup lost its lease; take it again with a new name".to_string(),
+                "the backup lost its lease, or another database instance did not answer it; \
+                 take it again with a new name"
+                    .to_string(),
             ),
             TransError::Retry | TransError::ValidateRetry(_) | TransError::LockTimeout => {
                 Error::internal(format!("the backup was interrupted: {error}"))

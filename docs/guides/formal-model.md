@@ -440,7 +440,7 @@ names the module with a `\* module: BackupInstant` line.
 
 | Mutant | Rule that it turns off | Expected violation |
 | --- | --- | --- |
-| `MutantBackupInstantCheckBeforeLocks` | A locked writer takes its side after its locks. |
+| `MutantBackupInstantCheckBeforeLocks` | A locked writer takes its side after its locks. | `InstantIsPrefix` |
 | `MutantBackupInstantLockedNoPermit` | A locked commit on a marked leaf needs a participant before the instant. | `InstantIsPrefix` |
 | `MutantBackupInstantNoAwaitHolders` | The backup waits for each writer that a mark finds. | `InstantIsPrefix` |
 | `MutantBackupInstantDirectBeforeInstant` | A direct commit on a marked leaf without a participant takes the locked commit before the instant. | `InstantIsPrefix` |
@@ -453,9 +453,10 @@ names the module with a `\* module: BackupInstant` line.
 
 `ReachBackupInstantParticipant` and `ReachBackupInstantLateCas` show that the base
 configs reach a direct commit of a participant, and an instant that comes while a
-silent participant still waits for its CAS. `ReachBackupInstantLockedPermit` and
-`ReachBackupInstantFoundWriter` show that they reach a locked commit with a permit,
-and a mark that waits for a writer. `ReachBackupInstantInstantBody`,
+silent participant still waits for its CAS. `ReachBackupInstantLockedPermit`,
+`ReachBackupInstantSecondPermit`, and `ReachBackupInstantFoundWriter` show that they
+reach a locked commit with a permit, one with a permit of the second attempt, and a
+mark that waits for a writer. `ReachBackupInstantInstantBody`,
 `ReachBackupInstantPostWriter`, and `ReachBackupInstantStaleBody` show that the base configs reach an instant body,
 a writer after the instant, and an instant body that a writer created from a
 stale revision, on a leaf whose mark names another body.

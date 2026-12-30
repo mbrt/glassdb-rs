@@ -244,19 +244,21 @@ impl BackupParticipants {
             if let Some(permit) = self.permit(ids, commit) {
                 return Ok(Admitted::Before(permit));
             }
-            match inner.marks.refreshed(ids).await? {
-                MarkState::Ended => return Ok(Admitted::Unaffected),
-                MarkState::AfterInstant => return Ok(Admitted::After),
-                MarkState::Unknown => {}
+            match inner.marks.refreshed(ids).await {
+                Ok(MarkState::Ended) => return Ok(Admitted::Unaffected),
+                Ok(MarkState::AfterInstant) => return Ok(Admitted::After),
+                // A failed read only delays the next check. The wait below ends
+                // in an outage.
+                Ok(MarkState::Unknown) | Err(TransError::Storage(StorageError::Unavailable(_))) => {
+                }
+                Err(error) => return Err(error),
             }
             probe::count!("backup.commit_wait");
             // The wait for the status also ends the wait if the backup stopped:
             // it wounds the instant identity when its lease expires.
             tokio::select! {
                 () = changed => {}
-                status = inner.monitor.await_tx_final(&ids.instant) => {
-                    status?;
-                }
+                ended = inner.backups.await_final(&ids.instant) => ended?,
             }
         }
     }

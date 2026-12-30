@@ -15,7 +15,7 @@ use super::abort;
 use super::leaf_marker::LeafMarker;
 use super::record_marker::RecordMarker;
 use crate::error::TransError;
-use crate::listed_backups::{MarkIds, RunningBackup};
+use crate::listed_backups::{ListedBackups, MarkIds, RunningBackup};
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 
 /// The backup instants that a backup tries before it fails, when the lease of
@@ -34,6 +34,7 @@ pub(super) struct BackupInstants {
     pub(super) nodes: NodeStore,
     pub(super) record_marker: RecordMarker,
     pub(super) leaf_marker: LeafMarker,
+    pub(super) listed: ListedBackups,
     pub(super) tx_records: TxRecordStore,
     pub(super) monitor: Monitor,
     pub(super) timeline: Timeline,
@@ -213,7 +214,7 @@ impl BackupInstants {
         let marked = self.leaf_marker.mark_node(path, ids).await?;
         for writer in &marked.writers {
             // The wait wounds a writer whose lease expired.
-            self.monitor.await_tx_final(writer).await?;
+            self.listed.await_final(writer).await?;
         }
         Ok(marked.linked)
     }
