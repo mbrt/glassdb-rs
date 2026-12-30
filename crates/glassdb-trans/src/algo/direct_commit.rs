@@ -12,7 +12,7 @@ use glassdb_storage::{
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
 use crate::backup_marks::{KnownSide, MarkState};
-use crate::backup_participants::{BackupParticipants, CommitPermit, PermittedCommit};
+use crate::backup_participants::{BackupParticipants, CommitPermit};
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
 use crate::key_state_resolver::HolderResolution;
@@ -370,8 +370,7 @@ impl DirectCommitOperation {
         {
             return true;
         }
-        let commit = PermittedCommit::Direct(self.leaf_path.clone());
-        let next = self.participants.permit(ids, &commit);
+        let next = self.participants.permit(ids, &self.leaf_path);
         let held = next.is_some();
         // A round plans only on a leaf that fences its earlier CASes, so the
         // permit of an earlier mark can end (ADR-105).

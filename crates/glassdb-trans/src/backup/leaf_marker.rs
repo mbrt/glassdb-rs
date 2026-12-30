@@ -169,13 +169,13 @@ const MARK_ATTEMPTS: u32 = 8;
 
 /// What the mark of a backup found on one node.
 #[derive(Default)]
-pub(crate) struct MarkedNode {
+pub(super) struct MarkedNode {
     /// The nodes that the node links: the children of an index node, or the
     /// right sibling of a leaf.
-    pub(crate) linked: Vec<ObjectPath>,
+    pub(super) linked: Vec<ObjectPath>,
     /// The writers that hold a key lock of the leaf together with the mark. One
     /// that locked its keys before the mark can commit without a permit.
-    pub(crate) writers: BTreeSet<TxId>,
+    pub(super) writers: BTreeSet<TxId>,
 }
 
 /// Puts the marks of a backup on the leaves of a tree, through the leaf
@@ -235,7 +235,7 @@ impl LeafMarker {
     /// writers of the leaf. It waits for a structural gate and for a merge
     /// reservation, so that it does not land between the writes of a split or
     /// a merge.
-    pub(crate) async fn mark_node(
+    pub(super) async fn mark_node(
         &self,
         path: &ObjectPath,
         ids: &MarkIds,

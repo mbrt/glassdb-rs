@@ -5,7 +5,7 @@ use glassdb_data::TxId;
 
 use crate::backup::LeafMarker;
 use crate::backup_marks::{BackupMarks, MarkState};
-use crate::backup_participants::{Admitted, BackupParticipants, CommitPermit, PermittedCommit};
+use crate::backup_participants::{Admitted, BackupParticipants, CommitPermit};
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
@@ -108,10 +108,9 @@ impl CommitBackup {
             }
         }
         // The permits come last, because the backup waits for them.
-        let commit = PermittedCommit::Locked(*id);
         let (mut after, mut permits) = (Vec::new(), Vec::new());
         for ids in marks {
-            match self.participants.admit_locked(&ids, &commit).await? {
+            match self.participants.admit_locked(&ids, id).await? {
                 Admitted::Unaffected => {}
                 Admitted::Before(permit) => permits.push(permit),
                 Admitted::After => after.push(ids),

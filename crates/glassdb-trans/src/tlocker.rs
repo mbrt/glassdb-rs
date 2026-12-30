@@ -105,6 +105,12 @@ enum Desired {
     Delete,
 }
 
+impl Desired {
+    fn is_write(self) -> bool {
+        self != Self::Read
+    }
+}
+
 /// One key's planned lock within a leaf.
 #[derive(Clone)]
 struct KeyIntent {
@@ -165,7 +171,7 @@ impl LockedTx {
     /// Reports whether the transaction changes a key.
     pub(crate) fn has_writes(&self) -> bool {
         let mut intents = self.groups.values().flat_map(|group| &group.intents);
-        intents.any(|intent| intent.desired != Desired::Read)
+        intents.any(|intent| intent.desired.is_write())
     }
 
     /// Returns the writes of all groups, by collection.
@@ -173,7 +179,7 @@ impl LockedTx {
         let mut writes: BTreeMap<CollectionAddress, BTreeMap<Vec<u8>, Desired>> = BTreeMap::new();
         for group in self.groups.values() {
             for intent in &group.intents {
-                if intent.desired != Desired::Read {
+                if intent.desired.is_write() {
                     writes
                         .entry(group.leaf.collection().clone())
                         .or_default()
@@ -691,7 +697,7 @@ impl LeafOperation for AcquireOperation {
 /// The lock type recorded for a leaf hold: its strongest intention, so the
 /// diagnostic snapshot distinguishes read-only from write holders.
 fn key_lock_type(intents: &[KeyIntent]) -> LockType {
-    if intents.iter().any(|i| !matches!(i.desired, Desired::Read)) {
+    if intents.iter().any(|i| i.desired.is_write()) {
         LockType::Write
     } else if intents.is_empty() {
         LockType::None

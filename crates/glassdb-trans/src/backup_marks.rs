@@ -86,7 +86,7 @@ impl BackupMarks {
     /// Reports whether the instant identity of `ids` committed, and its
     /// backup can still have an effect. It reads at a fresh barrier unless
     /// this instance knows a final status.
-    pub(crate) async fn instant_committed(&self, ids: &MarkIds) -> Result<bool, TransError> {
+    async fn instant_committed(&self, ids: &MarkIds) -> Result<bool, TransError> {
         Ok(self.can_have_effect(ids).await?
             && self.monitor.tx_status(&ids.instant).await? == TxCommitStatus::Committed)
     }

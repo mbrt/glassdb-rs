@@ -26,7 +26,8 @@ const INSTANT_ATTEMPTS: u32 = 3;
 
 /// The attempts of one step of the marks while the backend is unavailable. The
 /// marks before the step can have taken hours, so a few attempts cover a short
-/// failure. An outage still ends the backup.
+/// failure of its reads and waits. An outage still ends the backup. In each
+/// attempt, a leaf mark also retries its own CAS round.
 const STEP_ATTEMPTS: u32 = 8;
 
 /// The time between two checks for the acknowledgement of a participant. It is

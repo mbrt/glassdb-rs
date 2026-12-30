@@ -100,7 +100,7 @@ struct PermitState {
 
 /// The write that a commit with a permit lands with.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PermittedCommit {
+enum PermittedCommit {
     /// The CAS of a direct commit on this leaf.
     Direct(ObjectPath),
     /// The committed record of this locked commit.
@@ -194,14 +194,22 @@ impl BackupParticipants {
         }
     }
 
-    /// Returns a permit for `commit` on an object with the mark `ids` of an
-    /// instant identity with no known final status. Without an open
+    /// Returns a permit for a direct commit on `leaf`, which has the mark `ids`
+    /// of an instant identity with no known final status. Without an open
     /// participant, it returns `None`, and starts to join in the background if
     /// this instance did not try yet.
-    pub(crate) fn permit(&self, ids: &MarkIds, commit: &PermittedCommit) -> Option<CommitPermit> {
+    pub(crate) fn permit(&self, ids: &MarkIds, leaf: &ObjectPath) -> Option<CommitPermit> {
+        self.permit_commit(ids, || PermittedCommit::Direct(leaf.clone()))
+    }
+
+    fn permit_commit(
+        &self,
+        ids: &MarkIds,
+        commit: impl FnOnce() -> PermittedCommit,
+    ) -> Option<CommitPermit> {
         let mut parts = self.inner.parts.lock().unwrap();
         match parts.get(&ids.instant) {
-            Some(Part::Open(permits)) => return Some(permits.begin(ids.instant, commit.clone())),
+            Some(Part::Open(permits)) => return Some(permits.begin(ids.instant, commit())),
             Some(Part::Outside) => return None,
             None => {}
         }
@@ -218,8 +226,8 @@ impl BackupParticipants {
         None
     }
 
-    /// Returns on which side of the instant of `ids` a locked commit is, which
-    /// `commit` lands and whose locks are all held.
+    /// Returns on which side of the instant of `ids` the locked commit `id` is,
+    /// which holds all its locks.
     ///
     /// A commit before a pending instant gets a permit, so that it lands before
     /// it. Without an open participant, this waits until the participant of this
@@ -230,7 +238,7 @@ impl BackupParticipants {
     pub(crate) async fn admit_locked(
         &self,
         ids: &MarkIds,
-        commit: &PermittedCommit,
+        id: &TxId,
     ) -> Result<Admitted, TransError> {
         let inner = &self.inner;
         loop {
@@ -241,7 +249,7 @@ impl BackupParticipants {
                 MarkState::AfterInstant => return Ok(Admitted::After),
                 MarkState::Unknown => {}
             }
-            if let Some(permit) = self.permit(ids, commit) {
+            if let Some(permit) = self.permit_commit(ids, || PermittedCommit::Locked(*id)) {
                 return Ok(Admitted::Before(permit));
             }
             match inner.marks.refreshed(ids).await? {

@@ -150,7 +150,7 @@ flowchart TD
     Validator -->|"status"| Monitor
     Algo -->|"take all locks"| Acquisition
     Algo -->|"engage · commit · renew"| Identities
-    Algo -->|"after the locks"| Backup
+    Algo -->|"directly before the commit"| Backup
     Acquisition -->|"lock access set"| Locker
     Acquisition -->|"wounds · lock set"| Monitor
     Identities -->|"write-back"| Locker
