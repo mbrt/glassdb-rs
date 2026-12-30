@@ -46,7 +46,7 @@ impl CollectionCatalog {
         // Callers retain directory reads and mutation preconditions as semantic
         // dependencies. Validation checks them after the body before accepting
         // its outcome, so this snapshot can use cached contents.
-        let load = |requirement| self.state.load_for_body(parent, own, requirement);
+        let load = |requirement| self.state.load_keeping_pending(parent, own, requirement);
         let (record, observed) = match load(Requirement::ANY).await {
             // Barrier: fresh state (a missing record can be a cached absence,
             // and validation does not check it again). Only a bounded absence
@@ -82,6 +82,18 @@ impl CollectionCatalog {
         node_size_policy: &NodeSizePolicy,
     ) -> Result<bool, TransError> {
         let requirement = Requirement::after(barrier);
+        let load = async |parent| match id {
+            // The reads can serialize before a pending writer or a pending
+            // drop of the directory (ADR-120).
+            None => {
+                self.state
+                    .load_keeping_pending_at(parent, requirement)
+                    .await
+            }
+            // The directory locks exclude other writers, but not the topology
+            // freeze of a pending drop.
+            Some(id) => self.state.load_settled(parent, id, requirement).await,
+        };
         let mut records = BTreeMap::<CollectionAddress, CollectionRecord>::new();
         let mut dropped = BTreeSet::new();
         for parent in reads
@@ -90,11 +102,7 @@ impl CollectionCatalog {
             .chain(changes.iter().map(|change| &change.parent))
         {
             if !records.contains_key(parent) && !dropped.contains(parent) {
-                let record = match self
-                    .state
-                    .load_for_validation(parent, id, requirement)
-                    .await
-                {
+                let record = match load(parent).await {
                     Ok((record, _)) => record,
                     // A removed name can invalidate this body even if a later
                     // directory read refers to the dropped collection. Check

@@ -317,7 +317,7 @@ impl CollectionLocker {
                             HelpedWriteBack::Applied => Ok(Decision::Wait(Requirement::ANY)),
                             // Barrier: fresh state (GC can reclaim the log
                             // after another instance removed the holder, as in
-                            // `load_resolved`).
+                            // `load`).
                             HelpedWriteBack::Reclaimed => Ok(Decision::Wait(Requirement::after(
                                 self.state.timeline.currentness_barrier(),
                             ))),
@@ -434,50 +434,50 @@ impl CollectionStateResolver {
         }
     }
 
-    /// Loads a collection record for a transaction body of the identity `own`,
-    /// as [`Self::load_resolved`] does. It does not wait for a pending holder,
-    /// which stays in the record (ADR-090).
-    pub(crate) async fn load_for_body(
+    /// Loads a collection record and its CAS observation, and leaves each
+    /// pending holder and topology freeze in the record. It never waits for
+    /// one.
+    pub(crate) async fn load_keeping_pending(
         &self,
         parent: &CollectionAddress,
         own: &TxId,
         requirement: Requirement,
     ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
-        self.load_resolved(parent, Some(own), requirement, RecordHolders::Skip)
+        self.load(parent, Some(own), requirement, RecordHolders::Skip)
             .await
     }
 
-    /// Loads a collection record for the validation of directory reads, as
-    /// [`Self::load_resolved`] does. `own` is the identity that holds locks, or
-    /// `None` for a validation without locks.
-    ///
-    /// Without locks, the reads can serialize before a pending writer or a
-    /// pending drop of the directory (ADR-120). Under locks, the load can still
-    /// find the topology freeze of a pending drop, which can wait for a lock of
-    /// `own`. So the wait follows the priority (ADR-135).
-    pub(crate) async fn load_for_validation(
+    /// Loads a collection record and its CAS observation, and leaves a holder
+    /// or topology freeze in the record only if its transaction record is
+    /// pending at `requirement`: it had not committed then (ADR-120). It waits
+    /// for the final status of any other, without a wound.
+    pub(crate) async fn load_keeping_pending_at(
         &self,
         parent: &CollectionAddress,
-        own: Option<&TxId>,
         requirement: Requirement,
     ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
         let wait = self.monitor.holder_wait();
-        match own {
-            None => {
-                let pending = RecordHolders::SkipIfPendingAt(requirement, &wait);
-                self.load_resolved(parent, None, requirement, pending).await
-            }
-            Some(id) => {
-                let wait = wait.of(id);
-                let pending = RecordHolders::WoundWait(&wait);
-                self.load_resolved(parent, own, requirement, pending).await
-            }
-        }
+        let pending = RecordHolders::SkipIfPendingAt(requirement, &wait);
+        self.load(parent, None, requirement, pending).await
+    }
+
+    /// Loads a collection record and its CAS observation, without a foreign
+    /// write holder or topology freeze. It wounds a pending one or waits for
+    /// it, by the priority of `own` (ADR-135).
+    pub(crate) async fn load_settled(
+        &self,
+        parent: &CollectionAddress,
+        own: &TxId,
+        requirement: Requirement,
+    ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
+        let wait = self.monitor.holder_wait().of(own);
+        let pending = RecordHolders::WoundWait(&wait);
+        self.load(parent, Some(own), requirement, pending).await
     }
 
     /// Loads a collection record and its CAS observation, and removes the
     /// foreign holders and the topology freeze that have a final status.
-    async fn load_resolved(
+    async fn load(
         &self,
         parent: &CollectionAddress,
         own: Option<&TxId>,
@@ -990,7 +990,7 @@ mod tests {
         );
         let own = tx_id(&[9]);
         let resolved = resolver
-            .load_for_validation(&parent, Some(&own), Requirement::ANY)
+            .load_settled(&parent, &own, Requirement::ANY)
             .await
             .unwrap()
             .0;
@@ -1040,9 +1040,7 @@ mod tests {
 
         let record = tokio::time::timeout(
             Duration::from_secs(5),
-            locker
-                .state
-                .load_for_validation(&parent, Some(&own), Requirement::ANY),
+            locker.state.load_settled(&parent, &own, Requirement::ANY),
         )
         .await
         .expect("the load waited for the pending reader")
