@@ -130,11 +130,13 @@ fn delay_if(selected: bool, duration: Duration) -> HookFuture {
     })
 }
 
-/// Wraps a backend so that each commit over several collections lands late, and
-/// each reply to the commit of a backup instant arrives late.
+/// Wraps a backend so that each locked commit that writes keys of several
+/// collections lands late, and each reply to the commit of a backup instant
+/// arrives late.
 pub(super) fn with_slow_commits(inner: Arc<dyn Backend>) -> Arc<dyn Backend> {
     let backend = HookBackend::new(inner);
     backend.set_before(|operation| {
+        // A record groups its writes by collection.
         let slow = committed_record(operation).is_some_and(|record| record.writes.len() > 1);
         delay_if(slow, COMMIT_DELAY)
     });

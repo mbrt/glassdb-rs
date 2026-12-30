@@ -6,6 +6,7 @@ mod algo;
 mod backup;
 mod backup_marks;
 mod backup_participants;
+mod backup_retry;
 mod collection_catalog;
 mod collection_commit;
 mod collection_coordination;

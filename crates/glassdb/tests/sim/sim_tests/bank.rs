@@ -240,3 +240,11 @@ fn pct_seed_breadth_keeps_the_total() {
 fn pct_seed_breadth_keeps_the_order_of_audits() {
     pct_sweep(&audited_bank(), FaultConfig::slow_commits());
 }
+
+#[test]
+fn pct_seed_breadth_keeps_the_order_of_audits_under_faults() {
+    pct_sweep(
+        &audited_bank(),
+        FaultConfig::failures(super::FAULT_INTENSITY),
+    );
+}

@@ -65,12 +65,12 @@ impl Park {
 
 /// The failed validations after which a transaction locks its reads.
 const LOCKED_READS_AFTER: usize = 3;
-/// The failed reads of each transaction record in a short failure.
+/// The failed reads of each object in a short failure.
 const FAILED_READS: usize = 3;
 
-/// Returns a backend that fails the first reads of each transaction record that
-/// another instance wrote.
-fn flaky(inner: Arc<dyn Backend>) -> Arc<HookBackend> {
+/// Returns a backend that fails the first reads of each object whose path has one
+/// of `parts`, if another instance created the object.
+fn flaky(inner: Arc<dyn Backend>, parts: &'static [&'static str]) -> Arc<HookBackend> {
     let hooked = HookBackend::new(inner);
     let (own, failed) = (Mutex::new(BTreeSet::new()), Mutex::new(BTreeMap::new()));
     hooked.set_before(move |op| {
@@ -81,7 +81,8 @@ fn flaky(inner: Arc<dyn Backend>) -> Arc<HookBackend> {
                 own.lock().unwrap().insert(path.to_string());
             }
             BackendOp::Read { .. } | BackendOp::ReadIfModified { .. }
-                if path.contains("/_t/") && !own.lock().unwrap().contains(path) =>
+                if parts.iter().any(|part| path.contains(part))
+                    && !own.lock().unwrap().contains(path) =>
             {
                 let mut failed = failed.lock().unwrap();
                 let count = failed.entry(path.to_string()).or_insert(0);
@@ -140,6 +141,17 @@ async fn commit(db: &Database, change: Change) -> Result<(), Error> {
     }
 }
 
+/// Whether `op` writes the committed record of `change`, if `op` is the first write
+/// of a record that matches. A change of a collection first creates a pending
+/// record.
+fn commits(op: &BackendOp<'_>, change: Change) -> bool {
+    match op {
+        BackendOp::WriteIfNotExists { path, .. } => change == Change::Keys && path.contains("/_t/"),
+        BackendOp::WriteIf { path, .. } => path.contains("/_t/"),
+        _ => false,
+    }
+}
+
 /// Holds the committed record of `change` for the time `hold`, while a backup
 /// takes its instant, another transaction writes, and a reader reads both. The
 /// change takes its locks before the marks of the backup, or after all of them.
@@ -157,16 +169,7 @@ async fn check(change: Change, locks_before_marks: bool, hold: Duration) {
     let changer = HookBackend::new(memory.clone());
     changer.set_before({
         let record = record.clone();
-        // A change of a collection first creates a pending record.
-        move |op| {
-            record.pass(match op {
-                BackendOp::WriteIfNotExists { path, .. } => {
-                    change == Change::Keys && path.contains("/_t/")
-                }
-                BackendOp::WriteIf { path, .. } => path.contains("/_t/"),
-                _ => false,
-            })
-        }
+        move |op| record.pass(commits(op, change))
     });
     let changer = open(Arc::new(changer)).await;
     // The change must not write other records, for example of a split.
@@ -298,23 +301,18 @@ async fn a_late_commit_that_locked_after_the_marks_has_one_order() {
     check_each_change(false, LONG).await;
 }
 
-// The marks before a wait can take hours, so a short failure of the status reads
-// must not end the backup.
-#[tokio::test(start_paused = true)]
-async fn a_short_failure_does_not_end_a_backup_that_waits_for_a_writer() {
+/// Takes a backup through a short failure of its status reads, while the committed
+/// record of `change` is in flight.
+async fn check_short_failure(change: Change) {
     let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let record = Park::new();
     let hooked = HookBackend::new(memory.clone());
     hooked.set_before({
         let record = record.clone();
-        move |op| {
-            record.pass(
-                matches!(op, BackendOp::WriteIfNotExists { path, .. } if path.contains("/_t/")),
-            )
-        }
+        move |op| record.pass(commits(op, change))
     });
     let writer = open(hooked).await;
-    for name in [b"a".as_slice(), b"b"] {
+    for name in [b"a".as_slice(), b"b", b"old"] {
         writer
             .root_collection()
             .create_collection(name)
@@ -322,17 +320,67 @@ async fn a_short_failure_does_not_end_a_backup_that_waits_for_a_writer() {
             .unwrap();
     }
     record.arm();
-    let changing = tokio::spawn(async move { commit(&writer, Change::Keys).await });
+    let changing = tokio::spawn(async move { commit(&writer, change).await });
     record.arrived.notified().await;
 
-    let backup = open(flaky(memory)).await;
+    let backup = open(flaky(memory, &["/_t/", "/_r"])).await;
     let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let (backed_up, ()) = tokio::join!(backup.backup(dest, "b1"), async {
         tokio::time::sleep(SHORT).await;
         record.release.close();
     });
-    backed_up.unwrap();
+    backed_up.unwrap_or_else(|error| panic!("{change:?}: {error}"));
     changing.await.unwrap().unwrap();
+}
+
+// The marks can take hours, so a short failure of the reads of leaves and of
+// statuses must not end the backup.
+#[tokio::test(start_paused = true)]
+async fn a_short_failure_does_not_end_a_backup_that_waits_for_a_writer() {
+    for change in [Change::Keys, Change::Create, Change::Drop] {
+        check_short_failure(change).await;
+    }
+}
+
+/// Returns a database whose backup parks at the commit of its instant identity,
+/// after it closed its list of participants.
+async fn parked_at_instant(memory: Arc<dyn Backend>) -> (Database, Arc<Park>) {
+    let instant = Park::new();
+    let hooked = HookBackend::new(memory);
+    hooked.set_before({
+        let instant = instant.clone();
+        move |op| {
+            instant.pass(matches!(op, BackendOp::WriteIf { path, .. } if path.contains("/_t/")))
+        }
+    });
+    let backup = open(hooked).await;
+    instant.arm();
+    (backup, instant)
+}
+
+// A commit that waits for the instant holds its locks, so it does not fail at a
+// short failure of its status reads.
+#[tokio::test(start_paused = true)]
+async fn a_short_failure_does_not_end_a_commit_that_waits_for_the_instant() {
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let writer = open(flaky(memory.clone(), &["/_t/"])).await;
+    for name in [b"a".as_slice(), b"b"] {
+        writer
+            .root_collection()
+            .create_collection(name)
+            .await
+            .unwrap();
+    }
+    let (backup, instant) = parked_at_instant(memory).await;
+    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let backing = tokio::spawn(async move { backup.backup(dest, "b1").await });
+    instant.arrived.notified().await;
+    let (committed, ()) = tokio::join!(commit(&writer, Change::Keys), async {
+        tokio::time::sleep(SHORT).await;
+        instant.release.close();
+    });
+    committed.unwrap();
+    backing.await.unwrap().unwrap();
 }
 
 // A read-only transaction that locks its reads is on no side of an instant. So
@@ -345,19 +393,7 @@ async fn a_read_only_transaction_with_locks_does_not_wait_for_the_instant() {
     let root = &writer.root_collection();
     root.write(b"key", b"0").await.unwrap();
 
-    // The backup parks at the commit of its instant identity, after it closed its
-    // list of participants.
-    let instant = Park::new();
-    let hooked = HookBackend::new(memory.clone());
-    hooked.set_before({
-        let instant = instant.clone();
-        move |op| {
-            instant.pass(matches!(op, BackendOp::WriteIf { path, .. } if path.contains("/_t/")))
-        }
-    });
-    let backup = open(hooked).await;
-    instant.arm();
-
+    let (backup, instant) = parked_at_instant(memory.clone()).await;
     let reader = open(memory).await;
     let read_root = &reader.root_collection();
     let runs = &AtomicUsize::new(0);

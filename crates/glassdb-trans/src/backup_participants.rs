@@ -24,6 +24,7 @@ use glassdb_storage::{Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
 use crate::backup_marks::{BackupMarks, MarkState};
+use crate::backup_retry::retry_transient;
 use crate::error::TransError;
 use crate::leaf_coord::LeafCoordinator;
 use crate::listed_backups::{ListedBackups, MarkIds};
@@ -244,21 +245,19 @@ impl BackupParticipants {
             if let Some(permit) = self.permit(ids, commit) {
                 return Ok(Admitted::Before(permit));
             }
-            match inner.marks.refreshed(ids).await {
-                Ok(MarkState::Ended) => return Ok(Admitted::Unaffected),
-                Ok(MarkState::AfterInstant) => return Ok(Admitted::After),
-                // A failed read only delays the next check. The wait below ends
-                // in an outage.
-                Ok(MarkState::Unknown) | Err(TransError::Storage(StorageError::Unavailable(_))) => {
-                }
-                Err(error) => return Err(error),
+            // The commit holds its locks, so it does not fail at a short failure.
+            match retry_transient(inner.retry, || inner.marks.refreshed(ids)).await? {
+                MarkState::Ended => return Ok(Admitted::Unaffected),
+                MarkState::AfterInstant => return Ok(Admitted::After),
+                MarkState::Unknown => {}
             }
             probe::count!("backup.commit_wait");
             // The wait for the status also ends the wait if the backup stopped:
             // it wounds the instant identity when its lease expires.
+            let ended = retry_transient(inner.retry, || inner.monitor.await_tx_final(&ids.instant));
             tokio::select! {
                 () = changed => {}
-                ended = inner.backups.await_final(&ids.instant) => ended?,
+                ended = ended => drop(ended?),
             }
         }
     }

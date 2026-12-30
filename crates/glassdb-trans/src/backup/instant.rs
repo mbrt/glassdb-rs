@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use glassdb_concurr::{map_all_bounded, probe, rt};
+use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
 use glassdb_storage::{NodeStore, Requirement, Timeline};
@@ -14,8 +14,9 @@ use glassdb_storage::{NodeStore, Requirement, Timeline};
 use super::abort;
 use super::leaf_marker::LeafMarker;
 use super::record_marker::RecordMarker;
+use crate::backup_retry::retry_transient;
 use crate::error::TransError;
-use crate::listed_backups::{ListedBackups, MarkIds, RunningBackup};
+use crate::listed_backups::{MarkIds, RunningBackup};
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 
 /// The backup instants that a backup tries before it fails, when the lease of
@@ -34,7 +35,7 @@ pub(super) struct BackupInstants {
     pub(super) nodes: NodeStore,
     pub(super) record_marker: RecordMarker,
     pub(super) leaf_marker: LeafMarker,
-    pub(super) listed: ListedBackups,
+    pub(super) retry: RetrySchedule,
     pub(super) tx_records: TxRecordStore,
     pub(super) monitor: Monitor,
     pub(super) timeline: Timeline,
@@ -177,7 +178,10 @@ impl BackupInstants {
             // Proof: publication and lifecycle (created before seen, nodes
             // outlive links). A node that the listing does not show is new:
             // the mark of the node that links it finds it.
-            for node in self.nodes.list_node_ids(collection).await? {
+            let nodes = retry_transient(self.retry, || async move {
+                Ok(self.nodes.list_node_ids(collection).await?)
+            });
+            for node in nodes.await? {
                 paths.push(ObjectPath::tree_node(collection, Some(&node)));
             }
         }
@@ -214,7 +218,7 @@ impl BackupInstants {
         let marked = self.leaf_marker.mark_node(path, ids).await?;
         for writer in &marked.writers {
             // The wait wounds a writer whose lease expired.
-            self.listed.await_final(writer).await?;
+            retry_transient(self.retry, || self.monitor.await_tx_final(writer)).await?;
         }
         Ok(marked.linked)
     }

@@ -10,6 +10,7 @@ use glassdb_storage::{
 };
 
 use crate::backup_marks::{BackupMarks, MarkState};
+use crate::backup_retry::retry_transient;
 use crate::error::TransError;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
@@ -172,12 +173,6 @@ pub(crate) struct MarkedNode {
     pub(crate) writers: BTreeSet<TxId>,
 }
 
-/// The attempts of a mark after a transient error. A writer in the CAS round
-/// of the mark can fail with an error of its own, which the round gives to
-/// each member. A few attempts keep such an error from ending a backup, and an
-/// outage still ends it.
-const MARK_ATTEMPTS: u32 = 8;
-
 /// Puts the marks of a backup on the leaves of a tree, through the leaf
 /// coordinator (ADR-126).
 #[derive(Clone)]
@@ -240,6 +235,14 @@ impl LeafMarker {
         path: &ObjectPath,
         ids: &MarkIds,
     ) -> Result<MarkedNode, TransError> {
+        retry_transient(self.retry, || self.try_mark_node(path, ids)).await
+    }
+
+    async fn try_mark_node(
+        &self,
+        path: &ObjectPath,
+        ids: &MarkIds,
+    ) -> Result<MarkedNode, TransError> {
         let collection = match path {
             ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. } => collection,
             _ => return Err(TransError::other("a backup mark target is not a tree node")),
@@ -268,7 +271,6 @@ impl LeafMarker {
         let wait = self.monitor.holder_wait().of(&ids.copy);
         let rules = &self.marks;
         let mut backoff = self.retry.backoff();
-        let mut failures = 0;
         // Proof: conditional mutation for a mark. A cached index node or
         // drained leaf is one-way state, and a node that a split links later
         // has the mark of its source.
@@ -300,15 +302,6 @@ impl LeafMarker {
                 // that absorbed its keys, or nothing, is linked.
                 Err(TransError::Storage(StorageError::NotFound)) => {
                     return Ok(MarkedNode::default());
-                }
-                Err(
-                    TransError::Storage(StorageError::Unavailable(_))
-                    | TransError::Retry
-                    | TransError::MutationInDoubt(_),
-                ) if failures + 1 < MARK_ATTEMPTS => {
-                    failures += 1;
-                    rt::sleep(backoff.next_delay()).await;
-                    continue;
                 }
                 Err(error) => return Err(error),
             };

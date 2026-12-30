@@ -101,10 +101,11 @@ impl FaultConfig {
         }
     }
 
-    /// Makes each commit over several collections land late, and each reply to
-    /// the commit of a backup instant arrive late, with no failures and a short
-    /// latency for all other requests. So such a commit is often in flight at a
-    /// backup instant, and other transactions run before it lands.
+    /// Makes each locked commit that writes keys of several collections land
+    /// late, and each reply to the commit of a backup instant arrive late, with
+    /// no failures and a short latency for all other requests. So such a commit
+    /// is often in flight at a backup instant, and other transactions run before
+    /// it lands.
     pub fn slow_commits() -> Self {
         FaultConfig {
             slow_commits: true,
