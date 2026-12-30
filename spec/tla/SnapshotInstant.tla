@@ -29,6 +29,7 @@ CONSTANTS
     FixWaitHolders,  \* An instant waits for the writers that held a lock when its marks landed.
     FixWaitInstant,  \* A locked writer that saw a pending snapshot commits only after its instant.
     FixOlderWounds,  \* A locked writer that is older than a pending snapshot wounds its instant identity.
+    FixWaitPriority, \* A wait for a directory lock wounds a younger holder.
     FixSideEach,     \* A locked writer keeps its side of each instant, not only of one.
     FixBodyEach,     \* A change keeps the instant body for each instant, not only for one.
     FixReadPending,  \* A snapshot is used only if its copy identity was pending after its reads.
@@ -97,6 +98,9 @@ Plans ==
       [] Scenario = "unmarked" ->
             [t |-> P("locked", {}, {"k1", "k3"}), w |-> P("locked", {}, {"k2"}),
              v |-> P("ro", {"k2", "k3"}, {})]
+      \* Two writers that create a collection in the same directory, k3.
+      [] Scenario = "directory" ->
+            [t |-> P("locked", {}, {"k1", "k3"}), w |-> P("locked", {}, {"k2", "k3"})]
       \* Two independent writers of the marked leaves.
       [] Scenario = "two" ->
             [t |-> P("locked", {}, {"k1"}), w |-> P("locked", {}, {"k2"})]
@@ -110,6 +114,9 @@ Plans ==
       [] Scenario = "solo" -> [t |-> P("locked", {"k1"}, {"k1", "k2"})]
 
 Txs == DOMAIN Plans
+
+\* The keys that stand for a directory lock. The split of a full leaf is not modelled.
+DirKeys == IF Scenario = "directory" THEN {"k3"} ELSE {}
 
 KeysOfTx(t) == Plans[t].reads \cup Plans[t].writes
 LeavesOfTx(t) == {LeafOf(k) : k \in KeysOfTx(t)}
@@ -427,7 +434,8 @@ LockWaits(u, t) ==
 Wound(t) ==
     /\ rec[t] = "pending"
     /\ \/ \E i \in Instants : istat[i] = "pending" /\ t \in waitFor[i] /\ MayWound(i, t)
-       \/ \E u \in Txs : LockWaits(u, t) /\ MayWound(u, t)
+       \/ \E u \in Txs : /\ LockWaits(u, t) /\ MayWound(u, t)
+                          /\ (FixWaitPriority \/ Head(toLock[u]) \notin DirKeys)
     /\ rec' = [rec EXCEPT ![t] = "aborted"]
     /\ UNCHANGED <<ivars, cur, wl, rl, pc, kind, seen, side, obs, readVer, toLock, wb, after, hist>>
 

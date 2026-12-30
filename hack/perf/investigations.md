@@ -74,7 +74,7 @@ can take, so the writers wait in a queue:
 
 | Rule | 20 transfers/s | 50 transfers/s | 100 writes/s | 200 writes/s |
 | --- | --: | --: | --: | --: |
-| Read locks | 8.0 to 9.1 | 31, and one run without an end in 75 s | 0.7 to 1.5 | 22 to 25 |
+| Read locks | 8.0 to 9.1 | 31, and one run without an end in 60 s | 0.7 to 1.5 | 22 to 25 |
 | Always wound | 1.7 to 1.9 | 1.3 to 1.9 | 0.8 to 1.0 | 1.2 to 1.3 |
 | Priority | 2.2 to 2.9 | 21 to 33 | 0.9 to 1.1 | 4.2 to 12 |
 | Head start of 5 s | 1.0 to 1.7 | 13 to 16 | 0.9 to 1.2 | 4.0 to 5.2 |
@@ -98,7 +98,12 @@ can take, so the writers wait in a queue:
 - With the priority alone, writers in a queue are older than almost each snapshot. One read
   needed 30 attempts.
 - No writer wounded a snapshot with the head start of 15 s. The longest queue without a
-  reader was 14.5 s, so a longer queue would make the reads slow again.
+  reader was 14.5 s, so a longer queue would make the reads slow again. With 50
+  transfers/s, the queue grows with the length of the run, so this result holds only for
+  runs of about 20 s.
+- The prototype adds each snapshot to the backup registry and takes one at a time, which
+  ADR-133 does not do. So its first mark comes about 0.1 s after the start of a snapshot,
+  and a part of that time is not in the design.
 - With 200 writes/s over 300 keys, no read needed a snapshot.
 
 ### Not measured

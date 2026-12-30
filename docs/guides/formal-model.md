@@ -516,6 +516,7 @@ topology freeze of a drop.
 | `MutantSnapshotInstantNoInstantWait` | A writer that saw the mark of a pending snapshot waits for its instant. | `InstantIsPrefix` |
 | `MutantSnapshotInstantDisagree` | The same rule, with two snapshots. | `SnapshotsAgree` |
 | `MutantSnapshotInstantOlderWaits` | A writer that has priority over a pending snapshot wounds it. | `NoDeadlock` |
+| `MutantSnapshotInstantDirectoryWait` | A wait for a directory lock wounds a younger holder. | `NoDeadlock` |
 | `MutantSnapshotInstantOneSide` | A locked writer keeps its side of each instant. | `SnapshotMatchesInstant` |
 | `MutantSnapshotInstantOneBody` | A change keeps the instant body for each instant. | `SnapshotMatchesInstant` |
 | `MutantSnapshotInstantReadExpired` | A snapshot is used only if its copy identity was pending after its reads. | `SnapshotMatchesInstant` |
@@ -537,7 +538,8 @@ The model does not check these parts:
   snapshots.
 - An expired identity together with a second instant.
 - A new snapshot after a wounded one, the head start, and starvation. The `Ranked`
-  configs have only locked writers.
+  configs have only locked writers, and no two equal priorities.
+- The split of a full leaf, and a read-only transaction that locks its reads.
 
 ## Drift check
 
