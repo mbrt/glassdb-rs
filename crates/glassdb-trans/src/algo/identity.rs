@@ -28,8 +28,8 @@ use crate::tlocker::{LockedTx, Locker};
 pub(super) enum PassOutcome {
     Complete,
     /// The identity ends, and the transaction continues under a renewed
-    /// identity: for serial acquisition (ADR-065), or to keep the lock order
-    /// (ADR-090).
+    /// identity: for serial acquisition (ADR-065), to keep the lock order
+    /// (ADR-090), or to wait for a split without locks (ADR-135).
     Renew {
         /// A cancelled lock-acquisition write may still land under the old
         /// identity. Its owner operation must remain unresolved so retirement

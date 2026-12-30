@@ -22,7 +22,7 @@ use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::lock_admission::LockAdmission;
 use crate::monitor::Monitor;
-use crate::structural::LandedSplits;
+use crate::structural::{LandedSplits, SplitWatch};
 use crate::tlocker::{LockOutcome, LockedTx, Locker};
 
 /// Parallel acquisition passes that end in a lock conflict before the
@@ -45,7 +45,8 @@ pub(super) const MAX_DEADLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound for one continuous leaf-capacity retry episode. Revisions and
 /// reroutes do not extend it: until acquisition succeeds, capacity has not made
-/// foreground progress.
+/// foreground progress. It includes the renewals for a full leaf, and the body
+/// replays that they cause.
 pub(super) const MAX_LEAF_FULL_WAIT: Duration = Duration::from_secs(30);
 
 /// What one transaction keeps between its lock acquisitions.
@@ -59,6 +60,11 @@ pub(super) struct TxLocks {
     /// An earlier identity of the transaction waited for a lock holder, so a
     /// new identity waits for a lock admission within the admission limit.
     waited_for_holder: bool,
+    /// The identity can hold a lock.
+    may_hold_locks: bool,
+    /// The last identity released its locks because of a full leaf, so the
+    /// next one waits for a split before it takes locks (ADR-135).
+    full_leaf: Option<FullLeafWait>,
     /// The identity and its renewals use serial acquisition.
     serial: bool,
     /// Spreads out the acquisition passes of one identity after a lost CAS
@@ -109,6 +115,27 @@ impl TxLocks {
             self.waited_for_holder = true;
         }
         self.admission = None;
+        self.may_hold_locks = false;
+    }
+}
+
+/// One continuous episode of a transaction that waits for a full leaf to split.
+struct FullLeafWait {
+    /// When an acquisition first found a full leaf.
+    since: Option<rt::Instant>,
+    /// Made before the acquisition that found the full leaf, so that a split
+    /// that lands before the wait still ends the wait.
+    landed_splits: SplitWatch,
+}
+
+impl FullLeafWait {
+    /// Waits for a split that lands, but not longer than the next delay of
+    /// `backoff`. The split can also land in another database instance.
+    async fn step(&mut self, backoff: &mut Backoff) {
+        tokio::select! {
+            _ = rt::sleep(backoff.next_delay()) => {}
+            _ = self.landed_splits.next() => {}
+        }
     }
 }
 
@@ -117,6 +144,8 @@ pub(super) struct LockPass {
     /// The directory accesses that no key lock covers.
     directory: CatalogAccesses,
     locks: DirectoryLocks,
+    /// The wait for a full leaf that this pass continues.
+    full_leaf: Option<FullLeafWait>,
 }
 
 /// Every lock of one pass, and what its validation needs.
@@ -138,9 +167,10 @@ pub(super) struct HeldLocks {
 pub(super) enum Acquired<L> {
     /// Every lock is held.
     Locked(L),
-    /// Parallel acquisition must end before the replacement identity enters
-    /// sorted serial acquisition.
-    RenewForSerial {
+    /// The transaction must continue under a renewed identity: for serial
+    /// acquisition, or to release its locks before it waits for the split of a
+    /// full leaf (ADR-135). The locks of the transaction keep the reason.
+    Renew {
         /// A cancelled acquisition write may still land after the acquisition
         /// returns. Retirement must keep the old identity pinned.
         pending_writes: bool,
@@ -183,6 +213,8 @@ impl LockAcquisition {
             admission: None,
             directories: DirectoryLocks::default(),
             waited_for_holder: false,
+            may_hold_locks: false,
+            full_leaf: None,
             serial: false,
             backoff: self.retry.backoff(),
         }
@@ -191,8 +223,9 @@ impl LockAcquisition {
     /// Starts a pass of the identity `id`. Returns `None` if the caller must
     /// renew the identity first, to keep the lock order.
     ///
-    /// A new identity first takes a lock admission. It holds no locks yet, so
-    /// no admitted transaction waits for it. An engaged identity keeps its lock
+    /// A new identity first takes a lock admission, after the wait for a split
+    /// that the last identity needed. It holds no locks yet, so no admitted
+    /// transaction waits for it. An engaged identity keeps its lock
     /// admission, also in a locked replay, because admitted transactions can
     /// wait for its locks.
     ///
@@ -209,14 +242,22 @@ impl LockAcquisition {
         held: &mut TxLocks,
     ) -> Option<LockPass> {
         let is_new = held.admission.is_none();
+        let mut full_leaf = held.full_leaf.take();
         if is_new {
+            if let Some(full_leaf) = &mut full_leaf {
+                full_leaf.step(&mut held.backoff).await;
+            }
             held.admission = Some(self.admit(id, accesses, held.waited_for_holder).await);
         }
         // The key locks of this pass protect its covered binding reads until
         // the commit point, so they need no directory lock (ADR-092).
         let directory = catalog.without_covered_reads(accesses);
         let locks = DirectoryLocks::needed(&directory.reads, &directory.changes);
-        (is_new || held.directories.covers(&locks)).then_some(LockPass { directory, locks })
+        (is_new || held.directories.covers(&locks)).then_some(LockPass {
+            directory,
+            locks,
+            full_leaf,
+        })
     }
 
     /// Takes every lock of `pass`, and adds them to the lock set of the
@@ -235,14 +276,17 @@ impl LockAcquisition {
         let barrier = self.timeline.currentness_barrier();
         self.lock_directories(id, held, pass.locks).await?;
         let keys = match self
-            .lock_keys(id, accesses, held, Requirement::after(barrier))
+            .lock_keys(
+                id,
+                accesses,
+                held,
+                pass.full_leaf,
+                Requirement::after(barrier),
+            )
             .await?
         {
             Acquired::Locked(keys) => keys,
-            Acquired::RenewForSerial { pending_writes } => {
-                held.serial = true;
-                return Ok(Acquired::RenewForSerial { pending_writes });
-            }
+            Acquired::Renew { pending_writes } => return Ok(Acquired::Renew { pending_writes }),
         };
         // The locker added the planned locks before its CASes. The held set
         // can have stronger membership locks than planned.
@@ -298,6 +342,7 @@ impl LockAcquisition {
             return Ok(());
         }
         self.mon.add_tx_locks(id, locks.durable_locks());
+        held.may_hold_locks = true;
         self.locker
             .collections()
             .lock(admission(held), &locks)
@@ -318,15 +363,16 @@ impl LockAcquisition {
         id: &TxId,
         accesses: &AccessSet,
         held: &mut TxLocks,
+        full_leaf: Option<FullLeafWait>,
         requirement: Requirement,
     ) -> Result<Acquired<LockedTx>, TransError> {
         let _phase = probe::time!("tx.acquire_locks");
         let serial = held.serial;
         let mut conflicts: usize = 0;
-        let mut leaf_full_since: Option<rt::Instant> = None;
-        // Made before the first pass, so that a split that lands after a
-        // `LeafFull` and before its wait still ends the wait.
-        let mut landed_splits = self.landed_splits.watch();
+        let mut full_leaf = full_leaf.unwrap_or_else(|| FullLeafWait {
+            since: None,
+            landed_splits: self.landed_splits.watch(),
+        });
         loop {
             // A higher-priority peer may have aborted us; re-checked each
             // iteration so a wound landing during a long wait surfaces promptly
@@ -347,6 +393,14 @@ impl LockAcquisition {
                     _ = rt::sleep(MAX_DEADLOCK_TIMEOUT) => Err(TransError::LockTimeout),
                 }
             };
+            if !matches!(
+                outcome,
+                Ok(LockOutcome::LeafFull {
+                    others_locked: false
+                })
+            ) {
+                held.may_hold_locks = true;
+            }
             match outcome {
                 Ok(LockOutcome::Locked(l)) => return Ok(Acquired::Locked(l)),
                 // A failed acquisition pass keeps any leaf holds that landed.
@@ -355,41 +409,49 @@ impl LockAcquisition {
                 Ok(LockOutcome::Conflict) => {
                     conflicts += 1;
                     if !serial && conflicts >= SERIAL_FALLBACK_AFTER {
-                        return Ok(Acquired::RenewForSerial {
+                        held.serial = true;
+                        return Ok(Acquired::Renew {
                             pending_writes: false,
                         });
                     }
                     rt::sleep(held.backoff.next_delay()).await;
                 }
-                // Capacity is not lock contention. Retain other leaf holds and
-                // wait for the hinted split without serial escalation. A split
-                // that lands ends the wait at once, so that the transaction
-                // uses the new leaves before other changes, such as a merge,
-                // can join them again.
-                Ok(LockOutcome::LeafFull) => {
-                    let since = *leaf_full_since.get_or_insert_with(rt::Instant::now);
+                // Capacity is not lock contention, so the wait for the hinted
+                // split needs no serial escalation. The split can wait for a
+                // lock of this identity, or for a transaction that does. So
+                // only an identity without locks waits (ADR-135). A split that
+                // lands ends the wait at once, so that the transaction uses the
+                // new leaves before other changes, such as a merge, can join
+                // them again.
+                Ok(LockOutcome::LeafFull { .. }) => {
+                    let since = *full_leaf.since.get_or_insert_with(rt::Instant::now);
                     if since.elapsed() >= MAX_LEAF_FULL_WAIT {
                         return Err(TransError::other(format!(
                             "leaf capacity remained unavailable for {} seconds",
                             MAX_LEAF_FULL_WAIT.as_secs()
                         )));
                     }
-                    tokio::select! {
-                        _ = rt::sleep(held.backoff.next_delay()) => {}
-                        _ = landed_splits.next() => {}
+                    if held.may_hold_locks {
+                        held.full_leaf = Some(full_leaf);
+                        return Ok(Acquired::Renew {
+                            pending_writes: false,
+                        });
                     }
+                    full_leaf.step(&mut held.backoff).await;
                 }
                 // A lock CAS can still land. Leave the owner operation
                 // unresolved so end pins the old identity (ADR-105).
                 Ok(LockOutcome::InDoubt) => {
-                    return Ok(Acquired::RenewForSerial {
+                    held.serial = true;
+                    return Ok(Acquired::Renew {
                         pending_writes: true,
                     });
                 }
                 // The dropped parallel acquisition can still publish. Leave its
                 // owner operation unresolved so end pins the old identity.
                 Err(TransError::LockTimeout) => {
-                    return Ok(Acquired::RenewForSerial {
+                    held.serial = true;
+                    return Ok(Acquired::Renew {
                         pending_writes: true,
                     });
                 }
@@ -429,6 +491,8 @@ mod tests {
                 admission: None,
                 directories: DirectoryLocks::default(),
                 waited_for_holder: false,
+                may_hold_locks: false,
+                full_leaf: None,
                 serial,
                 backoff: RetrySchedule::default().backoff(),
             };

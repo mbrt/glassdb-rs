@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use glassdb::backend::Backend;
 use glassdb::{
-    Database, Error, InlinePolicy, NodeSizePolicy, Parallelism, ProtocolTiming, RetrySchedule,
-    RetryTiming, TransactionLimits,
+    Collection, Database, Error, InlinePolicy, NodeSizePolicy, Parallelism, ProtocolTiming,
+    RetrySchedule, RetryTiming, Transaction, TransactionLimits,
 };
 use glassdb_data::TxId;
 use glassdb_storage::{CurrentState, LeafBody, LeafEntry, Node};
@@ -1092,4 +1093,96 @@ async fn index_splits_stop_next_to_long_keys() {
         splits,
         "the splits must stop"
     );
+}
+
+/// Creates a collection with one leaf of long keys that is almost full, and
+/// returns it with its database.
+async fn almost_full_leaf(backend: &Arc<dyn Backend>) -> (Database, Collection) {
+    let policy = NodeSizePolicy::builder()
+        .node_max_bytes(4096)
+        .split_headroom_bytes(128)
+        .node_soft_max_bytes(1 << 20)
+        .leaf_max_entries(1000)
+        .build()
+        .unwrap();
+    let db = Database::builder("example", backend.clone())
+        .node_size_policy(policy)
+        .inline_policy(InlinePolicy::none())
+        .open()
+        .await
+        .unwrap();
+    let full = create_top(&db, b"full").await;
+    for i in 0..24 {
+        full.write(&hundred_byte_key(b'k', i), b"v").await.unwrap();
+    }
+    (db, full)
+}
+
+fn hundred_byte_key(fill: u8, last: u8) -> Vec<u8> {
+    let mut key = vec![fill; 99];
+    key.push(last);
+    key
+}
+
+/// Writes keys that fit only after a split of the leaf of
+/// [`almost_full_leaf`].
+fn overfill(tx: &Transaction, full: &Collection) -> Result<(), Error> {
+    (0..12).try_for_each(|i| tx.write(full, &hundred_byte_key(b'n', i), b"w"))
+}
+
+// ADR-135: a replay keeps the locks of its transaction. The split of a leaf
+// waits for them, so the transaction must not hold them while it waits for the
+// split.
+#[tokio::test(start_paused = true)]
+async fn a_replay_can_split_a_leaf_that_its_transaction_locked() {
+    let backend = mem();
+    let (db, full) = almost_full_leaf(&backend).await;
+    let flag = create_top(&db, b"flag").await;
+    flag.write(b"r", b"0").await.unwrap();
+    let other = Database::open("example", backend).await.unwrap();
+    let other_flag = other.open_collection("flag").await.unwrap();
+
+    let runs = AtomicUsize::new(0);
+    bounded(db.tx(|tx| {
+        let first = runs.fetch_add(1, Ordering::SeqCst) == 0;
+        let (full, flag, other_flag) = (full.clone(), flag.clone(), other_flag.clone());
+        async move {
+            tx.read(&flag, b"r").await?;
+            if first {
+                // Makes the validation of this run fail, after its locks.
+                other_flag.write(b"r", b"1").await?;
+                return tx.write(&full, &hundred_byte_key(b'k', 0), b"w");
+            }
+            overfill(&tx, &full)
+        }
+    }))
+    .await;
+
+    assert!(runs.load(Ordering::SeqCst) > 1, "the body did not replay");
+    let last = bounded(full.read(&hundred_byte_key(b'n', 11))).await;
+    assert_eq!(last.unwrap(), b"w");
+}
+
+// ADR-135: a transaction with collection changes holds a directory lock, so a
+// full leaf renews its identity, and its body replays.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_that_creates_a_collection_can_split_a_leaf() {
+    let backend = mem();
+    let (db, full) = almost_full_leaf(&backend).await;
+
+    let runs = AtomicUsize::new(0);
+    bounded(db.tx(|tx| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        let (root, full) = (db.root_collection(), full.clone());
+        async move {
+            tx.create_collection(&root, b"new").await?;
+            overfill(&tx, &full)
+        }
+    }))
+    .await;
+
+    assert!(runs.load(Ordering::SeqCst) > 1, "the body did not replay");
+    assert!(db.collection_exists("new").await.unwrap());
+    let last = bounded(full.read(&hundred_byte_key(b'n', 11))).await;
+    assert_eq!(last.unwrap(), b"w");
 }

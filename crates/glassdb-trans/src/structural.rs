@@ -60,7 +60,7 @@ use policy::{
 use reclamation::ReclamationReporter;
 use reconcile::ParentReconciler;
 use recovery::{RecoveryAction, RecoveryStep, StructuralRecovery};
-pub(crate) use split::LandedSplits;
+pub(crate) use split::{LandedSplits, SplitWatch};
 use split::{SplitReason, Splitter};
 use stats::Stats;
 

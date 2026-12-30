@@ -308,7 +308,7 @@ async fn create_at_content_cap_reports_leaf_full_without_staging() {
         )
         .await
         .unwrap();
-    assert!(matches!(outcome, LeafSetOutcome::LeafFull));
+    assert!(matches!(outcome, LeafSetOutcome::LeafFull { .. }));
     assert!(entry_of(&ctx, b"z").await.is_none());
     // A CAS of a failed pass can still land, so the identity records the
     // lock before the pass (ADR-095).

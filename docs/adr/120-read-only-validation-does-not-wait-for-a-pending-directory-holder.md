@@ -11,6 +11,9 @@ statuses of [ADR-104](104-a-blind-wound-does-not-prove-that-the-identity-never-c
 [ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md) applies
 the same rule to the drop intent of a node.
 
+[ADR-135](135-a-lock-holder-waits-only-by-priority.md) makes the waits of validation
+under locks follow the priority.
+
 ## Context
 
 A drop takes the write lock on the directory of its parent before it fences

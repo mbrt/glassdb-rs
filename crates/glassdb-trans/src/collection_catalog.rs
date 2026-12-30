@@ -8,7 +8,7 @@ use glassdb_storage::{
     Timeline,
 };
 
-use crate::collection_coordination::{CollectionStateResolver, RecordHolders};
+use crate::collection_coordination::CollectionStateResolver;
 use crate::collections::{
     CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
     DirectorySnapshot,
@@ -46,10 +46,7 @@ impl CollectionCatalog {
         // Callers retain directory reads and mutation preconditions as semantic
         // dependencies. Validation checks them after the body before accepting
         // its outcome, so this snapshot can use cached contents.
-        let load = |requirement| {
-            self.state
-                .load_resolved(parent, Some(own), requirement, RecordHolders::Skip)
-        };
+        let load = |requirement| self.state.load_keeping_pending(parent, own, requirement);
         let (record, observed) = match load(Requirement::ANY).await {
             // Barrier: fresh state (a missing record can be a cached absence,
             // and validation does not check it again). Only a bounded absence
@@ -84,13 +81,18 @@ impl CollectionCatalog {
         barrier: CurrentnessBarrier,
         node_size_policy: &NodeSizePolicy,
     ) -> Result<bool, TransError> {
-        // Without locks, the reads can serialize before a pending writer or a
-        // pending drop of the directory (ADR-120). Under locks, the foreign
-        // holders that validation can find have a final status (ADR-090).
         let requirement = Requirement::after(barrier);
-        let pending = match id {
-            None => RecordHolders::SkipIfPendingAt(requirement),
-            Some(_) => RecordHolders::Wait,
+        let load = async |parent| match id {
+            // The reads can serialize before a pending writer or a pending
+            // drop of the directory (ADR-120).
+            None => {
+                self.state
+                    .load_keeping_pending_at(parent, requirement)
+                    .await
+            }
+            // The directory locks exclude other writers, but not the topology
+            // freeze of a pending drop.
+            Some(id) => self.state.load_settled(parent, id, requirement).await,
         };
         let mut records = BTreeMap::<CollectionAddress, CollectionRecord>::new();
         let mut dropped = BTreeSet::new();
@@ -100,11 +102,7 @@ impl CollectionCatalog {
             .chain(changes.iter().map(|change| &change.parent))
         {
             if !records.contains_key(parent) && !dropped.contains(parent) {
-                let record = match self
-                    .state
-                    .load_resolved(parent, id, requirement, pending)
-                    .await
-                {
+                let record = match load(parent).await {
                     Ok((record, _)) => record,
                     // A removed name can invalidate this body even if a later
                     // directory read refers to the dropped collection. Check
