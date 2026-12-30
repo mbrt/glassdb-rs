@@ -9,7 +9,6 @@ use glassdb_storage::{
 };
 
 use crate::backup_marks::{BackupMarks, MarkState};
-use crate::backup_retry::retry_transient;
 use crate::error::TransError;
 use crate::listed_backups::MarkIds;
 use crate::monitor::Monitor;
@@ -35,14 +34,6 @@ impl RecordMarker {
     /// the record before the mark does not mark the collections that it
     /// creates.
     pub(super) async fn mark(
-        &self,
-        collection: &CollectionAddress,
-        ids: &MarkIds,
-    ) -> Result<Vec<CollectionId>, TransError> {
-        retry_transient(self.retry, || self.try_mark(collection, ids)).await
-    }
-
-    async fn try_mark(
         &self,
         collection: &CollectionAddress,
         ids: &MarkIds,

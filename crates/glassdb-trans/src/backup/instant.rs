@@ -2,6 +2,7 @@
 //! participants, and commits the instant identity (ADR-126, ADR-132, ADR-134).
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,12 +10,11 @@ use std::time::Duration;
 use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
-use glassdb_storage::{NodeStore, Requirement, Timeline};
+use glassdb_storage::{NodeStore, Requirement, StorageError, Timeline};
 
 use super::abort;
 use super::leaf_marker::LeafMarker;
 use super::record_marker::RecordMarker;
-use crate::backup_retry::retry_transient;
 use crate::error::TransError;
 use crate::listed_backups::{MarkIds, RunningBackup};
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
@@ -23,6 +23,11 @@ use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 /// its instant identity expires before the commit, or when a participant does
 /// not acknowledge its wound.
 const INSTANT_ATTEMPTS: u32 = 3;
+
+/// The attempts of one step of the marks while the backend is unavailable. The
+/// marks before the step can have taken hours, so a few attempts cover a short
+/// failure. An outage still ends the backup.
+const STEP_ATTEMPTS: u32 = 8;
 
 /// The time between two checks for the acknowledgement of a participant. It is
 /// about one round trip to an object store.
@@ -178,10 +183,10 @@ impl BackupInstants {
             // Proof: publication and lifecycle (created before seen, nodes
             // outlive links). A node that the listing does not show is new:
             // the mark of the node that links it finds it.
-            let nodes = retry_transient(self.retry, || async move {
-                Ok(self.nodes.list_node_ids(collection).await?)
-            });
-            for node in nodes.await? {
+            let nodes = self
+                .retry_step(|| async move { Ok(self.nodes.list_node_ids(collection).await?) })
+                .await?;
+            for node in nodes {
                 paths.push(ObjectPath::tree_node(collection, Some(&node)));
             }
         }
@@ -191,7 +196,7 @@ impl BackupInstants {
         while !paths.is_empty() {
             let linked = map_all_bounded(paths, self.parallelism, |path| async move {
                 let _leaf = probe::time!("backup.leaf");
-                self.mark_leaf(&path, ids).await
+                self.retry_step(|| self.mark_leaf(&path, ids)).await
             })
             .await;
             paths = Vec::new();
@@ -218,7 +223,7 @@ impl BackupInstants {
         let marked = self.leaf_marker.mark_node(path, ids).await?;
         for writer in &marked.writers {
             // The wait wounds a writer whose lease expired.
-            retry_transient(self.retry, || self.monitor.await_tx_final(writer)).await?;
+            self.monitor.await_tx_final(writer).await?;
         }
         Ok(marked.linked)
     }
@@ -231,7 +236,8 @@ impl BackupInstants {
         let mut collections = Vec::new();
         while !level.is_empty() {
             let children = map_all_bounded(level.clone(), self.parallelism, |address| async move {
-                self.record_marker.mark(&address, ids).await
+                self.retry_step(|| self.record_marker.mark(&address, ids))
+                    .await
             })
             .await;
             let mut next = Vec::new();
@@ -246,6 +252,23 @@ impl BackupInstants {
             level = next;
         }
         Ok(collections)
+    }
+
+    /// Runs the idempotent `step`, and again while the backend is unavailable.
+    async fn retry_step<T, F>(&self, step: impl Fn() -> F) -> Result<T, TransError>
+    where
+        F: Future<Output = Result<T, TransError>>,
+    {
+        let mut backoff = self.retry.backoff();
+        for _ in 1..STEP_ATTEMPTS {
+            match step().await {
+                Err(TransError::Storage(StorageError::Unavailable(_))) => {
+                    rt::sleep(backoff.next_delay()).await;
+                }
+                result => return result,
+            }
+        }
+        step().await
     }
 
     fn fresh(&self) -> Requirement {

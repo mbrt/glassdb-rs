@@ -24,7 +24,6 @@ use glassdb_storage::{Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
 use crate::backup_marks::{BackupMarks, MarkState};
-use crate::backup_retry::retry_transient;
 use crate::error::TransError;
 use crate::leaf_coord::LeafCoordinator;
 use crate::listed_backups::{ListedBackups, MarkIds};
@@ -245,8 +244,7 @@ impl BackupParticipants {
             if let Some(permit) = self.permit(ids, commit) {
                 return Ok(Admitted::Before(permit));
             }
-            // The commit holds its locks, so it does not fail at a short failure.
-            match retry_transient(inner.retry, || inner.marks.refreshed(ids)).await? {
+            match inner.marks.refreshed(ids).await? {
                 MarkState::Ended => return Ok(Admitted::Unaffected),
                 MarkState::AfterInstant => return Ok(Admitted::After),
                 MarkState::Unknown => {}
@@ -254,10 +252,9 @@ impl BackupParticipants {
             probe::count!("backup.commit_wait");
             // The wait for the status also ends the wait if the backup stopped:
             // it wounds the instant identity when its lease expires.
-            let ended = retry_transient(inner.retry, || inner.monitor.await_tx_final(&ids.instant));
             tokio::select! {
                 () = changed => {}
-                ended = ended => drop(ended?),
+                ended = inner.monitor.await_tx_final(&ids.instant) => drop(ended?),
             }
         }
     }

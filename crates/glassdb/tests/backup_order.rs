@@ -68,9 +68,9 @@ const LOCKED_READS_AFTER: usize = 3;
 /// The failed reads of each object in a short failure.
 const FAILED_READS: usize = 3;
 
-/// Returns a backend that fails the first reads of each object whose path has one
-/// of `parts`, if another instance created the object.
-fn flaky(inner: Arc<dyn Backend>, parts: &'static [&'static str]) -> Arc<HookBackend> {
+/// Returns a backend that fails the first reads of each leaf and of each
+/// transaction record, if another instance created the object.
+fn flaky(inner: Arc<dyn Backend>) -> Arc<HookBackend> {
     let hooked = HookBackend::new(inner);
     let (own, failed) = (Mutex::new(BTreeSet::new()), Mutex::new(BTreeMap::new()));
     hooked.set_before(move |op| {
@@ -81,7 +81,7 @@ fn flaky(inner: Arc<dyn Backend>, parts: &'static [&'static str]) -> Arc<HookBac
                 own.lock().unwrap().insert(path.to_string());
             }
             BackendOp::Read { .. } | BackendOp::ReadIfModified { .. }
-                if parts.iter().any(|part| path.contains(part))
+                if ["/_t/", "/_r"].iter().any(|part| path.contains(part))
                     && !own.lock().unwrap().contains(path) =>
             {
                 let mut failed = failed.lock().unwrap();
@@ -323,7 +323,7 @@ async fn check_short_failure(change: Change) {
     let changing = tokio::spawn(async move { commit(&writer, change).await });
     record.arrived.notified().await;
 
-    let backup = open(flaky(memory, &["/_t/", "/_r"])).await;
+    let backup = open(flaky(memory)).await;
     let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let (backed_up, ()) = tokio::join!(backup.backup(dest, "b1"), async {
         tokio::time::sleep(SHORT).await;
@@ -356,31 +356,6 @@ async fn parked_at_instant(memory: Arc<dyn Backend>) -> (Database, Arc<Park>) {
     let backup = open(hooked).await;
     instant.arm();
     (backup, instant)
-}
-
-// A commit that waits for the instant holds its locks, so it does not fail at a
-// short failure of its status reads.
-#[tokio::test(start_paused = true)]
-async fn a_short_failure_does_not_end_a_commit_that_waits_for_the_instant() {
-    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let writer = open(flaky(memory.clone(), &["/_t/"])).await;
-    for name in [b"a".as_slice(), b"b"] {
-        writer
-            .root_collection()
-            .create_collection(name)
-            .await
-            .unwrap();
-    }
-    let (backup, instant) = parked_at_instant(memory).await;
-    let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let backing = tokio::spawn(async move { backup.backup(dest, "b1").await });
-    instant.arrived.notified().await;
-    let (committed, ()) = tokio::join!(commit(&writer, Change::Keys), async {
-        tokio::time::sleep(SHORT).await;
-        instant.release.close();
-    });
-    committed.unwrap();
-    backing.await.unwrap().unwrap();
 }
 
 // A read-only transaction that locks its reads is on no side of an instant. So

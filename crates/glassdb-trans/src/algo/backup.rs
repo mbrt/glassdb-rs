@@ -32,11 +32,14 @@ pub(super) struct BackupSide {
 }
 
 impl BackupSide {
-    /// Ends the permits, when the committed record landed or cannot land any
-    /// more.
-    pub(super) fn settle(self) {
-        for permit in self.permits {
-            permit.settle();
+    /// Ends the side with the result of the write of the committed record.
+    pub(super) fn end<T>(self, committed: &Result<T, TransError>) {
+        // After any other error, the record can still land. The dropped permits
+        // then make the participant fence it.
+        if matches!(committed, Ok(_) | Err(TransError::Wounded)) {
+            for permit in self.permits {
+                permit.settle();
+            }
         }
     }
 }
@@ -69,7 +72,9 @@ impl CommitBackup {
     /// while it holds the returned side.
     ///
     /// A commit that locked no marked object is before the instant: the marks
-    /// wait for the writers that hold locks when they land.
+    /// wait for the writers that hold locks when they land. A commit without
+    /// writes is on no side: a backup holds nothing of it, and its locks prove
+    /// that it read the current state.
     pub(super) async fn take_side(
         &self,
         id: &TxId,
@@ -77,6 +82,9 @@ impl CommitBackup {
         directories: &DirectoryLocks,
         catalog: &CatalogAccesses,
     ) -> Result<BackupSide, TransError> {
+        if !locked.has_writes() && !catalog.has_writes() {
+            return Ok(BackupSide::default());
+        }
         let records = self.locker.collections().backup_marks(directories).await?;
         let mut marks = locked.backup_marks();
         marks.extend(records.values().copied());

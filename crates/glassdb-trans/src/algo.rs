@@ -432,28 +432,19 @@ impl Algo {
             .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
 
-        // Without writes, the transaction is on no side: a backup holds nothing
-        // of it, and its locks prove that it read the current state.
-        let side = if pass.tx.accesses.has_writes() || pass.tx.collections.has_writes() {
-            self.backup
-                .take_side(
-                    &pass.tx.id,
-                    &held.keys,
-                    pass.tx.locks.directories(),
-                    pass.tx.collections.accesses(),
-                )
-                .await?
-        } else {
-            backup::BackupSide::default()
-        };
+        let side = self
+            .backup
+            .take_side(
+                &pass.tx.id,
+                &held.keys,
+                pass.tx.locks.directories(),
+                pass.tx.collections.accesses(),
+            )
+            .await?;
         held.keys.set_after_instant(side.after_instant);
 
         let committed = pass.commit(held).await;
-        // After any other error, the record can still land, and the participant
-        // fences it.
-        if matches!(committed, Ok(_) | Err(TransError::Wounded)) {
-            side.settle();
-        }
+        side.end(&committed);
         pass.write_back(committed?).await;
         Ok(PassOutcome::Complete)
     }

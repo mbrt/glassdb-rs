@@ -162,6 +162,12 @@ pub(crate) struct LockedTx {
 }
 
 impl LockedTx {
+    /// Reports whether the transaction changes a key.
+    pub(crate) fn has_writes(&self) -> bool {
+        let mut intents = self.groups.values().flat_map(|group| &group.intents);
+        intents.any(|intent| intent.desired != Desired::Read)
+    }
+
     /// Returns the writes of all groups, by collection.
     fn writes(&self) -> BTreeMap<CollectionAddress, CollectionWrites> {
         let mut writes: BTreeMap<CollectionAddress, BTreeMap<Vec<u8>, Desired>> = BTreeMap::new();

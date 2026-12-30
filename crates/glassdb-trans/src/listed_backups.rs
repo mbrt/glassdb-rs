@@ -3,13 +3,18 @@
 use std::collections::BTreeSet;
 
 use futures::FutureExt;
-use glassdb_concurr::RetrySchedule;
+use glassdb_concurr::{RetrySchedule, rt};
 use glassdb_data::{DbPrefix, TxId};
-use glassdb_storage::{BackupMark, BackupRegistry, BackupRegistryStore, Requirement, Timeline};
+use glassdb_storage::{
+    BackupMark, BackupRegistry, BackupRegistryStore, Requirement, StorageError, Timeline,
+};
 
-use crate::backup_retry::retry_transient;
 use crate::error::TransError;
 use crate::monitor::Monitor;
+
+/// The attempts of a change of the backup registry after a transient error. A
+/// few attempts cover a short failure, and an outage still ends the backup.
+const REGISTRY_ATTEMPTS: u32 = 8;
 
 /// The identities that a mark names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -123,13 +128,16 @@ impl ListedBackups {
     /// before it can have taken hours.
     async fn change(
         &self,
-        change: impl Fn(&mut BackupRegistry) + Sync,
+        change: impl Fn(&mut BackupRegistry),
     ) -> Result<BackupRegistry, TransError> {
-        let change = &change;
-        retry_transient(self.retry, || async move {
-            Ok(self.registry.change(&self.db_prefix, change).await?)
-        })
-        .await
+        let mut backoff = self.retry.backoff();
+        for _ in 1..REGISTRY_ATTEMPTS {
+            match self.registry.change(&self.db_prefix, &change).await {
+                Err(StorageError::Unavailable(_)) => rt::sleep(backoff.next_delay()).await,
+                result => return Ok(result?),
+            }
+        }
+        Ok(self.registry.change(&self.db_prefix, &change).await?)
     }
 
     async fn read(&self) -> Result<BackupRegistry, TransError> {
@@ -235,7 +243,6 @@ mod tests {
     use std::sync::Arc;
 
     use glassdb_backend::memory::MemoryBackend;
-    use glassdb_concurr::rt;
     use glassdb_storage::transaction::{TxCommitStatus, TxRecord};
 
     use super::*;
