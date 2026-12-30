@@ -20,6 +20,8 @@ CONSTANTS
     Setup,           \* The instants and their leaves, see InstantLeaves.
     \* Each flag turns on one rule. A mutant config turns one off.
     FixWaitHolders,  \* A snapshot waits for the writers that held a lock when its marks landed.
+    FixSideLast,     \* A locked writer reads its side after its last lock.
+    FixEndSnapshot,  \* A writer of a directory ends each snapshot whose instant it finds pending.
     FixSideEach,     \* A locked writer keeps its side of each instant, not only of one.
     FixBodyEach,     \* A change keeps the instant body for each instant, not only for one.
     FixReadPending   \* A snapshot is used only if its copy identity was pending after its reads.
@@ -43,11 +45,17 @@ InstantLeaves ==
 
 Instants == DOMAIN InstantLeaves
 
-\* Two bounds of the configs with two instants, to keep them small. Two instants
+\* Three bounds of the configs with two instants, to keep them small. Two instants
 \* with the same leaves differ only in their names, so they start in one order.
+\* One of the two instants marks its leaves in one order. BackupInstant.tla marks
+\* the leaves of a backup in every order.
 \* A copy identity expires only in the configs with one instant: an instant
 \* reads no state of another one.
 CanBegin(i, started) == (Setup = "same" /\ i = "s2") => "s1" \in started
+LeafRank(l) == CASE l = "L1" -> 1 [] l = "L2" -> 2 [] l = "L3" -> 3
+CanMark(i, l, done) ==
+    (Setup \in {"same", "backup"} /\ i # "s1")
+        => \A m \in InstantLeaves[i] : LeafRank(m) < LeafRank(l) => m \in done
 CanExpire == Cardinality(Instants) = 1
 
 \* A backup marks every leaf, so it needs no wait (ADR-126).
@@ -77,11 +85,22 @@ Plans ==
       [] Scenario = "reader" ->
             [t |-> P("locked", {}, {"k1"}), w |-> P("locked", {}, {"k2"}),
              v |-> P("ro", {"k1", "k2"}, {})]
+      \* A read-only transaction sees w and is before a pending change of a
+      \* directory by t.
+      [] Scenario = "directory" ->
+            [t |-> P("locked", {}, {"k1", "k3"}), w |-> P("locked", {}, {"k2"}),
+             v |-> P("ro", {"k2", "k3"}, {})]
       \* A writer of both marked leaves, and a direct commit on one.
       [] Scenario = "pair" ->
             [t |-> P("locked", {}, {"k1", "k2"}), d |-> P("direct", {"k1"}, {"k1"})]
+      \* One writer of both marked leaves, for the largest setup.
+      [] Scenario = "solo" -> [t |-> P("locked", {"k1"}, {"k1", "k2"})]
 
 Txs == DOMAIN Plans
+
+\* The keys that stand for the children of a directory. A read-only transaction
+\* does not wait for a pending writer of one (ADR-120, ADR-127).
+DirKeys == IF Scenario = "directory" THEN {"k3"} ELSE {}
 KeysOfTx(t) == Plans[t].reads \cup Plans[t].writes
 LeavesOfTx(t) == {LeafOf(k) : k \in KeysOfTx(t)}
 Writes(t, l) == KeyOf(l) \in Plans[t].writes
@@ -106,13 +125,14 @@ VARIABLES
     toLock,     \* The keys that a locked transaction still locks, in order.
     wb,         \* The leaves that a transaction still writes back or releases.
     after,      \* Ghost: the transactions that finished before each one started.
-    earlier,    \* Ghost: the instants that committed before each instant started.
+    earlier,    \* Ghost: the instants whose reads ended before each instant committed.
+    settled,    \* Ghost: the writers that committed before each instant committed.
     hist        \* Ghost: the serialization order, by commit point.
 
 \* A side is "pre" or "post", or "lost": after the instant, but the record does
 \* not say so, because the copy identity was final.
 
-ivars == <<istat, copy, marked, waitFor, kept, copied, earlier>>
+ivars == <<istat, copy, marked, waitFor, kept, copied, earlier, settled>>
 tvars == <<cur, wl, rl, pc, kind, rec, seen, side, obs, readVer, toLock, wb, after, hist>>
 vars == <<ivars, tvars>>
 
@@ -124,6 +144,7 @@ Init ==
     /\ kept = [i \in Instants |-> [l \in Leaves |-> NOBODY]]
     /\ copied = [i \in Instants |-> [k \in Keys |-> NONE]]
     /\ earlier = [i \in Instants |-> {}]
+    /\ settled = [i \in Instants |-> {}]
     /\ cur = [k \in Keys |-> INIT]
     /\ wl = [k \in Keys |-> NONE]
     /\ rl = [k \in Keys |-> {}]
@@ -152,12 +173,13 @@ Start(t) ==
     /\ after' = [after EXCEPT ![t] = Finished]
     /\ UNCHANGED <<ivars, cur, wl, rl, kind, rec, seen, side, obs, readVer, toLock, wb, hist>>
 
-\* A read resolves a committed holder to its value. It waits for a pending one.
+\* A read resolves a committed holder to its value. It waits for a pending one,
+\* except for one of a directory.
 Read(t, k) ==
     /\ pc[t] = "body"
     /\ k \in Plans[t].reads
     /\ readVer[t][k] = NONE
-    /\ wl[k] # NONE => rec[wl[k]] # "pending"
+    /\ wl[k] # NONE /\ k \notin DirKeys => rec[wl[k]] # "pending"
     /\ readVer' = [readVer EXCEPT ![t][k] =
                      IF wl[k] # NONE /\ rec[wl[k]] = "committed" THEN wl[k] ELSE cur[k]]
     /\ UNCHANGED <<ivars, cur, wl, rl, pc, kind, rec, seen, side, obs, toLock, wb, after, hist>>
@@ -175,7 +197,9 @@ BodyDone(t) ==
 -----------------------------------------------------------------------------
 (* The locked commit.                                                      *)
 
-\* One lock CAS. It sees the marks that are on the leaf.
+\* One lock CAS. It sees the marks that are on the leaf. A write lock here stands
+\* for each lock that changes state: a create lock, the write lock of a directory,
+\* and the topology freeze and the intents of a drop.
 Lock(t) ==
     /\ pc[t] = "lock"
     /\ rec[t] = "pending"
@@ -193,18 +217,23 @@ Lock(t) ==
     /\ UNCHANGED <<ivars, cur, pc, kind, rec, side, obs, readVer, wb, after, hist>>
 
 \* A fresh read of the statuses of one instant that marked a locked leaf, after
-\* the last lock. The reads for two instants are two steps.
+\* the last lock. The reads for two instants are two steps. A writer of a
+\* directory also wounds the copy identity of a snapshot with a pending instant.
 Check(t, i) ==
     /\ pc[t] = "lock"
     /\ rec[t] = "pending"
-    /\ toLock[t] = <<>>
+    /\ toLock[t] = <<>> \/ (~FixSideLast /\ Len(toLock[t]) = 1)
     /\ i \in seen[t]
     /\ seen' = [seen EXCEPT ![t] = @ \ {i}]
     /\ LET keeps == FixSideEach \/ \A j \in Instants : side[t][j] # "post" IN
        side' = [side EXCEPT ![t][i] =
                   IF istat[i] # "committed" THEN "pre"
                   ELSE IF copy[i] = "pending" /\ keeps THEN "post" ELSE "lost"]
-    /\ UNCHANGED <<ivars, cur, wl, rl, pc, kind, rec, obs, readVer, toLock, wb, after, hist>>
+    /\ copy' = IF FixEndSnapshot /\ Plans[t].writes \cap DirKeys # {}
+                  /\ istat[i] # "committed" /\ InstantLeaves[i] # Leaves
+               THEN [copy EXCEPT ![i] = "expired"] ELSE copy
+    /\ UNCHANGED <<istat, marked, waitFor, kept, copied, earlier, settled, cur, wl, rl, pc,
+                   kind, rec, obs, readVer, toLock, wb, after, hist>>
 
 \* Validation under the locks. A failed one aborts.
 Valid(t) == \A k \in Plans[t].reads : readVer[t][k] = cur[k]
@@ -262,7 +291,7 @@ WriteBack(t, l) ==
     /\ wb' = [wb EXCEPT ![t] = @ \ {l}]
     /\ pc' = IF wb[t] = {l}
              THEN [pc EXCEPT ![t] = IF pc[t] = "wb" THEN "done" ELSE "failed"] ELSE pc
-    /\ UNCHANGED <<istat, copy, marked, waitFor, copied, earlier, kind, rec, seen, side, obs,
+    /\ UNCHANGED <<istat, copy, marked, waitFor, copied, earlier, settled, kind, rec, seen, side, obs,
                    readVer, toLock, after, hist>>
 
 -----------------------------------------------------------------------------
@@ -295,7 +324,7 @@ Direct(t) ==
     /\ cur' = [cur EXCEPT ![k] = t]
     /\ hist' = Append(hist, t)
     /\ pc' = [pc EXCEPT ![t] = "done"]
-    /\ UNCHANGED <<istat, copy, marked, waitFor, copied, earlier, wl, rl, kind, rec, seen, obs,
+    /\ UNCHANGED <<istat, copy, marked, waitFor, copied, earlier, settled, wl, rl, kind, rec, seen, obs,
                    readVer, toLock, wb, after>>
 
 \* An instant can be pending, so the transaction takes the locked commit.
@@ -312,7 +341,8 @@ Escalate(t) ==
 
 Validate(t) ==
     /\ pc[t] = "validate"
-    /\ IF Valid(t) /\ \A k \in Plans[t].reads : wl[k] = NONE
+    /\ IF Valid(t) /\ \A k \in Plans[t].reads :
+                        wl[k] = NONE \/ (k \in DirKeys /\ rec[wl[k]] = "pending")
          THEN /\ hist' = Append(hist, t)
               /\ pc' = [pc EXCEPT ![t] = "done"]
          ELSE /\ hist' = hist
@@ -326,23 +356,25 @@ Begin(i) ==
     /\ istat[i] = "idle"
     /\ CanBegin(i, {j \in Instants : istat[j] # "idle"})
     /\ istat' = [istat EXCEPT ![i] = "pending"]
-    /\ earlier' = [earlier EXCEPT ![i] = {j \in Instants : istat[j] = "committed"}]
-    /\ UNCHANGED <<tvars, copy, marked, waitFor, kept, copied>>
+    /\ UNCHANGED <<tvars, copy, marked, waitFor, kept, copied, earlier, settled>>
 
 \* The CAS of a mark shows the writers that hold a lock on the leaf.
 Mark(i, l) ==
     /\ istat[i] = "pending"
     /\ l \in InstantLeaves[i] \ marked[i]
+    /\ CanMark(i, l, marked[i])
     /\ marked' = [marked EXCEPT ![i] = @ \cup {l}]
     /\ waitFor' = [waitFor EXCEPT ![i] = @ \cup ({wl[KeyOf(l)]} \ {NONE})]
-    /\ UNCHANGED <<tvars, istat, copy, kept, copied, earlier>>
+    /\ UNCHANGED <<tvars, istat, copy, kept, copied, earlier, settled>>
 
 Instant(i) ==
     /\ istat[i] = "pending"
     /\ marked[i] = InstantLeaves[i]
     /\ Waits(i) => \A t \in waitFor[i] : rec[t] # "pending"
     /\ istat' = [istat EXCEPT ![i] = "committed"]
-    /\ UNCHANGED <<tvars, copy, marked, waitFor, kept, copied, earlier>>
+    /\ earlier' = [earlier EXCEPT ![i] = {j \in Instants : copy[j] = "done"}]
+    /\ settled' = [settled EXCEPT ![i] = {hist[n] : n \in 1..Len(hist)}]
+    /\ UNCHANGED <<tvars, copy, marked, waitFor, kept, copied>>
 
 \* An instant wounds a pending writer that holds a lock on a leaf that it marked.
 Wound(t) ==
@@ -366,7 +398,7 @@ Copy(i, l) ==
                 ELSE [cur |-> cur[KeyOf(l)], wl |-> wl[KeyOf(l)]] IN
          /\ b.wl # NONE => rec[b.wl] # "pending"
          /\ copied' = [copied EXCEPT ![i][KeyOf(l)] = ValueIn(b, i)]
-    /\ UNCHANGED <<tvars, istat, copy, marked, waitFor, kept, earlier>>
+    /\ UNCHANGED <<tvars, istat, copy, marked, waitFor, kept, earlier, settled>>
 
 \* Another instance wounds the copy identity after its lease expired.
 Expire(i) ==
@@ -374,7 +406,7 @@ Expire(i) ==
     /\ istat[i] # "idle"
     /\ copy[i] = "pending"
     /\ copy' = [copy EXCEPT ![i] = "expired"]
-    /\ UNCHANGED <<tvars, istat, marked, waitFor, kept, copied, earlier>>
+    /\ UNCHANGED <<tvars, istat, marked, waitFor, kept, copied, earlier, settled>>
 
 \* The snapshot ends its copy identity after its last read. The write fails if
 \* the identity has a final status, and then the result is not used.
@@ -383,7 +415,7 @@ Finish(i) ==
     /\ marked[i] # {}
     /\ \A l \in InstantLeaves[i] : copied[i][KeyOf(l)] # NONE
     /\ copy' = [copy EXCEPT ![i] = "done"]
-    /\ UNCHANGED <<tvars, istat, marked, waitFor, kept, copied, earlier>>
+    /\ UNCHANGED <<tvars, istat, marked, waitFor, kept, copied, earlier, settled>>
 
 -----------------------------------------------------------------------------
 
@@ -447,12 +479,17 @@ SnapshotMatchesInstant ==
     \A i \in Instants : copy[i] = "done" =>
         \A l \in InstantLeaves[i] : copied[i][KeyOf(l)] = LastPre(KeyOf(l), i)
 
-\* A view can go from instant j to an instant i that started after j committed:
-\* i has each writer that j has.
+\* A view can go from instant j to an instant i whose commit starts after the
+\* reads of j ended: i has each writer that j has.
 LaterInstantHasMore ==
     \A i \in Instants : \A j \in earlier[i] :
         copy[i] = "done" /\ copy[j] = "done" =>
             \A t \in Pre(j) \cap Shown(i) : t \in Pre(i)
+
+\* The commit of the instant is in the bound of a view, so each writer that
+\* committed before it must be in the snapshot.
+SnapshotIsFresh ==
+    \A i \in Instants : \A t \in settled[i] \cap Shown(i) : t \in Pre(i)
 
 \* Reachability: each is false in some state of a base config.
 NoWaitedWriter ==
@@ -473,6 +510,7 @@ TypeOK ==
          /\ marked[i] \subseteq InstantLeaves[i]
          /\ waitFor[i] \subseteq Txs
          /\ earlier[i] \subseteq Instants
+         /\ settled[i] \subseteq Txs
          /\ \A k \in Keys : copied[i][k] \in Txs \cup {INIT, NONE}
     /\ \A t \in Txs :
          /\ rec[t] \in {NONE, "pending", "committed", "aborted"}

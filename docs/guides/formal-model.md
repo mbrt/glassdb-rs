@@ -482,18 +482,23 @@ The model has no splits, creates, removal of marks, in-doubt CASes, or GC.
 proposal. No code follows this model yet, so `spec/tla/coverage.txt` does not
 list it. Two or three transactions run on three leaves while a snapshot marks
 two of them. The `Same`, `Shifted`, and `Backup` configs add a second snapshot of
-the same leaves, a snapshot that shares one leaf, or a backup.
+the same leaves, a snapshot that shares one leaf, or a backup. A write lock in the
+model stands for each lock that changes state, for example a create lock or the
+topology freeze of a drop.
 
 | Invariant | What it states |
 | --- | --- |
 | `Serializable` | Each edge of the precedence of the history goes forward in the commit order. This checks the model itself. |
 | `InstantIsPrefix` | No writer that a snapshot shows follows a writer that it does not show, also through transactions on leaves without a mark. |
 | `SnapshotMatchesInstant` | A snapshot that is used has the last value of each key before its instant. |
-| `LaterInstantHasMore` | A snapshot that starts after the instant of another one has each writer of the shared leaves that the other one has. |
+| `SnapshotIsFresh` | A snapshot has each writer of its leaves that committed before the commit of its instant. |
+| `LaterInstantHasMore` | A snapshot whose instant commits after the reads of another one has each writer of the shared leaves that the other one has. |
 
 | Mutant | Rule that it turns off | Expected violation |
 | --- | --- | --- |
 | `MutantSnapshotInstantNoWait` | A snapshot waits for the writers that held a lock when its marks landed. | `InstantIsPrefix` |
+| `MutantSnapshotInstantEarlySide` | A locked writer, for example a drop, reads its side after its last lock. | `InstantIsPrefix` |
+| `MutantSnapshotInstantDirectory` | A writer of a directory ends each snapshot whose instant it finds pending. | `InstantIsPrefix` |
 | `MutantSnapshotInstantOneSide` | A locked writer keeps its side of each instant. | `SnapshotMatchesInstant` |
 | `MutantSnapshotInstantOneBody` | A change keeps the instant body for each instant. | `SnapshotMatchesInstant` |
 | `MutantSnapshotInstantReadExpired` | A snapshot is used only if its copy identity was pending after its reads. | `SnapshotMatchesInstant` |
@@ -502,16 +507,19 @@ The `ReachSnapshotInstant*` configs show that the base configs reach a writer th
 the snapshot waited for, a writer after two instants, a leaf with two instant
 bodies, and a snapshot after another one that has a writer.
 
-Three larger combinations also passed, but they take 6 to 20 minutes each, so
-they have no config: the scenario `ww` with the setup `shifted`, and the scenario
-`pair` with the setups `same` and `backup`. Run them after a change to this model.
+The model is not correct yet: its read-only transaction waits for each pending
+writer of a key, and the code does not. No invariant compares two snapshots that
+overlap. ADR-133 lists both problems.
 
 The model does not check these parts:
 
 - The path of an instant body and the backup participants, which
   `BackupInstant.tla` checks. Here, a CAS keeps the body in one step, and each
   direct commit before an instant becomes a locked commit.
-- Splits, GC of records, collection records, and the cache of snapshots.
+- The calls of a view: the floor, the cut points between two snapshots, the
+  bound, and the renewal.
+- Splits, GC of records, the deletion of a dropped collection, and the cache of
+  snapshots.
 - An expired copy identity together with a second instant.
 
 ## Drift check

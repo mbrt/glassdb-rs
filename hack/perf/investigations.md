@@ -9,6 +9,56 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-29: a stale view falls back to a snapshot
+
+Status: proposed
+([ADR-133](../../docs/adr/133-stale-views-fall-back-to-a-snapshot.md)). A stale view
+that takes read locks on busy leaves waits up to 32 s. A prototype that reads a
+snapshot instead waits up to 3.4 s.
+
+### Setup
+
+A temporary harness read 10 keys in 10 leaves in one read-only transaction, with
+the S3 latency model on the memory backend, in real time. All writes came from
+another database instance. A stale view had a bound of 5 s. Each run took 20 s. The
+cases with 200 writes/s ran 11 times, and the others 1 to 4 times.
+
+The prototype covered point reads only. It did not wait for the writers that held a
+lock when a mark landed, which ADR-133 needs. So its latencies are a lower limit for
+the design. It ran on a commit before the split of the backup code into modules.
+Later runs of the read locks on `6b1e4ab` gave the same picture. The prototype did
+not run there.
+
+### Results
+
+Worst read, with all writes on the same 10 keys:
+
+| Read | Read locks | Snapshot | Snapshot, renewed |
+| --- | --: | --: | --: |
+| Stale view, 200 writes/s | 10 to 32 s | 1.0 to 3.4 s | 1.0 to 3.6 s |
+| Stale view, 50 writes/s | 0.4 to 0.5 s | 0.6 to 0.7 s | 0.5 s |
+| Strong read, 200 writes/s | 18 to 26 s | 1.8 to 2.4 s | not measured |
+| Strong read, 50 writes/s | 0.5 s | 0.7 s | not measured |
+
+With the renewal, the worst read is always the first one of the view.
+
+Median commits of the writers for each second:
+
+| Load | No reader | Read locks | Snapshot |
+| --- | --: | --: | --: |
+| 200 writes/s on 10 keys | 191 | 119 | 148 |
+| 200 writes/s over 300 keys | 200 | 200 | 200 |
+
+- The marks of 10 leaves took 0.3 s at the median and 1.8 s at worst, at 200
+  writes/s.
+- A renewal of ten leaves took about 14 to 24 writes.
+- The target of 1 s for the first read is not met.
+
+### Not measured
+
+Scans, collection listings, two instances with snapshots of the same leaves, splits
+after the instant, crashes, and GC.
+
 ## 2026-12-24: the first passes on hot leaves need a limit
 
 Status: accepted
