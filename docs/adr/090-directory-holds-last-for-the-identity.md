@@ -20,6 +20,10 @@ at the barrier.
 [ADR-129](129-renewals-do-not-lead-to-serial-acquisition.md) supersedes
 the count of renewals toward the serial fallback.
 
+[ADR-135](135-a-lock-holder-waits-only-by-priority.md) makes waits for a directory
+write holder and for a topology freeze follow the priority. The no-cycle argument
+missed the wait of validation for a freeze.
+
 ## Context
 
 A locked commit pass takes the directory locks of the transaction, then its key

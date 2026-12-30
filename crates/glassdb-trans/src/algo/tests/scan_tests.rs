@@ -190,7 +190,7 @@ async fn scan_rechecks_pending_membership_holder_that_commits() {
     {
         LockOutcome::Locked(locked) => locked,
         LockOutcome::Conflict => panic!("holder lock conflicted"),
-        LockOutcome::LeafFull => panic!("holder leaf unexpectedly full"),
+        LockOutcome::LeafFull { .. } => panic!("holder leaf unexpectedly full"),
         LockOutcome::InDoubt => panic!("holder lock unexpectedly in doubt"),
     };
 

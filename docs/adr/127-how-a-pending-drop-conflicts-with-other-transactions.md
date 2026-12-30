@@ -10,6 +10,9 @@ Refines [ADR-024](024-hold-and-wait-conflict-resolution.md),
 Uses the statuses of
 [ADR-104](104-a-blind-wound-does-not-prove-that-the-identity-never-committed.md).
 
+[ADR-135](135-a-lock-holder-waits-only-by-priority.md) makes the waits of validation
+under locks for a directory holder or a topology freeze follow the priority.
+
 ## Context
 
 A drop installs a drop intent on each node of its collection before it commits

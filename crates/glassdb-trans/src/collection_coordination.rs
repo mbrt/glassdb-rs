@@ -17,7 +17,7 @@ use glassdb_storage::{
 use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
-use crate::holder_wait::HolderWait;
+use crate::holder_wait::{HolderWait, RequesterWait};
 use crate::listed_backups::MarkIds;
 use crate::lock_admission::{LockAdmission, WaitReporter};
 use crate::monitor::{Monitor, TxFinalStatus};
@@ -82,16 +82,18 @@ impl DirectoryLocks {
 /// What a load of a collection record does with a foreign directory holder or
 /// topology freeze that has no final status yet.
 #[derive(Clone, Copy)]
-pub(crate) enum RecordHolders {
-    /// Waits for the final status.
-    Wait,
+enum RecordHolders<'a> {
+    /// Wounds the holder or waits for it, by the priority of the requester. A
+    /// requester can hold locks, so a wait for a younger holder could close a
+    /// wait cycle (ADR-135).
+    WoundWait(&'a RequesterWait<'a>),
     /// Returns the loaded record with the pending holder still in it.
     Skip,
     /// Returns the loaded record with a holder whose transaction record is
     /// pending at the requirement, and waits for the final status of any
     /// other holder. Such a holder had not committed at the requirement
     /// (ADR-120).
-    SkipIfPendingAt(Requirement),
+    SkipIfPendingAt(Requirement, &'a HolderWait<'a>),
 }
 
 /// What a resolution found for one foreign holder of a collection record.
@@ -276,7 +278,7 @@ impl CollectionLocker {
         let decide = |record: CollectionRecord, _| async move {
             let mut record = match self
                 .state
-                .resolve_record(parent, record, Some(id), RecordHolders::Wait, wait)
+                .resolve_record(parent, record, Some(id), RecordHolders::WoundWait(wait))
                 .await?
             {
                 Ok(record) => record,
@@ -315,7 +317,7 @@ impl CollectionLocker {
                             HelpedWriteBack::Applied => Ok(Decision::Wait(Requirement::ANY)),
                             // Barrier: fresh state (GC can reclaim the log
                             // after another instance removed the holder, as in
-                            // `load_resolved`).
+                            // `load`).
                             HelpedWriteBack::Reclaimed => Ok(Decision::Wait(Requirement::after(
                                 self.state.timeline.currentness_barrier(),
                             ))),
@@ -432,17 +434,56 @@ impl CollectionStateResolver {
         }
     }
 
+    /// Loads a collection record and its CAS observation, and leaves each
+    /// pending holder and topology freeze in the record. It never waits for
+    /// one.
+    pub(crate) async fn load_keeping_pending(
+        &self,
+        parent: &CollectionAddress,
+        own: &TxId,
+        requirement: Requirement,
+    ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
+        self.load(parent, Some(own), requirement, RecordHolders::Skip)
+            .await
+    }
+
+    /// Loads a collection record and its CAS observation, and leaves a holder
+    /// or topology freeze in the record only if its transaction record is
+    /// pending at `requirement`: it had not committed then (ADR-120). It waits
+    /// for the final status of any other, without a wound.
+    pub(crate) async fn load_keeping_pending_at(
+        &self,
+        parent: &CollectionAddress,
+        requirement: Requirement,
+    ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
+        let wait = self.monitor.holder_wait();
+        let pending = RecordHolders::SkipIfPendingAt(requirement, &wait);
+        self.load(parent, None, requirement, pending).await
+    }
+
+    /// Loads a collection record and its CAS observation, without a foreign
+    /// write holder or topology freeze. It wounds a pending one or waits for
+    /// it, by the priority of `own` (ADR-135).
+    pub(crate) async fn load_settled(
+        &self,
+        parent: &CollectionAddress,
+        own: &TxId,
+        requirement: Requirement,
+    ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
+        let wait = self.monitor.holder_wait().of(own);
+        let pending = RecordHolders::WoundWait(&wait);
+        self.load(parent, Some(own), requirement, pending).await
+    }
+
     /// Loads a collection record and its CAS observation, and removes the
     /// foreign holders and the topology freeze that have a final status.
-    pub(crate) async fn load_resolved(
+    async fn load(
         &self,
         parent: &CollectionAddress,
         own: Option<&TxId>,
         requirement: Requirement,
-        pending: RecordHolders,
+        pending: RecordHolders<'_>,
     ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
-        let wait = self.monitor.holder_wait();
-        let wait = &wait;
         let resolved = self
             .records
             .converge(
@@ -456,10 +497,7 @@ impl CollectionStateResolver {
                         return Ok(Decision::Reload(requirement));
                     }
                     Ok::<_, TransError>(
-                        match self
-                            .resolve_record(parent, record, own, pending, wait)
-                            .await?
-                        {
+                        match self.resolve_record(parent, record, own, pending).await? {
                             Ok(record) => Decision::Done((record, observed)),
                             Err(next) => next,
                         },
@@ -491,13 +529,12 @@ impl CollectionStateResolver {
         parent: &CollectionAddress,
         mut record: CollectionRecord,
         own: Option<&TxId>,
-        pending: RecordHolders,
-        wait: &HolderWait<'_>,
+        pending: RecordHolders<'_>,
     ) -> Result<Result<CollectionRecord, Decision<CollectionRecord, T>>, TransError> {
         if let Some(holder) = record.topology_freeze().cloned()
             && Some(&holder) != own
         {
-            match self.holder_status(&holder, pending, wait).await? {
+            match self.holder_status(&holder, pending).await? {
                 HolderState::Final(TxFinalStatus::Committed) => {
                     return Err(TransError::StaleCollection);
                 }
@@ -521,7 +558,7 @@ impl CollectionStateResolver {
         let Some(holder) = holder else {
             return Ok(Ok(record));
         };
-        match self.holder_status(&holder, pending, wait).await? {
+        match self.holder_status(&holder, pending).await? {
             HolderState::Final(TxFinalStatus::Committed) => {
                 match self.help_committed_write_back(parent, &holder).await? {
                     HelpedWriteBack::Applied => Ok(Err(Decision::Reload(Requirement::ANY))),
@@ -549,18 +586,17 @@ impl CollectionStateResolver {
         Decision::Reload(Requirement::after(self.timeline.currentness_barrier()))
     }
 
-    /// Resolves the status of `holder` as `pending` tells. A wait waits for at
-    /// most one step of `wait`.
+    /// Resolves the status of `holder` as `pending` tells. A wait lasts for at
+    /// most one step.
     async fn holder_status(
         &self,
         holder: &TxId,
-        pending: RecordHolders,
-        wait: &HolderWait<'_>,
+        pending: RecordHolders<'_>,
     ) -> Result<HolderState, TransError> {
         let waited =
             |status: Option<TxFinalStatus>| status.map_or(HolderState::Waited, HolderState::Final);
         match pending {
-            RecordHolders::Wait => Ok(waited(wait.final_status(holder).await?)),
+            RecordHolders::WoundWait(wait) => Ok(waited(wait.resolve(holder).await?)),
             RecordHolders::Skip => Ok(match self.monitor.tx_status(holder).await? {
                 TxCommitStatus::Committed => HolderState::Final(TxFinalStatus::Committed),
                 // The CAS on the collection record checks that the lock is
@@ -570,7 +606,7 @@ impl CollectionStateResolver {
                 | TxCommitStatus::BlindWounded => HolderState::Final(TxFinalStatus::Aborted),
                 TxCommitStatus::Pending => HolderState::Kept,
             }),
-            RecordHolders::SkipIfPendingAt(requirement) => {
+            RecordHolders::SkipIfPendingAt(requirement, wait) => {
                 if self.monitor.is_pending_at(holder, requirement).await? {
                     return Ok(HolderState::Kept);
                 }
@@ -952,8 +988,9 @@ mod tests {
             local.marks.clone(),
             RetrySchedule::default(),
         );
+        let own = tx_id(&[9]);
         let resolved = resolver
-            .load_resolved(&parent, None, Requirement::ANY, RecordHolders::Wait)
+            .load_settled(&parent, &own, Requirement::ANY)
             .await
             .unwrap()
             .0;
@@ -999,12 +1036,11 @@ mod tests {
         let (locker, records, _background) = new_locker();
         let reader = tx_id(&[1]);
         let parent = root_with_reader(&locker, &records, &reader).await;
+        let own = tx_id(&[2]);
 
         let record = tokio::time::timeout(
             Duration::from_secs(5),
-            locker
-                .state
-                .load_resolved(&parent, None, Requirement::ANY, RecordHolders::Wait),
+            locker.state.load_settled(&parent, &own, Requirement::ANY),
         )
         .await
         .expect("the load waited for the pending reader")
@@ -1012,6 +1048,39 @@ mod tests {
         .0;
 
         assert!(record.directory_lock().contains(&reader));
+    }
+
+    // ADR-135: a wait for a younger holder could close a wait cycle.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_request_wounds_a_younger_writer_or_drop() {
+        for is_drop in [false, true] {
+            for write in [false, true] {
+                let (locker, records, _background) = new_locker();
+                let younger = TxId::with_priority(2_000_000_000, b"younger");
+                let older = TxId::with_priority(1_000_000_000, b"older");
+                let parent = CollectionAddress::root("db");
+                let mut record = CollectionRecord::new();
+                if is_drop {
+                    assert!(record.set_topology_freeze(younger));
+                } else {
+                    record.set_directory_writer(younger);
+                }
+                assert!(records.create_record(&parent, &record).await.unwrap());
+                locker.monitor.begin_tx(&younger);
+                let locks = if write {
+                    write_lock(&parent)
+                } else {
+                    DirectoryLocks::reads([parent.clone()])
+                };
+
+                tokio::time::timeout(Duration::from_secs(5), locker.lock(&older, &locks))
+                    .await
+                    .unwrap_or_else(|_| panic!("waited, drop: {is_drop}, write: {write}"))
+                    .unwrap();
+
+                assert_eq!(holders(&records, &parent).await, vec![older]);
+            }
+        }
     }
 
     #[tokio::test]

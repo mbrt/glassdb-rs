@@ -624,3 +624,60 @@ async fn an_overwrite_in_a_leaf_that_stays_full_fails_after_a_bounded_wait() {
     assert!(matches!(error, TransError::Other { .. }), "{error:?}");
     algo.end(&mut handle).await.unwrap();
 }
+
+// ADR-135: the split of a full leaf can wait for a transaction that waits for
+// a lock of the writer. So the writer holds no locks while it waits.
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_waits_for_a_full_leaf_holds_no_locks() {
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let (seeder, ctx) = new_algo_from_backend(backend.clone()).await;
+    let other = CollectionAddress::new(TEST_DB, CollectionId::from_bytes([3; 16]));
+    assert!(
+        ctx.records
+            .create_record(&other, &CollectionRecord::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        ctx.nodes
+            .create_root(&other, &Node::leaf(LeafBody::new()))
+            .await
+            .unwrap()
+    );
+    let keys: Vec<_> = (b'a'..=b'l').map(|byte| logical_key(&[byte; 40])).collect();
+    commit_writes(&seeder, keys.iter().map(|key| wa(key, b"v1")).collect()).await;
+
+    // The keys of the leaf are over this hard cap, and no restructurer runs.
+    let policy = NodeSizePolicy::builder()
+        .node_soft_max_bytes(64)
+        .node_max_bytes(512)
+        .split_headroom_bytes(128)
+        .build()
+        .unwrap();
+    let (algo, _ctx) = new_algo_from_backend_with_cache_and_policy(backend, 1 << 20, policy).await;
+    let shared = LogicalKey::new(other, b"k");
+    let accesses = AccessSet::new(
+        Vec::new(),
+        vec![wa(&keys[0], b"v2"), wa(&shared, b"older")],
+        Vec::new(),
+    );
+    let mut handle = begin_accesses(&algo, accesses);
+    let older = async {
+        let error = algo.commit(&mut handle).await.unwrap_err();
+        assert!(matches!(error, TransError::Other { .. }), "{error:?}");
+        algo.end(&mut handle).await.unwrap();
+    };
+    let younger = async {
+        rt::sleep(Duration::from_secs(5)).await;
+        let started = rt::Instant::now();
+        commit_writes(&seeder, vec![wa(&shared, b"younger")]).await;
+        started.elapsed()
+    };
+    let ((), waited) = tokio::time::timeout(2 * MAX_LEAF_FULL_WAIT, async {
+        tokio::join!(older, younger)
+    })
+    .await
+    .expect("the wait for capacity has a bound");
+
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+}

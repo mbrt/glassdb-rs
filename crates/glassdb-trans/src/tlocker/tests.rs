@@ -257,7 +257,7 @@ async fn lock_ok_at(
     {
         LeafSetOutcome::Locked(proofs) => proofs,
         LeafSetOutcome::Conflict => panic!("expected lock acquisition to succeed"),
-        LeafSetOutcome::LeafFull => panic!("expected leaf to have capacity"),
+        LeafSetOutcome::LeafFull { .. } => panic!("expected leaf to have capacity"),
         LeafSetOutcome::InDoubt => panic!("expected no lock CAS in doubt"),
     }
 }
