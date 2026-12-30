@@ -1281,12 +1281,15 @@ identities:
   backup registry `mydb/_b` lists it, so GC keeps the committed records that
   the marked objects name. Only one copy runs at a time.
 
-A writer on a marked object takes a backup side. A locked commit reads the
-status of the instant identity after it holds all its locks and drop intents,
-and its record keeps the side. A direct commit on a marked leaf stays direct
-before the instant if its instance joined the backup with a backup participant
-([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Else
-it takes the locked commit until it knows that the instant identity committed.
+A writer on a marked object takes a backup side. It is before the instant only
+if its commit lands before the instant
+([ADR-134](adr/134-a-commit-before-the-backup-instant-lands-before-it.md)). So it
+needs a permit of the backup participant with which its instance joined the backup
+([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Without a
+permit, a direct commit takes the locked commit, and a locked commit waits for
+the participant or for the instant. The record of a locked commit keeps the
+side. A writer that took its locks before a mark does not know of it, so the
+backup waits for each writer that its marks find.
 Before the instant, the backup closes the list of participants, wounds each
 one, and waits for its acknowledgement. Each change of the registry changes its
 sequence, so a late CAS cannot open the closed list again. If a participant

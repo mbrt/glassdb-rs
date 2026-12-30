@@ -1,4 +1,5 @@
-//! Direct commits while a backup marks the database (ADR-132).
+//! Direct commits while a backup marks the database (ADR-132). The tests in
+//! `backup_order.rs` cover the locked commits (ADR-134).
 #![cfg(not(sim))]
 
 use std::collections::BTreeSet;
@@ -437,8 +438,8 @@ async fn the_marks_of_the_next_attempt_fence_a_stopped_instance() {
     assert_eq!(read, b"late");
 }
 
-// The last attempt of a backup has no participants, so instances that stop in
-// the other attempts cannot make the backup fail.
+// A backup marks again after each instance that stops, for a bounded number of
+// attempts, so a few instances that stop do not make the backup fail.
 #[tokio::test(start_paused = true)]
 async fn instances_that_stop_do_not_stop_the_backup() {
     let s = setup().await;
@@ -451,7 +452,7 @@ async fn instances_that_stop_do_not_stop_the_backup() {
         s.backup.marks_end.arrival().await;
         wait_for_direct_commits(&second.db, 5).await;
         second.all.arm();
-        s.backup.marks_end.open_once();
+        s.backup.marks_end.open();
     })
     .await;
 

@@ -422,12 +422,14 @@ state after the step breaks.
 `spec/tla/BackupInstant.tla` is a separate model. It checks the order of the
 backup instant of
 [ADR-126](../adr/126-writers-continue-through-a-backup.md) and the participants
-of [ADR-132](../adr/132-direct-commits-stay-direct-while-a-backup-marks.md), not the record
-lifecycle. Three transactions run on two leaves while a backup marks the
+of [ADR-132](../adr/132-direct-commits-stay-direct-while-a-backup-marks.md) and
+[ADR-134](../adr/134-a-commit-before-the-backup-instant-lands-before-it.md), not
+the record lifecycle. Three transactions run on two leaves while a backup marks the
 leaves, commits its instant identity, and copies each leaf. Each config picks
-one of three scenarios: `chain` (a locked writer, a read-only transaction,
-and a direct commit), `anti` (two locked writers and a reader), and `mixed`
-(two locked writers and a direct commit on one leaf). A config of this model
+one of four scenarios: `chain` (a locked writer, a read-only transaction,
+and a direct commit), `anti` (two locked writers and a reader, where one writer
+reads a key of the other), `reader` (two independent locked writers and a reader
+of both), and `mixed` (two locked writers and a direct commit on one leaf). A config of this model
 names the module with a `\* module: BackupInstant` line.
 
 | Invariant | What it states |
@@ -438,7 +440,9 @@ names the module with a `\* module: BackupInstant` line.
 
 | Mutant | Rule that it turns off | Expected violation |
 | --- | --- | --- |
-| `MutantBackupInstantCheckBeforeLocks` | A locked writer reads the status after its locks. | `InstantIsPrefix` |
+| `MutantBackupInstantCheckBeforeLocks` | A locked writer takes its side after its locks. |
+| `MutantBackupInstantLockedNoPermit` | A locked commit on a marked leaf needs a participant before the instant. | `InstantIsPrefix` |
+| `MutantBackupInstantNoAwaitHolders` | The backup waits for each writer that a mark finds. | `InstantIsPrefix` |
 | `MutantBackupInstantDirectBeforeInstant` | A direct commit on a marked leaf without a participant takes the locked commit before the instant. | `InstantIsPrefix` |
 | `MutantBackupInstantNoInstantBody` | The first change after the instant keeps the instant body. | `CopyMatchesInstant` |
 | `MutantBackupInstantNoBodySequence` | The path of an instant body has the sequence of the revision that it holds. | `CopyMatchesInstant` |
@@ -449,7 +453,9 @@ names the module with a `\* module: BackupInstant` line.
 
 `ReachBackupInstantParticipant` and `ReachBackupInstantLateCas` show that the base
 configs reach a direct commit of a participant, and an instant that comes while a
-silent participant still waits for its CAS. `ReachBackupInstantInstantBody`,
+silent participant still waits for its CAS. `ReachBackupInstantLockedPermit` and
+`ReachBackupInstantFoundWriter` show that they reach a locked commit with a permit,
+and a mark that waits for a writer. `ReachBackupInstantInstantBody`,
 `ReachBackupInstantPostWriter`, and `ReachBackupInstantStaleBody` show that the base configs reach an instant body,
 a writer after the instant, and an instant body that a writer created from a
 stale revision, on a leaf whose mark names another body.
@@ -462,14 +468,17 @@ the instant. A load can come from any time after the mark, as a cached load in
 the code does. A leaf mark is one CAS in a round of the leaf coordinator, so
 `Mark` is one atomic change of the leaf.
 
-Each direct plan runs on its own instance with its own participant. Its CAS on a
-marked leaf has two steps, `Send` and `Land`, so it can land late. A silent
-participant is one that never does `Ack`. Then `Again` starts a second attempt,
-without participants.
+Each writer runs on its own instance with its own participant. The CAS of a direct
+commit on a marked leaf has two steps, `Send` and `Land`, so it can land late. A
+locked commit has the steps `Check` and `Commit`, and it holds a permit between them.
+A silent participant is one that never does `Ack`. Then `Again` starts the next
+attempt.
 
-The constant `MaxAttempts` is the number of attempts, and the last attempt has no
-participants. So a config with `MaxAttempts = 1` has no participants at all, which
-makes the checks of the other rules faster.
+A reader does not wait for a pending writer, and its validation does not see one, as
+in the code. A model where a reader waits hides the order of ADR-134.
+
+The constant `MaxAttempts` is the number of attempts. A config with
+`MaxAttempts = 1` makes the checks of the rules that need one attempt faster.
 
 Each other backend call is atomic and its reply arrives. A failed transaction
 does not replay, and locks are taken in key order, so the model has no wound-wait.

@@ -432,18 +432,24 @@ impl Algo {
             .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
 
-        let after_instant = self
+        let side = self
             .backup
             .take_side(
+                &pass.tx.id,
                 &held.keys,
                 pass.tx.locks.directories(),
                 pass.tx.collections.accesses(),
             )
             .await?;
-        held.keys.set_after_instant(after_instant);
+        held.keys.set_after_instant(side.after_instant);
 
-        let committed = pass.commit(held).await?;
-        pass.write_back(committed).await;
+        let committed = pass.commit(held).await;
+        // After any other error, the record can still land, and the participant
+        // fences it.
+        if matches!(committed, Ok(_) | Err(TransError::Wounded)) {
+            side.settle();
+        }
+        pass.write_back(committed?).await;
         Ok(PassOutcome::Complete)
     }
 

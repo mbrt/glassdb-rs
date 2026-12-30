@@ -12,7 +12,7 @@ use glassdb_storage::{
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
 use crate::backup_marks::{KnownSide, MarkState};
-use crate::backup_participants::{BackupParticipants, DirectPermit};
+use crate::backup_participants::{BackupParticipants, CommitPermit, PermittedCommit};
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
 use crate::key_state_resolver::HolderResolution;
@@ -259,7 +259,7 @@ struct DirectCommitOperation {
     participants: BackupParticipants,
     /// Lets the member land on a leaf that a backup marked, before the backup
     /// instant (ADR-132).
-    permit: Mutex<Option<DirectPermit>>,
+    permit: Mutex<Option<CommitPermit>>,
 }
 
 impl DirectCommitOperation {
@@ -370,7 +370,8 @@ impl DirectCommitOperation {
         {
             return true;
         }
-        let next = self.participants.permit(ids, &self.leaf_path);
+        let commit = PermittedCommit::Direct(self.leaf_path.clone());
+        let next = self.participants.permit(ids, &commit);
         let held = next.is_some();
         // A round plans only on a leaf that fences its earlier CASes, so the
         // permit of an earlier mark can end (ADR-105).

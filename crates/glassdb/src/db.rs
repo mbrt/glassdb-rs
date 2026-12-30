@@ -459,8 +459,10 @@ impl Database {
     /// writes continue while it runs. Collection drops wait until the backup
     /// ends. First the backup marks each leaf and each collection record,
     /// which takes about the leaf count divided by [`Parallelism::backup`],
-    /// times one backend round trip. While it marks, a write on a marked leaf
-    /// takes the slower locked commit. Then the backup takes its instant,
+    /// times one backend round trip. The first write
+    /// of a [`Database`] on a marked leaf waits a few round trips. Writes on
+    /// marked leaves also wait for a short time when the backup takes its
+    /// instant, or longer if another database instance stopped. Then the backup
     /// reads the values, and writes them to `dest`. The first write of each
     /// object after the instant writes one more object, which the backup
     /// deletes when it ends.

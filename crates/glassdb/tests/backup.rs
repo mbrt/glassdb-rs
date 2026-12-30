@@ -382,11 +382,12 @@ async fn shutdown_stops_a_running_backup() {
         .unwrap();
 }
 
-/// A backend that parks the commit of the instant identity of a backup twice:
-/// before the write, and after the write but before the backup sees it.
+/// A backend that parks a backup twice: after its last mark, and after the commit
+/// of its instant identity but before the backup sees it.
 struct ParkedInstant {
     backend: Arc<dyn Backend>,
-    /// Fires when the commit is about to be written.
+    /// Fires when every object has its mark, and the backup is about to close
+    /// its list of participants.
     before: tokio::sync::oneshot::Receiver<()>,
     release_before: Arc<tokio::sync::Semaphore>,
     /// Fires when the commit is written.
@@ -429,6 +430,17 @@ impl ParkedInstant {
                     if created.lock().unwrap().get(1).is_some_and(|instant| instant == path))
             }
         };
+        // The backup opens its list of participants after it creates the instant
+        // identity, and then closes it.
+        let is_close = {
+            let created = created.clone();
+            let changes = std::sync::atomic::AtomicUsize::new(0);
+            move |op: &BackendOp<'_>| {
+                matches!(op, BackendOp::WriteIf { path, .. } if path.ends_with("/_b"))
+                    && created.lock().unwrap().len() == 2
+                    && changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            }
+        };
         let (before_tx, before) = oneshot::channel();
         let before_tx = Mutex::new(Some(before_tx));
         let release_before = Arc::new(Semaphore::new(0));
@@ -436,7 +448,6 @@ impl ParkedInstant {
         let after_tx = Mutex::new(Some(after_tx));
         let release_after = Arc::new(Semaphore::new(0));
         backend.set_before({
-            let is_commit = is_commit.clone();
             let release = release_before.clone();
             move |op| {
                 if let BackendOp::WriteIfNotExists { path, .. } = op
@@ -444,7 +455,7 @@ impl ParkedInstant {
                 {
                     created.lock().unwrap().push(path.to_string());
                 }
-                if is_commit(op) {
+                if is_close(op) {
                     return park(&before_tx, &release);
                 }
                 Box::pin(async { Ok(()) })

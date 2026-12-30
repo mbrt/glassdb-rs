@@ -681,7 +681,7 @@ Whether a writer is ordered before or after the backup instant.
 _Avoid_: Backup epoch
 
 **Backup participant**:
-The transaction identity with which one database instance takes part in a backup, so that its direct commits on marked leaves stay direct and are before the backup instant.
+The transaction identity with which one database instance takes part in a backup, so that each of its commits that is before the backup instant also lands before it.
 _Avoid_: Backup member, topology participant (when referring to a backup)
 
 **Instant body**:
