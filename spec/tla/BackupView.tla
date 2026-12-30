@@ -38,10 +38,11 @@ ViewLoaded(t, l) ==
     ELSE IF FixBodySequence \/ v.seq = 0 \/ BodiesOf(l) # {} \/ ~NotCopied(l) THEN old
     ELSE [state |-> "old", body |-> v.body]
 
-\* After the instant, only a direct transaction that can still commit uses its
+\* After the instant, only a transaction that can still commit uses its
 \* participant.
 ViewPart(t) ==
-    IF bstat = "committed" /\ pc[t] \notin {"idle", "body", "direct", "sent"} THEN "none" ELSE part[t]
+    IF bstat = "committed" /\ pc[t] \notin {"idle", "body", "direct", "sent", "lock", "commit"}
+    THEN "none" ELSE part[t]
 
 ViewTx(t) ==
     [pc |-> pc[t],
@@ -54,7 +55,7 @@ ViewTx(t) ==
      readVer |-> IF Failed(t) THEN [k \in Keys |-> NONE] ELSE readVer[t],
      toLock |-> IF pc[t] = "lock" THEN toLock[t] ELSE <<>>,
      wb |-> IF pc[t] \in {"wb", "release"} THEN wb[t] ELSE {},
-     sawMark |-> pc[t] = "lock" /\ sawMark[t],
+     sawMark |-> pc[t] \in {"lock", "commit"} /\ sawMark[t],
      after |-> IF Failed(t) THEN {} ELSE after[t] \cap Committed,
      loaded |-> [l \in Leaves |-> ViewLoaded(t, l)],
      view |-> {l \in Leaves : CanKeepBody(t, l) /\ view[t][l] = seq[l]}]
@@ -67,6 +68,7 @@ ViewLeaf(l) ==
 View ==
     <<bstat, [l \in Leaves |-> ViewLeaf(l)], copied, cur, wl, rl,
       [t \in Txs |-> ViewTx(t)], joinable,
+      IF bstat = "pending" THEN {t \in found : rec[t] = "pending"} ELSE {},
       IF bstat = "pending" THEN attempt ELSE 0, hist, TypeOK>>
 
 \* For the View* configs. hack/tla/exact_view.py reads the lines. The
@@ -74,5 +76,6 @@ View ==
 \* the same text.
 PrintSorted(v) == LET w == TLCEval(v) IN w = w /\ PrintT(ToString(w))
 PrintState == PrintSorted(<<"state", vars>>) /\ PrintSorted(<<"view", View>>)
-PrintStep == PrintState /\ PrintSorted(<<"next", View'>>)
+\* TLC runs the parts in order, so it prints a state one time before all its steps.
+PrintNext == PrintState /\ Next /\ PrintSorted(<<"next", View'>>)
 =============================================================================

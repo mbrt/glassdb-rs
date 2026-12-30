@@ -4,6 +4,8 @@
 
 Accepted. [ADR-132](132-direct-commits-stay-direct-while-a-backup-marks.md)
 refines the backup side of a direct commit before the instant.
+[ADR-134](134-a-commit-before-the-backup-instant-lands-before-it.md) refines the
+backup side of a locked commit.
 
 Supersedes the parts of
 [ADR-122](122-a-backup-freezes-every-leaf-at-one-instant.md) that stop

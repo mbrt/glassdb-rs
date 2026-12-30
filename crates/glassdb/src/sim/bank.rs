@@ -20,6 +20,13 @@
 //! before a restored transfer started, and no transfer that started after the
 //! backup returned. So a backup that holds a transfer, but not a transfer that
 //! ended before it started, fails.
+//!
+//! An audit is a read-only transaction that reads the mark of each client. A
+//! backup is a read of the same marks, so all audits and backups must agree on
+//! one order of the transfers: of each two of them, one has every transfer that
+//! the other one has. A backup can hold a transfer that was in flight at its
+//! instant and miss a later one that an audit saw first. Only this check finds
+//! that, because no finished transfer is missing.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -69,6 +76,8 @@ pub enum BankOp {
     /// Sets the mark of `client`, the client that runs it, and moves no money.
     /// It writes one key, so it is a direct commit (ADR-132).
     Stamp { client: usize },
+    /// Reads the marks of all clients in a read-only transaction.
+    Audit,
     /// Takes a backup.
     Backup,
     /// Waits, so that background structural changes can land. The generator
@@ -106,9 +115,10 @@ impl<'a> Arbitrary<'a> for BankWorkload {
             let count = u.arbitrary::<u8>()? as usize % (MAX_OPS_PER_CLIENT + 1);
             let mut ops = Vec::with_capacity(count);
             for _ in 0..count {
-                ops.push(match u.arbitrary::<u8>()? % 4 {
+                ops.push(match u.arbitrary::<u8>()? % 6 {
                     0 => BankOp::Backup,
                     1 => BankOp::Stamp { client },
+                    2 | 3 => BankOp::Audit,
                     _ => BankOp::Transfer {
                         client,
                         from: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
@@ -144,10 +154,11 @@ struct TakenBackup {
 }
 
 /// The shared clock, the transfers that completed for each client, and the
-/// backups that completed.
+/// audits and the backups that completed.
 pub struct BankState {
     clock: AtomicI64,
     completed: Mutex<Vec<Vec<Completed>>>,
+    audits: Mutex<Vec<Vec<i64>>>,
     backups: Mutex<Vec<TakenBackup>>,
     /// The store of the run, without the faults of the instances.
     backbone: OnceLock<Arc<dyn Backend>>,
@@ -222,6 +233,37 @@ async fn stamp(db: &Database, client: usize, start: i64) -> Result<(), Error> {
         .await
 }
 
+/// Reads the mark of each of the `clients` in one read-only transaction. A
+/// client with no mark has the mark 0.
+async fn read_marks(db: &Database, clients: usize) -> Result<Vec<i64>, Error> {
+    let marks = &db
+        .open_collection(&CollectionPath::new(MARK_COLLECTION)?)
+        .await?;
+    db.tx(|tx| async move {
+        let mut read = Vec::with_capacity(clients);
+        for client in 0..clients {
+            read.push(balance(tx.read(marks, &key_name(client)).await?)?);
+        }
+        Ok(read)
+    })
+    .await
+}
+
+/// Asserts that the marks that audits and backups read have one order: of each
+/// two reads, one has no mark that is older than in the other one. The marks of
+/// a client only grow.
+fn assert_ordered(reads: &[(String, Vec<i64>)]) {
+    let covers = |a: &[i64], b: &[i64]| a.iter().zip(b).all(|(a, b)| a >= b);
+    for (i, (name, marks)) in reads.iter().enumerate() {
+        for (other_name, other) in &reads[..i] {
+            assert!(
+                covers(marks, other) || covers(other, marks),
+                "{other_name} and {name} have no order: {other:?} and {marks:?}"
+            );
+        }
+    }
+}
+
 /// Returns whether the backup registry in `backend` lists a participant.
 async fn has_participants(backend: &Arc<dyn Backend>) -> bool {
     let objects = CachedStore::new(backend.clone(), 1 << 20, Timeline::new(), None);
@@ -263,31 +305,23 @@ async fn assert_total(db: &Database, context: &str) {
 }
 
 /// Asserts that `db` holds a strict cut of the transfers of `completed` at
-/// the time of `backup`.
+/// the time of `backup`. Returns the marks of the clients.
 async fn assert_cut(
     db: &Database,
     backup: &TakenBackup,
     completed: &[Vec<Completed>],
     context: &str,
-) {
-    let marks = db
-        .open_collection(&CollectionPath::new(MARK_COLLECTION).unwrap())
+) -> Vec<i64> {
+    let restored = read_marks(db, completed.len())
         .await
-        .unwrap_or_else(|error| panic!("{context}: open the marks: {error}"));
-    let mut restored = Vec::with_capacity(completed.len());
-    for client in 0..completed.len() {
-        let mark = marks
-            .read(&key_name(client))
-            .await
-            .unwrap_or_else(|error| panic!("{context}: read a mark: {error}"))
-            .map_or(0, |value| read_int(&value));
+        .unwrap_or_else(|error| panic!("{context}: read the marks: {error}"));
+    for (client, mark) in restored.iter().copied().enumerate() {
         assert!(
             mark < backup.end,
             "{context}: client {client} has a transfer that started at {mark}, after the \
              backup returned at {}",
             backup.end
         );
-        restored.push(mark);
     }
     // The transfers of a client run one after the other, so a mark covers
     // each earlier transfer of the same client.
@@ -303,6 +337,7 @@ async fn assert_cut(
             );
         }
     }
+    restored
 }
 
 impl SimWorkload for BankWorkload {
@@ -318,6 +353,7 @@ impl SimWorkload for BankWorkload {
         BankState {
             clock: AtomicI64::new(0),
             completed: Mutex::new(vec![Vec::new(); self.clients.len()]),
+            audits: Mutex::new(Vec::new()),
             backups: Mutex::new(Vec::new()),
             backbone: OnceLock::new(),
         }
@@ -389,6 +425,12 @@ impl SimWorkload for BankWorkload {
                 state.completed.lock().unwrap()[*client].push(Completed { start, end });
                 Ok(())
             }
+            BankOp::Audit => {
+                let clients = state.completed.lock().unwrap().len();
+                let marks = read_marks(db, clients).await?;
+                state.audits.lock().unwrap().push(marks);
+                Ok(())
+            }
             BankOp::Backup => {
                 let dest: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
                 let start = state.tick();
@@ -419,6 +461,10 @@ impl SimWorkload for BankWorkload {
         assert_total(db, "the database").await;
         let backups = std::mem::take(&mut *state.backups.lock().unwrap());
         let completed = state.completed.lock().unwrap().clone();
+        let mut reads = Vec::new();
+        for (index, marks) in state.audits.lock().unwrap().drain(..).enumerate() {
+            reads.push((format!("audit {index}"), marks));
+        }
         for (index, backup) in backups.iter().enumerate() {
             let context = format!("backup {index}");
             let target: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
@@ -429,10 +475,12 @@ impl SimWorkload for BankWorkload {
                 .await
                 .unwrap_or_else(|error| panic!("{context}: restore: {error}"));
             assert_total(&restored, &context).await;
-            assert_cut(&restored, backup, &completed, &context).await;
+            let marks = assert_cut(&restored, backup, &completed, &context).await;
+            reads.push((context, marks));
             restored.shutdown().await;
             self.verified_backups.fetch_add(1, Ordering::SeqCst);
         }
+        assert_ordered(&reads);
         let backbone = state.backbone.get().expect("the run started");
         if has_participants(backbone).await {
             self.joined_runs.fetch_add(1, Ordering::SeqCst);

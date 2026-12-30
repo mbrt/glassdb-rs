@@ -52,6 +52,11 @@ const SMALL_DECODED_CACHE_BYTES: usize = 1024;
 /// without transport failures time out.
 const FAULTLESS_MAX_DELAY: Duration = Duration::from_millis(20);
 
+/// Upper bound on the latency of each request and each reply with
+/// [`FaultConfig::slow_commits`]. A direct commit and a read must fit in the
+/// time that one slow commit takes.
+const SLOW_COMMITS_MAX_DELAY: Duration = Duration::from_millis(4);
+
 /// Identifies one database instance of a simulation run.
 ///
 /// Each open of a client database creates a new instance, so a restart after a
@@ -67,6 +72,7 @@ pub struct InstanceId(pub(super) u64);
 pub struct FaultConfig {
     failures: bool,
     slow_mutations: bool,
+    slow_commits: bool,
     cancellations: bool,
     intensity: u8,
     zero_latency: bool,
@@ -91,6 +97,18 @@ impl FaultConfig {
     pub fn slow_mutations() -> Self {
         FaultConfig {
             slow_mutations: true,
+            ..Self::default()
+        }
+    }
+
+    /// Makes each locked commit that writes keys of several collections land
+    /// late, and each reply to the commit of a backup instant arrive late, with
+    /// no failures and a short latency for all other requests. So such a commit
+    /// is often in flight at a backup instant, and other transactions run before
+    /// it lands.
+    pub fn slow_commits() -> Self {
+        FaultConfig {
+            slow_commits: true,
             ..Self::default()
         }
     }
@@ -140,7 +158,11 @@ impl FaultConfig {
             lost_ack_prob: 0,
             late_landing_prob: 0,
             rejection_prob: 0,
-            max_delay: FAULTLESS_MAX_DELAY,
+            max_delay: if self.slow_commits {
+                SLOW_COMMITS_MAX_DELAY
+            } else {
+                FAULTLESS_MAX_DELAY
+            },
             max_late_landing: Duration::ZERO,
         }
     }
@@ -525,6 +547,8 @@ impl<W: SimWorkload> RunPlan<W> {
                 seed ^ SLOW_MUTATION_SEED,
                 ProtocolTiming::simulation(),
             )
+        } else if faults.slow_commits {
+            slow_backend::with_slow_commits(backbone.clone())
         } else {
             backbone.clone()
         };

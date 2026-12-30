@@ -150,7 +150,7 @@ flowchart TD
     Validator -->|"status"| Monitor
     Algo -->|"take all locks"| Acquisition
     Algo -->|"engage · commit · renew"| Identities
-    Algo -->|"after the locks"| Backup
+    Algo -->|"directly before the commit"| Backup
     Acquisition -->|"lock access set"| Locker
     Acquisition -->|"wounds · lock set"| Monitor
     Identities -->|"write-back"| Locker
@@ -207,8 +207,9 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `ListedBackups` | the backup registry: which backups run or can have marks, their participants | what a mark means, how a backup runs |
 | `Backups` | the phases of one backup, the end of its identities | how each phase works |
 | `InstantBodyCleanup` | when instant bodies can be deleted, and their deletion | how a backup runs |
-| `BackupInstants` | the marks of all objects, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
+| `BackupInstants` | the marks of all objects, the wait for the writers that the marks find, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
 | `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
+| `BackupParticipants` | whether a commit on a marked object can land before the instant, when this instance acknowledges its wound | the commit decision, how a backup runs |
 | `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
@@ -1281,18 +1282,21 @@ identities:
   backup registry `mydb/_b` lists it, so GC keeps the committed records that
   the marked objects name. Only one copy runs at a time.
 
-A writer on a marked object takes a backup side. A locked commit reads the
-status of the instant identity after it holds all its locks, and its record
-keeps the side. A direct commit on a marked leaf stays direct before the instant
-if its instance joined the backup with a backup participant
-([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Else it
-takes the locked commit until it knows that the instant identity committed. Before
-the instant, the backup closes the list of participants, wounds each one, and waits
-for its acknowledgement. Each change of the registry changes its sequence, so a
-late CAS cannot open the closed list again. If a participant stays silent, the backup marks again with a new
-instant identity. Merges and drops wait for a
-mark until the copy ends. Splits and creates continue: a new node or
-collection gets the mark of its source or parent.
+A writer on a marked object takes a backup side. It is before the instant only
+if its commit lands before the instant
+([ADR-134](adr/134-a-commit-before-the-backup-instant-lands-before-it.md)). So it
+needs a permit of the backup participant with which its instance joined the backup
+([ADR-132](adr/132-direct-commits-stay-direct-while-a-backup-marks.md)). Without a
+permit, a direct commit takes the locked commit, and a locked commit waits for
+the participant or for the instant. The record of a locked commit keeps the
+side. A writer that took its locks before a mark does not know of it, so the
+backup waits for each writer that its marks find.
+Before the instant, the backup closes the list of participants, wounds each
+one, and waits for its acknowledgement. Each change of the registry changes its
+sequence, so a late CAS cannot open the closed list again. If a participant
+stays silent, the backup marks again with a new instant identity. Merges and
+drops wait for a mark until the copy ends. Splits and creates continue: a new
+node or collection gets the mark of its source or parent.
 
 The first change of a marked object after the instant creates its instant
 body, with create-if-absent, before its CAS. The body is a separate object at

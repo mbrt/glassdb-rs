@@ -21,7 +21,8 @@
 //! - [`ApiWorkload`] checks transaction-local key operations, collection
 //!   lifecycle, nested paths, and aborts.
 //! - [`BankWorkload`] runs backups among transfers and checks that each
-//!   restored backup keeps the total balance (ADR-122). Closed accounts make
+//!   restored backup keeps the total balance (ADR-122), and has one order with
+//!   the read-only transactions that ran at the same time (ADR-134). Closed accounts make
 //!   leaves merge among the backups.
 //! - [`HistoryWorkload`] checks complete point/group-read, write, and
 //!   membership-scan and shared collection histories against an

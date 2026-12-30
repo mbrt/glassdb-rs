@@ -4,11 +4,11 @@
 //! instant identity did not end without a commit. The status of the instant
 //! identity puts each writer on one side of the backup instant:
 //!
-//! - A locked commit that locked a marked object reads the status after its
-//!   last lock. A committed instant identity puts it after the instant.
-//! - A direct commit lands on a marked leaf before the instant only with a
-//!   permit of a backup participant (ADR-132), and else only after it knows that
-//!   the instant identity committed.
+//! - A commit that locks a marked object, or lands on it directly, is before
+//!   the instant only with a permit of a backup participant (ADR-132, ADR-134).
+//!   Then it lands before the instant.
+//! - Each other commit on a marked object lands only after its instance knows
+//!   that the instant identity committed, and is after the instant.
 //! - A change of a value on a marked object after the instant creates the
 //!   instant body of the object, and its CAS names the body in the mark.
 
@@ -86,7 +86,7 @@ impl BackupMarks {
     /// Reports whether the instant identity of `ids` committed, and its
     /// backup can still have an effect. It reads at a fresh barrier unless
     /// this instance knows a final status.
-    pub(crate) async fn instant_committed(&self, ids: &MarkIds) -> Result<bool, TransError> {
+    async fn instant_committed(&self, ids: &MarkIds) -> Result<bool, TransError> {
         Ok(self.can_have_effect(ids).await?
             && self.monitor.tx_status(&ids.instant).await? == TxCommitStatus::Committed)
     }
@@ -127,38 +127,24 @@ impl BackupMarks {
         })
     }
 
-    /// Returns the instant identity of the backup instant that a locked
-    /// commit is after, from the marks of the objects that it locked. `None`
-    /// means that it is before each instant.
-    pub(crate) async fn side(
-        &self,
-        marks: impl IntoIterator<Item = MarkIds>,
-    ) -> Result<Option<TxId>, TransError> {
-        let mut after = Vec::new();
-        for ids in marks {
-            let committed = match self.known(&ids) {
-                MarkState::Ended => false,
-                MarkState::AfterInstant => true,
-                MarkState::Unknown => self.instant_committed(&ids).await?,
-            };
-            if committed {
-                after.push(ids);
-            }
-        }
-        // A mark stays on an object that nobody changed until the next backup,
-        // so an old mark can name a committed instant whose copy ended. Only
-        // one copy runs at a time, so at most one of these marks has a copy
-        // that can still run.
-        if after.len() > 1 {
-            let mut running = Vec::new();
-            for ids in after {
+    /// Returns the instant identity of the mark in `marks` whose copy can still
+    /// run. The instant of each one of the marks came.
+    ///
+    /// A mark stays on an object that nobody changed until the next backup, so
+    /// an old mark can name an instant whose copy ended. Only one copy runs at a
+    /// time. With one mark, this returns it without a check: the side after the
+    /// instant of an ended copy has no effect.
+    pub(crate) async fn running(&self, marks: Vec<MarkIds>) -> Result<Option<TxId>, TransError> {
+        let mut running = marks;
+        if running.len() > 1 {
+            let marks = std::mem::take(&mut running);
+            for ids in marks {
                 if !self.copy_ended(&ids).await? {
                     running.push(ids);
                 }
             }
-            after = running;
         }
-        Ok(after.first().map(|ids| ids.instant))
+        Ok(running.first().map(|ids| ids.instant))
     }
 
     /// Removes from `locks` a leaf mark that this instance knows has ended.
@@ -435,7 +421,10 @@ mod tests {
         assert_eq!(rules.known(&old), MarkState::AfterInstant);
         assert!(old < new, "the old mark comes first");
 
-        assert_eq!(rules.side([old, new]).await.unwrap(), Some(new.instant));
+        assert_eq!(
+            rules.running(vec![old, new]).await.unwrap(),
+            Some(new.instant)
+        );
         // The read of the old copy tells the instance that the old mark ended.
         assert_eq!(rules.known(&old), MarkState::Ended);
     }

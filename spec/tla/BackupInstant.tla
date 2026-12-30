@@ -3,12 +3,14 @@
 (* The backup instant of a backup that does not stop writes (ADR-126).   *)
 (*                                                                         *)
 (* The backup marks every leaf, and writers continue. Then one write,    *)
-(* the commit of the instant identity, is the backup instant. A locked    *)
-(* writer reads the status of the instant identity after it holds all its *)
-(* locks, and its record keeps its backup side. A direct commit on a      *)
-(* marked leaf before the instant needs a backup participant (ADR-132),   *)
-(* and else it takes the locked commit. The backup stops the participants *)
-(* before the instant, and marks again if one does not acknowledge. The   *)
+(* the commit of the instant identity, is the backup instant. A commit on *)
+(* a marked leaf before the instant needs a backup participant (ADR-132,  *)
+(* ADR-134). Without one, a direct commit takes the locked commit, and a  *)
+(* locked commit waits for the participant or for the instant. A mark     *)
+(* waits for the writers that it finds, because they do not know of it.   *)
+(* The backup stops the participants before the instant, and marks again  *)
+(* if one does not acknowledge. So a commit before the instant lands      *)
+(* before it, and the record of a locked commit keeps its backup side. The *)
 (* first change of a marked leaf after the instant keeps the instant body: the  *)
 (* writer creates it as an object, from a revision of the leaf that it    *)
 (* loaded, and then its CAS expects that revision and puts its sequence   *)
@@ -17,7 +19,8 @@
 (*                                                                         *)
 (* The property: the writers before the instant are closed under the      *)
 (* precedence of the history (real-time order and the read and write      *)
-(* dependencies), and the backup holds their values.                       *)
+(* dependencies), and the backup holds their values. A reader does not    *)
+(* wait for a pending writer, so it can order the writer after itself.    *)
 (*                                                                         *)
 (* Abstractions:                                                            *)
 (*   - Each backend call is atomic and its reply is not lost. The record  *)
@@ -28,9 +31,8 @@
 (*     backup wounds a pending holder that it meets in the copy.           *)
 (*   - A leaf coordinator round is one CAS, so a mark that shares the     *)
 (*     round of writers is one more atomic change of the leaf.             *)
-(*   - Each direct plan runs on its own database instance, so it has its   *)
-(*     own participant. The wound of a participant is the close of the     *)
-(*     list.                                                               *)
+(*   - Each writer runs on its own database instance, so it has its own   *)
+(*     participant. The wound of a participant is the close of the list.   *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
@@ -45,7 +47,9 @@ CONSTANTS
     FixAckAfterCas,         \* A participant acknowledges only when no CAS of it can still land.
     FixCloseJoin,           \* No participant joins after the backup closed the list.
     FixRemark,              \* The backup marks again when a participant does not acknowledge.
-    MaxAttempts             \* The instant identities that the backup tries. The last one has no participants.
+    FixLockedPermit,        \* A locked commit on a marked leaf before the instant needs a participant.
+    FixAwaitHolders,        \* The instant waits for each writer that a mark found.
+    MaxAttempts             \* The instant identities that the backup tries.
 
 NONE == "none"
 INIT == "init"
@@ -62,6 +66,8 @@ P(kind, reads, writes) == [kind |-> kind, reads |-> reads, writes |-> writes]
 \* "chain": a writer X, a read-only U that reads X, and a direct T that
 \* overwrites what U read. X -> U -> T.
 \* "anti": U reads k1 and writes k2, and T overwrites k1. U -> T.
+\* "reader": two independent locked writers, and R reads both. If R sees W and not
+\* T, the order is W -> R -> T.
 \* "mixed": two locked writers and a direct one on the same leaf.
 \* "pair": one locked writer and a direct one on the same leaf. It is small, for
 \* the check of BackupView.tla.
@@ -74,6 +80,10 @@ Plans ==
             [u |-> P("locked", {"k1"}, {"k2"}),
              t |-> P("locked", {}, {"k1"}),
              v |-> P("ro", {"k1", "k2"}, {})]
+      [] Scenario = "reader" ->
+            [w |-> P("locked", {}, {"k2"}),
+             r |-> P("ro", {"k1", "k2"}, {}),
+             t |-> P("locked", {}, {"k1"})]
       [] Scenario = "mixed" ->
             [a |-> P("locked", {"k1"}, {"k3"}),
              b |-> P("direct", {"k1", "k3"}, {"k1"}),
@@ -108,18 +118,19 @@ VARIABLES
     wb,         \* The leaves that a committed transaction still writes back.
     sawMark,    \* A locked transaction locked a marked leaf.
     joinable,   \* Participants can join the instant identity.
-    part,       \* The participant of each direct transaction: "none", "open", "closing", "acked", or "ended".
+    found,      \* The writers that held a lock on a leaf when its mark landed.
+    part,       \* The participant of each writer: "none", "open", "closing", or "acked".
     sent,       \* The sequence that the CAS in flight of each direct transaction expects, or 0.
     attempt,    \* The number of the instant identity.
     after,      \* Ghost: the transactions that finished before each one started.
     hist        \* Ghost: the serialization order, by commit point.
 
 vars == <<bstat, marked, seq, loaded, bodies, markSeq, view, copied, cur, wl, rl,
-          pc, kind, rec, side, obs, readVer, toLock, wb, sawMark, joinable, part, sent, attempt,
+          pc, kind, rec, side, obs, readVer, toLock, wb, sawMark, joinable, found, part, sent, attempt,
           after, hist>>
 
 \* The variables of participants, which most actions leave unchanged.
-pvars == <<joinable, part, sent, attempt>>
+pvars == <<joinable, found, part, sent, attempt>>
 
 \* The variables of instant bodies, which most actions leave unchanged.
 bodyVars == <<loaded, bodies, markSeq, view>>
@@ -153,7 +164,8 @@ Init ==
     /\ toLock = [t \in Txs |-> <<>>]
     /\ wb = [t \in Txs |-> {}]
     /\ sawMark = [t \in Txs |-> FALSE]
-    /\ joinable = (MaxAttempts > 1)
+    /\ joinable = TRUE
+    /\ found = {}
     /\ part = [t \in Txs |-> "none"]
     /\ sent = [t \in Txs |-> 0]
     /\ attempt = 1
@@ -175,14 +187,15 @@ Start(t) ==
     /\ UNCHANGED <<bstat, marked, seq, bodyVars, copied, cur, wl, rl, kind, rec, side,
                    obs, readVer, toLock, wb, sawMark, hist, pvars>>
 
-\* A read resolves a committed holder to its value. It waits for a pending one.
+\* The value of a key that a reader sees: a committed holder gives its value,
+\* and a pending one does not change the current value.
+Seen(k) == IF wl[k] \in Txs /\ rec[wl[k]] = "committed" THEN wl[k] ELSE cur[k]
+
 Read(t, k) ==
     /\ pc[t] = "body"
     /\ k \in Plans[t].reads
     /\ readVer[t][k] = NONE
-    /\ IF wl[k] \in Txs THEN rec[wl[k]] # "pending" ELSE TRUE
-    /\ readVer' = [readVer EXCEPT ![t][k] =
-                     IF wl[k] \in Txs THEN IF rec[wl[k]] = "committed" THEN wl[k] ELSE cur[k] ELSE cur[k]]
+    /\ readVer' = [readVer EXCEPT ![t][k] = Seen(k)]
     /\ UNCHANGED <<bstat, marked, seq, bodyVars, copied, cur, wl, rl, pc, kind, rec,
                    side, obs, toLock, wb, sawMark, after, hist, pvars>>
 
@@ -225,12 +238,14 @@ Lock(t) ==
     /\ UNCHANGED <<bstat, marked, bodyVars, copied, cur, pc, kind, rec, side, obs,
                    readVer, wb, after, hist, pvars>>
 
-\* A fresh read of the backup status, after the last lock. A transaction that
-\* locked no marked leaf took each lock before the instant.
+\* The backup side, after the last lock. A transaction that locked no marked
+\* leaf took each lock before the marks, so the backup waits for it. On a marked
+\* leaf, it waits for its participant or for the instant.
 Check(t) ==
     /\ pc[t] = "lock"
     /\ rec[t] = "pending"
     /\ toLock[t] = <<>>
+    /\ sawMark[t] /\ FixLockedPermit => part[t] = "open" \/ bstat = "committed"
     /\ side' = IF FixCheckAfterLocks
                THEN [side EXCEPT ![t] =
                        IF sawMark[t] /\ bstat = "committed" THEN "post" ELSE "pre"]
@@ -238,6 +253,14 @@ Check(t) ==
     /\ pc' = [pc EXCEPT ![t] = "commit"]
     /\ UNCHANGED <<bstat, marked, seq, bodyVars, copied, cur, wl, rl, kind, rec, obs,
                    readVer, toLock, wb, sawMark, after, hist, pvars>>
+
+\* The committed record of t can still land under a permit of its participant.
+PermitHeld(t) ==
+    /\ kind[t] = "locked"
+    /\ pc[t] = "commit"
+    /\ rec[t] = "pending"
+    /\ sawMark[t]
+    /\ side[t] = "pre"
 
 \* Validation under the locks. A failed one aborts.
 Valid(t) == \A k \in Plans[t].reads : readVer[t][k] = cur[k]
@@ -374,21 +397,24 @@ Direct(t) ==
 (* The backup participants.                                                 *)
 
 \* What no action of a participant changes.
-partRest == <<bstat, bodyVars, copied, wl, rl, kind, rec, obs, readVer, toLock, wb, after>>
+partRest == <<bstat, bodyVars, copied, wl, rl, kind, obs, readVer, toLock, wb, after>>
 
 \* The CAS in flight of t can still land. Each change of the leaf fences it.
 InFlight(t) == sent[t] # 0 /\ sent[t] = seq[DirectLeaf(t)]
+
+\* The writer t locked a marked leaf and waits for its participant.
+WaitsForPart(t) == pc[t] = "lock" /\ toLock[t] = <<>> /\ sawMark[t]
 
 \* The instance of t met a mark, and adds its participant to the registry. It
 \* does not check the status of the instant identity in the same step, so only
 \* the closed list stops it.
 Join(t) ==
-    /\ pc[t] = "direct"
+    /\ pc[t] = "direct" \/ (WaitsForPart(t) /\ FixLockedPermit)
     /\ part[t] = "none"
     /\ marked # {}
     /\ joinable \/ ~FixCloseJoin
     /\ part' = [part EXCEPT ![t] = "open"]
-    /\ UNCHANGED <<partRest, marked, seq, cur, pc, side, sawMark, hist, joinable, sent, attempt>>
+    /\ UNCHANGED <<partRest, marked, seq, cur, pc, side, sawMark, hist, joinable, found, rec, sent, attempt>>
 
 \* The instance sends the CAS of a direct commit on a marked leaf.
 Send(t) ==
@@ -401,7 +427,7 @@ Send(t) ==
     /\ Valid(t)
     /\ sent' = [sent EXCEPT ![t] = seq[l]]
     /\ pc' = [pc EXCEPT ![t] = "sent"]
-    /\ UNCHANGED <<partRest, marked, seq, cur, side, sawMark, hist, joinable, part, attempt>>
+    /\ UNCHANGED <<partRest, marked, seq, cur, side, sawMark, hist, joinable, found, rec, part, attempt>>
 
 \* The CAS lands. The instance did not know of the instant, so it keeps no
 \* instant body.
@@ -414,61 +440,67 @@ Land(t) ==
     /\ hist' = Append(hist, t)
     /\ sent' = [sent EXCEPT ![t] = 0]
     /\ pc' = [pc EXCEPT ![t] = "done"]
-    /\ UNCHANGED <<partRest, marked, sawMark, joinable, part, attempt>>
+    /\ UNCHANGED <<partRest, marked, sawMark, joinable, found, rec, part, attempt>>
 
 Lose(t) ==
     /\ pc[t] = "sent"
     /\ ~InFlight(t)
     /\ sent' = [sent EXCEPT ![t] = 0]
     /\ pc' = [pc EXCEPT ![t] = "direct"]
-    /\ UNCHANGED <<partRest, marked, seq, cur, side, sawMark, hist, joinable, part, attempt>>
+    /\ UNCHANGED <<partRest, marked, seq, cur, side, sawMark, hist, joinable, found, rec, part, attempt>>
 
-\* The backup closes the list of participants after its last mark.
+\* The backup closes the list of participants after its last mark, and after the
+\* writers that its marks found.
 Close ==
     /\ bstat = "pending"
     /\ marked = Leaves
+    /\ FixAwaitHolders => \A t \in found : rec[t] # "pending"
     /\ joinable
     /\ joinable' = FALSE
-    /\ UNCHANGED <<partRest, marked, seq, cur, pc, side, sawMark, hist, part, sent, attempt>>
+    /\ UNCHANGED <<partRest, marked, seq, cur, pc, side, sawMark, hist, found, rec, part, sent, attempt>>
 
-\* A participant that stops rewrites the leaf of a CAS whose caller is gone.
+\* A participant that stops fences a commit whose caller is gone: it rewrites the
+\* leaf of a CAS, or wounds a locked commit.
 Fence(t) ==
     /\ ~joinable
     /\ part[t] = "open"
-    /\ InFlight(t)
+    /\ InFlight(t) \/ PermitHeld(t)
     /\ part' = [part EXCEPT ![t] = "closing"]
-    /\ seq' = Changed({DirectLeaf(t)})
-    /\ UNCHANGED <<partRest, marked, cur, pc, side, sawMark, hist, joinable, sent, attempt>>
+    /\ seq' = IF InFlight(t) THEN Changed({DirectLeaf(t)}) ELSE seq
+    /\ rec' = IF PermitHeld(t) THEN [rec EXCEPT ![t] = "aborted"] ELSE rec
+    /\ UNCHANGED <<partRest, marked, cur, pc, side, sawMark, hist, joinable, found, sent, attempt>>
 
 Ack(t) ==
     /\ ~joinable
     /\ part[t] \in {"open", "closing"}
-    /\ FixAckAfterCas => ~InFlight(t)
+    /\ FixAckAfterCas => ~InFlight(t) /\ ~PermitHeld(t)
     /\ part' = [part EXCEPT ![t] = "acked"]
-    /\ UNCHANGED <<partRest, marked, seq, cur, pc, side, sawMark, hist, joinable, sent, attempt>>
+    /\ UNCHANGED <<partRest, marked, seq, cur, pc, side, sawMark, hist, joinable, found, rec, sent, attempt>>
 
 \* A participant does not acknowledge, for example because its instance
 \* stopped. The backup tries a new instant identity. The marks of the old one
-\* have no effect, and a CAS in flight stays in flight.
+\* have no effect, and a commit in flight stays in flight. Each instance can
+\* join the new identity, also one that was only slow.
 Again ==
     /\ bstat = "pending"
     /\ ~joinable
     /\ attempt < MaxAttempts
     /\ \E t \in Txs : part[t] \in {"open", "closing"}
     /\ attempt' = attempt + 1
-    /\ joinable' = (attempt + 1 < MaxAttempts)
+    /\ joinable' = TRUE
+    /\ found' = {}
     /\ marked' = IF FixRemark THEN {} ELSE marked
     /\ sawMark' = IF FixRemark THEN [t \in Txs |-> FALSE] ELSE sawMark
-    /\ part' = [t \in Txs |-> "ended"]
-    /\ UNCHANGED <<partRest, seq, cur, pc, side, hist, sent>>
+    /\ part' = [t \in Txs |-> "none"]
+    /\ UNCHANGED <<partRest, seq, cur, pc, side, hist, rec, sent>>
 
 -----------------------------------------------------------------------------
 (* The read-only transaction.                                               *)
 
-\* Every read value is still current and no read key has a write lock.
+\* Every read value is still current. A pending holder does not matter.
 Validate(t) ==
     /\ pc[t] = "validate"
-    /\ IF Valid(t) /\ \A k \in Plans[t].reads : wl[k] = NONE
+    /\ IF \A k \in Plans[t].reads : readVer[t][k] = Seen(k)
          THEN /\ hist' = Append(hist, t)
               /\ pc' = [pc EXCEPT ![t] = "done"]
          ELSE /\ hist' = hist
@@ -486,8 +518,9 @@ Mark(l) ==
     /\ l \notin marked
     /\ marked' = marked \cup {l}
     /\ seq' = Changed({l})
+    /\ found' = found \cup {t \in Txs : \E k \in KeysOf(l) : wl[k] = t}
     /\ UNCHANGED <<bstat, bodyVars, copied, cur, wl, rl, pc, kind, rec, side, obs,
-                   readVer, toLock, wb, sawMark, after, hist, pvars>>
+                   readVer, toLock, wb, sawMark, after, hist, joinable, part, sent, attempt>>
 
 Instant ==
     /\ bstat = "pending"
@@ -498,11 +531,12 @@ Instant ==
     /\ UNCHANGED <<marked, seq, bodyVars, copied, cur, wl, rl, pc, kind, rec, side, obs,
                    readVer, toLock, wb, sawMark, after, hist, pvars>>
 
-\* The copy wounds a pending holder of a write lock.
+\* The copy wounds a pending holder of a write lock, and a mark wounds a holder
+\* whose lease expired.
 Wound(t) ==
-    /\ bstat = "committed"
     /\ rec[t] = "pending"
-    /\ \E k \in Keys : wl[k] = t
+    /\ \/ bstat = "committed" /\ \E k \in Keys : wl[k] = t
+       \/ bstat = "pending" /\ t \in found
     /\ rec' = [rec EXCEPT ![t] = "aborted"]
     /\ UNCHANGED <<bstat, marked, seq, bodyVars, copied, cur, wl, rl, pc, kind, side, obs,
                    readVer, toLock, wb, sawMark, after, hist, pvars>>
@@ -601,16 +635,25 @@ NoPostWriter == PostWriters = {}
 NoParticipantCommit ==
     \A t \in Txs : ~(part[t] = "acked" /\ side[t] = "pre" /\ pc[t] = "done"
                        /\ kind[t] = "direct" /\ bstat = "pending")
+\* A locked commit lands before the instant with a permit.
+NoLockedPermit ==
+    \A t \in Txs : ~(rec[t] = "committed" /\ part[t] = "acked" /\ bstat = "pending")
+\* The backup waits for a writer that a mark found.
+NoFoundWriter == \A t \in Txs : ~(t \in found /\ rec[t] = "pending" /\ marked = Leaves)
 \* The instant comes while a CAS from an earlier instant identity did not get a reply.
-NoLateCas == \A t \in Txs : ~(part[t] = "ended" /\ sent[t] # 0 /\ bstat = "committed")
+NoLateCas == \A t \in Txs : ~(part[t] = "none" /\ sent[t] # 0 /\ bstat = "committed")
+\* A commit lands with a permit of the second attempt.
+NoSecondPermit ==
+    \A t \in Txs : ~(attempt = 2 /\ rec[t] = "committed" /\ part[t] = "acked" /\ bstat = "pending")
 
 TypeOK ==
     /\ bstat \in {"pending", "committed"}
     /\ marked \subseteq Leaves
     /\ \A t \in Txs : side[t] \in {NONE, "pre", "post"}
     /\ joinable \in BOOLEAN
+    /\ found \subseteq Txs
     /\ attempt \in 1..MaxAttempts
-    /\ \A t \in Txs : part[t] \in {"none", "open", "closing", "acked", "ended"}
+    /\ \A t \in Txs : part[t] \in {"none", "open", "closing", "acked"}
     /\ \A t \in Txs : (sent[t] # 0) = (pc[t] = "sent")
     /\ \A l \in Leaves : seq[l] \in Nat /\ markSeq[l] \in 0..seq[l]
     /\ \A t \in Txs, l \in Leaves :

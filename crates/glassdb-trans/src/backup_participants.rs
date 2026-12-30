@@ -1,21 +1,24 @@
-//! How a database instance takes part in a backup, so that its direct commits
-//! stay direct before the backup instant (ADR-132).
+//! How a database instance takes part in a backup, so that each commit that is
+//! before the backup instant also lands before it (ADR-132, ADR-134).
 //!
 //! An instance that meets the mark of a pending instant identity joins it with
 //! a backup participant: a transaction identity that the backup registry
-//! lists. While the participant is open, each direct commit on a marked leaf
-//! holds a [`DirectPermit`]. Before its instant, the backup wounds each
+//! lists. While the participant is open, each commit on a marked object
+//! holds a [`CommitPermit`]. Before its instant, the backup wounds each
 //! participant and waits until it acknowledges the wound. The participant
-//! acknowledges only when no leaf CAS of a permit can still land. So each of
-//! these direct commits lands before the instant.
+//! acknowledges only when no commit of a permit can still land.
+//!
+//! Without an open participant, a direct commit takes the locked commit, and a
+//! locked commit waits for the participant or for the instant.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
-use glassdb_concurr::{Background, RetrySchedule, StopSignal, map_all_bounded, rt};
+use glassdb_concurr::{Background, RetrySchedule, StopSignal, map_all_bounded, probe, rt};
 use glassdb_data::{ObjectPath, TxId};
 use glassdb_storage::{Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
@@ -27,11 +30,14 @@ use crate::listed_backups::{ListedBackups, MarkIds};
 use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// The longest time between two checks of a participant for the wound of its
-/// backup. All direct commits on marked leaves take the locked commit from the
-/// first check that finds the wound until the instant, so a longer time
-/// extends that slow period. Each check costs two reads, and only while a
-/// backup marks.
+/// backup. The instances that found their wound commit nothing on marked
+/// objects until the slowest instance found its own, so a longer time extends
+/// that pause. Each check costs two reads, and only while a backup marks.
 const MAX_WOUND_POLL: Duration = Duration::from_millis(200);
+
+/// The time between two checks for the instant, after the participant stopped.
+/// Commits on marked objects wait for it, so the interval does not grow.
+const INSTANT_POLL: Duration = Duration::from_millis(50);
 
 /// The attempts to fence a leaf before the participant gives up, and leaves
 /// the wound unacknowledged. A few attempts cover a short backend failure.
@@ -54,15 +60,28 @@ struct Inner {
     parallelism: NonZeroUsize,
     /// The part of this instance in each instant identity that it met.
     parts: Mutex<BTreeMap<TxId, Part>>,
+    /// Tells the locked commits that wait that a part opened, or that an
+    /// instant identity got a final status.
+    changed: Notify,
 }
 
 /// The part of this database instance in one instant identity.
 enum Part {
-    /// Direct commits get no permit: the participant did not join yet, could
-    /// not join, or stopped.
+    /// Commits get no permit: the participant did not join yet, could not
+    /// join, or stopped.
     Outside,
     /// The participant is open.
     Open(Arc<Permits>),
+}
+
+/// Where a locked commit is, relative to one backup instant.
+pub(crate) enum Admitted {
+    /// The backup ended, so the commit takes no side of it.
+    Unaffected,
+    /// The commit is before the instant while it holds the permit.
+    Before(CommitPermit),
+    /// The instant came, and the commit is after it.
+    After,
 }
 
 /// The permits of one participant.
@@ -75,18 +94,26 @@ struct Permits {
 #[derive(Default)]
 struct PermitState {
     active: usize,
-    /// The leaves of the permits that ended while their CAS could still land.
-    unfenced: BTreeSet<ObjectPath>,
+    /// The commits of the permits that ended while they could still land.
+    unfenced: BTreeSet<PermittedCommit>,
+}
+
+/// The write that a commit with a permit lands with.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PermittedCommit {
+    /// The CAS of a direct commit on this leaf.
+    Direct(ObjectPath),
+    /// The committed record of this locked commit.
+    Locked(TxId),
 }
 
 impl Permits {
-    fn begin(self: &Arc<Self>, instant: TxId, leaf: ObjectPath) -> DirectPermit {
+    fn begin(self: &Arc<Self>, instant: TxId, commit: PermittedCommit) -> CommitPermit {
         self.state.lock().unwrap().active += 1;
-        DirectPermit {
+        CommitPermit {
             permits: self.clone(),
             instant,
-            leaf,
-            settled: false,
+            commit: Some(commit),
         }
     }
 
@@ -104,36 +131,34 @@ impl Permits {
     }
 }
 
-/// Lets one direct commit land on a leaf with the mark of a pending instant
-/// identity. The backup instant does not come before the permit ends.
-#[must_use = "a dropped permit makes the participant fence its leaf"]
-pub(crate) struct DirectPermit {
+/// Lets one commit land on objects with the mark of a pending instant identity.
+/// The backup instant does not come before the permit ends.
+#[must_use = "a dropped permit makes the participant fence its commit"]
+pub(crate) struct CommitPermit {
     permits: Arc<Permits>,
     instant: TxId,
-    leaf: ObjectPath,
-    settled: bool,
+    /// The commit that can still land. Settled permits have none.
+    commit: Option<PermittedCommit>,
 }
 
-impl DirectPermit {
+impl CommitPermit {
     /// The instant identity that the permit is for.
     pub(crate) fn instant(&self) -> &TxId {
         &self.instant
     }
 
-    /// Ends the permit when no CAS of its direct commit can still land.
+    /// Ends the permit when its commit landed, or cannot land any more.
     pub(crate) fn settle(mut self) {
-        self.settled = true;
+        self.commit = None;
     }
 }
 
-impl Drop for DirectPermit {
+impl Drop for CommitPermit {
     fn drop(&mut self) {
         let mut state = self.permits.state.lock().unwrap();
         state.active -= 1;
-        // A caller can drop its commit while the CAS is in flight.
-        if !self.settled {
-            state.unfenced.insert(self.leaf.clone());
-        }
+        // A caller can drop its commit while the write is in flight.
+        state.unfenced.extend(self.commit.take());
         drop(state);
         self.permits.ended.notify_one();
     }
@@ -164,18 +189,27 @@ impl BackupParticipants {
                 retry,
                 parallelism,
                 parts: Mutex::default(),
+                changed: Notify::new(),
             }),
         }
     }
 
-    /// Returns a permit for a direct commit on `leaf`, which has the mark
-    /// `ids` of an instant identity with no known final status. Without an open
+    /// Returns a permit for a direct commit on `leaf`, which has the mark `ids`
+    /// of an instant identity with no known final status. Without an open
     /// participant, it returns `None`, and starts to join in the background if
     /// this instance did not try yet.
-    pub(crate) fn permit(&self, ids: &MarkIds, leaf: &ObjectPath) -> Option<DirectPermit> {
+    pub(crate) fn permit(&self, ids: &MarkIds, leaf: &ObjectPath) -> Option<CommitPermit> {
+        self.permit_commit(ids, || PermittedCommit::Direct(leaf.clone()))
+    }
+
+    fn permit_commit(
+        &self,
+        ids: &MarkIds,
+        commit: impl FnOnce() -> PermittedCommit,
+    ) -> Option<CommitPermit> {
         let mut parts = self.inner.parts.lock().unwrap();
         match parts.get(&ids.instant) {
-            Some(Part::Open(permits)) => return Some(permits.begin(ids.instant, leaf.clone())),
+            Some(Part::Open(permits)) => return Some(permits.begin(ids.instant, commit())),
             Some(Part::Outside) => return None,
             None => {}
         }
@@ -192,15 +226,57 @@ impl BackupParticipants {
         None
     }
 
-    /// Joins the instant identity of `ids`, and stays until its backup wounds
-    /// the participant, the instant identity has a final status, or the
-    /// database shuts down.
+    /// Returns on which side of the instant of `ids` the locked commit `id` is,
+    /// which holds all its locks.
+    ///
+    /// A commit before a pending instant gets a permit, so that it lands before
+    /// it. Without an open participant, this waits until the participant of this
+    /// instance joined, or until the instant identity has a final status. The
+    /// backup closes its list of participants only after its last mark, so it
+    /// never waits for the locks of the commit while the commit waits for the
+    /// instant.
+    pub(crate) async fn admit_locked(
+        &self,
+        ids: &MarkIds,
+        id: &TxId,
+    ) -> Result<Admitted, TransError> {
+        let inner = &self.inner;
+        loop {
+            let mut changed = pin!(inner.changed.notified());
+            changed.as_mut().enable();
+            match inner.marks.known(ids) {
+                MarkState::Ended => return Ok(Admitted::Unaffected),
+                MarkState::AfterInstant => return Ok(Admitted::After),
+                MarkState::Unknown => {}
+            }
+            if let Some(permit) = self.permit_commit(ids, || PermittedCommit::Locked(*id)) {
+                return Ok(Admitted::Before(permit));
+            }
+            match inner.marks.refreshed(ids).await? {
+                MarkState::Ended => return Ok(Admitted::Unaffected),
+                MarkState::AfterInstant => return Ok(Admitted::After),
+                MarkState::Unknown => {}
+            }
+            probe::count!("backup.commit_wait");
+            // The wait for the status also ends the wait if the backup stopped:
+            // it wounds the instant identity when its lease expires.
+            tokio::select! {
+                () = changed => {}
+                ended = inner.monitor.await_tx_final(&ids.instant) => drop(ended?),
+            }
+        }
+    }
+
+    /// Joins the instant identity of `ids`, and stays until it has a final
+    /// status or the database shuts down.
     async fn take_part(&self, ids: &MarkIds, stop: &StopSignal) {
         let mut backoff = self.inner.retry.backoff();
         while !stop.is_raised() {
             match self.join(ids).await {
-                Ok(Some(operation)) => return self.stay(ids, operation, stop).await,
-                Ok(None) => return,
+                // A slow instance can lose the lease of its participant before
+                // the backup closes the list. Then it joins again.
+                Ok(Some(operation)) => self.stay(ids, operation, stop).await,
+                Ok(None) => return self.watch_instant(ids, stop).await,
                 Err(error) => {
                     tracing::debug!(target: "glassdb::backup", %error, "joining a backup failed");
                     tokio::select! {
@@ -210,6 +286,22 @@ impl BackupParticipants {
                 }
             }
         }
+    }
+
+    /// Waits for the final status of the instant identity of `ids`, which
+    /// accepts no participants, and tells the commits that wait for it. One
+    /// reader for each instance can read more often than each of the commits.
+    async fn watch_instant(&self, ids: &MarkIds, stop: &StopSignal) {
+        let inner = &self.inner;
+        // A failed read only delays the next check.
+        while !matches!(inner.marks.refreshed(ids).await, Ok(state) if state != MarkState::Unknown)
+        {
+            tokio::select! {
+                () = stop.raised() => return,
+                () = rt::sleep(INSTANT_POLL) => {}
+            }
+        }
+        inner.changed.notify_waiters();
     }
 
     /// Creates a participant and adds it to the backup registry. Returns
@@ -263,11 +355,11 @@ impl BackupParticipants {
                 () = rt::sleep(poll) => {}
             }
             // A failed read only delays the next check. The fences keep the
-            // set of leaves short, and leave less work for the end.
+            // set of commits short, and leave less work for the end.
             let (wounded, instant, _) = futures::join!(
                 inner.monitor.is_wounded(&participant),
                 inner.monitor.tx_status(&ids.instant),
-                self.fence_leaves(&permits),
+                self.fence_commits(&permits),
             );
             if matches!(wounded, Ok(true)) || instant.is_ok_and(|status| status.is_final()) {
                 break;
@@ -275,13 +367,14 @@ impl BackupParticipants {
         }
         self.set_part(ids, Part::Outside);
         permits.idle().await;
-        let quiescent = self.fence_leaves(&permits).await;
+        let quiescent = self.fence_commits(&permits).await;
         operation.settle(!quiescent);
         self.abort(&participant).await;
     }
 
     fn set_part(&self, ids: &MarkIds, part: Part) {
         self.inner.parts.lock().unwrap().insert(ids.instant, part);
+        self.inner.changed.notify_waiters();
     }
 
     async fn abort(&self, participant: &TxId) {
@@ -291,23 +384,31 @@ impl BackupParticipants {
         }
     }
 
-    /// Fences each leaf that a permit left unfenced. Returns whether all of
-    /// them are fenced. A leaf that is not fenced stays in the set.
-    async fn fence_leaves(&self, permits: &Permits) -> bool {
-        let leaves = std::mem::take(&mut permits.state.lock().unwrap().unfenced);
-        let failed: Vec<_> = map_all_bounded(leaves, self.inner.parallelism, |leaf| async move {
-            match self.fence(&leaf).await {
-                Ok(()) => None,
-                Err(error) => {
-                    tracing::debug!(target: "glassdb::backup", %leaf, %error, "fence failed");
-                    Some(leaf)
+    /// Fences each commit that a permit left unfenced. Returns whether all of
+    /// them are fenced. A commit that is not fenced stays in the set.
+    async fn fence_commits(&self, permits: &Permits) -> bool {
+        let commits = std::mem::take(&mut permits.state.lock().unwrap().unfenced);
+        let failed: Vec<_> =
+            map_all_bounded(commits, self.inner.parallelism, |commit| async move {
+                let fenced = match &commit {
+                    PermittedCommit::Direct(leaf) => self.fence_leaf(leaf).await,
+                    // The final status stops each write of the committed record.
+                    PermittedCommit::Locked(id) => {
+                        self.inner.monitor.preempt_tx(id).await.map(drop)
+                    }
+                };
+                match fenced {
+                    Ok(()) => None,
+                    Err(error) => {
+                        tracing::debug!(target: "glassdb::backup", ?commit, %error, "fence failed");
+                        Some(commit)
+                    }
                 }
-            }
-        })
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+            })
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         let fenced = failed.is_empty();
         permits.state.lock().unwrap().unfenced.extend(failed);
         fenced
@@ -315,7 +416,7 @@ impl BackupParticipants {
 
     /// Changes the node sequence of `leaf`, so that no CAS that was sent before
     /// this call can land after it (ADR-105).
-    async fn fence(&self, leaf: &ObjectPath) -> Result<(), TransError> {
+    async fn fence_leaf(&self, leaf: &ObjectPath) -> Result<(), TransError> {
         let inner = &self.inner;
         let mut backoff = inner.retry.backoff();
         for attempt in 1.. {

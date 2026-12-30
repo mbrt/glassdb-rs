@@ -1,4 +1,4 @@
-//! One-shot slow mutation injection for deterministic simulation.
+//! Slow mutation injection for deterministic simulation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,13 +7,24 @@ use std::time::Duration;
 use glassdb_backend::Backend;
 use glassdb_backend::middleware::{BackendOp, HookBackend, HookFuture};
 use glassdb_concurr::{Tape, rt};
+use glassdb_proto::TransactionRecord;
+use glassdb_proto::transaction_record::Status;
 use glassdb_trans::ProtocolTiming;
+use prost::Message;
 
 const MUTATION_WINDOW: u64 = 8;
 /// How far after a lease expiry check a delay or a wait ends, so that the
 /// check sees it as past.
 pub(super) const BOUNDARY_EPSILON: Duration = Duration::from_millis(1);
 const LATE_MULTIPLE: u32 = 4;
+
+/// How late a slow commit lands. With a longer delay, the lease of its
+/// transaction often expires first, and then the commit does not land.
+const COMMIT_DELAY: Duration = Duration::from_millis(60);
+/// How late a backup learns of its instant. Its copy starts then, and wounds
+/// the transactions that it finds pending. So this is longer than
+/// [`COMMIT_DELAY`].
+const INSTANT_REPLY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DelayPoint {
@@ -94,6 +105,49 @@ fn is_mutation(operation: &BackendOp<'_>) -> bool {
         operation,
         BackendOp::WriteIf { .. } | BackendOp::WriteIfNotExists { .. } | BackendOp::DeleteIf { .. }
     )
+}
+
+/// Returns the committed transaction record that `operation` writes, if any.
+fn committed_record(operation: &BackendOp<'_>) -> Option<TransactionRecord> {
+    let (BackendOp::WriteIf { path, value, .. } | BackendOp::WriteIfNotExists { path, value }) =
+        operation
+    else {
+        return None;
+    };
+    if !path.contains("/_t/") {
+        return None;
+    }
+    let record = TransactionRecord::decode(*value).expect("decoding a transaction record");
+    (record.status() == Status::Committed).then_some(record)
+}
+
+fn delay_if(selected: bool, duration: Duration) -> HookFuture {
+    Box::pin(async move {
+        if selected {
+            rt::sleep(duration).await;
+        }
+        Ok(())
+    })
+}
+
+/// Wraps a backend so that each locked commit that writes keys of several
+/// collections lands late, and each reply to the commit of a backup instant
+/// arrives late.
+pub(super) fn with_slow_commits(inner: Arc<dyn Backend>) -> Arc<dyn Backend> {
+    let backend = HookBackend::new(inner);
+    backend.set_before(|operation| {
+        // A record groups its writes by collection.
+        let slow = committed_record(operation).is_some_and(|record| record.writes.len() > 1);
+        delay_if(slow, COMMIT_DELAY)
+    });
+    backend.set_after(|operation, _| {
+        // Only the identities of a backup name a copy identity, and only its
+        // instant identity commits.
+        let instant =
+            committed_record(operation).is_some_and(|record| !record.backup_copy.is_empty());
+        delay_if(instant, INSTANT_REPLY_DELAY)
+    });
+    backend
 }
 
 fn delay_selected(
