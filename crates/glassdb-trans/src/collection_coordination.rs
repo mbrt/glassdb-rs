@@ -82,7 +82,7 @@ impl DirectoryLocks {
 /// What a load of a collection record does with a foreign directory holder or
 /// topology freeze that has no final status yet.
 #[derive(Clone, Copy)]
-pub(crate) enum RecordHolders<'a> {
+enum RecordHolders<'a> {
     /// Wounds the holder or waits for it, by the priority of the requester. A
     /// requester can hold locks, so a wait for a younger holder could close a
     /// wait cycle (ADR-135).
@@ -434,14 +434,50 @@ impl CollectionStateResolver {
         }
     }
 
-    /// Starts a bounded wait for the holders of collection records.
-    pub(crate) fn holder_wait(&self) -> HolderWait<'_> {
-        self.monitor.holder_wait()
+    /// Loads a collection record for a transaction body of the identity `own`,
+    /// as [`Self::load_resolved`] does. It does not wait for a pending holder,
+    /// which stays in the record (ADR-090).
+    pub(crate) async fn load_for_body(
+        &self,
+        parent: &CollectionAddress,
+        own: &TxId,
+        requirement: Requirement,
+    ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
+        self.load_resolved(parent, Some(own), requirement, RecordHolders::Skip)
+            .await
+    }
+
+    /// Loads a collection record for the validation of directory reads, as
+    /// [`Self::load_resolved`] does. `own` is the identity that holds locks, or
+    /// `None` for a validation without locks.
+    ///
+    /// Without locks, the reads can serialize before a pending writer or a
+    /// pending drop of the directory (ADR-120). Under locks, the load can still
+    /// find the topology freeze of a pending drop, which can wait for a lock of
+    /// `own`. So the wait follows the priority (ADR-135).
+    pub(crate) async fn load_for_validation(
+        &self,
+        parent: &CollectionAddress,
+        own: Option<&TxId>,
+        requirement: Requirement,
+    ) -> Result<(CollectionRecord, Observation<CollectionRecord>), TransError> {
+        let wait = self.monitor.holder_wait();
+        match own {
+            None => {
+                let pending = RecordHolders::SkipIfPendingAt(requirement, &wait);
+                self.load_resolved(parent, None, requirement, pending).await
+            }
+            Some(id) => {
+                let wait = wait.of(id);
+                let pending = RecordHolders::WoundWait(&wait);
+                self.load_resolved(parent, own, requirement, pending).await
+            }
+        }
     }
 
     /// Loads a collection record and its CAS observation, and removes the
     /// foreign holders and the topology freeze that have a final status.
-    pub(crate) async fn load_resolved(
+    async fn load_resolved(
         &self,
         parent: &CollectionAddress,
         own: Option<&TxId>,
@@ -952,14 +988,9 @@ mod tests {
             local.marks.clone(),
             RetrySchedule::default(),
         );
-        let wait = local.monitor.holder_wait().of(&tx_id(&[9]));
+        let own = tx_id(&[9]);
         let resolved = resolver
-            .load_resolved(
-                &parent,
-                None,
-                Requirement::ANY,
-                RecordHolders::WoundWait(&wait),
-            )
+            .load_for_validation(&parent, Some(&own), Requirement::ANY)
             .await
             .unwrap()
             .0;
@@ -1005,16 +1036,13 @@ mod tests {
         let (locker, records, _background) = new_locker();
         let reader = tx_id(&[1]);
         let parent = root_with_reader(&locker, &records, &reader).await;
-        let wait = locker.monitor.holder_wait().of(&tx_id(&[2]));
+        let own = tx_id(&[2]);
 
         let record = tokio::time::timeout(
             Duration::from_secs(5),
-            locker.state.load_resolved(
-                &parent,
-                None,
-                Requirement::ANY,
-                RecordHolders::WoundWait(&wait),
-            ),
+            locker
+                .state
+                .load_for_validation(&parent, Some(&own), Requirement::ANY),
         )
         .await
         .expect("the load waited for the pending reader")

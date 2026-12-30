@@ -8,7 +8,7 @@ use glassdb_storage::{
     Timeline,
 };
 
-use crate::collection_coordination::{CollectionStateResolver, RecordHolders};
+use crate::collection_coordination::CollectionStateResolver;
 use crate::collections::{
     CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
     DirectorySnapshot,
@@ -46,10 +46,7 @@ impl CollectionCatalog {
         // Callers retain directory reads and mutation preconditions as semantic
         // dependencies. Validation checks them after the body before accepting
         // its outcome, so this snapshot can use cached contents.
-        let load = |requirement| {
-            self.state
-                .load_resolved(parent, Some(own), requirement, RecordHolders::Skip)
-        };
+        let load = |requirement| self.state.load_for_body(parent, own, requirement);
         let (record, observed) = match load(Requirement::ANY).await {
             // Barrier: fresh state (a missing record can be a cached absence,
             // and validation does not check it again). Only a bounded absence
@@ -84,18 +81,7 @@ impl CollectionCatalog {
         barrier: CurrentnessBarrier,
         node_size_policy: &NodeSizePolicy,
     ) -> Result<bool, TransError> {
-        // Without locks, the reads can serialize before a pending writer or a
-        // pending drop of the directory (ADR-120). Under locks, validation can
-        // still find the topology freeze of a pending drop, which can wait for
-        // a lock of this transaction. So the wait follows the priority
-        // (ADR-135).
         let requirement = Requirement::after(barrier);
-        let wait = self.state.holder_wait();
-        let requester = id.map(|id| self.state.holder_wait().of(id));
-        let pending = match &requester {
-            None => RecordHolders::SkipIfPendingAt(requirement, &wait),
-            Some(requester) => RecordHolders::WoundWait(requester),
-        };
         let mut records = BTreeMap::<CollectionAddress, CollectionRecord>::new();
         let mut dropped = BTreeSet::new();
         for parent in reads
@@ -106,7 +92,7 @@ impl CollectionCatalog {
             if !records.contains_key(parent) && !dropped.contains(parent) {
                 let record = match self
                     .state
-                    .load_resolved(parent, id, requirement, pending)
+                    .load_for_validation(parent, id, requirement)
                     .await
                 {
                     Ok((record, _)) => record,
