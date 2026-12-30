@@ -8,22 +8,27 @@ Refines [ADR-091](091-read-only-validation-locks-after-repeated-failures.md): a
 stale read-only transaction takes a snapshot before it uses read locks. Refines
 [ADR-126](126-writers-continue-through-a-backup.md) and
 [ADR-132](132-direct-commits-stay-direct-while-a-backup-marks.md): an object can
-have the marks of several instants, and an instant can mark only some objects. Adds a
+have the marks of several instants, and an instant can mark only some objects. Applies
+the order rule of [ADR-134](134-a-commit-before-the-backup-instant-lands-before-it.md)
+to snapshots, with wound-wait instead of backup participants. Adds a
 kind of point to the monotonic floor of
 [ADR-102](102-a-stale-view-orders-its-stale-read-only-transactions.md) and to the
 cut of [ADR-103](103-a-stale-view-keeps-its-cut-point.md).
 
 ## Open problems
 
-This draft is not correct yet. Both problems have one cause: a locked commit reads
-a pending instant identity, and commits after the instant.
+This draft is not complete yet:
 
-- A read-only transaction does not wait for a pending writer of a key. So it can
-  see a writer after the instant, and miss a pending one that is before it. The
-  snapshot then has only the second writer. The rule below for a change of a
-  directory covers only a part of this. Backups have the same problem.
-- A commit reads two instant identities at different times. So one snapshot can have
-  T and not W, and another one W and not T.
+- **A deadlock with directory locks.** A transaction that waits for a directory write
+  lock does not wound its holder, also when it is older. So a snapshot can wait for an
+  older creator, which waits for a younger creator, which waits for the snapshot. The
+  model has only key locks and does not show this.
+- **The reasons for a priority in the mark are wrong.** All instances of a database have
+  the same pending timeout, and GC does not use the start of an identity. The identity
+  of the snapshot can carry the priority.
+- **Retries have no limit** when a snapshot expires or cannot read a result.
+- **The rules for the reuse of a snapshot by a view contradict each other** about the
+  floor.
 
 ## Context
 
@@ -33,16 +38,16 @@ database instance writes the same leaves all the time, no cut point covers all
 the reads, and the validation fails. After three failures, the transaction takes
 read locks. A read lock is a CAS on each busy leaf, and a reader on another
 instance loses this race almost every time. On ten busy leaves, the worst read of
-a view took many times its bound
+a view took 2 to 6 times its bound
 ([investigation](../../hack/perf/investigations.md#2026-12-29-a-stale-view-falls-back-to-a-snapshot)).
 
 So the latency of a stale view depends on the writers of its data, which a
 developer cannot see in the query. The usual workaround is to split the query,
 and then its parts are no longer consistent with each other.
 
-A backup already reads the state at one instant while writers continue. But it
-marks every object, and its proof depends on that: a writer that saw no mark
-took all its locks before the last mark, so before the instant.
+A backup already reads the state at one instant while writers continue. It marks
+every object, and each instance that writes joins it. Both cost too much for one
+query.
 
 ## Decision
 
@@ -57,9 +62,10 @@ validation:
 2. It marks each leaf and collection record that the failed execution read, the
    recent leaves of the view (ADR-113), and the record of the collection of each
    of these leaves.
-3. It waits for each writer that held a lock on an object when the mark landed.
-   It wounds a writer as a backup does.
-4. It commits the instant identity. That commit is the instant.
+3. It waits for each writer that held a lock on an object when the mark landed, or
+   wounds it.
+4. It commits the instant identity. That commit is the instant. If a writer wounded
+   the instant identity before that, the transaction takes a new snapshot.
 5. It reads each marked object as it was at the instant, into memory.
 6. It ends the copy identity. If the copy identity already has a final status,
    for example after an expired lease, it does not use the snapshot.
@@ -69,64 +75,80 @@ by the key ranges of the leaves at the instant. If it needs an object that the
 snapshot does not have, the transaction takes a new snapshot that also has this
 object. The recent leaves are in each snapshot so that two different queries of a
 view do not replace the snapshot of each other all the time. After three
-snapshots, the transaction uses read locks. It also uses them if the snapshot is
+snapshots that do not have all its objects, the transaction uses read locks. It also uses them if the snapshot is
 too large for its share of the cache, or if an object has no room for its mark.
 
-A leaf can split before its mark lands. So the mark follows the right siblings
-and, below a root that became an index, the children, until the marked leaves
-cover the key range that the leaf had in the failed execution. After the mark, a
+A leaf can split or merge before its mark lands. So the marks must cover the key
+range that the leaf had in the failed execution: they follow the right siblings and,
+below a root that became an index, the children. If a merge removed the leaf, the
+transaction finds the leaves of the range again from the root. After the mark, a
 split gives it to the new leaf, as for a backup.
 
-### A snapshot waits for the writers that its marks found
+### A commit before the instant lands before it
 
-Writer T can lock a leaf just before the mark lands, and then lock a leaf that
-the snapshot does not mark, after the instant. T saw no mark, so its record
-says nothing about the instant, and the snapshot would count it as before the
-instant. But a writer W can commit between these two locks, after the instant,
-and T then follows W. The snapshot would have T and not W.
+As in ADR-134, a transaction is before the instant only if its commit lands before
+the commit of the instant identity. Two rules give this:
 
-The CAS of the mark shows each such writer. When all of them have a final status
-before the instant, a writer that saw no mark either finished its locks before
-the instant, or wrote nothing that the snapshot shows. A backup needs no wait on
-its leaves, because it marks every object.
+- **The snapshot settles the writers that its marks found.** The CAS of a mark shows
+  each writer that locked the object earlier, and so does not know of the snapshot.
+  The snapshot commits its instant only when each of them has a final status.
+- **A locked commit that found the mark of a pending snapshot does not land before
+  the instant.** After its last lock and its validation, it waits until the instant
+  identity has a final status. If the instant committed, its record says that it is
+  after the instant.
 
-The wait covers each lock that can change what the snapshot shows: the write and
+These rules cover each lock that can change what the snapshot shows: the write and
 create locks of keys, the write lock of a directory, and the topology freeze and
-the intents of a drop.
+the intents of a drop. A read-only transaction that locks its reads does not wait,
+because a snapshot shows nothing of it.
+
+The time when a commit lands is one order for all instants. So two snapshots never
+disagree about the order of two writers, and no writer needs a special rule, for
+example for a change of a directory.
+
+After the instant, the reads do not wait for a pending holder: it can only commit
+after the instant.
+
+### Wound-wait decides between a snapshot and a writer
+
+Both rules can wait, so a writer of two marked leaves can wait for the snapshot while
+the snapshot waits for the writer. Wound-wait prevents this, as it does for locks:
+
+- The snapshot wounds a writer that it finds if the snapshot has priority, and else
+  waits for it.
+- A writer that has priority over the snapshot wounds the instant identity instead of
+  waiting. If the wound loses to the commit of the instant, the writer is after the
+  instant.
+
+If both have equal priority, the snapshot goes first. A commit waits for the pending
+snapshots before it takes a permit of a backup participant, so it does not hold up a
+backup during that wait.
+
+**A snapshot has a head start of one pending timeout.** Its priority is the start of
+the transaction that needs it, or of the renewal, minus the pending timeout of its
+instance. A wounded snapshot starts again with the same priority.
+
+Without the head start, snapshots fail when they are most necessary. If the writers of
+a leaf wait in a queue, almost all of them are older than the snapshot, and each one
+wounds it. With it, a writer that loses again and again gets priority over all new
+snapshots after one pending timeout, because it keeps its own priority. So snapshots
+can hold back a writer for about as long as a stopped instance can.
+
+**The mark contains the priority.** Instances can have different pending timeouts. If
+the writer computed the priority, it and the snapshot could both wait. The identities
+of the snapshot keep their real start, because GC uses it to find old transactions.
 
 ### The record of a collection orders its drop
 
 A drop locks the record of the parent collection, which a snapshot does not
 always mark. But a drop also puts its topology freeze on the record of the
-collection that it drops, before its intents. For a snapshot, this freeze counts as
-a lock. A drop that freezes the record before the mark ends before the instant. A
-later drop sees the mark, and reads the instant identity after its last intent, so
-its record says that it is after the instant.
+collection that it drops, before its intents, and a snapshot marks that record. So
+the snapshot finds a drop that is in progress, and a later drop finds the mark.
 
 A snapshot that finds a drop intent on a leaf reads the record of the drop. If the
-drop is after the instant, the snapshot ignores the intent. If it committed before
-the instant, the collection does not exist in the snapshot. The mark on the record
-also stops the deletion of the leaves until the reads end.
-
-### A change of a directory ends a pending snapshot
-
-A read-only transaction does not wait for a pending create or drop of a collection
-(ADR-120, ADR-127). So a transaction T that changes a directory can get a new
-predecessor after it read the instant identity:
-
-1. T sees the mark of a snapshot on a leaf, and finds the instant identity pending.
-2. The instant commits. Then W commits a change of another marked object.
-3. A read-only transaction sees the change of W, and not the one of T.
-4. T commits.
-
-T follows W, but only T is before the instant. The read-only transaction cannot see
-this, because the directory of T need not have a mark.
-
-So a locked commit that changes a directory wounds the copy identity of each
-snapshot whose instant identity it finds pending. The snapshot then ends, and the
-transaction that needs it takes a new one. A wait for the instant could close a
-cycle, because the snapshot can wait for the same commit. Creates and drops of
-collections are rare, so they seldom end a snapshot.
+drop committed before the instant, the collection does not exist in the snapshot. If
+the drop is pending or after the instant, the snapshot ignores the intent. The mark on
+the record also stops the deletion of the leaves until the reads end.
 
 A collection that is created after the mark does not get the mark of a snapshot,
 because the snapshot shows only the objects that it marked.
@@ -142,7 +164,7 @@ snapshots. Each instant is independent of the others:
 - A direct commit lands on a marked object only if its instance knows for each
   mark that the instant committed or the copy ended, or has a permit for it.
   Snapshots accept no participants, so before the instant of a snapshot the
-  commit is a locked commit.
+  commit is a locked commit, and it waits or wounds as above.
 
 ### Snapshots are not in the backup registry
 
@@ -159,11 +181,12 @@ snapshot means that the snapshot ended.
   bodies of other snapshots that ended: a stopped instance or a late create can
   leave some, and snapshots repeat more often than backups. Every cleanup of instant
   bodies skips the bodies of a snapshot whose copy identity is pending.
-- GC does not keep the records with values for a snapshot. After the instant, a
-  holder in a body has a final status or gets one, and only GC removes its record. If
-  the record is missing, or another instance replaced it with a wound because it was
-  missing, its value is not known. The transaction then does not use the snapshot,
-  and takes a new one. It never reads such a holder as a writer that did not commit.
+- GC does not keep the records with values for a snapshot. So the record of any
+  transaction that a body names can be missing: a holder, the writer of a value
+  outside the leaf, or the holder of a drop intent. If it is missing, or another
+  instance replaced it with a wound because it was missing, its result is not known.
+  The transaction then does not use the snapshot, and takes a new one. It never reads
+  such a transaction as one that did not commit.
 
 ### All views of an instance share its snapshots
 
@@ -173,12 +196,15 @@ start. The transaction that took a snapshot can always use it, because the
 instant is after the start of the call.
 
 When a call uses a snapshot, the floor moves to the end of the reads of the
-snapshot, because a writer before the instant can commit until then. Later calls of
-the view can use the same snapshot again while each call in between used it too.
-After a call of the view returned from a cut point or from another snapshot, the
-view cannot go back to the old one: that call can have seen a writer that the old
-snapshot does not have. The floor alone does not show this, because a cut point
-exactly at the floor does not move it. Clones of a view share this rule, as they
+snapshot, so later cut points of the view are after the instant.
+
+A view can use the same snapshot for many calls, but it cannot go back to it. A call
+at a cut point or on another snapshot can see a writer that the old snapshot does not
+have, and the floor alone does not show this, because a cut point exactly at the floor
+does not move it. So each call records its point in the view before it returns. As
+soon as a call records another point, no call that starts later uses the old snapshot.
+A call that already runs on it can end, because the two calls overlap, and it does
+not make the old snapshot usable again. Clones of a view share this record, as they
 share the floor.
 
 ### The instance renews a snapshot in use
@@ -205,17 +231,29 @@ time, and merges could wait forever.
   than the retries that it replaces.
 - Each renewal under writes costs at least one CAS for each leaf and each
   collection record, besides the records of its identities.
-- The marks of a snapshot last until its reads end. Direct commits on marked
-  leaves are locked commits until the instant, and merges and drops of marked
-  objects wait until the end.
+- Commits on marked leaves pause until the instant. The pause depends on the time to
+  mark the leaves of one query, and on the older writers that the snapshot finds. In
+  the measurements, the writers of ten busy leaves paused for less than half a second at
+  the median.
+- A snapshot can wound a writer, which then replays its body.
+- If an instance stops between its marks and its instant, younger writers of these
+  leaves wait until the lease of the instant identity expires, as they do for a stopped
+  holder of a lock. Older writers wound the identity at once.
+- If writers wait in a queue for longer than the pending timeout, they wound the
+  snapshots, and stale reads are slow again. A shorter pending timeout makes this more
+  likely. The clock skew between instances changes the head start, as it changes each
+  priority. It changes only the speed.
+- The marks of a snapshot last until its reads end. Until then, merges of marked leaves
+  wait, and so does the deletion of the objects of a dropped collection. The drop itself
+  waits only for the instant.
 - Each instance marks the leaves for itself. If more than four instances
   snapshot a leaf at the same time, the others use read locks.
 - Strong read-only transactions do not change. Each one needs an instant after
   its start, so it cannot share a snapshot, and a mark must win the same CAS as a
   read lock.
 
-`spec/tla/SnapshotInstant.tla` checks the wait, the order of the locks and the
-side, several instants, a snapshot during a backup, and an expired snapshot.
+`spec/tla/SnapshotInstant.tla` checks both waits, that wound-wait prevents a
+deadlock, several instants, a snapshot during a backup, and an expired snapshot.
 [`formal-model.md`](../guides/formal-model.md#model-of-a-snapshot) lists what it
 does not check.
 
@@ -227,8 +265,23 @@ does not check.
 - **Mark only the leaves that made the validation fail, and check the others
   with their intervals.** A writer that touches only unmarked leaves has no side
   of the instant, so two of these leaves can disagree about it.
-- **Mark every leaf, as a backup does.** It needs no wait for writers, but the
-  cost grows with the database and not with the query.
+- **Mark every leaf, as a backup does.** The cost grows with the database and not with
+  the query.
+- **Always wound the writers.** The reads were about as fast as with the head start, but
+  nothing limits how often a slow writer loses.
+- **Wound-wait without a head start.** Under heavy contention, one read needed 30
+  attempts, and the worst reads were as slow as with read locks.
+- **Backup participants (ADR-132) for snapshots.** They wound no writer. But each snapshot
+  then changes a shared list and waits for the other instances, and a commit needs a
+  permit for each pending snapshot. Reads were slower.
+- **A head start from the staleness bound, or a new setting.** The first read of a view
+  has no time to try again, for any bound. So a smaller head start for a larger bound would
+  make a view with more freedom slower. A setting needs a value that the developer cannot
+  know.
+- **A head start from the time when a reader starts to wait.** A renewal would then have
+  less priority while the old snapshot is still valid. It can come later without a change
+  of the writers, because they read the priority from the mark. Its effect on the writers
+  is not measured.
 - **Keep the copy identity pending until the bound expires.** The snapshot needs
   no memory, but leaves of a view in use then always have a mark, so merges can
   wait forever, and GC must keep more records.

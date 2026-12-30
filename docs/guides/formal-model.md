@@ -493,7 +493,9 @@ has no read-only transaction that locks its reads, which has no backup side.
 proposal. No code follows this model yet, so `spec/tla/coverage.txt` does not
 list it. Two or three transactions run on three leaves while a snapshot marks
 two of them. The `Same`, `Shifted`, and `Backup` configs add a second snapshot of
-the same leaves, a snapshot that shares one leaf, or a backup. A write lock in the
+the same leaves, a snapshot that shares one leaf, or a backup. The `Ranked` configs give
+each transaction and each snapshot a priority, in every order. In the other configs,
+each side can wound or wait, so their result does not depend on the priority. A write lock in the
 model stands for each lock that changes state, for example a create lock or the
 topology freeze of a drop.
 
@@ -503,35 +505,39 @@ topology freeze of a drop.
 | `InstantIsPrefix` | No writer that a snapshot shows follows a writer that it does not show, also through transactions on leaves without a mark. |
 | `SnapshotMatchesInstant` | A snapshot that is used has the last value of each key before its instant. |
 | `SnapshotIsFresh` | A snapshot has each writer of its leaves that committed before the commit of its instant. |
+| `SideIsLanding` | A snapshot has only writers whose commit landed before the commit of its instant. |
+| `SnapshotsAgree` | Of two snapshots of the same leaves, one has all the writers that the other one has. |
 | `LaterInstantHasMore` | A snapshot whose instant commits after the reads of another one has each writer of the shared leaves that the other one has. |
+| `NoDeadlock` | The waits between the snapshots and the writers always end, without the expiry of a lease. |
 
 | Mutant | Rule that it turns off | Expected violation |
 | --- | --- | --- |
 | `MutantSnapshotInstantNoWait` | A snapshot waits for the writers that held a lock when its marks landed. | `InstantIsPrefix` |
-| `MutantSnapshotInstantEarlySide` | A locked writer, for example a drop, reads its side after its last lock. | `InstantIsPrefix` |
-| `MutantSnapshotInstantDirectory` | A writer of a directory ends each snapshot whose instant it finds pending. | `InstantIsPrefix` |
+| `MutantSnapshotInstantNoInstantWait` | A writer that saw the mark of a pending snapshot waits for its instant. | `InstantIsPrefix` |
+| `MutantSnapshotInstantDisagree` | The same rule, with two snapshots. | `SnapshotsAgree` |
+| `MutantSnapshotInstantOlderWaits` | A writer that has priority over a pending snapshot wounds it. | `NoDeadlock` |
 | `MutantSnapshotInstantOneSide` | A locked writer keeps its side of each instant. | `SnapshotMatchesInstant` |
 | `MutantSnapshotInstantOneBody` | A change keeps the instant body for each instant. | `SnapshotMatchesInstant` |
 | `MutantSnapshotInstantReadExpired` | A snapshot is used only if its copy identity was pending after its reads. | `SnapshotMatchesInstant` |
 
 The `ReachSnapshotInstant*` configs show that the base configs reach a writer that
-the snapshot waited for, a writer after two instants, a leaf with two instant
-bodies, and a snapshot after another one that has a writer.
-
-The model is not correct yet: its read-only transaction waits for each pending
-writer of a key, and the code does not. No invariant compares two snapshots that
-overlap. ADR-133 lists both problems.
+the snapshot waited for, a writer after two instants, a writer between two instants, a
+leaf with two instant bodies, a snapshot after another one that has a writer, and a
+writer that commits after it wounded a snapshot.
 
 The model does not check these parts:
 
 - The path of an instant body and the backup participants, which
   `BackupInstant.tla` checks. Here, a CAS keeps the body in one step, and each
-  direct commit before an instant becomes a locked commit.
+  direct commit before an instant becomes a locked commit. A locked commit has a permit
+  of a backup from the time when it finds the pending instant.
 - The calls of a view: the floor, the cut points between two snapshots, the
   bound, and the renewal.
 - Splits, GC of records, the deletion of a dropped collection, and the cache of
   snapshots.
-- An expired copy identity together with a second instant.
+- An expired identity together with a second instant.
+- A new snapshot after a wounded one, the head start, and starvation. The `Ranked`
+  configs have only locked writers.
 
 ## Drift check
 

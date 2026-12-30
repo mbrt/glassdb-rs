@@ -24,8 +24,8 @@ another database instance. A stale view had a bound of 5 s. Each run took 20 s. 
 cases with 200 writes/s ran 11 times, and the others 1 to 4 times.
 
 The prototype covered point reads only. It did not wait for the writers that held a
-lock when a mark landed, which ADR-133 needs. So its latencies are a lower limit for
-the design. It ran on a commit before the split of the backup code into modules.
+lock when a mark landed, and writers did not wait for the instant. ADR-133 needs both, so
+see the second prototype below. It ran on a commit before the split of the backup code into modules.
 Later runs of the read locks on `6b1e4ab` gave the same picture. The prototype did
 not run there.
 
@@ -54,10 +54,58 @@ Median commits of the writers for each second:
 - A renewal of ten leaves took about 14 to 24 writes.
 - The target of 1 s for the first read is not met.
 
+### Second prototype: who waits, and who is wounded
+
+The second prototype ran on 2026-12-30 on `35b05b9`, with the same setup. It had both
+waits of ADR-133. One stale view was kept for the whole run, without a renewal. The
+transfers read and write two of the 10 keys, and no snapshot had a wrong total. Each case
+ran 2 to 8 times.
+
+If all writers wait for a pending snapshot and the snapshot waits for all writers, each
+run with transfers stopped in a deadlock. The other rules did not:
+
+- **Always wound:** the snapshot wounds each writer that its marks find.
+- **Priority:** wound-wait in both directions, with the start of the reading transaction.
+- **Head start:** the same, but the snapshot counts as 5 s or 15 s older.
+- **Participants:** the rule of backups (ADR-132, ADR-134).
+
+Worst read of a run, in seconds. 50 transfers/s and 200 writes/s are more than the keys
+can take, so the writers wait in a queue:
+
+| Rule | 20 transfers/s | 50 transfers/s | 100 writes/s | 200 writes/s |
+| --- | --: | --: | --: | --: |
+| Read locks | 8.0 to 9.1 | 31, and one run without an end in 75 s | 0.7 to 1.5 | 22 to 25 |
+| Always wound | 1.7 to 1.9 | 1.3 to 1.9 | 0.8 to 1.0 | 1.2 to 1.3 |
+| Priority | 2.2 to 2.9 | 21 to 33 | 0.9 to 1.1 | 4.2 to 12 |
+| Head start of 5 s | 1.0 to 1.7 | 13 to 16 | 0.9 to 1.2 | 4.0 to 5.2 |
+| Head start of 15 s | 1.1 to 1.9 | 1.3 to 3.2 | 1.2 to 1.3 | 1.0 to 2.0 |
+| Participants | 2.1 to 3.2 | 2.4 to 3.5 | 1.1 to 1.7 | 1.4 to 2.4 |
+
+99th percentile of the writers, in seconds:
+
+| Rule | 20 transfers/s | 50 transfers/s | 100 writes/s | 200 writes/s |
+| --- | --: | --: | --: | --: |
+| No reader | 1.6 to 2.1 | 12 to 14 | 0.05 | 0.05 to 9.0 |
+| Read locks | 4.9 to 5.0 | 26 | 0.8 to 1.5 | 15 to 22 |
+| Always wound | 2.5 to 2.9 | 13 to 14 | 0.6 to 0.8 | 9.2 to 10 |
+| Priority | 2.3 to 3.0 | 20 to 33 | 0.5 to 1.0 | 9.1 to 12 |
+| Head start of 5 s | 2.2 to 3.3 | 17 to 21 | 0.6 to 1.0 | 9.7 to 12 |
+| Head start of 15 s | 2.0 to 3.1 | 13 to 15 | 1.0 to 1.2 | 9.2 to 10 |
+| Participants | 1.6 to 5.9 | 13 to 15 | 0.3 to 0.5 | 8.8 to 9.5 |
+
+- With the head start of 15 s, the time from the first mark to the instant was 0.2 to
+  0.4 s at the median, and 1.2 s at worst.
+- With the priority alone, writers in a queue are older than almost each snapshot. One read
+  needed 30 attempts.
+- No writer wounded a snapshot with the head start of 15 s. The longest queue without a
+  reader was 14.5 s, so a longer queue would make the reads slow again.
+- With 200 writes/s over 300 keys, no read needed a snapshot.
+
 ### Not measured
 
-Scans, collection listings, two instances with snapshots of the same leaves, splits
-after the instant, crashes, and GC.
+Scans, collection listings, two instances with snapshots of the same leaves, more than
+one writer instance, a renewal with the final rule, splits after the instant, crashes,
+and GC.
 
 ## 2026-12-24: the first passes on hot leaves need a limit
 
