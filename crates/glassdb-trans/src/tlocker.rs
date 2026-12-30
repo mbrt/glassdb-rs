@@ -1179,9 +1179,12 @@ pub(crate) enum LockOutcome {
     /// owner-level renewal before sorted serial acquisition.
     Conflict,
     /// A stage that adds leaf entries does not fit the leaf now. The caller
-    /// retains other leaf holds, backs off without serial escalation, and
-    /// retries after the background split has had an opportunity to run.
-    LeafFull,
+    /// releases its locks and backs off without serial escalation, so that the
+    /// background split can run, and then retries (ADR-135).
+    LeafFull {
+        /// This acquisition can have locked other leaves.
+        others_locked: bool,
+    },
     /// A lock CAS can still land, because the round ended before a later CAS
     /// fenced it. The owner operation must stay unresolved, so that the
     /// identity is pinned and GC keeps its record (ADR-105).
@@ -1192,7 +1195,10 @@ pub(crate) enum LockOutcome {
 enum LeafSetOutcome {
     Locked(BTreeMap<ObjectPath, LeafHoldProof>),
     Conflict,
-    LeafFull,
+    LeafFull {
+        /// This acquisition can have locked other leaves.
+        others_locked: bool,
+    },
     InDoubt,
 }
 
@@ -1369,7 +1375,9 @@ impl KeyLocker {
         {
             LeafSetOutcome::Locked(proofs) => proofs,
             LeafSetOutcome::Conflict => return Ok(LockOutcome::Conflict),
-            LeafSetOutcome::LeafFull => return Ok(LockOutcome::LeafFull),
+            LeafSetOutcome::LeafFull { others_locked } => {
+                return Ok(LockOutcome::LeafFull { others_locked });
+            }
             LeafSetOutcome::InDoubt => return Ok(LockOutcome::InDoubt),
         };
         if !scans_locked(&self.router, accesses, &groups, scan_requirement).await? {
@@ -1609,7 +1617,11 @@ impl KeyLocker {
                         proofs.insert(group.path.clone(), proof);
                     }
                     LeafOutcome::Conflict => return Ok(LeafSetOutcome::Conflict),
-                    LeafOutcome::LeafFull => return Ok(LeafSetOutcome::LeafFull),
+                    LeafOutcome::LeafFull => {
+                        return Ok(LeafSetOutcome::LeafFull {
+                            others_locked: !proofs.is_empty(),
+                        });
+                    }
                     LeafOutcome::InDoubt => return Ok(LeafSetOutcome::InDoubt),
                 }
             }
@@ -1627,13 +1639,18 @@ impl KeyLocker {
             {
                 return Ok(LeafSetOutcome::InDoubt);
             }
+            let others_locked = outcomes
+                .iter()
+                .any(|outcome| !matches!(outcome, Ok(LeafOutcome::LeafFull)));
             for (group, outcome) in groups.values().zip(outcomes) {
                 match outcome? {
                     LeafOutcome::Locked(proof) => {
                         proofs.insert(group.path.clone(), proof);
                     }
                     LeafOutcome::Conflict => return Ok(LeafSetOutcome::Conflict),
-                    LeafOutcome::LeafFull => return Ok(LeafSetOutcome::LeafFull),
+                    LeafOutcome::LeafFull => {
+                        return Ok(LeafSetOutcome::LeafFull { others_locked });
+                    }
                     LeafOutcome::InDoubt => unreachable!("checked before"),
                 }
             }

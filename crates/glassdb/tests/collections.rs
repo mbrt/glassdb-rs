@@ -1153,3 +1153,68 @@ async fn a_drop_between_the_open_and_the_commit_replays_the_body() {
         peer.shutdown().await;
     }
 }
+
+// ADR-135: a transaction lists the children of a collection and writes one of
+// its keys. A younger drop of the same database instance freezes the topology
+// of the collection, and waits for the older transaction on the leaf. The
+// validation of the older transaction finds the freeze, and must not wait for
+// the drop.
+#[tokio::test(start_paused = true)]
+async fn locked_validation_does_not_wait_for_a_younger_drop() {
+    let backend = HookBackend::new(Arc::new(MemoryBackend::new()));
+    let db = Database::open("example", backend.clone()).await.unwrap();
+    let child = db.create_collection("child").await.unwrap();
+    child.write(b"k", b"0").await.unwrap();
+    // The write-back of the setup ends, so that the hook sees only the CASes
+    // below.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Holds the reply of the first lock CAS on the leaf until the drop froze
+    // the topology. The writer locks the directory of the child first, and the
+    // drop locks both directories before it freezes.
+    let locked = Arc::new(AtomicBool::new(false));
+    let record_writes = Arc::new(AtomicUsize::new(0));
+    backend.set_after({
+        let (locked, record_writes) = (locked.clone(), record_writes.clone());
+        move |op, outcome| {
+            let mut hold = false;
+            if let BackendOp::WriteIf { path, .. } = op
+                && outcome.is_success()
+            {
+                if path.ends_with("/_i") {
+                    record_writes.fetch_add(1, Ordering::SeqCst);
+                }
+                hold = path.ends_with("/_r") && !locked.swap(true, Ordering::SeqCst);
+            }
+            let record_writes = record_writes.clone();
+            let future: HookFuture = Box::pin(async move {
+                while hold && record_writes.load(Ordering::SeqCst) < 4 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(())
+            });
+            future
+        }
+    });
+
+    let write = db.tx(|tx| {
+        let child = child.clone();
+        async move {
+            tx.iter_collections(&child).await?;
+            tx.write(&child, b"k", b"1")
+        }
+    });
+    let drop = async {
+        while !locked.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        child.drop_collection().await
+    };
+    let (written, dropped) =
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(write, drop) })
+            .await
+            .expect("the writer and the drop waited for each other");
+
+    written.unwrap();
+    dropped.unwrap();
+}

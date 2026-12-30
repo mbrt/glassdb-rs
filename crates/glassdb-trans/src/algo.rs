@@ -404,7 +404,7 @@ impl Algo {
             .await?
         {
             Acquired::Locked(held) => held,
-            Acquired::RenewForSerial { pending_writes } => {
+            Acquired::Renew { pending_writes } => {
                 return Ok(PassOutcome::Renew { pending_writes });
             }
         };
@@ -484,7 +484,7 @@ impl Algo {
             .await?
         {
             Acquired::Locked(held) => held,
-            Acquired::RenewForSerial { pending_writes } => {
+            Acquired::Renew { pending_writes } => {
                 return Ok(PassOutcome::Renew { pending_writes });
             }
         };

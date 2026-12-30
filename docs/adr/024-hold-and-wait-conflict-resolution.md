@@ -34,6 +34,9 @@ the number of renewals does not lead to serial acquisition.
 Refined by [ADR-127](127-how-a-pending-drop-conflicts-with-other-transactions.md):
 a drop wounds a node holder of equal priority instead of waiting for it.
 
+Refined by [ADR-135](135-a-lock-holder-waits-only-by-priority.md):
+a transaction releases its locks before it waits for the split of a full leaf.
+
 It **supersedes the MVP-only deviations** of
 [ADR-020](020-commit-write-back-protocol.md) (§ "MVP realisation" and § "MVP vs.
 the v1 hold-and-wait model") and [ADR-021](021-wound-wait-leases-shard.md) (the

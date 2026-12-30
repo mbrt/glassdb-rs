@@ -483,8 +483,10 @@ does not apply to such a leaf
 ([ADR-124](adr/124-a-leaf-with-large-keys-keeps-room-for-creates.md)).
 
 A stage that adds no entries is admitted up to the hard cap. A rejected lock
-request of either kind gets `LeafFull`. The transaction keeps the holds that landed on
-other leaves and retries, so the restructurer can make room. It retries when its
+request of either kind gets `LeafFull`. The split of the leaf can wait for a lock
+of the transaction, or for a peer that waits for one. So a transaction that can
+hold locks first renews its identity, which releases them
+([ADR-135](adr/135-a-lock-holder-waits-only-by-priority.md)). It retries when its
 backoff ends, or at once when a split lands in its database instance, so that it
 uses the new leaves before a merge can join them again. The first capacity
 result starts one bounded wait. Leaf revisions, reroutes, and other full leaves
@@ -695,7 +697,7 @@ dispatch is equal to a crash.
 **Locked replay** keeps the key locks, membership locks, and directory locks of
 the transaction. Other transactions cannot write those keys, so sustained writes
 cannot cause body replays without limit. A replay that needs a directory lock
-that its identity does not hold renews the identity
+that its identity does not hold, or the split of a full leaf, renews the identity
 ([ADR-090](adr/090-directory-holds-last-for-the-identity.md)).
 
 ### Transaction interruption
@@ -727,7 +729,7 @@ When a lock request conflicts with a holder
   held object again after each step, because the holder can leave the object
   before the requester learns its final status.
 
-For key locks, an older transaction never waits for a younger one, so no wait
+An older transaction never waits for a lock of a younger one, so no wait
 cycle can form. A wounded transaction renews its identity and replays its body. The new
 identity keeps the original priority, so the transaction does not starve.
 
@@ -740,11 +742,11 @@ wounds, which serial acquisition does not prevent
 A drop fences nodes with no such order, so it wounds a holder of equal priority
 instead (see "Drops").
 
-Directory locks have no deadlock timeout, and a wait for a directory write
-holder does not wound it. Only the order of acquisition prevents a cycle: an
-identity takes all its directory locks, in address order, before its key locks,
-and a transaction that holds a key lock never waits for a directory lock
-holder. A directory load of a transaction body does not wait for a pending
+Directory locks and topology freezes follow the same rule, also in validation
+under locks ([ADR-135](adr/135-a-lock-holder-waits-only-by-priority.md)).
+Directory locks have no deadlock timeout. Between equal priorities, the order of
+acquisition prevents a cycle: an identity takes all its directory locks, in
+address order, before its key locks. A directory load of a transaction body does not wait for a pending
 holder, as a key read does not
 ([ADR-090](adr/090-directory-holds-last-for-the-identity.md)).
 

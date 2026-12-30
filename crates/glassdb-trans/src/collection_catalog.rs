@@ -85,12 +85,16 @@ impl CollectionCatalog {
         node_size_policy: &NodeSizePolicy,
     ) -> Result<bool, TransError> {
         // Without locks, the reads can serialize before a pending writer or a
-        // pending drop of the directory (ADR-120). Under locks, the foreign
-        // holders that validation can find have a final status (ADR-090).
+        // pending drop of the directory (ADR-120). Under locks, validation can
+        // still find the topology freeze of a pending drop, which can wait for
+        // a lock of this transaction. So the wait follows the priority
+        // (ADR-135).
         let requirement = Requirement::after(barrier);
-        let pending = match id {
-            None => RecordHolders::SkipIfPendingAt(requirement),
-            Some(_) => RecordHolders::Wait,
+        let wait = self.state.holder_wait();
+        let requester = id.map(|id| self.state.holder_wait().of(id));
+        let pending = match &requester {
+            None => RecordHolders::SkipIfPendingAt(requirement, &wait),
+            Some(requester) => RecordHolders::WoundWait(requester),
         };
         let mut records = BTreeMap::<CollectionAddress, CollectionRecord>::new();
         let mut dropped = BTreeSet::new();
