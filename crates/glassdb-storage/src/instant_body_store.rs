@@ -1,7 +1,8 @@
-//! Typed persistence for the instant bodies of backups (ADR-126).
+//! Typed persistence for the instant bodies of backups and snapshots
+//! (ADR-126, ADR-133).
 //!
-//! An instant body is the state of a marked object at a backup instant. The
-//! first change of the object after the instant creates it, before the CAS
+//! An instant body is the state of a marked object at an instant. The first
+//! change of the object after the instant creates it, before the CAS
 //! that names its sequence number in the mark. Its path names the instant,
 //! the object, and that sequence number, so a body never changes after its
 //! create.
@@ -18,7 +19,7 @@ use crate::timeline::Requirement;
 
 const INSTANT_LIST_PAGE_SIZE: usize = 1000;
 
-/// The state of one object at a backup instant.
+/// The state of one object at an instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstantBody {
     /// The state of a leaf.

@@ -42,6 +42,11 @@ impl DirectoryLocks {
         Self { locks }
     }
 
+    /// Returns the collections whose directory these locks lock.
+    pub(crate) fn collections(&self) -> impl Iterator<Item = &CollectionAddress> {
+        self.locks.keys()
+    }
+
     // Fixture: read locks on `parents`, for tests that lock directories.
     #[cfg(test)]
     pub(crate) fn reads(parents: impl IntoIterator<Item = CollectionAddress>) -> Self {
@@ -180,16 +185,18 @@ impl CollectionLocker {
         Ok(())
     }
 
-    /// Returns the marks of the records of `locks`, as this instance knows them
-    /// after it took the locks (ADR-126).
+    /// Returns the marks of the records of `collections`, as this instance
+    /// knows them after it locked the directory or froze the topology of each
+    /// one (ADR-126, ADR-133).
     pub(crate) async fn marks(
         &self,
-        locks: &DirectoryLocks,
+        collections: impl IntoIterator<Item = &CollectionAddress>,
     ) -> Result<BTreeMap<CollectionAddress, Vec<MarkIds>>, TransError> {
         let mut marks = BTreeMap::new();
-        for collection in locks.locks.keys() {
-            // Proof: shared local knowledge (same cache). The lock CAS went
-            // through this cache, so the record is from that CAS or later.
+        for collection in collections {
+            // Proof: shared local knowledge (same cache). The CAS of the lock
+            // or the freeze went through this cache, so the record is from
+            // that CAS or later.
             let (record, _) = self
                 .records
                 .load_record(collection, Requirement::ANY)

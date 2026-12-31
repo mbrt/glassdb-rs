@@ -106,7 +106,8 @@ pub struct GcReport {
     /// Checks that failed, with a failed deletion of instant bodies. A later
     /// full GC or background GC can repeat them.
     pub failed: u64,
-    /// Instant bodies of ended backups that the full GC deleted (ADR-126).
+    /// Instant bodies of ended backups and snapshots that the full GC deleted
+    /// (ADR-126, ADR-133).
     pub instant_bodies: u64,
 }
 
@@ -386,7 +387,7 @@ impl Gc {
 
     /// Runs one full GC: checks every transaction record that one listing
     /// finds, with at most `parallelism` checks at the same time. It also
-    /// deletes the instant bodies that a stopped backup left.
+    /// deletes the instant bodies that a stopped backup or snapshot left.
     pub(crate) async fn collect(&self, parallelism: NonZeroUsize) -> Result<GcReport, TransError> {
         let full_gc = Self {
             reclaimer: self
@@ -395,7 +396,7 @@ impl Gc {
             ..self.clone()
         };
         let mut report = full_gc.collect_inner(parallelism).await?;
-        match self.cleanup.delete_all().await {
+        match self.cleanup.delete_ended().await {
             Ok(deleted) => report.instant_bodies = deleted as u64,
             Err(error) => {
                 tracing::debug!(target: "glassdb::gc", %error, "deleting instant bodies failed");

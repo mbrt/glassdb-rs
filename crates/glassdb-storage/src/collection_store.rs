@@ -165,7 +165,8 @@ impl CollectionRecord {
         true
     }
 
-    /// Returns the marks of instants on this record (ADR-126).
+    /// Returns the marks of backups and snapshots on this record (ADR-126,
+    /// ADR-133).
     pub fn marks(&self) -> &InstantMarks {
         &self.marks
     }

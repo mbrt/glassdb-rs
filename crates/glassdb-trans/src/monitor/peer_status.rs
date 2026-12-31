@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glassdb_concurr::RetrySchedule;
 use glassdb_concurr::rt::{self, WallClock, WallTime};
 use glassdb_data::TxId;
-use glassdb_storage::transaction::{TxRecord, TxRecordState, TxRecordStore, TxStatus};
+use glassdb_storage::transaction::{
+    TxCommitStatus, TxRecord, TxRecordState, TxRecordStore, TxStatus,
+};
 use glassdb_storage::{Observation, Requirement};
 
 use super::local_txs::{LocalTxs, RemoteLivenessDecision};
@@ -72,6 +74,27 @@ impl PeerStatus {
         }
         let status = self.tx_records.commit_status_at(tid, requirement).await?;
         self.resolve_remote_tx_status(tid, status).await
+    }
+
+    /// See [`super::Monitor::recorded_status`].
+    pub(super) async fn resolve_recorded_status(
+        &self,
+        tid: &TxId,
+    ) -> Result<Option<TxCommitStatus>, TransError> {
+        if let Some(evidence) = self.local.owned(tid, |tx| tx.status_evidence()).flatten() {
+            return Ok(Some(evidence.status()));
+        }
+        if let Some(status) = self.local.statuses.get(tid) {
+            return Ok(Some(status));
+        }
+        let requirement = self.local.statuses.current_requirement();
+        let status = self.tx_records.commit_status_at(tid, requirement).await?;
+        if status.observation.is_absent() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.resolve_remote_tx_status(tid, status).await?.status(),
+        ))
     }
 
     pub(super) async fn fetch_remote_tx_status(

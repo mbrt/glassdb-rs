@@ -36,9 +36,9 @@ enum LeafMarked {
     /// mark out.
     Wait(TxId),
     /// The mark did not land, and the leaf can still take it: the leaf has a
-    /// merge reservation, the mark of another backup that the caller did not
-    /// read as ended, or no room, or the CAS round used all of its attempts.
-    /// The caller reads that mark, or tries again later.
+    /// merge reservation, too many marks that the caller did not read as ended,
+    /// or no room, or the CAS round used all of its attempts. The caller reads
+    /// those marks, or tries again later.
     Blocked,
     /// The leaf is no longer a leaf, or the CAS can still land. The caller
     /// loads the node again.
@@ -65,8 +65,6 @@ impl MemberPolicy for MarkLeaf {
         for ended in &self.ended {
             marks.remove(ended);
         }
-        // Only one copy runs at a time, so the copy of an old mark ended
-        // unless another backup runs. The caller reads its status.
         if !marks.install(InstantMark::new(self.ids)) {
             return Ok(Step::Skip {
                 outcome: MemberOutcome::Conflict,
@@ -335,6 +333,7 @@ mod tests {
             collection: CollectionAddress::root("db"),
         };
         let ids = MarkIds {
+            kind: glassdb_storage::MarkKind::Backup,
             instant: TxId::from_bytes([1; 16]),
             copy: TxId::from_bytes([2; 16]),
         };

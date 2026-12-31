@@ -162,7 +162,7 @@ struct HeldLockGroup {
 /// write-back.
 pub(crate) struct LockedTx {
     groups: BTreeMap<ObjectPath, HeldLockGroup>,
-    /// The sides of the commit, once the owner took them (ADR-126).
+    /// The sides of the commit, once the owner took them (ADR-126, ADR-133).
     side: KnownSide,
 }
 
@@ -276,7 +276,7 @@ impl LockedTx {
     }
 
     /// Returns the marks that the held leaves had when this transaction locked
-    /// them, or later (ADR-126).
+    /// them, or later (ADR-126, ADR-133).
     pub(crate) fn marks(&self) -> BTreeSet<MarkIds> {
         self.groups
             .values()

@@ -666,7 +666,11 @@ _Avoid_: Recovery scan (when referring to transaction-record GC)
 One of the fixed listing prefixes that partition the transaction records of one database by transaction identity.
 _Avoid_: Transaction shard
 
-## Backups
+## Backups and instants
+
+**Instant**:
+The commit of an instant identity. It splits the transactions into the ones before it and the ones after it.
+_Avoid_: Cut point (when referring to a backup or a snapshot)
 
 **Backup**:
 A copy of the logical state of one database at one instant, stored outside the database in its own format.
@@ -677,12 +681,12 @@ The instant whose state a backup holds.
 _Avoid_: Backup cut, snapshot time
 
 **Instant identity**:
-The transaction identity of a backup whose commit is the backup instant.
+The transaction identity of a backup or a snapshot whose commit is its instant.
 _Avoid_: Cut identity
 
 **Instant mark**:
-A mark of a backup on a leaf or a collection record. Each writer of a marked object takes a side of the instant, and each change of the object after the instant keeps its instant body.
-_Avoid_: Backup mark, backup fence
+A mark of a backup or a snapshot on a leaf or a collection record. Each writer of a marked object takes a side of the instant, and each change of the object after the instant keeps its instant body. A backup mark is the instant mark of a backup, and a snapshot mark is the one of a snapshot.
+_Avoid_: Backup fence
 
 **Side of an instant**:
 Whether a writer is ordered before or after the instant.
@@ -693,14 +697,14 @@ The transaction identity with which one database instance takes part in a backup
 _Avoid_: Backup member, topology participant (when referring to a backup)
 
 **Instant body**:
-The body of a marked object at the backup instant, which the first change of the object after the instant keeps as a separate object until the copy of the backup ends.
+The body of a marked object at the instant, which the first change of the object after the instant keeps as a separate object until the copy identity ends.
 _Avoid_: Pre-image, snapshot
 
 **Copy identity**:
-The transaction identity that keeps GC from deleting the transaction records that a backup still reads, until the backup ends.
+The transaction identity of a backup or a snapshot that stays pending while the objects are read at the instant, so that each writer keeps their instant bodies. The one of a backup also keeps GC from deleting the transaction records that the backup still reads.
 
 **Backup registry**:
-The stored object that lists the copy identities of the backups of one database whose marks can exist, and the backup participants of each one.
+The stored object that lists the copy identities of the backups of one database whose backup marks can exist, and the backup participants of each one.
 
 **Restore**:
 The load of a backup into a new database.

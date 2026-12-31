@@ -10,6 +10,10 @@
 //!
 //! Without an open participant, a direct commit takes the locked commit, and a
 //! locked commit waits for the participant or for the instant.
+//!
+//! A snapshot accepts no participant (ADR-133). So a commit never lands before
+//! the instant of a snapshot that it found pending: it waits for the instant,
+//! or wounds the instant identity if it has priority over the snapshot.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -20,10 +24,11 @@ use std::time::Duration;
 use futures::FutureExt;
 use glassdb_concurr::{Background, RetrySchedule, StopSignal, map_all_bounded, probe, rt};
 use glassdb_data::{ObjectPath, TxId};
-use glassdb_storage::{MarkIds, Requirement, StorageError, Timeline};
+use glassdb_storage::{MarkIds, MarkKind, Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
 use crate::error::TransError;
+use crate::holder_wait::Reclaim;
 use crate::instant::{MarkRules, MarkState};
 use crate::leaf_coord::LeafCoordinator;
 use crate::listed_backups::ListedBackups;
@@ -74,9 +79,9 @@ enum Part {
     Open(Arc<Permits>),
 }
 
-/// Where a locked commit is, relative to one backup instant.
+/// Where a locked commit is, relative to one instant.
 pub(crate) enum Admitted {
-    /// The backup ended, so the commit takes no side of it.
+    /// The backup or snapshot ended, so the commit takes no side of it.
     Unaffected,
     /// The commit is before the instant while it holds the permit.
     Before(CommitPermit),
@@ -235,12 +240,16 @@ impl BackupParticipants {
     /// backup closes its list of participants only after its last mark, so it
     /// never waits for the locks of the commit while the commit waits for the
     /// instant.
+    ///
+    /// A snapshot can wait for the locks of the commit, so the commit wounds
+    /// the instant identity of a snapshot that it has priority over (ADR-133).
     pub(crate) async fn admit_locked(
         &self,
         ids: &MarkIds,
         id: &TxId,
     ) -> Result<Admitted, TransError> {
         let inner = &self.inner;
+        let priority = inner.monitor.holder_wait().of(id);
         loop {
             let mut changed = pin!(inner.changed.notified());
             changed.as_mut().enable();
@@ -257,9 +266,16 @@ impl BackupParticipants {
                 MarkState::AfterInstant => return Ok(Admitted::After),
                 MarkState::Unknown => {}
             }
-            probe::count!("backup.commit_wait");
-            // The wait for the status also ends the wait if the backup stopped:
-            // it wounds the instant identity when its lease expires.
+            // If the wound loses to the instant, the next check finds the
+            // instant.
+            if ids.kind == MarkKind::Snapshot
+                && let Reclaim::Wounded = priority.wound(&ids.instant).await?
+            {
+                return Ok(Admitted::Unaffected);
+            }
+            probe::count!("instant.commit_wait");
+            // The wait for the status also ends the wait if the other side
+            // stopped: it wounds the instant identity when its lease expires.
             tokio::select! {
                 () = changed => {}
                 ended = inner.monitor.await_tx_final(&ids.instant) => drop(ended?),
@@ -308,7 +324,8 @@ impl BackupParticipants {
     /// `None` if the backup accepts no participant for the instant identity.
     async fn join(&self, ids: &MarkIds) -> Result<Option<OwnerOperation>, TransError> {
         let inner = &self.inner;
-        if inner.marks.refreshed(ids).await? != MarkState::Unknown
+        if ids.kind == MarkKind::Snapshot
+            || inner.marks.refreshed(ids).await? != MarkState::Unknown
             || !inner.backups.accepts_participants(ids).await?
         {
             return Ok(None);

@@ -375,7 +375,8 @@ impl Merger {
     }
 
     /// Reports whether `node` has a mark that can still have an effect. A merge
-    /// waits for the copy of that backup to end (ADR-126).
+    /// waits for the copy of that backup, or for the reads of that snapshot, to
+    /// end (ADR-126, ADR-133).
     async fn has_running_mark(&self, node: &Node) -> Result<bool, TransError> {
         self.marks.any_running(node.locks().marks()).await
     }

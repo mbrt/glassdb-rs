@@ -126,7 +126,7 @@ impl CollectionLifecycle {
         Ok(())
     }
 
-    /// Puts the mark `ids` on the record of the fresh collection
+    /// Puts the backup mark `ids` on the record of the fresh collection
     /// `collection` (ADR-126). Only its creator can see the collection, so no
     /// other writer changes the record.
     pub(crate) async fn mark_created(
@@ -159,7 +159,7 @@ impl CollectionLifecycle {
         match record {
             Converged::Written { .. } | Converged::Done(()) => Ok(()),
             _ => Err(TransError::other(
-                "a created collection has another mark or no record",
+                "a created collection has another backup mark or no record",
             )),
         }
     }
@@ -228,8 +228,8 @@ impl CollectionLifecycle {
 
     /// Reclaims the objects of dropped collections, as [`Self::reclaim`]
     /// does. Returns [`TransError::Retry`] while the record of one of them has
-    /// a mark that can still have an effect: the copy of that backup
-    /// can read the collection (ADR-126).
+    /// a mark that can still have an effect: the copy of that backup or the
+    /// reads of that snapshot can need the collection (ADR-126, ADR-133).
     pub(crate) async fn reclaim_dropped(
         &self,
         collections: &[CollectionAddress],

@@ -56,7 +56,9 @@ pub use disk_cache::{
 pub use error::StorageError;
 pub use inline::InlinePolicy;
 pub use instant_body_store::{InstantBody, InstantBodyPage, InstantBodyStore};
-pub use instant_mark::{InstantDirectory, InstantLeaf, InstantMark, InstantMarks, MarkIds};
+pub use instant_mark::{
+    InstantDirectory, InstantLeaf, InstantMark, InstantMarks, MarkIds, MarkKind,
+};
 pub use leaf::{CurrentState, LeafBody, LeafEntry};
 pub use lock::{ExclusiveGate, GroupLock, KeyLockState, LockType, SharedExclusiveLock};
 pub use node::{

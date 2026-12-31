@@ -38,6 +38,7 @@ mod renewal_tests;
 mod replay_tests;
 mod retirement_tests;
 mod scan_tests;
+mod snapshot_mark_tests;
 mod wound_tests;
 
 const TEST_DB: &str = "testp";

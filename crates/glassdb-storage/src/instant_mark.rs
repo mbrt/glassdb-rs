@@ -1,7 +1,8 @@
-//! The marks of instants on a leaf or a collection record (ADR-126).
+//! The marks of backups and snapshots on a leaf or a collection record
+//! (ADR-126, ADR-133).
 //!
-//! A mark names the instant identity and the copy identity of one backup. It
-//! has an effect only while the copy identity has no final status.
+//! A mark names the instant identity and the copy identity of one backup or
+//! snapshot. It has an effect only while the copy identity has no final status.
 //! The first change of a marked object after the instant keeps the instant
 //! body: the state of the object at the instant, in its own object. The mark
 //! names the sequence number of that body.
@@ -17,27 +18,38 @@ use crate::leaf::LeafBody;
 use crate::lock::SharedExclusiveLock;
 use crate::wire_id::{decode_id, decode_optional_id};
 
-/// The marks that one object can have at the same time.
-const MAX_MARKS: usize = 1;
+/// The snapshots that can mark one object at the same time (ADR-133).
+const MAX_SNAPSHOT_MARKS: usize = 4;
+
+/// What takes the instant of a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarkKind {
+    /// A backup of the database (ADR-126).
+    Backup,
+    /// A snapshot for the stale views of one database instance (ADR-133).
+    Snapshot,
+}
 
 /// The identities that a mark names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MarkIds {
+    /// What takes the instant.
+    pub kind: MarkKind,
     /// The identity whose commit is the instant.
     pub instant: TxId,
     /// The identity that stays pending while the state at the instant is read.
     pub copy: TxId,
 }
 
-/// The mark of an instant on one object.
+/// The mark of a backup or a snapshot on one object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstantMark {
     ids: MarkIds,
     instant_body: Option<u32>,
 }
 
-/// The marks of one object. Only backups take instants, and one backup runs at a
-/// time, so an object has at most one mark.
+/// The marks of one object: at most one of a backup, and a few of snapshots.
+/// Each one is independent of the others (ADR-133).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstantMarks(Vec<InstantMark>);
 
@@ -86,6 +98,7 @@ impl InstantMark {
             instant_identity: self.ids.instant.as_bytes().to_vec(),
             copy_identity: self.ids.copy.as_bytes().to_vec(),
             instant_body_sequence: self.instant_body,
+            snapshot: self.ids.kind == MarkKind::Snapshot,
         }
     }
 
@@ -103,8 +116,17 @@ impl InstantMark {
                 "instant mark has the same instant and copy identity",
             ));
         }
+        let kind = if raw.snapshot {
+            MarkKind::Snapshot
+        } else {
+            MarkKind::Backup
+        };
         Ok(Self {
-            ids: MarkIds { instant, copy },
+            ids: MarkIds {
+                kind,
+                instant,
+                copy,
+            },
             instant_body: raw.instant_body_sequence,
         })
     }
@@ -134,7 +156,15 @@ impl InstantMarks {
         if self.get(&mark.ids.instant).is_some() {
             return true;
         }
-        if self.0.len() >= MAX_MARKS {
+        let of_kind = self
+            .0
+            .iter()
+            .filter(|other| other.ids.kind == mark.ids.kind);
+        let room = match mark.ids.kind {
+            MarkKind::Backup => 1,
+            MarkKind::Snapshot => MAX_SNAPSHOT_MARKS,
+        };
+        if of_kind.count() >= room {
             return false;
         }
         self.0.push(mark);

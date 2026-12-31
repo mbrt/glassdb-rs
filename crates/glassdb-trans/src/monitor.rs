@@ -250,8 +250,8 @@ pub(crate) struct TxRecoveryManifest {
     pub(crate) locks: Vec<TxLock>,
     pub(crate) collection_changes: Vec<TxCollectionChange>,
     pub(crate) prepared_collections: Vec<CollectionAddress>,
-    /// The copy identity of the backup that the identity belongs to
-    /// (ADR-126).
+    /// The copy identity of the backup or snapshot that the identity belongs
+    /// to (ADR-126, ADR-133).
     pub(crate) copy_identity: Option<TxId>,
 }
 
@@ -337,7 +337,7 @@ pub(crate) struct TValue {
 pub(crate) struct KeyCommitStatus {
     pub status: TxCommitStatus,
     pub value: TValue,
-    /// The instants that a committed transaction is after (ADR-126).
+    /// The instants that a committed transaction is after (ADR-126, ADR-133).
     pub after_instants: Vec<TxId>,
 }
 
@@ -860,6 +860,24 @@ impl Monitor {
             .resolve_tx_status_at(tid, self.inner.local.statuses.current_requirement())
             .await?
             .status())
+    }
+
+    /// Returns the commit status of `tid`, or `None` for a missing record.
+    /// Unlike [`Self::tx_status`], this neither waits for the missing record
+    /// nor wounds it, and the caller decides what it means. A pending record
+    /// whose lease expired is wounded.
+    pub(crate) async fn recorded_status(
+        &self,
+        tid: &TxId,
+    ) -> Result<Option<TxCommitStatus>, TransError> {
+        self.inner.peers.resolve_recorded_status(tid).await
+    }
+
+    /// Remembers that `tid` ended and that GC reclaimed its record, so that
+    /// this instance does not read the record again. Its status is then
+    /// `Aborted`, so use this only for an identity that committed no values.
+    pub(crate) fn remember_ended(&self, tid: &TxId) {
+        self.inner.local.statuses.note_ended(tid);
     }
 
     /// Reports whether the transaction record of `tid` is stored as pending
