@@ -231,6 +231,29 @@ impl Fixture {
         x
     }
 
+    /// Reads both keys through `view` while writers continue. The call does not
+    /// need a new snapshot, because the instance still has one that it can use.
+    async fn read_on_kept_snapshot(&self, view: &StaleDatabaseView) {
+        let runs = &AtomicUsize::new(0);
+        let read = view.read_tx(|tx| async move { self.read_both(&tx, runs).await });
+        let (x, z) = read.await.unwrap();
+        assert_eq!(x, z);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// Reads both keys through each of `views` for `time`, with less than the
+    /// half of [`BOUND`] between the calls, while writers continue.
+    async fn read_during(&self, views: &[&StaleDatabaseView], time: Duration) {
+        let begun = rt::Instant::now();
+        while begun.elapsed() < time {
+            for view in views {
+                self.read(view).await;
+            }
+            self.write_both().await;
+            rt::sleep(BOUND * 3 / 10).await;
+        }
+    }
+
     /// Returns the writes of the reader since the last call: the ones of
     /// transaction records, and the ones of leaves.
     fn take_writes(&self) -> (usize, usize) {
@@ -1009,13 +1032,73 @@ fn a_view_with_a_long_bound_keeps_a_snapshot_that_a_short_bound_renewed() {
         }
         f.write_both().await;
 
-        // No call used the last renewed snapshot during the short bound. Without
-        // it, the writers would make the validations of this call fail.
+        // No call used the last renewed snapshot during the short bound.
         rt::sleep(BOUND * 2).await;
-        let runs = &AtomicUsize::new(0);
-        let read = long.read_tx(|tx| async move { f.read_both(&tx, runs).await });
-        assert_eq!(read.await.unwrap(), (b"5".to_vec(), b"5".to_vec()));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        f.read_on_kept_snapshot(long).await;
+    });
+}
+
+#[test]
+fn a_view_with_a_long_bound_keeps_a_snapshot_that_replaced_its_own() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let (long, short) = (&f.reader.stale(BOUND * 10), &f.reader.stale(BOUND));
+        f.contended_read(long).await;
+        rt::sleep(BOUND * 2).await;
+        f.write_both().await;
+        // The snapshot is too old for this view, so it takes a new one.
+        f.contended_read(short).await;
+        f.write_both().await;
+        rt::sleep(BOUND * 3).await;
+        f.read_on_kept_snapshot(long).await;
+    });
+}
+
+#[test]
+fn a_view_keeps_a_snapshot_after_a_view_with_a_longer_bound_stops() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let view = |bounds: u32| f.reader.stale(BOUND * bounds);
+        let (longest, long, short) = (&view(6), &view(4), &view(1));
+        f.contended_read(longest).await;
+        f.read_during(&[long, short], BOUND * 6).await;
+        f.read_during(&[short], BOUND).await;
+        f.write_both().await;
+        rt::sleep(BOUND * 2).await;
+        f.read_on_kept_snapshot(long).await;
+    });
+}
+
+/// The last call of the view is then longer ago than its bound, but the renewed
+/// snapshot is not.
+#[test]
+fn a_view_uses_the_snapshot_of_a_slow_renewal() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let view = &f.reader.stale(BOUND);
+        f.contended_read(view).await;
+        f.write_both().await;
+        f.before_commit.arm();
+        f.before_commit.arrived().await;
+        rt::sleep(BOUND * 7 / 10).await;
+        f.before_commit.release();
+        rt::sleep(BOUND / 10).await;
+        f.read_on_kept_snapshot(view).await;
+    });
+}
+
+/// A renewal after the bound of a view forgets that bound.
+#[test]
+fn a_view_does_not_keep_snapshots_after_its_bound() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let (long, short) = (&f.reader.stale(BOUND * 4), &f.reader.stale(BOUND));
+        f.contended_read(long).await;
+        f.read_during(&[short], BOUND * 5).await;
+        f.write_both().await;
+        rt::sleep(BOUND * 2).await;
+        // The call needs a new snapshot.
+        f.contended_read(long).await;
     });
 }
 
