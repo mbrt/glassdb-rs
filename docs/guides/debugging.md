@@ -69,11 +69,11 @@ milliseconds (`totalMs`). The values cover the measurement and the drain of
 its transactions. Probes that counted nothing are not in the section.
 
 The prefix of a probe name tells its area: `coord.` for the leaf coordinator,
-`lock.` for the locker, `tx.` for the commit passes, `cut.` for the cut point
-of read-only transactions, `snapshot.` for the snapshots of stale views, and
-`gc.` for garbage collection. Phases overlap
-across workers, so their totals do not add up to the latency of a
-transaction. The names are not a stable interface.
+`lock.` for the locker, `tx.` for the commit passes, `mark.` for the instant
+marks on leaves, `cut.` for the cut point of read-only transactions,
+`snapshot.` for the snapshots of stale views, and `gc.` for garbage collection.
+Phases overlap across workers, so their totals do not add up to the latency of
+a transaction. The names are not a stable interface.
 
 Do not use a run with probes as a throughput baseline. Their atomics change
 the scheduling of the multi-threaded runtime.

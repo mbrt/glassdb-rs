@@ -468,7 +468,8 @@ L2 adds no coordination and no freshness guarantee of its own.
 
 The objects of a snapshot are states that no backend object holds
 ([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). Such a state never
-changes, so it has no revision, no currentness point, and no path lane. The
+changes, so it has no revision and no currentness point, and only its copy in L2 uses
+a path lane. The
 snapshot has the evidence for all its objects: its two points, and its copy
 identity. A cache-only state is not a latest state of a path, so no requirement can
 accept it. If both L1 and L2 lost it, it is gone, and no backend read replaces it.

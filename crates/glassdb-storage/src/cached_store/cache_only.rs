@@ -70,6 +70,7 @@ impl<C: Codec> CacheOnly<C> {
         let states = &self.states;
         if let Some(state) = states.cache.cache_only(self.key.object_path()) {
             states.metrics.l1_hit();
+            states.persistent.record_cache_only_hit(&self.key);
             return state.value.downcast().ok();
         }
         states.metrics.l1_miss();

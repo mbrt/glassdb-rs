@@ -187,7 +187,7 @@ impl SnapshotTaker {
     }
 
     /// Starts the work after a snapshot with the identities `ids`: it deletes
-    /// the instant bodies, and first aborts the identities unless both
+    /// its instant bodies, and first aborts the identities unless both
     /// committed. It starts when the caller reports that they did, or drops the
     /// sender. The task exists before the identities do, so a shutdown that
     /// stops the snapshot also waits for its end.
@@ -195,7 +195,7 @@ impl SnapshotTaker {
         let (end, ended) = oneshot::channel();
         let (taker, ids) = (self.clone(), *ids);
         let task = self.background.upgrade().and_then(|background| {
-            background.spawn_waited(|_| async move {
+            background.spawn_waited(|stop| async move {
                 if ended.await.is_err() {
                     for id in [ids.instant, ids.copy] {
                         if let Err(error) = taker.monitor.abort_owned_tx(&id).await {
@@ -207,9 +207,17 @@ impl SnapshotTaker {
                         }
                     }
                 }
-                // A later snapshot or a full GC deletes a body that a late create
-                // or a failed delete leaves.
-                if let Err(error) = taker.cleanup.delete_ended().await {
+                let delete = async {
+                    taker.cleanup.delete_of(&ids.instant).await?;
+                    // A late create or a stopped instance can leave a body. A
+                    // shutdown does not wait for this pass.
+                    tokio::select! {
+                        biased;
+                        () = stop.raised() => Ok(()),
+                        deleted = taker.cleanup.delete_ended_if_due() => deleted,
+                    }
+                };
+                if let Err(error) = delete.await {
                     tracing::debug!(
                         target: "glassdb::snapshot",
                         %error,

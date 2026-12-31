@@ -60,6 +60,15 @@ impl PersistentBridge {
         cache.record_present_hit(path, PathOwner::shared(state));
     }
 
+    /// Records a hit of a state that only the cache has, so that its persistent
+    /// copy stays while reads use the state.
+    pub(super) fn record_cache_only_hit(&self, key: &ObjectKey) {
+        if self.is_configured() {
+            let path = key.encoded();
+            self.record_present_hit(path, &self.coordinator.state(path));
+        }
+    }
+
     /// Queues the newer watermarks of the present states that L1 still has,
     /// as one work item, for a clean shutdown. Each state is a path, its
     /// revision, and its evidence. One work item for all states keeps a large
@@ -115,6 +124,7 @@ impl PersistentBridge {
     pub(super) async fn load_cache_only<C: Codec>(&self, key: &ObjectKey) -> Option<C::Value> {
         let cache = self.cache.as_ref()?;
         let encoded = Self::look_up(cache, key).await?;
+        self.record_cache_only_hit(key);
         match C::decode(key.object_path(), &encoded.body) {
             Ok(decoded) => Some(decoded),
             Err(error) => {

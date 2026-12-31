@@ -324,8 +324,8 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
         (result, evicted)
     }
 
-    /// Updates the latest and the earlier slot of `path` under one lock, and returns the entries
-    /// that the update evicted for capacity.
+    /// Updates the latest and the earlier slot of `path` under one lock, and
+    /// returns the entries that the update evicted for capacity.
     fn update_both_evicting<Q, F, R>(&self, path: &Q, f: F) -> (R, Vec<Evicted<K, V>>)
     where
         K: Borrow<Q>,
@@ -476,10 +476,10 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         result
     }
 
-    /// Atomically updates the latest and the earlier slot of `path`. The closure receives the old
-    /// latest and earlier values. It returns the new latest value, the new
-    /// earlier value or `None` to leave the earlier slot as it is, and an
-    /// auxiliary result.
+    /// Atomically updates the latest and the earlier slot of `path`. The closure
+    /// receives the old latest and earlier values. It returns the new latest
+    /// value, the new earlier value or `None` to leave the earlier slot as it
+    /// is, and an auxiliary result.
     pub(crate) fn update_both<Q, F, R>(&self, path: &Q, f: F) -> R
     where
         K: Borrow<Q>,

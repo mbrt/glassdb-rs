@@ -56,10 +56,9 @@ use validation::ValidationContext;
 /// on a hot leaf makes the direct commits of its writers fall back to locked
 /// commits, and their locks make more validations fail, so one near miss can
 /// keep the leaf locked. A few optimistic replays absorb a near miss and leave
-/// no lock. Each one costs a
-/// body replay and its validation reads, so the bound stays small; it matches
-/// `SERIAL_FALLBACK_AFTER`, the other point where a transaction gives up on
-/// its optimistic path.
+/// no lock. Each one costs a body replay and its validation reads, so the bound
+/// stays small; it matches `SERIAL_FALLBACK_AFTER`, the other point where a
+/// transaction gives up on its optimistic path.
 pub const LOCKED_READS_AFTER: usize = 3;
 
 /// Reports whether GlassDB can return a body outcome or must execute the body again.

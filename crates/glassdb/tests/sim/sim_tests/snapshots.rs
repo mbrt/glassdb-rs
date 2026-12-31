@@ -986,3 +986,26 @@ fn a_snapshot_without_the_record_of_a_value_is_not_used() {
         assert_eq!(view_read(view, &f.x, b"other").await.unwrap(), b"new");
     });
 }
+
+/// The view with the short bound decides when the instance renews the snapshot,
+/// and the one with the long bound decides how long the instance keeps it.
+#[test]
+fn a_view_with_a_long_bound_keeps_a_snapshot_that_a_short_bound_renewed() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let long = &f.reader.stale(BOUND * 10);
+        assert_eq!(f.contended_read(long).await, b"3");
+        assert_eq!(f.read(&f.reader.stale(BOUND)).await, b"3");
+        let renewed = f.write_both().await;
+        rt::sleep(BOUND * 6 / 10).await;
+        f.write_both().await;
+
+        // No call used the renewed snapshot during the short bound. Without it,
+        // the writers would make the validations of this call fail.
+        rt::sleep(BOUND * 2).await;
+        let runs = &AtomicUsize::new(0);
+        let read = long.read_tx(|tx| async move { f.read_both(&tx, runs).await });
+        assert_eq!(read.await.unwrap(), (renewed.clone(), renewed));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    });
+}

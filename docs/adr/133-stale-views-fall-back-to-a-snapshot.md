@@ -194,9 +194,11 @@ snapshot means that the snapshot ended.
   for other transactions. Without this rule, each old mark would cost a wait and
   leave a new record.
 - GC keeps the instant record of a snapshot until its copy identity is final.
-- A snapshot deletes its own instant bodies when it ends. It also deletes the
-  bodies of other snapshots that ended: a stopped instance or a late create can
-  leave some, and snapshots repeat more often than backups. Every cleanup of instant
+- A snapshot deletes its own instant bodies when it ends. At most once each minute, an
+  instance then also deletes the bodies of other snapshots that ended: a stopped
+  instance or a late create can leave some, and snapshots repeat more often than
+  backups. This pass lists the bodies of all instants, also those of a running
+  backup, so not each snapshot does it. Every cleanup of instant
   bodies skips the bodies of a snapshot whose copy identity is pending.
 - GC does not keep the records with values for a snapshot. So the record of a
   transaction that committed before the instant can be missing: a holder, or the writer
@@ -299,6 +301,10 @@ time, and merges could wait forever.
   query uses read locks after three snapshots. Each call of such a query repeats this, and
   each snapshot pauses the writers of its leaves. The disk cache makes this less likely, but it
   guarantees nothing: it can skip a write when it is busy.
+- A snapshot holds all values of each marked leaf, also a value that is outside the leaf
+  and that the query does not read. All of them are one cache entry. So if a leaf has
+  many large values, the entry can be too large for its shard of the cache. Then a
+  read of one small key in this leaf also uses read locks, unless the disk cache helps.
 - Queries of one instance that need different snapshots at the same time wait for each
   other.
 - Each instance marks the leaves for itself. If more than four instances
