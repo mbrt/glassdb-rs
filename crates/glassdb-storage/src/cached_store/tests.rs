@@ -240,7 +240,7 @@ fn assert_observation(observed: &Observation<Vec<u8>>, expected: ExpectedValue, 
 
 /// Returns the latest start of the states and parts of `search`.
 fn latest_start(store: &CachedStore, search: &CutSearch) -> SequencePoint {
-    let floor = store.view_floors().new_floor();
+    let floor = store.view_floors().new_floor(std::num::NonZeroUsize::MIN);
     search
         .plan(StalenessCutoff::ANY, None)
         .unwrap()

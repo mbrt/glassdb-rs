@@ -374,7 +374,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         Parallelism::default().gc,
         None,
         RetrySchedule::default(),
-        crate::backup::InstantBodyCleanup::new(
+        crate::instant_body_cleanup::InstantBodyCleanup::new(
             DbPrefix::try_from("db").unwrap(),
             glassdb_storage::InstantBodyStore::new(foundation.objects.clone()),
             backups,
