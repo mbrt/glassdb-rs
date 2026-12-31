@@ -214,7 +214,8 @@ An instance can have several snapshots, for queries that read different objects.
 one replaces the ones whose objects it has. All of them together have at most a fixed
 share of the cache size, in addition to the cache. An instance takes one snapshot at a
 time, so that it has one mark on each object, and calls that need the same objects share
-one.
+one. A task of the instance takes it, so a caller that stops to poll its call does not
+hold up the other calls or the writers.
 
 A view can use the same snapshot for many calls, but it cannot go back to it. A call
 at a cut point or on another snapshot can see a writer that the old snapshot does not

@@ -179,6 +179,8 @@ impl Fixture {
             })
             .await
             .unwrap();
+        // The deferred write-back does not compete with the marks of a snapshot.
+        rt::sleep(Duration::from_millis(100)).await;
         value
     }
 
@@ -490,6 +492,56 @@ fn a_dropped_collection_does_not_lead_to_read_locks() {
         assert!(value.await.unwrap().is_some());
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         assert_eq!(f.take_writes(), (0, 0), "no locks");
+    });
+}
+
+/// Drops that never stop cannot make a call replay its body without a limit: the
+/// third one leads to a snapshot.
+#[test]
+fn the_third_dropped_collection_leads_to_a_snapshot() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        create_top(&f.writer, b"child").await;
+        // A stale view can use an older cached directory.
+        open_top(&f.reader, b"child").await;
+        f.take_writes();
+        let runs = &AtomicUsize::new(0);
+        let view = f.reader.stale(BOUND);
+        let read = view.read_tx(|tx| async move {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let child = tx.open_collection(&tx.root_collection(), b"child").await?;
+            tx.read(&child, b"k").await?;
+            if run < LOCKED_READS_AFTER {
+                let child = open_top(&f.writer, b"child").await;
+                child.drop_collection().await?;
+                create_top(&f.writer, b"child").await;
+            }
+            Ok(())
+        });
+        read.await.unwrap();
+        // The first snapshot does not have the leaf of the last collection.
+        assert_eq!(runs.load(Ordering::SeqCst), LOCKED_READS_AFTER + 2);
+        assert_ne!(f.take_writes(), (0, 0), "the marks of a snapshot");
+    });
+}
+
+/// A caller that stops to poll its call does not hold up another call that needs
+/// a snapshot.
+#[test]
+fn a_paused_call_does_not_block_the_snapshot_of_another_call() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let (paused, view) = (f.reader.stale(BOUND), f.reader.stale(BOUND));
+        f.before_commit.arm();
+        let paused = f.contended_read(&paused);
+        let mut paused = std::pin::pin!(paused);
+        tokio::select! {
+            _ = &mut paused => panic!("the snapshot is parked"),
+            () = f.before_commit.arrived() => {}
+        }
+        f.before_commit.release();
+        let read = rt::timeout(Duration::from_secs(5), f.contended_read(&view));
+        assert!(read.await.is_ok(), "the paused call keeps the turn");
     });
 }
 

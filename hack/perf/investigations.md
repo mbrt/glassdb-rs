@@ -113,17 +113,17 @@ later read took 0.1 to 0.3 ms at the 99th percentile. No snapshot had a wrong to
 
 | Load | Runs | First read | Writers, 99th percentile |
 | --- | --: | --: | --: |
-| 20 transfers/s | 4 | 0.5 to 0.9 s | 2.3 to 4.3 s |
-| 50 transfers/s | 7 | 0.7 to 1.0 s | 13 to 16 s |
-| 100 writes/s | 5 | 0.5 to 0.9 s | 0.8 to 2.2 s |
-| 200 writes/s | 20 | 0.6 to 2.7 s, median 0.9 s | 9.6 to 13 s |
+| 20 transfers/s | 5 | 0.5 to 0.9 s | 2.3 to 4.3 s |
+| 50 transfers/s | 8 | 0.7 to 1.0 s | 13 to 16 s |
+| 100 writes/s | 6 | 0.5 to 1.0 s | 0.8 to 2.2 s |
+| 200 writes/s | 26 | 0.6 to 2.7 s, median 1.0 s | 9.6 to 13 s |
 
-- Three of the 20 runs with 200 writes/s took more than 2 s. The mark of one busy leaf then
+- Three of the 26 runs with 200 writes/s took more than 2 s. The mark of one busy leaf then
   lost the CAS race against the writers again and again. The leaf coordinator already
   handles this with a yield request (ADR-110). To settle the writers took one round
   trip or less.
 - 200 writes/s committed at 107 to 139/s, and at 195 to 200/s without a reader.
-- With 200 writes/s over 300 keys, the worst read took 0.09 s, and the writers kept 200/s.
+- With 200 writes/s over 300 keys, the worst read took 0.1 s, and the writers kept 200/s.
 
 **A large query.** The click-stream example read its whole state in one stale transaction
 with a bound of 5 s: about 11,000 micro-batches in 180 to 500 leaves and 13 to 17

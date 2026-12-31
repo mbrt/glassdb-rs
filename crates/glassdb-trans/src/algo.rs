@@ -263,7 +263,9 @@ impl Algo {
             return Err(error);
         }
         // Without locks, this is a failed validation like any other (ADR-091).
-        tx.state.fail_optimistic_validation();
+        if !tx.state.should_lock_reads() && tx.state.fail_optimistic_validation() {
+            self.stop_optimistic_reads(tx).await?;
+        }
         tx.renew();
         Ok(BodyDecision::ReplayBody)
     }
@@ -397,6 +399,14 @@ impl Algo {
                 }
             }
         }
+        self.stop_optimistic_reads(tx).await?;
+        Err(TransError::Retry)
+    }
+
+    /// Makes the next body execution read a snapshot, or use locked validation
+    /// if there can be none.
+    async fn stop_optimistic_reads(&self, tx: &mut Handle) -> Result<(), TransError> {
+        let catalog = tx.collections.accesses();
         if !self
             .snapshots
             .fall_back(&tx.id, &mut tx.snapshot, &tx.accesses, catalog)
@@ -404,7 +414,7 @@ impl Algo {
         {
             tx.state.lock_reads();
         }
-        Err(TransError::Retry)
+        Ok(())
     }
 
     /// Locked commit for read-write transactions and read-only transactions that

@@ -1,5 +1,6 @@
 //! The objects that a snapshot must have.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use glassdb_data::{CollectionAddress, ObjectPath};
@@ -68,9 +69,20 @@ impl SnapshotObjects {
         });
     }
 
+    /// Adds `leaf`. If its path is already present, it keeps each key of both
+    /// ranges, because a split between two reads makes the range smaller.
     pub(super) fn add(&mut self, leaf: LeafRange) {
         self.records.insert(leaf.collection.clone());
-        self.leaves.insert(leaf.path.clone(), leaf);
+        match self.leaves.entry(leaf.path.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(leaf);
+            }
+            Entry::Occupied(mut entry) => {
+                let known = entry.get_mut();
+                known.low = std::mem::take(&mut known.low).min(leaf.low);
+                known.high = known.high.take().zip(leaf.high).map(|(a, b)| a.max(b));
+            }
+        }
     }
 
     pub(super) fn add_record(&mut self, collection: CollectionAddress) {
@@ -78,11 +90,46 @@ impl SnapshotObjects {
     }
 
     pub(super) fn extend(&mut self, other: Self) {
-        self.leaves.extend(other.leaves);
+        other.leaves.into_values().for_each(|leaf| self.add(leaf));
         self.records.extend(other.records);
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.leaves.is_empty() && self.records.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leaf_keeps_the_range_from_before_its_split() {
+        let collection = CollectionAddress::root("db");
+        let leaf = |high: Option<&str>| LeafRange {
+            collection: collection.clone(),
+            path: ObjectPath::tree_node(&collection, None),
+            low: b"a".to_vec(),
+            high: high.map(Into::into),
+        };
+        // (one range, the other range, the kept high key)
+        let cases = [
+            (Some("z"), Some("m"), Some("z")),
+            (None, Some("m"), None),
+            (Some("m"), Some("m"), Some("m")),
+        ];
+        for (one, other, kept) in cases {
+            for (first, second) in [(one, other), (other, one)] {
+                let (mut objects, mut later) =
+                    (SnapshotObjects::default(), SnapshotObjects::default());
+                objects.add(leaf(first));
+                later.add(leaf(second));
+                objects.extend(later);
+                assert_eq!(
+                    objects.leaves.into_values().collect::<Vec<_>>(),
+                    [leaf(kept)]
+                );
+            }
+        }
     }
 }

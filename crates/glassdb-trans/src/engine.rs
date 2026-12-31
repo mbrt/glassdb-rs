@@ -819,7 +819,7 @@ impl DormantEngine {
             retry.contention,
             parallelism.transaction_leaf,
         );
-        let backup = CommitSides::new(
+        let sides = CommitSides::new(
             locker.clone(),
             collection_lifecycle,
             marker,
@@ -855,7 +855,7 @@ impl DormantEngine {
             locks,
             identities,
             collection_commit,
-            backup,
+            sides,
             snapshots,
             restructurer.hint_sink(),
             node_size_policy,

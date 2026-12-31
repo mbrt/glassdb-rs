@@ -34,6 +34,22 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## ADR-133: stale views fall back to a snapshot
+
+A stale read-only transaction with a bound above zero takes a snapshot after its third
+failed validation, and no longer takes read locks
+([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). The harness was
+temporary, so there is no command to measure this again. It read 10 keys in 10 leaves
+that another instance wrote, with the S3 latency model and a bound of 5 s:
+
+| Load | First read, read locks | First read, snapshot | Later reads, 99th percentile |
+| --- | --: | --: | --: |
+| 200 writes/s | 22 to 25 s | 0.6 to 2.7 s | 0.1 to 0.3 ms |
+| 200 writes/s over 300 keys | not measured | 0.1 s | 0.1 to 0.3 ms |
+
+The [investigation log](../../hack/perf/investigations.md) has the other loads, the
+cost for the writers, and a large query of the click-stream example.
+
 ## ADR-130: writers of a hot leaf wait in their first pass
 
 A transaction takes a lock admission for each hot leaf that it writes, already in

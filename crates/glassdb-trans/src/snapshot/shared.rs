@@ -7,7 +7,7 @@ use std::time::Duration;
 use glassdb_concurr::{Background, RetrySchedule, probe, rt};
 use glassdb_data::TxId;
 use glassdb_storage::{NodeStore, StalenessCutoff};
-use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 use super::objects::SnapshotObjects;
 use super::taker::SnapshotTaker;
@@ -227,7 +227,7 @@ impl Snapshots {
             let mut objects = SnapshotObjects::default();
             // Without the recent leaves, the ordinary path reports the error.
             if self.inner.add_recent(&call.order, &mut objects).is_ok()
-                && let Some(entry) = self.inner.find(&call, &objects)
+                && let Some(entry) = self.inner.find(&call.order, cutoff, &objects)
             {
                 call.use_snapshot(entry);
             }
@@ -291,15 +291,9 @@ impl Snapshots {
         let priority = id.with_head_start(inner.pending_timeout);
         let mut backoff = inner.retry.backoff();
         while call.counted < COUNTED_SNAPSHOTS {
-            let _taking = inner.take_turn().await?;
-            if let Some(entry) = inner.find(call, &objects) {
-                call.use_snapshot(entry);
-                return Ok(true);
-            }
-            let begun = rt::Instant::now();
-            match inner.taker.take(&objects, &priority).await {
-                Ok(Some(taken)) => {
-                    let entry = self.share(taken, call.max_staleness);
+            let (taken, took) = self.find_or_take(call, &objects, priority).await?;
+            match taken {
+                Ok(Some(entry)) => {
                     call.use_snapshot(entry);
                     return Ok(true);
                 }
@@ -307,7 +301,7 @@ impl Snapshots {
                 Err(error) if is_transient(&error) => {
                     // A snapshot that a writer wounds earlier does not count,
                     // because its priority makes sure that it succeeds later.
-                    if begun.elapsed() > inner.pending_timeout {
+                    if took > inner.pending_timeout {
                         call.counted += 1;
                     }
                 }
@@ -317,6 +311,43 @@ impl Snapshots {
         }
         probe::count!("snapshot.read_locks");
         Ok(false)
+    }
+
+    /// Returns a shared snapshot that `call` can use and that has `objects`. If
+    /// there is none, this takes one, as [`SnapshotTaker::take`] does. It also
+    /// returns how long that took.
+    ///
+    /// A task of the instance does the work, because a caller can stop to poll
+    /// its call. Other calls and the renewals would then wait for its turn, and
+    /// writers for its instant.
+    async fn find_or_take(
+        &self,
+        call: &StaleCall,
+        objects: &SnapshotObjects,
+        priority: TxId,
+    ) -> Result<(Result<Option<Arc<SharedSnapshot>>, TransError>, Duration), TransError> {
+        let (this, objects) = (self.clone(), objects.clone());
+        let (order, cutoff, bound) = (call.order.clone(), call.cutoff, call.max_staleness);
+        let (result, taken) = oneshot::channel();
+        if let Some(background) = self.inner.background.upgrade() {
+            background.spawn(async move {
+                let inner = &this.inner;
+                let _taking = inner.taking.acquire().await;
+                let begun = rt::Instant::now();
+                let entry = match inner.find(&order, cutoff, &objects) {
+                    Some(entry) => Ok(Some(entry)),
+                    None => {
+                        let taken = inner.taker.take(&objects, &priority).await;
+                        taken.map(|taken| taken.map(|taken| this.share(taken, bound)))
+                    }
+                };
+                // The caller can be gone. The other views can still use the
+                // snapshot.
+                let _ = result.send((entry, begun.elapsed()));
+            });
+        }
+        let taken = taken.await;
+        taken.map_err(|error| TransError::with_source("taking a snapshot", error))
     }
 
     /// Shares `snapshot` with the views of the instance, and starts its
@@ -371,22 +402,22 @@ async fn keep_renewed(inner: Weak<Inner>, entry: Weak<SharedSnapshot>, changed: 
 }
 
 impl Inner {
-    /// Waits until this instance takes no other snapshot.
-    async fn take_turn(&self) -> Result<SemaphorePermit<'_>, TransError> {
-        let turn = self.taking.acquire().await;
-        turn.map_err(|error| TransError::with_source("waiting to take a snapshot", error))
-    }
-
     fn has_shared(&self) -> bool {
         !self.shared.lock().unwrap().is_empty()
     }
 
-    /// Returns the newest snapshot that `call` can use and that has `objects`.
-    fn find(&self, call: &StaleCall, objects: &SnapshotObjects) -> Option<Arc<SharedSnapshot>> {
+    /// Returns the newest snapshot that has `objects` and that a call with the
+    /// staleness cutoff `cutoff`, on a view with the order `order`, can use.
+    fn find(
+        &self,
+        order: &ViewOrder,
+        cutoff: StalenessCutoff,
+        objects: &SnapshotObjects,
+    ) -> Option<Arc<SharedSnapshot>> {
         let shared = self.shared.lock().unwrap();
         let usable = |entry: &&Arc<SharedSnapshot>| {
             let snapshot = entry.snapshot();
-            call.order.can_use(&snapshot, call.cutoff) && snapshot.state.has(objects)
+            order.can_use(&snapshot, cutoff) && snapshot.state.has(objects)
         };
         shared.iter().rev().find(usable).cloned()
     }
@@ -430,7 +461,7 @@ impl Inner {
                 if let Some(same) = self.taker.revalidate(&snapshot).await? {
                     return Ok(Some(same));
                 }
-                let _taking = self.take_turn().await?;
+                let _taking = self.taking.acquire().await;
                 let objects = snapshot.state.objects();
                 self.taker.take(&objects, &priority).await
             };
