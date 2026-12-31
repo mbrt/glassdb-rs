@@ -477,6 +477,8 @@ impl AssemblyFoundation {
             monitor.clone(),
             instant_bodies.clone(),
             listed_backups.clone(),
+            tx_records.clone(),
+            timeline.clone(),
         );
         Self {
             backend,
@@ -725,7 +727,7 @@ impl DormantEngine {
         let body_cleanup = InstantBodyCleanup::new(
             db_prefix.clone(),
             instant_bodies.clone(),
-            listed_backups.clone(),
+            marks.clone(),
             timeline.clone(),
             parallelism.backup,
         );
@@ -761,6 +763,7 @@ impl DormantEngine {
             collection_lifecycle.clone(),
             monitor.clone(),
             listed_backups.clone(),
+            marks.clone(),
         );
         let gc = Gc::new(
             tx_records.clone(),

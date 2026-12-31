@@ -659,7 +659,11 @@ fn a_mark_names_the_instant_directory_once() {
     let (instant, copy) = (tx_id(b"instant"), tx_id(b"copy"));
     let mut record = CollectionRecord::new();
     record.add_child(name("a"), collection_id(1)).unwrap();
-    let mark = crate::InstantMark::new(crate::MarkIds { instant, copy });
+    let mark = crate::InstantMark::new(crate::MarkIds {
+        kind: crate::MarkKind::Backup,
+        instant,
+        copy,
+    });
     assert!(record.marks_mut().install(mark));
     let body = record.instant_directory();
     assert_eq!(body.children.len(), 1);

@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use glassdb_backend::BackendError;
-use glassdb_storage::{BackupRegistryStore, InstantMark, MarkIds};
+use glassdb_storage::{BackupRegistryStore, InstantMark, MarkIds, MarkKind};
 
 use super::recovery_tests::OpGate;
 use super::split_tests::{leaf_keys, seed_child_leaf};
@@ -455,7 +455,11 @@ async fn a_split_that_only_reclaims_tombstones_keeps_the_instant_body() {
     assert!(
         node.locks_mut()
             .marks_mut()
-            .install(InstantMark::new(MarkIds { instant, copy }))
+            .install(InstantMark::new(MarkIds {
+                kind: MarkKind::Backup,
+                instant,
+                copy
+            }))
     );
     s.store_node(COLL, "L0", &node, None).await.unwrap();
     s.create_root(COLL, &Node::index(test_index(&[(b"", "L0")])))

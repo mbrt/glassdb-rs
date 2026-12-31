@@ -10,7 +10,9 @@ use std::time::Duration;
 use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
-use glassdb_storage::{LockType, MarkIds, Node, NodeStore, Requirement, StorageError, Timeline};
+use glassdb_storage::{
+    LockType, MarkIds, MarkKind, Node, NodeStore, Requirement, StorageError, Timeline,
+};
 
 use super::abort;
 use super::record_marker::RecordMarker;
@@ -86,6 +88,7 @@ impl BackupInstants {
         let instant = TxId::new_at(rt::WallTime::now());
         *slot.lock().unwrap() = Some(instant);
         let ids = MarkIds {
+            kind: MarkKind::Backup,
             instant,
             copy: *backup.copy(),
         };

@@ -21,13 +21,13 @@ message TransactionRecord {
     repeated CollectionWrites writes = 3;
     repeated CollectionChange collection_changes = 4;
     repeated bytes prepared_collection_ids = 5;
-    // The instant identities of the backups whose instants this transaction is
-    // ordered after (ADR-126).
+    // The instant identities of the backups and snapshots whose instants this
+    // transaction is ordered after (ADR-126, ADR-133).
     repeated bytes after_instants = 6;
-    // The copy identity of the backup that this identity belongs to: the
-    // identity itself for a copy identity, and the copy identity of its backup
-    // for an instant identity (ADR-126). GC keeps the record while marks can
-    // name it. Empty means none.
+    // The copy identity of the backup or snapshot that this identity belongs
+    // to: the identity itself for a copy identity, and the copy identity of
+    // its backup or snapshot for an instant identity (ADR-126, ADR-133). GC
+    // keeps the record while marks need it. Empty means none.
     bytes copy_identity = 7;
 }
 
@@ -188,12 +188,12 @@ message Node {
     // creation. Each replace stores the expected value plus one, wrapping, so a
     // state of the node never repeats (ADR-105, ADR-109).
     uint32 node_sequence = 12;
-    // The marks of instants on this leaf (ADR-126).
+    // The marks of backups and snapshots on this leaf (ADR-126, ADR-133).
     repeated InstantMark instant_marks = 14;
 }
 
-// The mark of an instant on a leaf or a collection record (ADR-126). It has an
-// effect only while its copy identity has no final status.
+// The mark of a backup or a snapshot on a leaf or a collection record (ADR-126,
+// ADR-133). It has an effect only while its copy identity has no final status.
 message InstantMark {
     // The identity whose commit is the instant.
     bytes instant_identity = 1;
@@ -203,6 +203,8 @@ message InstantMark {
     // The sequence number of the body that the first change of the object
     // after the instant kept as an instant body. Absent means none.
     optional uint32 instant_body_sequence = 5;
+    // Whether the mark is of a snapshot. Else it is of a backup.
+    bool snapshot = 6;
 }
 
 // The body of a leaf at an instant, in its own object (ADR-126).
@@ -307,7 +309,7 @@ message CollectionRecord {
     // creation. Each replace stores the expected value plus one, wrapping, so a
     // state of the record never repeats (ADR-106, ADR-109).
     uint32 record_sequence = 6;
-    // The marks of instants on this record (ADR-126).
+    // The marks of backups and snapshots on this record (ADR-126, ADR-133).
     repeated InstantMark instant_marks = 8;
 }
 

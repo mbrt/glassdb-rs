@@ -1,6 +1,9 @@
-//! The side of each instant that a locked commit is on (ADR-126, ADR-134).
+//! The side of each instant that a locked commit is on (ADR-126, ADR-133,
+//! ADR-134).
 
+use futures::future::try_join_all;
 use glassdb_data::TxId;
+use glassdb_storage::MarkKind;
 
 use crate::backup_participants::{Admitted, BackupParticipants, CommitPermit};
 use crate::collection_coordination::DirectoryLocks;
@@ -84,34 +87,62 @@ impl CommitSides {
         if !locked.has_writes() && !catalog.has_writes() {
             return Ok(InstantSides::default());
         }
-        let mut marked = self.locker.collections().marks(directories).await?;
+        let mut marked = self
+            .locker
+            .collections()
+            .marks(directories.collections())
+            .await?;
         let mut marks = locked.marks();
         marks.extend(marked.values().flatten().copied());
-        // A collection that a commit creates below a marked record gets the
-        // marks too, before the commit makes it visible. A collection that the
-        // commit creates below such a collection gets them in turn, because a
-        // create of a child follows the create of its parent.
+        // A snapshot of a dropped collection marks the record of the
+        // collection, and can leave the record of the parent without a mark
+        // (ADR-133).
+        let dropped = self.locker.collections().marks(catalog.dropped()).await?;
+        marks.extend(dropped.into_values().flatten());
+        // A collection that a commit creates below a record with the mark of a
+        // backup gets the mark too, before the commit makes it visible. A
+        // collection that the commit creates below such a collection gets it in
+        // turn, because a create of a child follows the create of its parent.
         for change in &catalog.changes {
             if change.op != CollectionOp::Create {
                 continue;
             }
-            let mut inherited = marked.get(&change.parent).cloned().unwrap_or_default();
-            inherited.retain(|ids| self.marks.known(ids) != MarkState::Ended);
-            for ids in &inherited {
-                self.lifecycle.mark_created(&change.collection, ids).await?;
+            let backup = marked.get(&change.parent).and_then(|marks| {
+                marks
+                    .iter()
+                    .find(|ids| ids.kind == MarkKind::Backup)
+                    .copied()
+            });
+            if let Some(ids) = backup
+                && self.marks.known(&ids) != MarkState::Ended
+            {
+                self.lifecycle
+                    .mark_created(&change.collection, &ids)
+                    .await?;
                 // A split can make the fresh root an index before this, while
                 // this transaction fills the root with its locks.
-                self.marker.mark_tree(&change.collection, ids).await?;
+                self.marker.mark_tree(&change.collection, &ids).await?;
+                marked.insert(change.collection.clone(), vec![ids]);
             }
-            marked.insert(change.collection.clone(), inherited);
         }
-        // The permits come last, because the backup waits for them.
+        // The permits come last, because the backup waits for them. So the
+        // commit first waits for the pending snapshots, together: a wait for an
+        // older one must not delay the wound of a younger one, which can wait
+        // for the locks of this commit.
+        let (snapshots, backups): (Vec<_>, Vec<_>) = marks
+            .into_iter()
+            .partition(|ids| ids.kind == MarkKind::Snapshot);
         let mut sides = InstantSides::default();
-        for ids in marks {
-            match self.participants.admit_locked(&ids, id).await? {
-                Admitted::Unaffected => {}
-                Admitted::Before(permit) => sides.permits.push(permit),
-                Admitted::After => sides.after_instants.push(ids.instant),
+        for marks in [snapshots, backups] {
+            let admitted = marks
+                .iter()
+                .map(|ids| self.participants.admit_locked(ids, id));
+            for (ids, admitted) in marks.iter().zip(try_join_all(admitted).await?) {
+                match admitted {
+                    Admitted::Unaffected => {}
+                    Admitted::Before(permit) => sides.permits.push(permit),
+                    Admitted::After => sides.after_instants.push(ids.instant),
+                }
             }
         }
         Ok(sides)

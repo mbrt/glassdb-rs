@@ -1,5 +1,5 @@
 //! What the marks of an instant mean, and the state of the objects at it
-//! (ADR-126).
+//! (ADR-126, ADR-133).
 //!
 //! An instant is the commit of an instant identity. The mark of the instant on
 //! an object tells each writer to take a side of the instant. The first change

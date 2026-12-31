@@ -211,7 +211,7 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `InstantReader` | the state of one marked object at an instant: its instant body or its current state | the side of each holder, which objects to read |
 | `InstantCopy` | the copy of a backup: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `BackupParticipants` | whether a commit on a marked object can land before the instant, when this instance acknowledges its wound | the commit decision, how a backup runs |
-| `CommitSides` | the side of each instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
+| `CommitSides` | the side of each instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup or a snapshot runs |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
@@ -1300,6 +1300,12 @@ sequence, so a late CAS cannot open the closed list again. If a participant
 stays silent, the backup marks again with a new instant identity. Merges and
 drops wait for a mark until the copy ends. Splits and creates continue: a new
 node or collection gets the mark of its source or parent.
+
+An object can also have the marks of up to four snapshots
+([ADR-133](adr/133-stale-views-fall-back-to-a-snapshot.md)). A snapshot has no
+participants: a commit on an object with the mark of a pending snapshot waits for the
+instant, or wounds the instant identity if it has priority over the snapshot. No
+component takes a snapshot yet.
 
 The first change of a marked object after the instant creates its instant
 body, with create-if-absent, before its CAS. The body is a separate object at

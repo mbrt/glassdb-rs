@@ -181,7 +181,7 @@ pub(crate) enum MemberOutcome {
     /// body may be reevaluated against the current leaf state under the same id
     /// rather than publishing a holder (ADR-053).
     Replay,
-    /// The leaf has the mark of this member (ADR-126).
+    /// The leaf has the mark of this member (ADR-126, ADR-133).
     Marked,
     /// A commit-critical CAS was in-doubt (`Unavailable`) and policy evaluation
     /// could not prove whether it landed, so the commit may or may not have happened:
@@ -420,7 +420,7 @@ pub(crate) trait MemberPolicy: Send + Sync {
     }
 
     /// Returns what this member knows of the sides of the values that it
-    /// stages, relative to the instants of the marks (ADR-126).
+    /// stages, relative to the instants of the marks (ADR-126, ADR-133).
     fn known_side(&self) -> KnownSide {
         KnownSide::Unknown
     }

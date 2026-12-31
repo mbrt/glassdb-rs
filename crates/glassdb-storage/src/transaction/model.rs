@@ -122,13 +122,13 @@ pub struct TxRecord {
     pub locks: Vec<TxLock>,
     pub collection_changes: Vec<TxCollectionChange>,
     pub prepared_collections: Vec<CollectionAddress>,
-    /// The instant identities of the backups whose instants the transaction is
-    /// ordered after (ADR-126).
+    /// The instant identities of the backups and snapshots whose instants the
+    /// transaction is ordered after (ADR-126, ADR-133).
     pub after_instants: Vec<TxId>,
-    /// The copy identity of the backup that this identity belongs to: the
-    /// identity itself for a copy identity, and the copy identity of its
-    /// backup for an instant identity (ADR-126). GC keeps the record while
-    /// marks can name it.
+    /// The copy identity of the backup or snapshot that this identity belongs
+    /// to: the identity itself for a copy identity, and the copy identity of
+    /// its backup or snapshot for an instant identity (ADR-126, ADR-133). GC
+    /// keeps the record while marks need it.
     pub copy_identity: Option<TxId>,
 }
 

@@ -199,7 +199,7 @@ impl Backups {
         // After the abort, writers stop to create instant bodies once they
         // read the status of `copy`. The next backup or a full GC deletes a
         // body that one creates later, or that a failed delete leaves.
-        if let Err(error) = self.cleanup.delete_all().await {
+        if let Err(error) = self.cleanup.delete_ended().await {
             tracing::debug!(target: "glassdb::backup", %error, "deleting instant bodies failed");
         }
     }

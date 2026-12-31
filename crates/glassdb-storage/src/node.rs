@@ -540,7 +540,8 @@ impl NodeLocks {
         self.drop_intent.release(id)
     }
 
-    /// Returns the marks of instants on this leaf (ADR-126).
+    /// Returns the marks of backups and snapshots on this leaf (ADR-126,
+    /// ADR-133).
     pub fn marks(&self) -> &InstantMarks {
         &self.marks
     }
@@ -1260,7 +1261,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instant_mark::{InstantMark, MarkIds};
+    use crate::instant_mark::{InstantMark, MarkIds, MarkKind};
 
     use glassdb_data::TxId;
 
@@ -1803,8 +1804,9 @@ mod tests {
         assert_eq!(right.right_sibling(), Some(id("oldRight")));
     }
 
-    fn mark(instant: &[u8], copy: &[u8]) -> InstantMark {
+    fn mark(kind: MarkKind, instant: &[u8], copy: &[u8]) -> InstantMark {
         InstantMark::new(MarkIds {
+            kind,
             instant: tx_id(instant),
             copy: tx_id(copy),
         })
@@ -1820,8 +1822,7 @@ mod tests {
             .with_high_key(Some(b"z".to_vec()))
             .with_right_sibling(Some(id("next")));
         let marks = node.locks_mut().marks_mut();
-        assert!(marks.install(mark(b"instant", b"copy")));
-        assert!(!marks.install(mark(b"other", b"copy")));
+        assert!(marks.install(mark(MarkKind::Backup, b"instant", b"copy")));
         assert!(marks.keep_instant_body(&instant, 7));
         assert!(!marks.keep_instant_body(&instant, 8));
         let marked = *node.locks().marks().get(&instant).unwrap();
@@ -1835,6 +1836,43 @@ mod tests {
 
         assert!(node.locks_mut().marks_mut().remove(&instant));
         assert!(node.locks().marks().is_empty());
+    }
+
+    // ADR-133: a leaf has at most one mark of a backup and four of snapshots,
+    // and each mark names its own instant body.
+    #[test]
+    fn a_leaf_has_marks_of_one_backup_and_four_snapshots() {
+        let mut node = Node::leaf(LeafBody::from_entries([entry(b"a", 1)]));
+        let marks = node.locks_mut().marks_mut();
+        assert!(marks.install(mark(MarkKind::Backup, b"backup", b"copy")));
+        assert!(!marks.install(mark(MarkKind::Backup, b"other", b"copy")));
+        for instant in [b"s1", b"s2", b"s3", b"s4"] {
+            assert!(marks.install(mark(MarkKind::Snapshot, instant, b"copy")));
+        }
+        assert!(!marks.install(mark(MarkKind::Snapshot, b"s5", b"copy")));
+        // A mark that the leaf already has needs no room.
+        assert!(marks.install(mark(MarkKind::Snapshot, b"s4", b"copy")));
+        assert!(marks.keep_instant_body(&tx_id(b"s2"), 3));
+        assert!(marks.keep_instant_body(&tx_id(b"backup"), 5));
+
+        let decoded = Node::decode(&node.encode()).unwrap();
+        assert_eq!(decoded, node);
+        let bodies: Vec<_> = decoded
+            .locks()
+            .marks()
+            .iter()
+            .map(|mark| (mark.ids().kind, mark.instant_body()))
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                (MarkKind::Backup, Some(5)),
+                (MarkKind::Snapshot, None),
+                (MarkKind::Snapshot, Some(3)),
+                (MarkKind::Snapshot, None),
+                (MarkKind::Snapshot, None),
+            ]
+        );
     }
 
     // ADR-126: an instant body holds the leaf with its bounds.
@@ -1857,7 +1895,7 @@ mod tests {
         assert!(
             node.locks_mut()
                 .marks_mut()
-                .install(mark(b"instant", b"copy"))
+                .install(mark(MarkKind::Backup, b"instant", b"copy"))
         );
         let valid = node.to_pb();
         let reject = |change: fn(&mut pb::InstantMark)| {

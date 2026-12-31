@@ -1465,6 +1465,7 @@ async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
                         peer.load_node(COLL, "R", Requirement::ANY).await.unwrap();
                     assert!(node.locks_mut().marks_mut().install(
                         glassdb_storage::InstantMark::new(glassdb_storage::MarkIds {
+                            kind: glassdb_storage::MarkKind::Backup,
                             instant,
                             copy,
                         })

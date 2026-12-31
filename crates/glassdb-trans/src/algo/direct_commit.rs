@@ -341,8 +341,8 @@ impl DirectCommitOperation {
         }
         // A direct commit has no record that keeps its side of an instant. So on a
         // marked leaf, it needs a permit until it knows that the instant
-        // committed, and else it takes the locked commit (ADR-132). The draft
-        // drops the marks that have ended.
+        // committed, and else it takes the locked commit (ADR-132). Snapshots
+        // give no permit (ADR-133). The draft drops the marks that have ended.
         for (ids, state) in ctx.marks.prune(draft.locks_mut().marks_mut()) {
             if state == MarkState::Unknown && !self.hold_permit(&ids) {
                 return Ok(true);
@@ -371,8 +371,9 @@ impl DirectCommitOperation {
         }
         let next = self.participants.permit(ids, &self.leaf_path);
         let held = next.is_some();
-        // A round plans only on a leaf that fences its earlier CASes, so the
-        // permit of an earlier mark can end (ADR-105).
+        // Only backups give permits, and a leaf has the mark of one backup, so a
+        // CAS needs one permit at most. A round plans only on a leaf that fences
+        // its earlier CASes, so the permit of an earlier mark can end (ADR-105).
         if let Some(previous) = std::mem::replace(&mut *permit, next) {
             previous.settle();
         }
