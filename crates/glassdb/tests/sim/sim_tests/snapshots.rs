@@ -90,6 +90,8 @@ struct Fixture {
     /// it lands.
     before_commit: Park,
     after_commit: Park,
+    /// Parks a listing of the instant bodies of the whole database by the reader.
+    before_pass: Park,
     /// How many of the next reads of transaction records by the reader find
     /// none.
     missing_records: Arc<AtomicUsize>,
@@ -111,10 +113,11 @@ impl Fixture {
         let hooked = HookBackend::new(backend.clone());
         let reader_writes = Arc::new(Mutex::new(Vec::new()));
         let (before_commit, after_commit) = (Park::new(), Park::new());
+        let before_pass = Park::new();
         let missing_records = Arc::new(AtomicUsize::new(0));
         hooked.set_before({
             let (writes, park) = (reader_writes.clone(), before_commit.clone());
-            let missing = missing_records.clone();
+            let (missing, pass_park) = (missing_records.clone(), before_pass.clone());
             move |op| {
                 if let BackendOp::WriteIf { path, .. } | BackendOp::WriteIfNotExists { path, .. } =
                     op
@@ -122,16 +125,18 @@ impl Fixture {
                     writes.lock().unwrap().push((*path).to_string());
                 }
                 let commit = matches!(op, BackendOp::WriteIf { path, .. } if path.contains("/_t/"));
+                let pass = matches!(op, BackendOp::List { path, .. } if path.ends_with("/_v/"));
                 let is_missing = matches!(op, BackendOp::Read { path, .. } if path.contains("/_t/"))
                     && missing
                         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                         .is_ok();
-                let park = park.clone();
+                let (park, pass_park) = (park.clone(), pass_park.clone());
                 Box::pin(async move {
                     if is_missing {
                         return Err(BackendError::NotFound);
                     }
                     park.pass(commit).await;
+                    pass_park.pass(pass).await;
                     Ok(())
                 })
             }
@@ -160,6 +165,7 @@ impl Fixture {
             reader_writes,
             before_commit,
             after_commit,
+            before_pass,
             missing_records,
         }
     }
@@ -993,19 +999,78 @@ fn a_snapshot_without_the_record_of_a_value_is_not_used() {
 fn a_view_with_a_long_bound_keeps_a_snapshot_that_a_short_bound_renewed() {
     block_on(async {
         let f = &Fixture::new().await;
-        let long = &f.reader.stale(BOUND * 10);
+        let (long, short) = (&f.reader.stale(BOUND * 10), &f.reader.stale(BOUND));
         assert_eq!(f.contended_read(long).await, b"3");
-        assert_eq!(f.read(&f.reader.stale(BOUND)).await, b"3");
-        let renewed = f.write_both().await;
-        rt::sleep(BOUND * 6 / 10).await;
+        // In the second interval, only the view with the short bound uses it.
+        for _ in 0..2 {
+            f.read(short).await;
+            f.write_both().await;
+            rt::sleep(BOUND * 6 / 10).await;
+        }
         f.write_both().await;
 
-        // No call used the renewed snapshot during the short bound. Without it,
-        // the writers would make the validations of this call fail.
+        // No call used the last renewed snapshot during the short bound. Without
+        // it, the writers would make the validations of this call fail.
         rt::sleep(BOUND * 2).await;
         let runs = &AtomicUsize::new(0);
         let read = long.read_tx(|tx| async move { f.read_both(&tx, runs).await });
-        assert_eq!(read.await.unwrap(), (renewed.clone(), renewed));
+        assert_eq!(read.await.unwrap(), (b"5".to_vec(), b"5".to_vec()));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// A call that still reads a replaced snapshot keeps it alive, but the instance
+/// does not renew it.
+#[test]
+fn an_instance_does_not_renew_a_replaced_snapshot() {
+    block_on(async {
+        let f = Arc::new(Fixture::new().await);
+        let extra = create_top(&f.reader, b"extra").await;
+        extra.write(b"k", b"v").await.unwrap();
+        let view = f.reader.stale(BOUND);
+        f.contended_read(&view).await;
+        f.read(&view).await;
+        let hold = Arc::new(Notify::new());
+        let held = rt::spawn({
+            let (f, view, hold) = (f.clone(), view.clone(), hold.clone());
+            async move {
+                let (x, hold) = (&f.x, &hold);
+                let read = view.read_tx(|tx| async move {
+                    let value = tx.read(x, b"k").await?;
+                    hold.notified().await;
+                    Ok(value)
+                });
+                read.await.unwrap()
+            }
+        });
+        rt::sleep(Duration::from_millis(1)).await;
+
+        // This call takes a snapshot that has more objects.
+        let (x, z, extra) = (&f.x, &f.z, &extra);
+        let more = view.read_tx(|tx| async move {
+            tx.read(x, b"k").await?;
+            tx.read(z, b"k").await?;
+            tx.read(extra, b"k").await
+        });
+        assert_eq!(more.await.unwrap().unwrap(), b"v");
+        f.write_both().await;
+        f.take_writes();
+        // The new snapshot has one renewal: 4 records, and a mark on 3 leaves.
+        rt::sleep(BOUND * 3).await;
+        assert_eq!(f.take_writes(), (4, 3));
+        hold.notify_one();
+        assert_eq!(held.await.unwrap().unwrap(), b"3");
+    });
+}
+
+#[test]
+fn a_shutdown_does_not_wait_for_a_pass_over_all_instant_bodies() {
+    block_on(async {
+        let f = Fixture::new().await;
+        f.before_pass.arm();
+        f.contended_read(&f.reader.stale(BOUND)).await;
+        f.before_pass.arrived().await;
+        let shutdown = rt::timeout(Duration::from_secs(5), f.reader.shutdown()).await;
+        assert!(shutdown.is_ok(), "the shutdown waits for the pass");
     });
 }

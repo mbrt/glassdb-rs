@@ -131,13 +131,12 @@ mod tests {
         let prefix = DbPrefix::try_from("db").unwrap();
         let backend = Arc::new(MemoryBackend::new());
         let fixture = AssemblyFixture::new(backend, prefix.clone(), &EngineConfig::default());
-        let foundation = &fixture;
-        let bodies = InstantBodyStore::new(foundation.objects.clone());
+        let bodies = InstantBodyStore::new(fixture.objects.clone());
         let cleanup = InstantBodyCleanup::new(
             prefix.clone(),
             bodies.clone(),
-            foundation.marks.clone(),
-            foundation.timeline.clone(),
+            fixture.marks.clone(),
+            fixture.timeline.clone(),
             NonZeroUsize::MIN,
         );
         let (own, other) = (TxId::from_bytes([1; 16]), TxId::from_bytes([2; 16]));

@@ -45,3 +45,29 @@ async fn a_cache_only_state_shares_the_eviction_of_the_other_states() {
     typed.read(&neighbor, Requirement::ANY).await.unwrap();
     assert!(state.load().await.is_none());
 }
+
+/// A hit makes the persistent cache keep its copy of the state while reads use
+/// it.
+#[tokio::test]
+async fn reads_of_a_cache_only_state_count_as_hits_of_its_persistent_copy() {
+    let directory = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryBackend::new());
+    let (store, _, cache) =
+        persistent_store_sized(&directory, backend, one_state_cache_size()).await;
+    let typed: TypedCachedStore<Bytes> = store.typed();
+    let neighbor = path_in_shard_of("p");
+    let in_memory = typed
+        .insert_cache_only(neighbor.as_str(), value(b'n'))
+        .unwrap();
+    assert!(!cache.wants(&neighbor));
+    in_memory.load().await.unwrap();
+    assert!(cache.wants(&neighbor));
+
+    let on_disk = typed.insert_cache_only("p", value(b'p')).unwrap();
+    let evicting = typed.insert_cache_only(neighbor.as_str(), value(b'n'));
+    assert!(!cache.wants("p"));
+    on_disk.load().await.unwrap();
+    assert!(cache.wants("p"));
+    drop((in_memory, on_disk, evicting, typed));
+    store.shutdown().await;
+}

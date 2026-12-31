@@ -94,26 +94,14 @@ struct SharedSnapshot {
 
 struct SharedState {
     snapshot: Arc<Snapshot>,
-    /// The bounds of the calls that used the snapshot since its last renewal, if
-    /// any did.
-    used: Option<Bounds>,
-    /// The longest bound of the users before that.
-    before: Duration,
-}
-
-/// The staleness bounds of some calls.
-#[derive(Clone, Copy)]
-struct Bounds {
-    /// Decides when to renew the snapshot.
-    shortest: Duration,
-    /// Decides how long a view can start to use the snapshot.
+    /// The shortest bound of the calls that used the snapshot since its last
+    /// renewal, if any did. It decides when to renew the snapshot.
+    used: Option<Duration>,
+    /// The longest bound of the calls that can come back. It decides how long to
+    /// keep the snapshot.
     longest: Duration,
-}
-
-impl SharedState {
-    fn longest_bound(&self) -> Duration {
-        self.used.map_or(self.before, |used| used.longest)
-    }
+    /// When a call last used the snapshot with the longest bound.
+    longest_used: rt::Instant,
 }
 
 /// What a renewal task does next.
@@ -130,22 +118,19 @@ impl SharedSnapshot {
 
     fn record_use(&self, bound: Duration) {
         let mut state = self.state.lock().unwrap();
-        let used = state.used.unwrap_or(Bounds {
-            shortest: Duration::MAX,
-            longest: Duration::ZERO,
-        });
-        state.used = Some(Bounds {
-            shortest: used.shortest.min(bound),
-            longest: used.longest.max(bound),
-        });
-        if bound < used.shortest {
+        // A view that does not call during its own bound does not count any more.
+        if bound >= state.longest || state.longest_used.elapsed() > state.longest {
+            state.longest = bound;
+            state.longest_used = rt::Instant::now();
+        }
+        if state.used.is_none_or(|used| bound < used) {
+            state.used = Some(bound);
             self.changed.notify_one();
         }
     }
 
     fn replace(&self, snapshot: Snapshot) {
         let mut state = self.state.lock().unwrap();
-        state.before = state.longest_bound();
         state.used = None;
         state.snapshot = Arc::new(snapshot);
     }
@@ -156,8 +141,8 @@ impl SharedSnapshot {
         let due = match state.used {
             // After the snapshot ended, the objects have no mark for at least
             // as long as it took, so that merges can go on.
-            Some(used) => (used.shortest / 2).max(snapshot.took.saturating_mul(2)),
-            None => state.before,
+            Some(bound) => (bound / 2).max(snapshot.took.saturating_mul(2)),
+            None => state.longest,
         };
         let wait = due.saturating_sub(snapshot.begun.elapsed());
         if !wait.is_zero() {
@@ -172,7 +157,7 @@ impl SharedSnapshot {
     /// Reports whether no view of the last users can start to use the snapshot.
     fn is_expired(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state.snapshot.begun.elapsed() > state.longest_bound()
+        state.snapshot.begun.elapsed() > state.longest
     }
 }
 
@@ -387,7 +372,8 @@ impl Snapshots {
             state: Mutex::new(SharedState {
                 snapshot: Arc::new(snapshot),
                 used: None,
-                before: bound,
+                longest: bound,
+                longest_used: rt::Instant::now(),
             }),
             changed: changed.clone(),
         });
@@ -412,6 +398,10 @@ async fn keep_renewed(inner: Weak<Inner>, entry: Weak<SharedSnapshot>, changed: 
             let (Some(inner), Some(entry)) = (inner.upgrade(), entry.upgrade()) else {
                 return;
             };
+            // A call can still use an entry that the instance dropped.
+            if !inner.is_shared(&entry) {
+                return;
+            }
             match entry.next() {
                 Next::Wait(wait) => wait.min(MAX_SLEEP),
                 Next::Forget => return inner.forget(&entry),

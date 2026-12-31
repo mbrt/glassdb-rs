@@ -130,7 +130,8 @@ fn audited_bank() -> BankWorkload {
 
 /// Statements of two instances while two clients transfer between all accounts
 /// and close some of them, so that the leaves that a snapshot marks also split and
-/// merge.
+/// merge. A run with a small cache keeps no snapshot, so each read of a statement
+/// takes three of them. The number of statements leaves time for that.
 fn stated_bank() -> BankWorkload {
     let transfers = |client: usize| {
         (0..12)
@@ -142,10 +143,10 @@ fn stated_bank() -> BankWorkload {
     };
     BankWorkload {
         clients: vec![
-            vec![BankOp::Statement; 4],
+            vec![BankOp::Statement; 2],
             transfers(1),
             transfers(2),
-            vec![BankOp::Statement; 4],
+            vec![BankOp::Statement; 2],
         ],
         ..BankWorkload::default()
     }
@@ -155,7 +156,7 @@ fn stated_bank() -> BankWorkload {
 fn stated_bank_with_backups() -> BankWorkload {
     let mut workload = stated_bank();
     let others = [BankOp::Statement, BankOp::Backup, BankOp::Audit];
-    workload.clients[0] = others.into_iter().cycle().take(9).collect();
+    workload.clients[0] = others.into_iter().cycle().take(6).collect();
     for op in workload.clients[2].iter_mut().step_by(2) {
         *op = BankOp::Stamp { client: 2 };
     }
