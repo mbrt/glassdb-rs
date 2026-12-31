@@ -448,6 +448,7 @@ fn existing_writer(entry: &LeafEntry) -> Option<TxId> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::num::NonZeroUsize;
 
     use glassdb_backend::memory::MemoryBackend;
     use glassdb_data::{DbPrefix, InstantObject, NodeId};
@@ -518,7 +519,7 @@ mod tests {
             leaves,
         };
         let records = TxRecordStore::new(cache, DbPrefix::try_from("db").unwrap());
-        let writers = CommittedWriters::new(BTreeSet::new(), records, timeline);
+        let writers = CommittedWriters::new(BTreeSet::new(), records, timeline, NonZeroUsize::MIN);
         SnapshotState::new([(collection(), Some(present))].into(), writers)
     }
 

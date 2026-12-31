@@ -71,11 +71,14 @@ impl EarlierStates {
     }
 
     /// Removes the earlier states of `key` that nothing uses, after a snapshot
-    /// stops using one. If none stays, the next read of a view marks the path
-    /// again.
+    /// stops using one. An empty entry stays, because it is the mark of a view.
     pub(super) fn drop_unused(&self, key: &ObjectKey) {
         self.cache.update_earlier(key, |old| {
-            let used = self.used(key, old?.0.to_vec());
+            let old = old?;
+            if old.0.is_empty() {
+                return Some(old);
+            }
+            let used = self.used(key, old.0.to_vec());
             (!used.0.is_empty()).then_some(used)
         });
     }
@@ -333,12 +336,13 @@ fn earlier_state<C: Codec>(observed: &Observation<C::Value>) -> Option<EarlierSt
 }
 
 /// Returns `earlier` with `state`, the newest state first. The currentness
-/// intervals of two states of a path do not overlap.
+/// intervals of two states of a path do not overlap, but a CAS of this instance
+/// gives the replaced state and the new one the same watermark.
 fn insert(earlier: Option<PathEarlierStates>, state: EarlierState) -> PathEarlierStates {
     let mut states = earlier.map_or_else(Vec::new, |earlier| earlier.0.to_vec());
     if states.iter().all(|other| other.revision != state.revision) {
-        let watermark = state.evidence.get();
-        let index = states.partition_point(|other| other.evidence.get() > watermark);
+        let age = |state: &EarlierState| (state.evidence.get(), state.evidence.start());
+        let index = states.partition_point(|other| age(other) > age(&state));
         states.insert(index, state);
     }
     PathEarlierStates(states.into())

@@ -478,6 +478,7 @@ impl SnapshotTaker {
             marked.committed,
             self.tx_records.clone(),
             self.timeline.clone(),
+            self.parallelism,
         );
         let held = &writers;
         let directories = map_all_bounded(
@@ -565,7 +566,7 @@ impl SnapshotTaker {
                     return Err(TransError::Retry);
                 }
                 let object = self.keep(state, |node| self.nodes.keep(node))?;
-                if !writers.load(view.leaf, self.parallelism).await? {
+                if !writers.load(view.leaf).await? {
                     return Err(TransError::Retry);
                 }
                 let leaf = SnapshotLeaf {

@@ -122,7 +122,7 @@ impl<V: Send + Sync + 'static> KeptState<V> {
         let (store, inner) = (&self.store, &self.store.inner);
         // A state only moves from the latest to the earlier ones, so this order
         // does not miss it.
-        // Proof: stable fact (the revision names one state).
+        // Proof: stable fact (one state for each revision).
         let latest = store.try_hit::<C>(&self.key, Requirement::ANY)?;
         if let Some(latest) = latest.filter(|latest| self.is_state_of(latest)) {
             inner.metrics.l1_hit();

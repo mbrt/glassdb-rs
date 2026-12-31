@@ -76,8 +76,9 @@ pub(super) enum LatestState {
     },
 }
 
-/// A present state of a path that a newer state replaced, kept with its
-/// evidence. The evidence keeps growing: a CAS of this instance advances the
+/// A present state of a path that is not its latest known state any more, kept
+/// with its evidence. The backend can still have the state: a mutation in doubt
+/// or an eviction also ends its time as the latest one. The evidence keeps growing: a CAS of this instance advances the
 /// watermark of the state that it replaces.
 #[derive(Clone)]
 pub(super) struct EarlierState {

@@ -217,6 +217,7 @@ needs a fact that is not in the list, add it here, or use a barrier.
 | Fact | Rule | Enforced by |
 | --- | --- | --- |
 | No reuse | A transaction, node, or collection identity is never used again. | Random identities. `TxId::with_priority` and the `from_bytes` constructors are public, and nothing checks their use. |
+| One state for each revision | All states of one object with the same revision token have the same contents. | The contract of `Revision` in `glassdb-backend`. |
 | One acquisition | A final identity does not acquire a holder again. A structural worker that released its gate, or a change that left a topology, does not acquire it again. | Nothing. |
 | Created before seen | No reader caches the address of a node, a tree root, or a collection record before the object exists. Nodes exist before their links are published, and tree roots exist before collection bindings. Readers learn addresses only from published bindings and links, transaction records, and pinned locks. Recovery reads a reserved node only after the worker can no longer publish it: after it fences the source revision of a Ready split, or after it changes a Preparing intent to Cancelled. A worker reads its own reserved node again only after its source CAS lost, or after its intent did not become Ready. | Nothing. It is a property of the call graph. |
 | Nodes outlive links | Only the reclamation of a dropped collection deletes a published node. | Nothing. |

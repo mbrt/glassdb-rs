@@ -164,6 +164,26 @@ async fn a_replaced_state_stays_while_a_live_view_can_use_it() {
 }
 
 #[tokio::test]
+async fn the_end_of_a_snapshot_leaves_the_states_and_the_mark_of_a_view() {
+    let kept = kept_store();
+    kept.typed.keep_earlier_states("p");
+    let first = fetch_kept(&kept, "p", b"a").await;
+    let floor = floor_at(&kept, &first);
+    drop(kept.typed.keep(&first).unwrap());
+    // The CAS gives both states the same watermark.
+    let second = kept.typed.replace(&first, Arc::new(b"b".to_vec())).await;
+    let second = second.unwrap().into_receipt().unwrap().into_installed();
+    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
+
+    floor.raise(start_of(&kept, &second));
+    fetch_kept(&kept, "p", b"c").await;
+    drop(kept.typed.keep(&first).unwrap());
+    let earlier = &kept.store.inner.earlier;
+    let second = earlier.state_with::<Kept>(&ObjectKey::from("p"), second.revision().unwrap());
+    assert!(second.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn each_live_floor_keeps_the_newest_state_at_or_before_it_and_the_next_one() {
     let kept = kept_store();
     kept.typed.keep_earlier_states("p");

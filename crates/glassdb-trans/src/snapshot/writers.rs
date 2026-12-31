@@ -21,6 +21,7 @@ pub(super) struct CommittedWriters {
     writers: BTreeSet<TxId>,
     records: TxRecordStore,
     timeline: Timeline,
+    parallelism: NonZeroUsize,
 }
 
 /// What a holder wrote to a key.
@@ -35,26 +36,33 @@ pub(super) struct Written {
 pub(super) type HeldWrites = BTreeMap<Vec<u8>, Written>;
 
 impl CommittedWriters {
-    pub(super) fn new(writers: BTreeSet<TxId>, records: TxRecordStore, timeline: Timeline) -> Self {
+    pub(super) fn new(
+        writers: BTreeSet<TxId>,
+        records: TxRecordStore,
+        timeline: Timeline,
+        parallelism: NonZeroUsize,
+    ) -> Self {
         Self {
             writers,
             records,
             timeline,
+            parallelism,
         }
     }
 
     /// Returns these writers for states that name no holder.
     pub(super) fn without_writers(&self) -> Self {
-        Self::new(BTreeSet::new(), self.records.clone(), self.timeline.clone())
+        Self {
+            writers: BTreeSet::new(),
+            records: self.records.clone(),
+            timeline: self.timeline.clone(),
+            parallelism: self.parallelism,
+        }
     }
 
     /// Loads the records that the values of `leaf` need, so that the reads of
     /// them do not wait. Reports whether the result of each writer is known.
-    pub(super) async fn load(
-        &self,
-        leaf: &LeafBody,
-        parallelism: NonZeroUsize,
-    ) -> Result<bool, StorageError> {
+    pub(super) async fn load(&self, leaf: &LeafBody) -> Result<bool, StorageError> {
         let mut writers = BTreeSet::new();
         for entry in leaf.entries() {
             writers.extend(self.holder(entry));
@@ -62,11 +70,7 @@ impl CommittedWriters {
                 writers.insert(*writer);
             }
         }
-        let known = map_all_bounded(writers, parallelism, |writer| async move {
-            Ok::<_, StorageError>(self.record(&writer).await?.is_some())
-        });
-        let known: Result<Vec<_>, _> = known.await.into_iter().collect();
-        Ok(known?.into_iter().all(|known| known))
+        Ok(self.records(writers).await?.is_some())
     }
 
     /// Returns the holder of `entry` that is before the instant and can have
@@ -92,10 +96,10 @@ impl CommittedWriters {
             }
         }
         let mut written = HeldWrites::new();
-        for (writer, keys) in held {
-            let Some(record) = self.record(&writer).await? else {
-                return Ok(None);
-            };
+        let Some(records) = self.records(held.keys().copied()).await? else {
+            return Ok(None);
+        };
+        for ((writer, keys), record) in held.into_iter().zip(records) {
             for write in &record.writes {
                 if write.key.collection() == collection && keys.contains(write.key.key()) {
                     let value = (!write.deleted).then(|| write.value.clone());
@@ -142,11 +146,12 @@ impl CommittedWriters {
         if lock.lock_type() != LockType::Write {
             return Ok(Some(children));
         }
-        let holders = lock.holders().iter();
-        for writer in holders.filter(|holder| self.writers.contains(holder)) {
-            let Some(record) = self.record(writer).await? else {
-                return Ok(None);
-            };
+        let holders = lock.holders().iter().copied();
+        let holders = holders.filter(|holder| self.writers.contains(holder));
+        let Some(records) = self.records(holders).await? else {
+            return Ok(None);
+        };
+        for record in records {
             let changes = record.collection_changes.iter();
             for change in changes.filter(|change| &change.parent == collection) {
                 match change.op {
@@ -160,6 +165,18 @@ impl CommittedWriters {
             }
         }
         Ok(Some(children))
+    }
+
+    /// Returns the record of each of `writers`, in their order, or `None` if the
+    /// result of one is not known any more.
+    async fn records(
+        &self,
+        writers: impl IntoIterator<Item = TxId>,
+    ) -> Result<Option<Vec<Arc<TxRecord>>>, StorageError> {
+        let records = map_all_bounded(writers, self.parallelism, |writer| async move {
+            self.record(&writer).await
+        });
+        records.await.into_iter().collect()
     }
 
     /// Returns the record of `writer`, which committed. GC does not keep it for

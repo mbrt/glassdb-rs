@@ -107,7 +107,12 @@ mod tests {
                 None,
             );
             let records = TxRecordStore::new(cache, DbPrefix::try_from("db").unwrap());
-            let writers = CommittedWriters::new(BTreeSet::new(), records, self.timeline.clone());
+            let writers = CommittedWriters::new(
+                BTreeSet::new(),
+                records,
+                self.timeline.clone(),
+                std::num::NonZeroUsize::MIN,
+            );
             Snapshot {
                 state: Arc::new(SnapshotState::new(BTreeMap::new(), writers)),
                 started: self.timeline.currentness_barrier(),
