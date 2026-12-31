@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::acquisition::{MAX_DEADLOCK_TIMEOUT, MAX_LEAF_FULL_WAIT, SERIAL_FALLBACK_AFTER};
 use super::*;
 use crate::access::{ReadAccess, ScanRange, WriteAccess};
+use crate::collection_catalog::CollectionCatalog;
+use crate::collection_coordination::CollectionStateResolver;
 use crate::collections::{
     CollectionChange, CollectionOp, DirectoryEvidence, DirectoryRead, DirectoryReadKind,
 };
