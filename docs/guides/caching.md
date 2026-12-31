@@ -475,6 +475,9 @@ the load needs no currentness evidence and uses `Requirement::ANY`. The evidence
 snapshot is recent enough is its own: its two points, and its copy identity. A kept state is
 not a latest state after its replacement, so an ordinary read cannot get it.
 
+An instant body never changes, so a snapshot reads it with an ordinary `ANY` read of its
+path. `InstantBodyStore::delete` leaves the body in the cache.
+
 ## Limits of the guarantee
 
 - `after(barrier)` means that the exact state was current at some point at or

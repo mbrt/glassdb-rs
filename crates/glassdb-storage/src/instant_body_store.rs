@@ -12,9 +12,7 @@ use std::sync::Arc;
 use glassdb_backend as backend;
 use glassdb_data::{InstantObject, ObjectPath};
 
-use crate::cached_store::{
-    CachedStore, CasResult, Codec, KeptState, NoParts, Observation, TypedCachedStore,
-};
+use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, TypedCachedStore};
 use crate::error::StorageError;
 use crate::instant_mark::{InstantDirectory, InstantLeaf};
 use crate::timeline::Requirement;
@@ -107,31 +105,20 @@ impl InstantBodyStore {
         }
     }
 
-    /// Reads the instant body at `path`, which a mark names. A mark names a
-    /// body only after its create, so a missing body is an error.
+    /// Reads the instant body at `path`, or returns `None` if it is gone. The
+    /// cache can still have a body that the backend does not have any more.
     pub async fn read(
         &self,
         path: ObjectPath,
         requirement: Requirement,
-    ) -> Result<Observation<InstantBody>, StorageError> {
+    ) -> Result<Option<Arc<InstantBody>>, StorageError> {
         // Proof: stable fact (a body never changes after its create). Only an
         // absence needs `requirement`.
         let mut observed = self.bodies.read(path.clone(), Requirement::ANY).await?;
         if !observed.exists() {
             observed = self.bodies.read(path, requirement).await?;
         }
-        if observed.is_absent() {
-            return Err(StorageError::other(
-                "a mark names an instant body that is gone",
-            ));
-        }
-        Ok(observed)
-    }
-
-    /// Keeps the state of `observed` for a snapshot (ADR-133). Returns `None`
-    /// for an absence.
-    pub fn keep(&self, observed: &Observation<InstantBody>) -> Option<KeptState<InstantBody>> {
-        self.bodies.keep(observed)
+        Ok(observed.value().cloned())
     }
 
     /// Lists one page of the instant bodies under `prefix`, from `cursor`.
@@ -154,7 +141,8 @@ impl InstantBodyStore {
 
     /// Deletes the instant body at `path`. A missing body is deleted already.
     /// A body that a writer creates again after the read of `requirement`
-    /// stays for the next delete.
+    /// stays for the next delete. The cache keeps the body, because a snapshot
+    /// can still use it (ADR-133).
     pub async fn delete(
         &self,
         path: ObjectPath,
@@ -165,8 +153,8 @@ impl InstantBodyStore {
         // so a cached revision can be gone.
         let observed = self.bodies.read(path, requirement).await?;
         if observed.exists() {
-            match self.bodies.delete(&observed).await {
-                Ok(_) | Err(StorageError::NotFound) | Err(StorageError::Precondition) => {}
+            match self.bodies.delete_immutable(&observed).await {
+                Ok(()) | Err(StorageError::NotFound) | Err(StorageError::Precondition) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -184,4 +172,42 @@ pub struct InstantBodyPage {
 
 fn non_instant_path() -> StorageError {
     StorageError::other("instant body path is not an instant-body path")
+}
+
+#[cfg(test)]
+mod tests {
+    use glassdb_backend::memory::MemoryBackend;
+    use glassdb_data::{CollectionAddress, TxId};
+
+    use super::*;
+    use crate::leaf::LeafBody;
+    use crate::timeline::Timeline;
+
+    #[tokio::test]
+    async fn a_deleted_body_stays_only_in_the_cache() {
+        let backend = Arc::new(MemoryBackend::new());
+        let store = || {
+            let objects = CachedStore::new(backend.clone(), 1 << 20, Timeline::new(), None);
+            InstantBodyStore::new(objects)
+        };
+        let path = ObjectPath::InstantBody {
+            collection: CollectionAddress::root("db"),
+            instant: TxId::from_bytes([1; 16]),
+            object: InstantObject::Node(None),
+            sequence: 0,
+        };
+        let body = InstantBody::Leaf(InstantLeaf {
+            high_key: None,
+            right_sibling: None,
+            leaf: LeafBody::from_entries([]),
+        });
+        let (own, other) = (store(), store());
+        own.create(path.clone(), body.clone()).await.unwrap();
+        own.delete(path.clone(), Requirement::ANY).await.unwrap();
+
+        let cached = own.read(path.clone(), Requirement::ANY).await.unwrap();
+        assert_eq!(*cached.unwrap(), body);
+        let stored = other.read(path, Requirement::ANY).await.unwrap();
+        assert_eq!(stored, None);
+    }
 }

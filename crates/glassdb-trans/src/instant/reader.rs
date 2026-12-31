@@ -6,6 +6,7 @@
 //! the instant each one is.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use glassdb_data::{
     CollectionAddress, CollectionId, CollectionName, InstantObject, NodeId, ObjectPath, TxId,
@@ -37,8 +38,11 @@ pub(crate) struct InstantNode {
 pub(crate) enum InstantState<V> {
     /// The current object at the load still holds its values at the instant.
     Current(Observation<V>),
-    /// A change after the instant kept them.
-    Body(Observation<InstantBody>),
+    /// A change after the instant kept them in the instant body at `path`.
+    Body {
+        path: ObjectPath,
+        body: Arc<InstantBody>,
+    },
 }
 
 /// The state of a leaf at an instant.
@@ -87,7 +91,7 @@ impl InstantState<Node> {
                     leaf: node.as_leaf()?,
                 })
             }
-            Self::Body(body) => match body.value()?.as_ref() {
+            Self::Body { body, .. } => match body.as_ref() {
                 InstantBody::Leaf(leaf) => Some(InstantLeafView {
                     high_key: leaf.high_key.as_deref(),
                     right_sibling: leaf.right_sibling,
@@ -111,7 +115,7 @@ impl InstantState<CollectionRecord> {
                     directory_lock: record.directory_lock().clone(),
                 })
             }
-            Self::Body(body) => match body.value()?.as_ref() {
+            Self::Body { body, .. } => match body.as_ref() {
                 InstantBody::Directory(directory) => Some(InstantDirectoryView {
                     children: directory.children.clone(),
                     directory_lock: directory.directory_lock.clone(),
@@ -157,10 +161,8 @@ impl InstantReader {
                 None => InstantState::Current(observed.clone()),
                 Some(sequence) => {
                     let (collection, object) = node_object(path)?;
-                    InstantState::Body(
-                        self.load_body(collection, instant, object, sequence)
-                            .await?,
-                    )
+                    self.load_body(collection, instant, object, sequence)
+                        .await?
                 }
             }),
         };
@@ -189,29 +191,33 @@ impl InstantReader {
         };
         Ok(Some(match mark.instant_body() {
             None => InstantState::Current(observed),
-            Some(sequence) => InstantState::Body(
+            Some(sequence) => {
                 self.load_body(collection, instant, InstantObject::Record, sequence)
-                    .await?,
-            ),
+                    .await?
+            }
         }))
     }
 
     /// Loads the instant body of `object` of `collection` that the mark of
     /// `instant` names with `sequence`.
-    async fn load_body(
+    async fn load_body<V>(
         &self,
         collection: &CollectionAddress,
         instant: &TxId,
         object: InstantObject,
         sequence: u32,
-    ) -> Result<Observation<InstantBody>, TransError> {
+    ) -> Result<InstantState<V>, TransError> {
         let path = ObjectPath::InstantBody {
             collection: collection.clone(),
             instant: *instant,
             object,
             sequence,
         };
-        Ok(self.bodies.read(path, self.fresh()).await?)
+        // A mark names a body only after its create.
+        let body = self.bodies.read(path.clone(), self.fresh()).await?;
+        let body =
+            body.ok_or_else(|| StorageError::other("a mark names an instant body that is gone"))?;
+        Ok(InstantState::Body { path, body })
     }
 
     fn fresh(&self) -> Requirement {

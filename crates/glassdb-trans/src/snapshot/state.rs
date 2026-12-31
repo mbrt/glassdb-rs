@@ -1,6 +1,6 @@
 //! The objects of a snapshot, and the reads of them.
 //!
-//! The cache keeps the state of each object that holds its values at the instant
+//! The cache has the state of each object that holds its values at the instant
 //! (ADR-133). This keeps the list of these states, with the key ranges of the
 //! leaves, so it knows which objects the snapshot had after the cache loses one.
 
@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use glassdb_data::{CollectionAddress, CollectionId, CollectionName, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::{
-    CollectionRecord, InstantBody, KeptState, LeafEntry, LockType, Node, Observation, StorageError,
+    CollectionRecord, InstantBodyStore, KeptState, LeafEntry, LockType, Node, Observation,
+    Requirement, StorageError,
 };
 
 use super::objects::{LeafRange, SnapshotObjects};
@@ -54,7 +55,10 @@ pub(super) struct SnapshotObject<V> {
 /// [`InstantState`].
 pub(super) enum KeptObject<V> {
     Current(KeptState<V>),
-    Body(KeptState<InstantBody>),
+    Body {
+        bodies: InstantBodyStore,
+        path: ObjectPath,
+    },
 }
 
 /// The result of a read on a snapshot.
@@ -435,7 +439,14 @@ impl<V: Send + Sync + 'static> SnapshotObject<V> {
             KeptObject::Current(state) => lost(state.load().await)?
                 .flatten()
                 .map(InstantState::Current),
-            KeptObject::Body(state) => lost(state.load().await)?.flatten().map(InstantState::Body),
+            KeptObject::Body { bodies, path } => {
+                // Proof: the snapshot read the body, so a missing one is lost.
+                let body = bodies.read(path.clone(), Requirement::ANY).await;
+                let path = path.clone();
+                lost(body)?
+                    .flatten()
+                    .map(|body| InstantState::Body { path, body })
+            }
         })
     }
 }
@@ -454,8 +465,8 @@ mod tests {
     use glassdb_data::{DbPrefix, InstantObject, NodeId};
     use glassdb_storage::transaction::TxRecordStore;
     use glassdb_storage::{
-        CachedStore, CurrentState, InstantBodyStore, InstantDirectory, InstantLeaf, LeafBody,
-        Requirement, SharedExclusiveLock, Timeline,
+        CachedStore, CurrentState, InstantBody, InstantDirectory, InstantLeaf, LeafBody,
+        SharedExclusiveLock, Timeline,
     };
 
     use super::*;
@@ -479,7 +490,7 @@ mod tests {
         let timeline = Timeline::new();
         let cache = CachedStore::new(backend, cache_bytes, timeline.clone(), None);
         let bodies = &InstantBodyStore::new(cache.clone());
-        let keep = |object, body| async move {
+        let create = |object, body| async move {
             let path = ObjectPath::InstantBody {
                 collection: collection(),
                 instant: TxId::from_bytes([2; 16]),
@@ -487,10 +498,8 @@ mod tests {
                 sequence: 0,
             };
             bodies.create(path.clone(), body).await.unwrap();
-            let observed = bodies.read(path.clone(), Requirement::ANY).await.unwrap();
-            let kept = bodies.keep(&observed).unwrap();
-            bodies.delete(path, Requirement::ANY).await.unwrap();
-            kept
+            bodies.delete(path.clone(), Requirement::ANY).await.unwrap();
+            path
         };
         let mut leaves = BTreeMap::new();
         for (id, low, high, keys) in [(1, "b", "f", ["b", "c"].as_slice()), (2, "f", "m", &["g"])] {
@@ -503,9 +512,10 @@ mod tests {
             let leaf = SnapshotLeaf {
                 path: ObjectPath::tree_node(&collection(), Some(&id)),
                 high: Some(high.into()),
-                object: SnapshotObject::new(KeptObject::Body(
-                    keep(InstantObject::Node(Some(id)), body).await,
-                )),
+                object: SnapshotObject::new(KeptObject::Body {
+                    path: create(InstantObject::Node(Some(id)), body).await,
+                    bodies: bodies.clone(),
+                }),
             };
             leaves.insert(low.into(), leaf);
         }
@@ -513,9 +523,12 @@ mod tests {
             children: BTreeMap::new(),
             directory_lock: SharedExclusiveLock::default(),
         });
-        let directory = keep(InstantObject::Record, directory).await;
+        let directory = KeptObject::Body {
+            path: create(InstantObject::Record, directory).await,
+            bodies: bodies.clone(),
+        };
         let present = InstantCollection {
-            directory: SnapshotObject::new(KeptObject::Body(directory)),
+            directory: SnapshotObject::new(directory),
             leaves,
         };
         let records = TxRecordStore::new(cache, DbPrefix::try_from("db").unwrap());

@@ -592,8 +592,9 @@ impl SnapshotTaker {
         }
     }
 
-    /// Makes the cache keep `state`. `keep` does it for a state of the object
-    /// itself.
+    /// Returns the object with `state`. `keep` makes the cache keep a state of the
+    /// object itself, which a writer can replace. Nothing replaces an instant
+    /// body.
     fn keep<V: Send + Sync + 'static>(
         &self,
         state: &InstantState<V>,
@@ -601,7 +602,10 @@ impl SnapshotTaker {
     ) -> Result<SnapshotObject<V>, TransError> {
         let kept = match state {
             InstantState::Current(observed) => keep(observed).map(KeptObject::Current),
-            InstantState::Body(body) => self.bodies.keep(body).map(KeptObject::Body),
+            InstantState::Body { path, .. } => Some(KeptObject::Body {
+                bodies: self.bodies.clone(),
+                path: path.clone(),
+            }),
         };
         kept.map(SnapshotObject::new).ok_or(TransError::Retry)
     }

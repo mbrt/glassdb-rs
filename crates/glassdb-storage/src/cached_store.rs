@@ -1045,6 +1045,22 @@ impl<C: Codec> TypedCachedStore<C> {
         }
         self.store.delete::<C>(expected).await
     }
+
+    /// Deletes the object of `expected` from the backend, and leaves its state in
+    /// the cache. The path must never name another state, so that the cached one
+    /// stays correct.
+    pub(crate) async fn delete_immutable(
+        &self,
+        expected: &Observation<C::Value>,
+    ) -> Result<(), StorageError> {
+        Self::check_path(&expected.key)?;
+        let Some(revision) = &expected.revision else {
+            return Err(StorageError::other("delete requires a present observation"));
+        };
+        let backend = &self.store.inner.backend;
+        let deleted = backend.delete_if(expected.key.as_str(), revision.backend());
+        Ok(deleted.await?)
+    }
 }
 
 fn same_observed_state<V>(left: &Observation<V>, right: &Observation<V>) -> bool {

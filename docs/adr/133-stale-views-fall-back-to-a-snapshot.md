@@ -236,15 +236,19 @@ share the floor.
 
 ### The cache holds the objects of a snapshot
 
-The state of an object at the instant is an ordinary state of the object: the current one
-if nothing changed it after the instant, and else the content of its instant body. A
-snapshot names each state by its path and its revision, and it reads them from the
-cache. So the objects of a snapshot share the budget and the eviction of the cache with all other
-objects, a snapshot has no memory limit of its own, and an unchanged leaf has one copy.
-While a snapshot uses a state, three rules apply:
+If nothing changed an object after the instant, its current state is also its state at the
+instant. Else its instant body has that state. A snapshot reads both from the ordinary entries of the cache. So
+its objects share the budget and the eviction of the cache with all other objects, it has no
+memory limit of its own, and an unchanged leaf has one copy.
+
+An instant body never changes, so the cache keeps it as any other object. The deletion at the
+end of the snapshot removes the body only from the backend.
+
+A writer can replace the state of the object itself. So a snapshot names this state by its path
+and its revision. While the snapshot uses the state, three rules apply:
 
 - **The cache keeps the state as an earlier state after a newer one replaces it**, or after
-  its instance deletes it. It does this for the cut points of the views already
+  its instance deletes the object. It does this for the cut points of the views already
   (ADR-103).
 - **An evicted state goes to the disk cache as a record of its own**, with the revision in
   its name, also if no read used the state before. A newer state of the path does not
