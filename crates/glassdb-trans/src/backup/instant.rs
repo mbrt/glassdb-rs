@@ -10,13 +10,13 @@ use std::time::Duration;
 use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
-use glassdb_storage::{NodeStore, Requirement, StorageError, Timeline};
+use glassdb_storage::{MarkIds, NodeStore, Requirement, StorageError, Timeline};
 
 use super::abort;
 use super::leaf_marker::LeafMarker;
 use super::record_marker::RecordMarker;
 use crate::error::TransError;
-use crate::listed_backups::{MarkIds, RunningBackup};
+use crate::listed_backups::RunningBackup;
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 
 /// The backup instants that a backup tries before it fails, when the lease of
@@ -92,7 +92,7 @@ impl BackupInstants {
         // The record names the copy identity, so GC keeps it while marks can
         // name it, and writers can read its status.
         let recovery = TxRecoveryManifest {
-            backup_copy: Some(ids.copy),
+            copy_identity: Some(ids.copy),
             ..TxRecoveryManifest::default()
         };
         self.monitor.begin_persisted_tx(&instant, recovery).await?;

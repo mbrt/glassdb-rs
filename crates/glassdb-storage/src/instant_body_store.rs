@@ -11,9 +11,9 @@ use std::sync::Arc;
 use glassdb_backend as backend;
 use glassdb_data::{InstantObject, ObjectPath};
 
-use crate::backup_mark::{InstantDirectory, InstantLeaf};
 use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, TypedCachedStore};
 use crate::error::StorageError;
+use crate::instant_mark::{InstantDirectory, InstantLeaf};
 use crate::timeline::Requirement;
 
 const INSTANT_LIST_PAGE_SIZE: usize = 1000;
@@ -119,7 +119,7 @@ impl InstantBodyStore {
         }
         observed
             .into_value()
-            .ok_or_else(|| StorageError::other("a backup mark names an instant body that is gone"))
+            .ok_or_else(|| StorageError::other("a mark names an instant body that is gone"))
     }
 
     /// Lists one page of the instant bodies under `prefix`, from `cursor`.

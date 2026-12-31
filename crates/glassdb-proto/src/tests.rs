@@ -36,8 +36,8 @@ fn transaction_record_round_trip() {
         }],
         collection_changes: vec![],
         prepared_collection_ids: vec![],
-        after_instant: vec![],
-        backup_copy: vec![],
+        after_instants: vec![],
+        copy_identity: vec![],
     };
 
     let bytes = record.encode_to_vec();

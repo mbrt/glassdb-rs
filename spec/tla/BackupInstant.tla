@@ -10,7 +10,7 @@
 (* waits for the writers that it finds, because they do not know of it.   *)
 (* The backup stops the participants before the instant, and marks again  *)
 (* if one does not acknowledge. So a commit before the instant lands      *)
-(* before it, and the record of a locked commit keeps its backup side. The *)
+(* before it, and the record of a locked commit keeps its side. The       *)
 (* first change of a marked leaf after the instant keeps the instant body: the  *)
 (* writer creates it as an object, from a revision of the leaf that it    *)
 (* loaded, and then its CAS expects that revision and puts its sequence   *)
@@ -111,7 +111,7 @@ VARIABLES
     pc,         \* The step of each transaction.
     kind,       \* The commit path of each transaction. A direct one can change to locked.
     rec,        \* The record of each transaction: NONE, "pending", "committed", "aborted".
-    side,       \* The backup side that the record keeps: NONE, "pre", "post".
+    side,       \* The side that the record keeps: NONE, "pre", "post".
     obs,        \* The backup status that a direct commit read, or NONE.
     readVer,    \* The writer of the value that each transaction read, for each key.
     toLock,     \* The keys that a locked transaction still locks, in order.
@@ -238,7 +238,7 @@ Lock(t) ==
     /\ UNCHANGED <<bstat, marked, bodyVars, copied, cur, pc, kind, rec, side, obs,
                    readVer, wb, after, hist, pvars>>
 
-\* The backup side, after the last lock. A transaction that locked no marked
+\* The side, after the last lock. A transaction that locked no marked
 \* leaf took each lock before the marks, so the backup waits for it. On a marked
 \* leaf, it waits for its participant or for the instant.
 Check(t) ==

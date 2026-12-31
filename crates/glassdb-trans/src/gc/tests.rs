@@ -468,8 +468,8 @@ fn committed(id: TxId, offset: Duration, writes: &[&[u8]], locks: &[&[u8]]) -> T
         locks: locks.iter().map(|k| write_lock(k)).collect(),
         collection_changes: Vec::new(),
         prepared_collections: Vec::new(),
-        after_instant: None,
-        backup_copy: None,
+        after_instants: Vec::new(),
+        copy_identity: None,
     }
 }
 
@@ -2505,7 +2505,7 @@ async fn recover_directory_change(op: TxCollectionOp, case: DirectoryWriteBack) 
         } else {
             Vec::new()
         },
-        backup_copy: None,
+        copy_identity: None,
     };
     let mut record = TxRecord::new(id, TxCommitStatus::Committed);
     manifest.clone().apply_to(&mut record);
@@ -4890,11 +4890,11 @@ async fn gc_keeps_the_records_of_a_listed_backup() {
     let ctx = new_ctx().await;
     let (instant, copy) = (tx(1), tx(9));
     let mut committed_instant = committed(instant, PAST_HORIZON, &[], &[]);
-    committed_instant.backup_copy = Some(copy);
+    committed_instant.copy_identity = Some(copy);
     ctx.tx_records.set(&committed_instant).await.unwrap();
     let mut aborted_copy = TxRecord::new(copy, TxCommitStatus::Aborted);
     aborted_copy.timestamp = Some(rt::WallTime::ago(PAST_HORIZON));
-    aborted_copy.backup_copy = Some(copy);
+    aborted_copy.copy_identity = Some(copy);
     ctx.tx_records.set(&aborted_copy).await.unwrap();
     let db = DbPrefix::try_from("db").unwrap();
     ctx.registry

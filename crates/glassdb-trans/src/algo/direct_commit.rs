@@ -6,12 +6,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use glassdb_data::{LogicalKey, ObjectPath, TxId};
 use glassdb_storage::{
-    CurrentState, InlinePolicy, LeafEntry, Requirement, StorageError, TreeRouter,
+    CurrentState, InlinePolicy, LeafEntry, MarkIds, Requirement, StorageError, TreeRouter,
 };
 
 use super::handle_state::HandleState;
 use crate::access::{AccessSet, ReadPredicate, WriteOp};
-use crate::backup_marks::{KnownSide, MarkState};
 use crate::backup_participants::{BackupParticipants, CommitPermit};
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
@@ -20,7 +19,7 @@ use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ReloadCause,
     ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
-use crate::listed_backups::MarkIds;
+use crate::mark_rules::{KnownSide, MarkState};
 use crate::node_locking::{GateAcquisition, NodeLockReconciler, leaf_collection};
 use crate::structural::StructuralHintSink;
 
@@ -316,7 +315,7 @@ impl DirectCommitOperation {
     }
 
     /// Admits a direct publication over the node locks, reporting whether a
-    /// live holder or a backup mark blocks it. A direct commit never waits or
+    /// live holder or the mark of an instant blocks it. A direct commit never waits or
     /// wounds.
     async fn reconcile_node_blockers(
         &self,
@@ -340,14 +339,14 @@ impl DirectCommitOperation {
         {
             return Ok(true);
         }
-        // A direct commit has no record that keeps a backup side. So on a
+        // A direct commit has no record that keeps its side of an instant. So on a
         // marked leaf, it needs a permit until it knows that the instant
         // committed, and else it takes the locked commit (ADR-132). The draft
-        // drops a mark that has ended.
-        if let Some((ids, MarkState::Unknown)) = ctx.marks.prune_leaf(draft.locks_mut())
-            && !self.hold_permit(&ids)
-        {
-            return Ok(true);
+        // drops the marks that have ended.
+        for (ids, state) in ctx.marks.prune(draft.locks_mut().marks_mut()) {
+            if state == MarkState::Unknown && !self.hold_permit(&ids) {
+                return Ok(true);
+            }
         }
         Ok(reconciler
             .admit_publication(
@@ -651,12 +650,10 @@ impl MemberPolicy for DirectCommitOperation {
         false
     }
 
-    fn backup_side(&self) -> KnownSide {
+    fn known_side(&self) -> KnownSide {
         // The backup instant comes after the end of the permit.
         match self.permit.lock().unwrap().as_ref() {
-            Some(_) => KnownSide::Known {
-                after_instant: None,
-            },
+            Some(permit) => KnownSide::Before(*permit.instant()),
             None => KnownSide::Unknown,
         }
     }

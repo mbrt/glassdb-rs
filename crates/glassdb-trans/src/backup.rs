@@ -27,9 +27,9 @@ use glassdb_storage::{
     Timeline,
 };
 
-use crate::backup_marks::BackupMarks;
 use crate::error::TransError;
 use crate::listed_backups::{ListedBackups, RunningBackup};
+use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxRecoveryManifest};
 use crate::tlocker::Locker;
 pub(crate) use body_cleanup::InstantBodyCleanup;
@@ -78,7 +78,7 @@ impl Backups {
         listed: ListedBackups,
         cleanup: InstantBodyCleanup,
         bodies: InstantBodyStore,
-        marks: BackupMarks,
+        marks: MarkRules,
         marker: LeafMarker,
         locker: Locker,
         monitor: Monitor,
@@ -152,7 +152,7 @@ impl Backups {
             armed: true,
         };
         let recovery = TxRecoveryManifest {
-            backup_copy: Some(copy),
+            copy_identity: Some(copy),
             ..TxRecoveryManifest::default()
         };
         self.monitor.begin_persisted_tx(&copy, recovery).await?;

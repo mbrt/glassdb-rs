@@ -79,7 +79,7 @@ async fn a_preemption_keeps_the_manifest_when_the_owner_turns_foreign() {
         }],
         collection_changes: Vec::new(),
         prepared_collections: vec![created],
-        backup_copy: None,
+        copy_identity: None,
     };
     mon.begin_persisted_tx(&tid, recovery.clone())
         .await
@@ -523,7 +523,7 @@ async fn begin_persisted_tx_durably_records_manifest() {
             op: TxCollectionOp::Create,
         }],
         prepared_collections: vec![created],
-        backup_copy: None,
+        copy_identity: None,
     };
 
     mon.begin_persisted_tx(&tx, recovery.clone()).await.unwrap();

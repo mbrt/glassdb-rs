@@ -44,9 +44,9 @@ use glassdb_storage::{
 };
 use tokio::sync::Notify;
 
-use crate::backup_marks::{BackupMarks, KnownSide};
 use crate::error::TransError;
 use crate::key_state_resolver::KeyStateResolver;
+use crate::mark_rules::{KnownSide, MarkRules};
 use crate::monitor::Monitor;
 use crate::retry_timing::RetryTiming;
 
@@ -181,7 +181,7 @@ pub(crate) enum MemberOutcome {
     /// body may be reevaluated against the current leaf state under the same id
     /// rather than publishing a holder (ADR-053).
     Replay,
-    /// The leaf has the backup mark of this member (ADR-126).
+    /// The leaf has the mark of this member (ADR-126).
     Marked,
     /// A commit-critical CAS was in-doubt (`Unavailable`) and policy evaluation
     /// could not prove whether it landed, so the commit may or may not have happened:
@@ -321,7 +321,7 @@ impl Step {
 pub(crate) struct ResolveCtx<'a> {
     pub(crate) key_state: &'a KeyStateResolver,
     pub(crate) tmon: &'a Monitor,
-    pub(crate) marks: &'a BackupMarks,
+    pub(crate) marks: &'a MarkRules,
     /// The combined bound for dependent reads and eventual leaf evidence. The
     /// loaded and staged entries do not necessarily satisfy it yet.
     pub(crate) requirement: Requirement,
@@ -419,9 +419,9 @@ pub(crate) trait MemberPolicy: Send + Sync {
         true
     }
 
-    /// Returns what this member knows of the backup side of the values that
-    /// it stages (ADR-126).
-    fn backup_side(&self) -> KnownSide {
+    /// Returns what this member knows of the sides of the values that it
+    /// stages, relative to the instants of the marks (ADR-126).
+    fn known_side(&self) -> KnownSide {
         KnownSide::Unknown
     }
 
@@ -583,7 +583,7 @@ impl StructuralHinter for NoStructuralHints {
 /// storage handles, retry config, and stats.
 struct CoordCore {
     tmon: Monitor,
-    marks: BackupMarks,
+    marks: MarkRules,
     nodes: NodeStore,
     key_state: KeyStateResolver,
     config: CoordinatorConfig,
@@ -615,7 +615,7 @@ struct PlannedMember {
     id: TxId,
     outcome: MemberOutcome,
     participation: Participation,
-    /// The backup side of a staged member that changes a value.
+    /// The side of a staged member that changes a value.
     writes: Option<KnownSide>,
 }
 
@@ -639,9 +639,13 @@ impl MutationPlan {
             .any(|member| member.participation == Participation::Staged)
     }
 
-    /// Returns the backup sides of the staged members that change a value.
-    fn value_writers(&self) -> impl Iterator<Item = KnownSide> + '_ {
-        self.members.iter().filter_map(|member| member.writes)
+    /// Returns the sides of the staged members that change a value.
+    fn value_writers(&self) -> Vec<KnownSide> {
+        let writes = self
+            .members
+            .iter()
+            .filter_map(|member| member.writes.clone());
+        writes.collect()
     }
 }
 
@@ -894,7 +898,7 @@ impl CasWorker {
                             let writes = plan
                                 .staged
                                 .changes_values(&proposed.entries)
-                                .then(|| member.policy.backup_side());
+                                .then(|| member.policy.known_side());
                             plan.staged.apply(proposed.entries, proposed.locks);
                             protected_markers.extend(
                                 member
@@ -1103,8 +1107,8 @@ impl CasWorker {
         // of leaving dead entries for a later GC cycle.
         let new_leaf = plan.staged.take_leaf();
         let mut locks = plan.staged.locks().clone();
-        // The first change of a value after the backup instant keeps the
-        // instant body before this CAS (ADR-126).
+        // The first change of a value after an instant keeps the instant body
+        // before this CAS (ADR-126).
         if let Some(observed) = edit.observation().value() {
             self.core
                 .marks
@@ -1112,8 +1116,7 @@ impl CasWorker {
                     edit.observation().path(),
                     observed,
                     &mut locks,
-                    plan.value_writers().next().is_some(),
-                    plan.value_writers(),
+                    &plan.value_writers(),
                 )
                 .await?;
         }
@@ -1694,7 +1697,7 @@ impl LeafCoordinator {
         yield_requests: YieldRequestStore,
         key_state: KeyStateResolver,
         tmon: Monitor,
-        marks: BackupMarks,
+        marks: MarkRules,
         config: CoordinatorConfig,
         hinter: Arc<dyn StructuralHinter>,
     ) -> Self {

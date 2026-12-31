@@ -240,7 +240,7 @@ impl Reclaimer {
         // Marks name the identities of a backup, and they stay after its copy
         // ends (ADR-126). So, as for a lock, the record stays while an object
         // can name it.
-        if let Some(copy) = &record.backup_copy
+        if let Some(copy) = &record.copy_identity
             && self.backups.lists(copy).await?
         {
             return Ok(GcOutcome::Retained);

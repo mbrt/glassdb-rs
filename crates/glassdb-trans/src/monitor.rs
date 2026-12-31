@@ -252,7 +252,7 @@ pub(crate) struct TxRecoveryManifest {
     pub(crate) prepared_collections: Vec<CollectionAddress>,
     /// The copy identity of the backup that the identity belongs to
     /// (ADR-126).
-    pub(crate) backup_copy: Option<TxId>,
+    pub(crate) copy_identity: Option<TxId>,
 }
 
 impl TxRecoveryManifest {
@@ -261,7 +261,7 @@ impl TxRecoveryManifest {
         record.locks = self.locks;
         record.collection_changes = self.collection_changes;
         record.prepared_collections = self.prepared_collections;
-        record.backup_copy = self.backup_copy;
+        record.copy_identity = self.copy_identity;
     }
 
     /// Adds `locks` to the lock set of the identity (ADR-095). A lock on a
@@ -337,8 +337,8 @@ pub(crate) struct TValue {
 pub(crate) struct KeyCommitStatus {
     pub status: TxCommitStatus,
     pub value: TValue,
-    /// The backup instant that a committed transaction is after (ADR-126).
-    pub after_instant: Option<TxId>,
+    /// The instants that a committed transaction is after (ADR-126).
+    pub after_instants: Vec<TxId>,
 }
 
 /// What this database instance knows about the value of a transaction for one
@@ -561,7 +561,7 @@ impl Monitor {
             || !record.writes.is_empty()
             || !record.collection_changes.is_empty()
             || !record.prepared_collections.is_empty()
-            || record.backup_copy.is_some()
+            || record.copy_identity.is_some()
         {
             // The refresh stops first, so that it sends no create of the
             // pending record after the check of `begin_commit_write`.
@@ -998,18 +998,18 @@ impl Monitor {
             .resolve_tx_status_at(tid, requirement)
             .await?;
         let status = evidence.status();
-        let known = |value, after_instant| {
+        let known = |value, after_instants| {
             Ok(CommittedValue::Known(KeyCommitStatus {
                 status,
                 value,
-                after_instant,
+                after_instants,
             }))
         };
         if !matches!(
             status,
             TxCommitStatus::Committed | TxCommitStatus::BlindWounded
         ) {
-            return known(TValue::default(), None);
+            return known(TValue::default(), Vec::new());
         }
         let after = self
             .inner
@@ -1043,7 +1043,7 @@ impl Monitor {
                 ..Default::default()
             },
         };
-        known(value, record.after_instant)
+        known(value, record.after_instants.clone())
     }
 
     /// Returns the lock set that this instance kept when it pinned `tid` as

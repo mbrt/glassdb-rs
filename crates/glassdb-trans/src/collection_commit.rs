@@ -149,7 +149,7 @@ impl CollectionHandleState {
             locks,
             collection_changes: self.encoded_changes(),
             prepared_collections: self.prepared.iter().cloned().collect(),
-            backup_copy: None,
+            copy_identity: None,
         }
     }
 

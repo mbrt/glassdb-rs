@@ -20,13 +20,13 @@ use std::time::Duration;
 use futures::FutureExt;
 use glassdb_concurr::{Background, RetrySchedule, StopSignal, map_all_bounded, probe, rt};
 use glassdb_data::{ObjectPath, TxId};
-use glassdb_storage::{Requirement, StorageError, Timeline};
+use glassdb_storage::{MarkIds, Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
-use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
 use crate::leaf_coord::LeafCoordinator;
-use crate::listed_backups::{ListedBackups, MarkIds};
+use crate::listed_backups::ListedBackups;
+use crate::mark_rules::{MarkRules, MarkState};
 use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// The longest time between two checks of a participant for the wound of its
@@ -50,7 +50,7 @@ pub(crate) struct BackupParticipants {
 }
 
 struct Inner {
-    marks: BackupMarks,
+    marks: MarkRules,
     backups: ListedBackups,
     coord: LeafCoordinator,
     monitor: Monitor,
@@ -169,7 +169,7 @@ impl BackupParticipants {
     /// `background`, the instance joins no backup.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        marks: BackupMarks,
+        marks: MarkRules,
         backups: ListedBackups,
         coord: LeafCoordinator,
         monitor: Monitor,
@@ -320,7 +320,7 @@ impl BackupParticipants {
             // The record names the copy identity, so GC keeps it until the
             // backup read the acknowledgement.
             let recovery = TxRecoveryManifest {
-                backup_copy: Some(ids.copy),
+                copy_identity: Some(ids.copy),
                 ..TxRecoveryManifest::default()
             };
             inner

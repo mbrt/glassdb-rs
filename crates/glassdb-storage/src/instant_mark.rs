@@ -1,10 +1,10 @@
-//! The mark of a backup on a leaf or a collection record (ADR-126).
+//! The marks of instants on a leaf or a collection record (ADR-126).
 //!
 //! A mark names the instant identity and the copy identity of one backup. It
-//! has an effect only while the copy identity has no final status. The first
-//! change of a marked object after the backup instant keeps the instant body:
-//! the state of the object at the instant, in its own object. The mark names
-//! the sequence number of that body.
+//! has an effect only while the copy identity has no final status.
+//! The first change of a marked object after the instant keeps the instant
+//! body: the state of the object at the instant, in its own object. The mark
+//! names the sequence number of that body.
 
 use std::collections::BTreeMap;
 
@@ -17,15 +17,31 @@ use crate::leaf::LeafBody;
 use crate::lock::SharedExclusiveLock;
 use crate::wire_id::{decode_id, decode_optional_id};
 
-/// The mark of a backup on one object.
+/// The marks that one object can have at the same time.
+const MAX_MARKS: usize = 1;
+
+/// The identities that a mark names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MarkIds {
+    /// The identity whose commit is the instant.
+    pub instant: TxId,
+    /// The identity that stays pending while the state at the instant is read.
+    pub copy: TxId,
+}
+
+/// The mark of an instant on one object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackupMark {
-    instant: TxId,
-    copy: TxId,
+pub struct InstantMark {
+    ids: MarkIds,
     instant_body: Option<u32>,
 }
 
-/// The state of a leaf at the backup instant.
+/// The marks of one object. Only backups take instants, and one backup runs at a
+/// time, so an object has at most one mark.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstantMarks(Vec<InstantMark>);
+
+/// The state of a leaf at an instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstantLeaf {
     /// The exclusive upper bound. `None` means +infinity.
@@ -36,7 +52,7 @@ pub struct InstantLeaf {
     pub leaf: LeafBody,
 }
 
-/// The directory of a collection record at the backup instant.
+/// The directory of a collection record at an instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstantDirectory {
     /// The child bindings.
@@ -45,24 +61,18 @@ pub struct InstantDirectory {
     pub directory_lock: SharedExclusiveLock,
 }
 
-impl BackupMark {
-    /// Creates a mark of the backup with these identities and no instant body.
-    pub fn new(instant: TxId, copy: TxId) -> Self {
+impl InstantMark {
+    /// Creates a mark with the identities `ids` and no instant body.
+    pub fn new(ids: MarkIds) -> Self {
         Self {
-            instant,
-            copy,
+            ids,
             instant_body: None,
         }
     }
 
-    /// Returns the identity whose commit is the backup instant.
-    pub fn instant(&self) -> &TxId {
-        &self.instant
-    }
-
-    /// Returns the identity that stays pending while the backup copies.
-    pub fn copy(&self) -> &TxId {
-        &self.copy
+    /// Returns the identities that the mark names.
+    pub fn ids(&self) -> &MarkIds {
+        &self.ids
     }
 
     /// Returns the sequence number of the instant body, if a change after the
@@ -71,52 +81,114 @@ impl BackupMark {
         self.instant_body
     }
 
-    /// Names the body at `sequence` as the instant body, unless the mark names
-    /// one. Returns whether it named `sequence`.
-    pub fn keep(&mut self, sequence: u32) -> bool {
-        if self.instant_body.is_some() {
-            return false;
-        }
-        self.instant_body = Some(sequence);
-        true
-    }
-
-    /// Returns the mark without its instant body, for an object that does not
-    /// have the body of this one.
-    pub(crate) fn without_instant_body(&self) -> Self {
-        Self::new(self.instant, self.copy)
-    }
-
-    pub(crate) fn to_pb(self) -> pb::BackupMark {
-        pb::BackupMark {
-            instant_identity: self.instant.as_bytes().to_vec(),
-            copy_identity: self.copy.as_bytes().to_vec(),
+    fn to_pb(self) -> pb::InstantMark {
+        pb::InstantMark {
+            instant_identity: self.ids.instant.as_bytes().to_vec(),
+            copy_identity: self.ids.copy.as_bytes().to_vec(),
             instant_body_sequence: self.instant_body,
         }
     }
 
-    pub(crate) fn from_pb(raw: Option<pb::BackupMark>) -> Result<Option<Self>, StorageError> {
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
+    fn from_pb(raw: pb::InstantMark) -> Result<Self, StorageError> {
         let instant = decode_id(
             &raw.instant_identity,
-            "backup mark has an invalid instant identity",
+            "instant mark has an invalid instant identity",
         )?;
         let copy = decode_id(
             &raw.copy_identity,
-            "backup mark has an invalid copy identity",
+            "instant mark has an invalid copy identity",
         )?;
         if instant == copy {
             return Err(StorageError::other(
-                "backup mark has the same instant and copy identity",
+                "instant mark has the same instant and copy identity",
             ));
         }
-        Ok(Some(Self {
-            instant,
-            copy,
+        Ok(Self {
+            ids: MarkIds { instant, copy },
             instant_body: raw.instant_body_sequence,
-        }))
+        })
+    }
+}
+
+impl InstantMarks {
+    /// Returns the marks.
+    pub fn iter(&self) -> impl Iterator<Item = &InstantMark> {
+        self.0.iter()
+    }
+
+    /// Reports whether the object has no mark.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the mark with the instant identity `instant`.
+    pub fn get(&self, instant: &TxId) -> Option<&InstantMark> {
+        self.0.iter().find(|mark| mark.ids.instant == *instant)
+    }
+
+    /// Puts `mark` on the object if it has room for it. Returns whether the
+    /// object has a mark with this instant identity now. The caller removes the
+    /// marks that have no effect first.
+    #[must_use]
+    pub fn install(&mut self, mark: InstantMark) -> bool {
+        if self.get(&mark.ids.instant).is_some() {
+            return true;
+        }
+        if self.0.len() >= MAX_MARKS {
+            return false;
+        }
+        self.0.push(mark);
+        true
+    }
+
+    /// Removes the mark with the instant identity `instant`. Returns whether
+    /// it did.
+    pub fn remove(&mut self, instant: &TxId) -> bool {
+        let before = self.0.len();
+        self.0.retain(|mark| mark.ids.instant != *instant);
+        self.0.len() != before
+    }
+
+    /// Names the body at `sequence` as the instant body of the mark with the
+    /// instant identity `instant`, unless that mark names one. Returns whether
+    /// it named `sequence`.
+    pub fn keep_instant_body(&mut self, instant: &TxId, sequence: u32) -> bool {
+        match self.0.iter_mut().find(|mark| mark.ids.instant == *instant) {
+            Some(mark) if mark.instant_body.is_none() => {
+                mark.instant_body = Some(sequence);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the marks without their instant bodies, for an object that does
+    /// not have the bodies of this one.
+    #[must_use]
+    pub fn without_instant_bodies(&self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .map(|mark| InstantMark::new(mark.ids))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn to_pb(&self) -> Vec<pb::InstantMark> {
+        self.0.iter().map(|mark| mark.to_pb()).collect()
+    }
+
+    pub(crate) fn from_pb(raw: Vec<pb::InstantMark>) -> Result<Self, StorageError> {
+        let mut marks = Self::default();
+        for raw in raw {
+            let mark = InstantMark::from_pb(raw)?;
+            if marks.get(&mark.ids.instant).is_some() || !marks.install(mark) {
+                return Err(StorageError::other(
+                    "an object has too many instant marks, or the same one twice",
+                ));
+            }
+        }
+        Ok(marks)
     }
 }
 

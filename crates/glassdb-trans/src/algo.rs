@@ -31,21 +31,21 @@ use crate::error::TransError;
 use crate::structural::StructuralHintSink;
 
 mod acquisition;
-mod backup;
 mod direct_commit;
 mod handle_state;
 mod identity;
+mod instant_sides;
 mod validation;
 
 use acquisition::Acquired;
 pub(crate) use acquisition::LockAcquisition;
-pub(crate) use backup::CommitBackup;
 pub(crate) use direct_commit::DirectCommit;
 pub use direct_commit::DirectCommitStats;
 use direct_commit::DirectOutcome;
 pub use identity::Handle;
 pub(crate) use identity::TxIdentities;
 use identity::{PassOutcome, TxPass};
+pub(crate) use instant_sides::CommitSides;
 pub(crate) use validation::ReadValidator;
 use validation::ValidationContext;
 
@@ -77,7 +77,7 @@ pub struct Algo {
     locks: LockAcquisition,
     identities: TxIdentities,
     collection_commit: CollectionCommit,
-    backup: CommitBackup,
+    sides: CommitSides,
     structural_hints: StructuralHintSink,
     node_size_policy: NodeSizePolicy,
 }
@@ -91,7 +91,7 @@ impl Algo {
         locks: LockAcquisition,
         identities: TxIdentities,
         collection_commit: CollectionCommit,
-        backup: CommitBackup,
+        sides: CommitSides,
         structural_hints: StructuralHintSink,
         node_size_policy: NodeSizePolicy,
     ) -> Self {
@@ -101,7 +101,7 @@ impl Algo {
             locks,
             identities,
             collection_commit,
-            backup,
+            sides,
             structural_hints,
             node_size_policy,
         }
@@ -432,19 +432,20 @@ impl Algo {
             .fence(&pass.tx.id, &mut pass.tx.collections)
             .await?;
 
-        let side = self
-            .backup
-            .take_side(
+        let mut sides = self
+            .sides
+            .take(
                 &pass.tx.id,
                 &held.keys,
                 pass.tx.locks.directories(),
                 pass.tx.collections.accesses(),
             )
             .await?;
-        held.keys.set_after_instant(side.after_instant);
+        held.keys
+            .set_after_instants(std::mem::take(&mut sides.after_instants));
 
         let committed = pass.commit(held).await;
-        side.end(&committed);
+        sides.end(&committed);
         pass.write_back(committed?).await;
         Ok(PassOutcome::Complete)
     }

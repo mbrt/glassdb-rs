@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use glassdb_backend::BackendError;
-use glassdb_storage::{BackupMark, BackupRegistryStore};
+use glassdb_storage::{BackupRegistryStore, InstantMark, MarkIds};
 
 use super::recovery_tests::OpGate;
 use super::split_tests::{leaf_keys, seed_child_leaf};
@@ -454,7 +454,8 @@ async fn a_split_that_only_reclaims_tombstones_keeps_the_instant_body() {
     node.locks_mut().add_membership_writer(deleter);
     assert!(
         node.locks_mut()
-            .install_backup_mark(BackupMark::new(instant, copy))
+            .marks_mut()
+            .install(InstantMark::new(MarkIds { instant, copy }))
     );
     s.store_node(COLL, "L0", &node, None).await.unwrap();
     s.create_root(COLL, &Node::index(test_index(&[(b"", "L0")])))
@@ -468,7 +469,7 @@ async fn a_split_that_only_reclaims_tombstones_keeps_the_instant_body() {
     let now = Requirement::after(s.timeline.currentness_barrier());
     let (node, _) = s.load_node(COLL, "L0", now).await.unwrap();
     assert_eq!(node.as_leaf().unwrap().entries().count(), 2);
-    let mark = node.locks().backup_mark().unwrap();
+    let mark = node.locks().marks().get(&instant).unwrap();
     assert!(mark.instant_body().is_some());
 }
 
@@ -576,7 +577,7 @@ async fn a_leaf_with_a_leftover_gate_is_not_quiet() {
         let (_, mon) = restructurer_and_monitor(&s, &bg, tiny());
         (mon.clone(), KeyStateResolver::new(mon))
     };
-    let marks = crate::backup_marks::marks_fixture(&mon, &s.objects, &s.timeline);
+    let marks = crate::mark_rules::marks_fixture(&mon, &s.objects, &s.timeline);
     let coord = LeafCoordinator::with_hinter(
         s.nodes.clone(),
         s.foundation.yield_requests.clone(),

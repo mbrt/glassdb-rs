@@ -144,7 +144,7 @@ pub(super) fn with_slow_commits(inner: Arc<dyn Backend>) -> Arc<dyn Backend> {
         // Only the identities of a backup name a copy identity, and only its
         // instant identity commits.
         let instant =
-            committed_record(operation).is_some_and(|record| !record.backup_copy.is_empty());
+            committed_record(operation).is_some_and(|record| !record.copy_identity.is_empty());
         delay_if(instant, INSTANT_REPLY_DELAY)
     });
     backend

@@ -167,7 +167,7 @@ pub(crate) struct BackupResult {
     /// The model time from the start of the measurement to the start of the
     /// backup.
     pub(crate) start_ms: f64,
-    /// The time from the first backup mark to the backup instant. Writers do
+    /// The time from the first mark of the backup to the backup instant. Writers do
     /// not wait for it, so the cost of the backup to a write is its latency
     /// in the shape results.
     pub(crate) mark_ms: f64,

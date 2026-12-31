@@ -149,7 +149,7 @@ async fn locked_validation_does_not_wait_for_a_foreign_pending_drop() {
         .await
         .unwrap_or_else(|_| panic!("validation waited for the drop, scans: {scans}"))
         .unwrap();
-        locked.keys.set_after_instant(None);
+        locked.keys.set_after_instants(Vec::new());
         let committed = pass.commit(locked).await;
 
         assert!(valid, "scans: {scans}");

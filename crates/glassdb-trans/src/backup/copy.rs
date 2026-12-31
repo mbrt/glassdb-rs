@@ -17,15 +17,14 @@ use glassdb_data::{
 };
 use glassdb_storage::transaction::{TxCollectionOp, TxCommitStatus, TxRecord, TxRecordStore};
 use glassdb_storage::{
-    BackupCollection, BackupEntry, BackupManifest, BackupMark, BackupObjects, CollectionStore,
-    CurrentState, InstantBody, InstantBodyStore, LeafBody, LeafEntry, LockType, Node, NodeStore,
-    Requirement, SharedExclusiveLock, StorageError, Timeline,
+    BackupCollection, BackupEntry, BackupManifest, BackupObjects, CollectionStore, CurrentState,
+    InstantBody, InstantBodyStore, InstantMark, LeafBody, LeafEntry, LockType, MarkIds, Node,
+    NodeStore, Requirement, SharedExclusiveLock, StorageError, Timeline,
 };
 
 use super::BackupStats;
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
-use crate::listed_backups::MarkIds;
 use crate::monitor::{CommittedValue, Monitor};
 
 /// The encoded size after which a backup starts a new chunk.
@@ -233,10 +232,7 @@ impl InstantCopy<'_> {
             .records
             .load_record(collection, self.fresh())
             .await?;
-        let Some(mark) = record
-            .backup_mark()
-            .filter(|mark| MarkIds::of(mark) == self.ids)
-        else {
+        let Some(mark) = record.marks().get(&self.ids.instant) else {
             return Err(TransError::other(format!(
                 "a collection of the backup instant has no mark: {collection:?}"
             )));
@@ -303,7 +299,7 @@ impl InstantCopy<'_> {
         let record = observed
             .value()
             .ok_or_else(|| TransError::other("a record of the backup instant is gone"))?;
-        Ok((record.after_instant != Some(self.ids.instant)).then(|| record.as_ref().clone()))
+        Ok((!record.after_instants.contains(&self.ids.instant)).then(|| record.as_ref().clone()))
     }
 
     /// Writes the keys of `collection` at the backup instant, and returns the
@@ -485,13 +481,13 @@ impl InstantCopy<'_> {
         path: &ObjectPath,
         node: &Node,
     ) -> Result<Option<Arc<InstantBody>>, TransError> {
-        let Some(sequence) = self.mark_on(node).and_then(BackupMark::instant_body) else {
+        let Some(sequence) = self.mark_on(node).and_then(InstantMark::instant_body) else {
             return Ok(None);
         };
         let (collection, id) = match path {
             ObjectPath::TreeRoot { collection } => (collection, None),
             ObjectPath::Node { collection, id } => (collection, Some(*id)),
-            _ => return Err(TransError::other("a backup mark target is not a tree node")),
+            _ => return Err(TransError::other("a mark target is not a tree node")),
         };
         let body = self
             .read_instant_body(collection, InstantObject::Node(id), sequence)
@@ -630,7 +626,7 @@ impl InstantCopy<'_> {
                 CommittedValue::Known(committed) => match committed.status {
                     TxCommitStatus::Committed
                         if committed.value.not_written
-                            || committed.after_instant == Some(self.ids.instant) =>
+                            || committed.after_instants.contains(&self.ids.instant) =>
                     {
                         return Ok(None);
                     }
@@ -694,15 +690,13 @@ impl InstantCopy<'_> {
     /// Reports whether `node` has the mark of this copy with an instant body.
     fn names_instant_body(&self, node: &Node) -> bool {
         self.mark_on(node)
-            .and_then(BackupMark::instant_body)
+            .and_then(InstantMark::instant_body)
             .is_some()
     }
 
     /// Returns the mark of this copy on `node`.
-    fn mark_on<'n>(&self, node: &'n Node) -> Option<&'n BackupMark> {
-        node.locks()
-            .backup_mark()
-            .filter(|mark| MarkIds::of(mark) == self.ids)
+    fn mark_on<'n>(&self, node: &'n Node) -> Option<&'n InstantMark> {
+        node.locks().marks().get(&self.ids.instant)
     }
 
     fn fresh(&self) -> Requirement {
