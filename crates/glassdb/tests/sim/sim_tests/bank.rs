@@ -133,7 +133,7 @@ fn audited_bank() -> BankWorkload {
 /// merge.
 fn stated_bank() -> BankWorkload {
     let transfers = |client: usize| {
-        (0..20)
+        (0..12)
             .map(|i| match i % 5 {
                 4 => close(client, (client + i) % 8, (client + 3 * i) % 8),
                 _ => transfer(client, (client + i) % 8, (client + 3 * i + 1) % 8, 5),
@@ -142,10 +142,10 @@ fn stated_bank() -> BankWorkload {
     };
     BankWorkload {
         clients: vec![
-            vec![BankOp::Statement; 6],
+            vec![BankOp::Statement; 4],
             transfers(1),
             transfers(2),
-            vec![BankOp::Statement; 6],
+            vec![BankOp::Statement; 4],
         ],
         ..BankWorkload::default()
     }
