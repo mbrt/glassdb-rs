@@ -68,7 +68,7 @@ pub(super) struct Tctx {
     pub(super) backend: Arc<dyn Backend>,
     pub(super) tx_records: TxRecordStore,
     pub(super) tmon: Monitor,
-    pub(super) marks: crate::mark_rules::MarkRules,
+    pub(super) marks: crate::instant::MarkRules,
     pub(super) records: CollectionStore,
     pub(super) nodes: NodeStore,
     pub(super) timeline: Timeline,

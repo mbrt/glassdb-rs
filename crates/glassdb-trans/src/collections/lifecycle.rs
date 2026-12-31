@@ -17,7 +17,7 @@ use glassdb_storage::{
 use super::{CollectionChange, CollectionOp};
 use crate::error::TransError;
 use crate::holder_wait::RequesterWait;
-use crate::mark_rules::MarkRules;
+use crate::instant::MarkRules;
 use crate::monitor::{Monitor, TxFinalStatus};
 
 /// Completes the structural recovery a topology participant with a final status left

@@ -20,9 +20,7 @@ use crate::algo::{
     Algo, BodyDecision, CommitSides, DirectCommit, DirectCommitStats, Handle, LockAcquisition,
     ReadValidator, TxIdentities,
 };
-use crate::backup::{
-    BackupSource, BackupStats, Backups, InstantBodyCleanup, LeafMarker, backup_name,
-};
+use crate::backup::{BackupSource, BackupStats, Backups, backup_name};
 use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
@@ -31,13 +29,14 @@ use crate::collections::{CatalogAccesses, CollectionLifecycle, DirectorySnapshot
 use crate::error::TransError;
 use crate::gc::{Gc, GcDiagnostics, GcLimits, GcReport, GcStats, Reclaimer};
 use crate::gc_hints::GcHints;
+use crate::instant::{InstantBodyCleanup, InstantReader, MarkRules};
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
     CoordinatorConfig, CoordinatorStats, DEFAULT_BATCHING_WINDOW, LeafCoordinator,
 };
+use crate::leaf_marker::LeafMarker;
 use crate::listed_backups::ListedBackups;
-use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, MonitorStats, ProtocolTiming};
 use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;
@@ -244,6 +243,8 @@ pub struct Engine {
     monitor: Monitor,
     body: BodyReader,
     views: ViewReaders,
+    /// The most recent leaves that one stale view keeps (ADR-113).
+    recent_leaves: NonZeroUsize,
     collection_catalog: CollectionCatalog,
     algo: Algo,
     coord: LeafCoordinator,
@@ -297,7 +298,7 @@ impl Engine {
     pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
         StaleView {
             max_staleness,
-            floor: self.objects.view_floors().new_floor(),
+            floor: self.objects.view_floors().new_floor(self.recent_leaves),
         }
     }
 
@@ -735,7 +736,12 @@ impl DormantEngine {
             tx_records.clone(),
             listed_backups.clone(),
             body_cleanup.clone(),
-            instant_bodies,
+            InstantReader::new(
+                records.clone(),
+                nodes.clone(),
+                instant_bodies,
+                timeline.clone(),
+            ),
             marks.clone(),
             marker.clone(),
             locker.clone(),
@@ -834,6 +840,7 @@ impl DormantEngine {
             monitor,
             body,
             views,
+            recent_leaves: parallelism.transaction_leaf,
             collection_catalog,
             algo,
             coord,

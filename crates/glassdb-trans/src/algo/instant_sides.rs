@@ -2,12 +2,12 @@
 
 use glassdb_data::TxId;
 
-use crate::backup::LeafMarker;
 use crate::backup_participants::{Admitted, BackupParticipants, CommitPermit};
 use crate::collection_coordination::DirectoryLocks;
 use crate::collections::{CatalogAccesses, CollectionLifecycle, CollectionOp};
 use crate::error::TransError;
-use crate::mark_rules::{MarkRules, MarkState};
+use crate::instant::{MarkRules, MarkState};
+use crate::leaf_marker::LeafMarker;
 use crate::tlocker::{LockedTx, Locker};
 
 /// Decides which side of each instant a locked commit is on, and marks the

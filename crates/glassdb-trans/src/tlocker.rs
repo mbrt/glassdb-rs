@@ -45,12 +45,12 @@ use crate::access::{AccessSet, ScanAccess, WriteOp};
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
+use crate::instant::KnownSide;
 use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
 use crate::lock_admission::{AdmissionLimit, LeafAdmission, LockAdmission, WaitReporter};
-use crate::mark_rules::KnownSide;
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;

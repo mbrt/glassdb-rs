@@ -17,8 +17,8 @@ use glassdb_storage::{
 use crate::collections::{CollectionChange, CollectionOp, DirectoryRead};
 use crate::error::TransError;
 use crate::holder_wait::{HolderWait, RequesterWait};
+use crate::instant::MarkRules;
 use crate::lock_admission::{LockAdmission, WaitReporter};
-use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxFinalStatus};
 
 /// The directory locks of a transaction identity, with their lock types.
@@ -850,7 +850,7 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc_hints::GcHints::default(),
         );
-        let marks = crate::mark_rules::marks_fixture(&monitor, &objects, &timeline);
+        let marks = crate::instant::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,
@@ -1386,7 +1386,7 @@ mod tests {
             ProtocolTiming::default(),
             crate::gc_hints::GcHints::default(),
         );
-        let marks = crate::mark_rules::marks_fixture(&monitor, &objects, &timeline);
+        let marks = crate::instant::marks_fixture(&monitor, &objects, &timeline);
         let state = CollectionStateResolver::new(
             records.clone(),
             transactions,

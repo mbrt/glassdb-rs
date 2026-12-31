@@ -9,7 +9,7 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
-use crate::mark_rules::MarkRules;
+use crate::instant::MarkRules;
 use crate::monitor::Monitor;
 use crate::tlocker::Locker;
 

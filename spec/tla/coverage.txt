@@ -34,10 +34,11 @@ crates/glassdb-storage/src/node_store.rs converge no_key_lock_outlives_membershi
 crates/glassdb-storage/src/cached_store/converge.rs converge_fenced fence : WorkerGateReload WorkerFenceEnd
 crates/glassdb-storage/src/transaction/model.rs relation_to is_final is_immutable : AbortTarget OwnerCommitRead
 crates/glassdb-storage/src/transaction/store.rs set set_if delete commit_status_at : Send Land GcDelete
-crates/glassdb-trans/src/mark_rules.rs known instant_committed copy_ended refreshed prune can_have_effect without_body prepare_node keep : BackupInstant.Check BackupInstant.Observe BackupInstant.Direct BackupInstant.CreateBody
-crates/glassdb-trans/src/backup/leaf_marker.rs resolve complete mark_node : BackupInstant.Mark
-crates/glassdb-trans/src/backup/copy.rs write_to copy_collection next_in_order read_instant_body instant_value settle instant_view names_instant_body : BackupInstant.Copy BackupInstant.Wound
-crates/glassdb-trans/src/backup/instant.rs take try_take mark_leaf stop_participants stop_participant : BackupInstant.Mark BackupInstant.Instant BackupInstant.Close BackupInstant.Again
+crates/glassdb-trans/src/instant/mark_rules.rs known instant_committed copy_ended refreshed prune can_have_effect without_body prepare_node keep : BackupInstant.Check BackupInstant.Observe BackupInstant.Direct BackupInstant.CreateBody
+crates/glassdb-trans/src/leaf_marker.rs resolve complete mark_node : BackupInstant.Mark
+crates/glassdb-trans/src/backup/copy.rs write_to copy_collection next_in_order load instant_value settle : BackupInstant.Copy BackupInstant.Wound
+crates/glassdb-trans/src/instant/reader.rs at_instant load_node load_directory load_body : BackupInstant.Copy
+crates/glassdb-trans/src/backup/take_instant.rs take try_take mark_leaf stop_participants stop_participant : BackupInstant.Mark BackupInstant.Instant BackupInstant.Close BackupInstant.Again
 crates/glassdb-trans/src/listed_backups.rs open close accepts_participants add_participant : BackupInstant.Join BackupInstant.Close BackupInstant.Again
 crates/glassdb-trans/src/backup_participants.rs permit admit_locked take_part join stay fence_commits fence_leaf : BackupInstant.Check BackupInstant.Join BackupInstant.Send BackupInstant.Fence BackupInstant.Ack
 crates/glassdb-storage/src/backup_registry.rs open close join : BackupInstant.Join BackupInstant.Close BackupInstant.Again

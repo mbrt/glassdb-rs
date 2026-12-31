@@ -14,12 +14,12 @@ use crate::access::{AccessSet, ReadPredicate, WriteOp};
 use crate::backup_participants::{BackupParticipants, CommitPermit};
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
+use crate::instant::{KnownSide, MarkState};
 use crate::key_state_resolver::HolderResolution;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ReloadCause,
     ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
-use crate::mark_rules::{KnownSide, MarkState};
 use crate::node_locking::{GateAcquisition, NodeLockReconciler, leaf_collection};
 use crate::structural::StructuralHintSink;
 

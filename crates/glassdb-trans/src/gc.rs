@@ -21,9 +21,9 @@ use glassdb_data::TxId;
 use glassdb_storage::StorageError;
 use glassdb_storage::transaction::{TxListPage, TxRecordStore};
 
-use crate::backup::InstantBodyCleanup;
 use crate::error::TransError;
 use crate::gc_hints::{DEFAULT_CAPACITY, GcHints};
+use crate::instant::InstantBodyCleanup;
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
 use reclaim::GcOutcome;

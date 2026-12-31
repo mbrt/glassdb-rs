@@ -117,7 +117,10 @@ fn part_start_of(
 /// Returns a live floor at the start of `observed`, as a cut of one stale
 /// view raises it.
 fn floor_at(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> MonotonicFloor {
-    let floor = kept.store.view_floors().new_floor();
+    let floor = kept
+        .store
+        .view_floors()
+        .new_floor(std::num::NonZeroUsize::MIN);
     floor.raise(start_of(kept, observed));
     floor
 }

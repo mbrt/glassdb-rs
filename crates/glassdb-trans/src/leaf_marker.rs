@@ -1,21 +1,21 @@
 //! The marks of a backup on the leaves of a tree (ADR-126).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use glassdb_concurr::{RetrySchedule, probe, rt};
 use glassdb_data::{CollectionAddress, ObjectPath, TxId};
 use glassdb_storage::{
-    InstantMark, LeafObservation, LockType, MarkIds, Node, NodeStore, Requirement, StorageError,
-    Timeline,
+    InstantMark, LeafObservation, MarkIds, Node, NodeStore, Requirement, StorageError, Timeline,
 };
 
 use crate::error::TransError;
+use crate::instant::MarkRules;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
     StageAdmission, StagedLeaf, Step,
 };
-use crate::mark_rules::MarkRules;
 use crate::monitor::Monitor;
 
 /// Puts the mark of a backup on one leaf, in the CAS rounds of the leaf
@@ -162,15 +162,23 @@ impl LeafOperation for MarkLeaf {
 /// outage still ends it.
 const MARK_ATTEMPTS: u32 = 8;
 
-/// What the mark of a backup found on one node.
-#[derive(Default)]
-pub(super) struct MarkedNode {
-    /// The nodes that the node links: the children of an index node, or the
-    /// right sibling of a leaf.
-    pub(super) linked: Vec<ObjectPath>,
-    /// The writers that hold a key lock of the leaf together with the mark. One
-    /// that locked its keys before the mark can commit without a permit.
-    pub(super) writers: BTreeSet<TxId>,
+/// Returns the nodes that `node` at `path` links: the children of an index node,
+/// or the right sibling of a leaf.
+pub(crate) fn linked_nodes(path: &ObjectPath, node: &Node) -> Vec<ObjectPath> {
+    let (ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. }) = path else {
+        return Vec::new();
+    };
+    match node.as_index() {
+        Some(index) => index
+            .children()
+            .map(|(_, child)| ObjectPath::tree_node(collection, Some(&child)))
+            .collect(),
+        None => node
+            .right_sibling()
+            .map(|next| ObjectPath::tree_node(collection, Some(&next)))
+            .into_iter()
+            .collect(),
+    }
 }
 
 /// Puts the marks of a backup on the leaves of a tree, through the leaf
@@ -214,7 +222,9 @@ impl LeafMarker {
         let mut paths = vec![ObjectPath::tree_node(collection, None)];
         let mut seen: BTreeSet<ObjectPath> = paths.iter().cloned().collect();
         while let Some(path) = paths.pop() {
-            for linked in self.mark_node(&path, ids).await?.linked {
+            let node = self.mark_node(&path, ids).await?;
+            let node = node.iter();
+            for linked in node.flat_map(|node| linked_nodes(&path, node)) {
                 if seen.insert(linked.clone()) {
                     paths.push(linked);
                 }
@@ -223,43 +233,18 @@ impl LeafMarker {
         Ok(())
     }
 
-    /// Puts the mark of `ids` on the leaf at `path`. A missing node
-    /// links nothing and has no writers.
+    /// Puts the mark of `ids` on the leaf at `path`, and returns the node, or
+    /// `None` if it is missing. An index node or a drained leaf needs no mark.
     ///
     /// The mark goes through the leaf coordinator, so it shares the CAS of the
     /// writers of the leaf. It waits for a structural gate and for a merge
     /// reservation, so that it does not land between the writes of a split or
     /// a merge.
-    pub(super) async fn mark_node(
+    pub(crate) async fn mark_node(
         &self,
         path: &ObjectPath,
         ids: &MarkIds,
-    ) -> Result<MarkedNode, TransError> {
-        let collection = match path {
-            ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. } => collection,
-            _ => return Err(TransError::other("a mark target is not a tree node")),
-        };
-        let marked_node = |node: &Node| -> MarkedNode {
-            let linked = match node.as_index() {
-                Some(index) => index
-                    .children()
-                    .map(|(_, child)| ObjectPath::tree_node(collection, Some(&child)))
-                    .collect(),
-                None => node
-                    .right_sibling()
-                    .map(|next| ObjectPath::tree_node(collection, Some(&next)))
-                    .into_iter()
-                    .collect(),
-            };
-            let writers = node
-                .as_leaf()
-                .into_iter()
-                .flat_map(|leaf| leaf.entries())
-                .filter(|entry| matches!(entry.lock_type(), LockType::Write | LockType::Create))
-                .flat_map(|entry| entry.lock_holders().iter().copied())
-                .collect();
-            MarkedNode { linked, writers }
-        };
+    ) -> Result<Option<Arc<Node>>, TransError> {
         let wait = self.monitor.holder_wait().of(&ids.copy);
         let rules = &self.marks;
         let mut backoff = self.retry.backoff();
@@ -276,10 +261,10 @@ impl LeafMarker {
                 .load_node_at_state(path, requirement)
                 .await?;
             let Some(node) = observed.value() else {
-                return Ok(MarkedNode::default());
+                return Ok(None);
             };
             if node.as_index().is_some() || node.is_drained() {
-                return Ok(marked_node(node));
+                return Ok(Some(node.clone()));
             }
             probe::count!("backup.leaf_decide");
             // Barrier: fresh state (a mark, a holder, or a split that the last
@@ -294,7 +279,7 @@ impl LeafMarker {
                 // A merge or a drop deleted the node after the load. The node
                 // that absorbed its keys, or nothing, is linked.
                 Err(TransError::Storage(StorageError::NotFound)) => {
-                    return Ok(MarkedNode::default());
+                    return Ok(None);
                 }
                 Err(
                     TransError::Storage(StorageError::Unavailable(_))
@@ -309,10 +294,7 @@ impl LeafMarker {
             };
             match marked {
                 LeafMarked::Marked(observation) => {
-                    return Ok(observation
-                        .value()
-                        .map(|node| marked_node(node))
-                        .unwrap_or_default());
+                    return Ok(observation.value().cloned());
                 }
                 LeafMarked::Wait(holder) => {
                     probe::count!("backup.leaf_wait");

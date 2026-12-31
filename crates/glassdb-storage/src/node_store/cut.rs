@@ -178,10 +178,7 @@ impl<'a> NodeCut<'a> {
         } else {
             target.raise_floor(floor);
         }
-        floor.add_recent_leaves(
-            self.parts.iter().map(|(observed, _)| observed.path()),
-            self.store.parallelism,
-        );
+        floor.add_recent_leaves(self.parts.iter().map(|(observed, _)| observed.path()));
     }
 
     /// Reports whether the floor of the view would stay older than the bound

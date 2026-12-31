@@ -8,11 +8,9 @@
 //! the instant when they change it after the instant, and the copy reads that
 //! state.
 
-mod body_cleanup;
 mod copy;
-mod instant;
-mod leaf_marker;
 mod record_marker;
+mod take_instant;
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Weak};
@@ -23,20 +21,18 @@ use glassdb_concurr::{Background, RetrySchedule, rt};
 use glassdb_data::{DbPrefix, TxId};
 use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
-    BackupEntry, BackupManifest, BackupObjects, CollectionStore, InstantBodyStore, NodeStore,
-    Timeline,
+    BackupEntry, BackupManifest, BackupObjects, CollectionStore, NodeStore, Timeline,
 };
 
 use crate::error::TransError;
+use crate::instant::{InstantBodyCleanup, InstantReader, MarkRules};
+use crate::leaf_marker::LeafMarker;
 use crate::listed_backups::{ListedBackups, RunningBackup};
-use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxRecoveryManifest};
 use crate::tlocker::Locker;
-pub(crate) use body_cleanup::InstantBodyCleanup;
 use copy::CopyStores;
-use instant::BackupInstants;
-pub(crate) use leaf_marker::LeafMarker;
 use record_marker::RecordMarker;
+use take_instant::BackupInstants;
 
 /// What one backup did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,7 +73,7 @@ impl Backups {
         tx_records: TxRecordStore,
         listed: ListedBackups,
         cleanup: InstantBodyCleanup,
-        bodies: InstantBodyStore,
+        reader: InstantReader,
         marks: MarkRules,
         marker: LeafMarker,
         locker: Locker,
@@ -89,10 +85,8 @@ impl Backups {
     ) -> Self {
         let copy = CopyStores {
             db_prefix: db_prefix.clone(),
-            records: records.clone(),
-            nodes: nodes.clone(),
+            reader,
             tx_records: tx_records.clone(),
-            bodies,
             monitor: monitor.clone(),
             timeline: timeline.clone(),
             parallelism,

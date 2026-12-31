@@ -208,7 +208,8 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `Backups` | the phases of one backup, the end of its identities | how each phase works |
 | `InstantBodyCleanup` | when instant bodies can be deleted, and their deletion | how a backup runs |
 | `BackupInstants` | the marks of all objects, the wait for the writers that the marks find, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
-| `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
+| `InstantReader` | the state of one marked object at an instant: its instant body or its current state | the side of each holder, which objects to read |
+| `InstantCopy` | the copy of a backup: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `BackupParticipants` | whether a commit on a marked object can land before the instant, when this instance acknowledges its wound | the commit decision, how a backup runs |
 | `CommitSides` | the side of each instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |

@@ -361,7 +361,7 @@ fn restructurer_with_parts(
     gc_hints: GcHints,
 ) -> Restructurer {
     let key_state = KeyStateResolver::new(mon.clone());
-    let marks = crate::mark_rules::marks_fixture(&mon, &store.objects, &store.timeline);
+    let marks = crate::instant::marks_fixture(&mon, &store.objects, &store.timeline);
     let coord = LeafCoordinator::with_hinter(
         store.nodes.clone(),
         store.foundation.yield_requests.clone(),
