@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. [ADR-133](133-stale-views-fall-back-to-a-snapshot.md) adds the end of a
+snapshot to the points that raise the floor.
 
 Changes the monotonic floor of
 [ADR-097](097-stale-read-only-transactions-choose-a-past-cut-point.md): the

@@ -9,6 +9,144 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2026-12-29: a stale view falls back to a snapshot
+
+Status: accepted
+([ADR-133](../../docs/adr/133-stale-views-fall-back-to-a-snapshot.md)). A stale view
+that takes read locks on busy leaves waits up to 32 s. With a snapshot, only its first
+read waits, for 0.5 to 2.7 s.
+
+### Setup
+
+A temporary harness read 10 keys in 10 leaves in one read-only transaction, with
+the S3 latency model on the memory backend, in real time. All writes came from
+another database instance. A stale view had a bound of 5 s. Each run took 20 s. The
+cases with 200 writes/s ran 11 times, and the others 1 to 4 times.
+
+The prototype covered point reads only. It did not wait for the writers that held a
+lock when a mark landed, and writers did not wait for the instant. ADR-133 needs both, so
+see the second prototype below. It ran on a commit before the split of the backup code into modules.
+Later runs of the read locks on `6b1e4ab` gave the same picture. The prototype did
+not run there.
+
+### Results
+
+Worst read, with all writes on the same 10 keys:
+
+| Read | Read locks | Snapshot | Snapshot, renewed |
+| --- | --: | --: | --: |
+| Stale view, 200 writes/s | 10 to 32 s | 1.0 to 3.4 s | 1.0 to 3.6 s |
+| Stale view, 50 writes/s | 0.4 to 0.5 s | 0.6 to 0.7 s | 0.5 s |
+| Strong read, 200 writes/s | 18 to 26 s | 1.8 to 2.4 s | not measured |
+| Strong read, 50 writes/s | 0.5 s | 0.7 s | not measured |
+
+With the renewal, the worst read is always the first one of the view.
+
+Median commits of the writers for each second:
+
+| Load | No reader | Read locks | Snapshot |
+| --- | --: | --: | --: |
+| 200 writes/s on 10 keys | 191 | 119 | 148 |
+| 200 writes/s over 300 keys | 200 | 200 | 200 |
+
+- The marks of 10 leaves took 0.3 s at the median and 1.8 s at worst, at 200
+  writes/s.
+- A renewal of ten leaves took about 14 to 24 writes.
+- The target of 1 s for the first read is not met.
+
+### Second prototype: who waits, and who is wounded
+
+The second prototype ran on 2026-12-30 on `35b05b9`, with the same setup. It had both
+waits of ADR-133. One stale view was kept for the whole run, without a renewal. The
+transfers read and write two of the 10 keys, and no snapshot had a wrong total. Each case
+ran 2 to 8 times.
+
+If all writers wait for a pending snapshot and the snapshot waits for all writers, each
+run with transfers stopped in a deadlock. The other rules did not:
+
+- **Always wound:** the snapshot wounds each writer that its marks find.
+- **Priority:** wound-wait in both directions, with the start of the reading transaction.
+- **Head start:** the same, but the snapshot counts as 5 s or 15 s older.
+- **Participants:** the rule of backups (ADR-132, ADR-134).
+
+Worst read of a run, in seconds. 50 transfers/s and 200 writes/s are more than the keys
+can take, so the writers wait in a queue:
+
+| Rule | 20 transfers/s | 50 transfers/s | 100 writes/s | 200 writes/s |
+| --- | --: | --: | --: | --: |
+| Read locks | 8.0 to 9.1 | 31, and one run without an end in 60 s | 0.7 to 1.5 | 22 to 25 |
+| Always wound | 1.7 to 1.9 | 1.3 to 1.9 | 0.8 to 1.0 | 1.2 to 1.3 |
+| Priority | 2.2 to 2.9 | 21 to 33 | 0.9 to 1.1 | 4.2 to 12 |
+| Head start of 5 s | 1.0 to 1.7 | 13 to 16 | 0.9 to 1.2 | 4.0 to 5.2 |
+| Head start of 15 s | 1.1 to 1.9 | 1.3 to 3.2 | 1.2 to 1.3 | 1.0 to 2.0 |
+| Participants | 2.1 to 3.2 | 2.4 to 3.5 | 1.1 to 1.7 | 1.4 to 2.4 |
+
+99th percentile of the writers, in seconds:
+
+| Rule | 20 transfers/s | 50 transfers/s | 100 writes/s | 200 writes/s |
+| --- | --: | --: | --: | --: |
+| No reader | 1.6 to 2.1 | 12 to 14 | 0.05 | 0.05 to 9.0 |
+| Read locks | 4.9 to 5.0 | 26 | 0.8 to 1.5 | 15 to 22 |
+| Always wound | 2.5 to 2.9 | 13 to 14 | 0.6 to 0.8 | 9.2 to 10 |
+| Priority | 2.3 to 3.0 | 20 to 33 | 0.5 to 1.0 | 9.1 to 12 |
+| Head start of 5 s | 2.2 to 3.3 | 17 to 21 | 0.6 to 1.0 | 9.7 to 12 |
+| Head start of 15 s | 2.0 to 3.1 | 13 to 15 | 1.0 to 1.2 | 9.2 to 10 |
+| Participants | 1.6 to 5.9 | 13 to 15 | 0.3 to 0.5 | 8.8 to 9.5 |
+
+- With the head start of 15 s, the time from the first mark to the instant was 0.2 to
+  0.4 s at the median, and 1.2 s at worst.
+- With the priority alone, writers in a queue are older than almost each snapshot. One read
+  needed 30 attempts.
+- No writer wounded a snapshot with the head start of 15 s. The longest queue without a
+  reader was 14.5 s, so a longer queue would make the reads slow again. With 50
+  transfers/s, the queue grows with the length of the run, so this result holds only for
+  runs of about 20 s.
+- The prototype adds each snapshot to the backup registry and takes one at a time, which
+  ADR-133 does not do. So its first mark comes about 0.1 s after the start of a snapshot,
+  and a part of that time is not in the design.
+- With 200 writes/s over 300 keys, no read needed a snapshot.
+
+### The implementation
+
+The harness and the loads of the second prototype, on 2026-12-31, with renewals. Each
+later read took 0.1 to 0.3 ms at the 99th percentile. No snapshot had a wrong total.
+
+| Load | Runs | First read | Writers, 99th percentile |
+| --- | --: | --: | --: |
+| 20 transfers/s | 5 | 0.5 to 0.9 s | 2.3 to 4.3 s |
+| 50 transfers/s | 8 | 0.7 to 1.0 s | 13 to 16 s |
+| 100 writes/s | 6 | 0.5 to 1.0 s | 0.8 to 2.2 s |
+| 200 writes/s | 26 | 0.6 to 2.7 s, median 1.0 s | 9.6 to 13 s |
+
+- Three of the 26 runs with 200 writes/s took more than 2 s. The mark of one busy leaf then
+  lost the CAS race against the writers again and again. The leaf coordinator already
+  handles this with a yield request (ADR-110). To settle the writers took one round
+  trip or less.
+- 200 writes/s committed at 107 to 139/s, and at 195 to 200/s without a reader.
+- With 200 writes/s over 300 keys, the worst read took 0.1 s, and the writers kept 200/s.
+
+**A large query.** The click-stream example read its whole state in one stale transaction
+with a bound of 5 s: about 11,000 micro-batches in 180 to 500 leaves and 13 to 17
+collections, while 10,000 streams wrote. Before, this query did not finish in 12 s, and
+the 99th percentile of the click-to-rollup lag went from 2.4 s to 6 to 8 s.
+
+- The first query of a new instance took 6 to 11 s in five runs. It reads about 10,000
+  transaction records into an empty cache, and fails three validations. The snapshot
+  itself took about 1 s.
+- Each later query took 0.05 to 0.15 s. When a producer had started a new collection, one
+  query took 1.5 to 2 s, because it needed a snapshot with the new collection.
+- The 99th percentile of the lag stayed at 2.6 to 3.1 s.
+
+The drop of a collection by the archiver first made such a query use read locks. A read
+that no longer finds a collection renews the identity of the transaction, and each
+renewal chose locked validation. Now a transaction without locks keeps the
+optimistic validation, and the drop counts as one failed validation.
+
+### Not measured
+
+Two instances with snapshots of the same leaves, more than one writer instance in the
+harness, splits after the instant, crashes, and GC.
+
 ## 2026-12-24: the first passes on hot leaves need a limit
 
 Status: accepted

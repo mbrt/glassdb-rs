@@ -8,6 +8,8 @@ Refines [ADR-126](126-writers-continue-through-a-backup.md): a status read after
 the locks does not put a locked commit before the backup instant.
 Refines [ADR-132](132-direct-commits-stay-direct-while-a-backup-marks.md): the
 backup participants also cover locked commits, and each attempt accepts them.
+[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) applies the order rule to
+snapshots, with wound-wait instead of participants.
 
 ## Context
 

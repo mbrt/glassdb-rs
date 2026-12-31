@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. [ADR-133](133-stale-views-fall-back-to-a-snapshot.md) lets a view read a
+snapshot instead of the states at a cut point.
 
 Changes [ADR-097](097-stale-read-only-transactions-choose-a-past-cut-point.md)
 and [ADR-102](102-a-stale-view-orders-its-stale-read-only-transactions.md): a
