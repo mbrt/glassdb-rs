@@ -16,6 +16,11 @@ kind of point to the monotonic floor of
 [ADR-102](102-a-stale-view-orders-its-stale-read-only-transactions.md) and to the
 cut of [ADR-103](103-a-stale-view-keeps-its-cut-point.md).
 
+Adds entries for states at an instant to the caches of
+[ADR-036](036-decoded-object-cache-with-bounded-freshness.md) and
+[ADR-045](045-optional-persistent-encoded-body-l2-cache.md), and an exception to the hit
+that [ADR-116](116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md) needs.
+
 ## Context
 
 A stale view costs almost nothing while its bound covers the states that it
@@ -77,7 +82,8 @@ split gives it to the new leaf, as for a backup.
 A call that starts on a shared snapshot can also need an object that the snapshot does
 not have, for example a new child collection. It takes a new snapshot in the same way,
 without three more failures. But if the body read nothing from the shared snapshot, that
-snapshot is of another query, and the call goes on with ordinary validation.
+snapshot is of another query, and the call goes on with ordinary validation. An object
+that the cache evicted is not such a case.
 
 A validation can also find that a collection was dropped. It counts as one failed
 validation, for each read-only transaction that holds no locks. Before, such a
@@ -227,15 +233,25 @@ share the floor.
 
 ### The cache holds the objects of a snapshot
 
-An object of a snapshot is an ordinary object of the cache. It uses the same budget and
-the same eviction as each other object, and the disk cache (ADR-045) can hold it when the
-database has one. So a snapshot has no memory limit of its own.
+The objects of a snapshot share the budget and the eviction of the cache with all other
+objects, and the disk cache (ADR-045) can hold them when the database has one. So a
+snapshot has no memory limit of its own. Three rules are different from the ones for
+other objects:
 
-The state at the instant has its own entry, apart from the current state of the
-same object, because the current state changes and the state at the instant does not. After
-the snapshot ended, the backend does not keep the state at the instant. So the cache
-cannot load it again if it evicted it, and the snapshot then does not have the object. As for
-each missing object, the transaction takes a new snapshot.
+- **Each object has an entry of its own for its state at the instant.** The current
+  state of the same object changes, and the state at the instant does not. The entry is
+  not the one of the instant body, which the snapshot deletes when it ends.
+- **An entry needs no evidence, and a read never loads it from the backend.** After the
+  snapshot ended, the backend does not keep the state. If the memory and the disk cache do
+  not have the entry, the snapshot does not have the object any more, and the
+  transaction takes a new snapshot. This is so also if the body read nothing before.
+- **The disk cache takes an evicted entry that no read used.** For other objects, it needs
+  an earlier hit (ADR-116), because the backend can supply them again.
+
+The instance keeps the list of the objects of a snapshot, with their key ranges, outside
+the cache. So it knows which objects the snapshot had. It drops this list and the
+entries when a newer snapshot replaces the snapshot, or when no view can start to use it
+any more.
 
 ### The instance renews a snapshot in use
 
@@ -245,7 +261,8 @@ renewal, it does not renew it. A renewal first validates the leaves at a fresh
 barrier, without marks. It succeeds if no value, no key membership, and no directory
 changed, and no writer holds a lock. Then the barrier is the point that the bound
 and the floor use, and no mark is necessary. So the marks stop when the writers
-stop, and the marks of other instances do not make a renewal fail.
+stop, and the marks of other instances do not make a renewal fail. If the cache evicted an object of
+the snapshot, the renewal takes a new snapshot.
 
 After a snapshot ends, the instance waits at least as long as that snapshot took
 before it renews it. Else a short bound would keep a mark on the leaves all the
@@ -277,10 +294,11 @@ time, and merges could wait forever.
 - The marks of a snapshot last until its reads end. Until then, merges of marked leaves
   wait, and so does the deletion of the objects of a dropped collection. The drop itself
   waits only for the instant.
-- A snapshot competes with the current states for the cache. If one query reads more than
-  the memory and the disk cache can hold, no snapshot has all its objects, and after three
-  snapshots the query uses read locks. The disk cache can skip a write when it is busy, so
-  it makes this less likely, but it guarantees nothing.
+- A snapshot competes with the current states for the cache.
+- If the cache cannot keep all the objects of one query, no snapshot is usable, and the
+  query uses read locks after three snapshots. Each call of such a query repeats this, and
+  each snapshot pauses the writers of its leaves. The disk cache makes this less likely, but it
+  guarantees nothing: it can skip a write when it is busy.
 - Queries of one instance that need different snapshots at the same time wait for each
   other.
 - Each instance marks the leaves for itself. If more than four instances
