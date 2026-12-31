@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. [ADR-133](133-stale-views-fall-back-to-a-snapshot.md) lets a stale
+read-only transaction use a snapshot before it uses read locks.
 
 Refines the read-only fast path of
 [ADR-020](020-commit-write-back-protocol.md#fast-paths), where one invalidated

@@ -128,6 +128,40 @@ fn audited_bank() -> BankWorkload {
     }
 }
 
+/// Statements of two instances while two clients transfer between all accounts
+/// and close some of them, so that the leaves that a snapshot marks also split and
+/// merge.
+fn stated_bank() -> BankWorkload {
+    let transfers = |client: usize| {
+        (0..20)
+            .map(|i| match i % 5 {
+                4 => close(client, (client + i) % 8, (client + 3 * i) % 8),
+                _ => transfer(client, (client + i) % 8, (client + 3 * i + 1) % 8, 5),
+            })
+            .collect()
+    };
+    BankWorkload {
+        clients: vec![
+            vec![BankOp::Statement; 6],
+            transfers(1),
+            transfers(2),
+            vec![BankOp::Statement; 6],
+        ],
+        ..BankWorkload::default()
+    }
+}
+
+/// [`stated_bank`] with backups, audits, and direct commits.
+fn stated_bank_with_backups() -> BankWorkload {
+    let mut workload = stated_bank();
+    let others = [BankOp::Statement, BankOp::Backup, BankOp::Audit];
+    workload.clients[0] = others.into_iter().cycle().take(9).collect();
+    for op in workload.clients[2].iter_mut().step_by(2) {
+        *op = BankOp::Stamp { client: 2 };
+    }
+    workload
+}
+
 /// The contended bank, which must split and merge leaves.
 fn covered_bank() -> Covered<BankWorkload> {
     Covered::new(
@@ -245,6 +279,54 @@ fn pct_seed_breadth_keeps_the_order_of_audits() {
 fn pct_seed_breadth_keeps_the_order_of_audits_under_faults() {
     pct_sweep(
         &audited_bank(),
+        FaultConfig::failures(super::FAULT_INTENSITY),
+    );
+}
+
+/// Asserts that the statements of `workload` were contended, so that they used
+/// snapshots.
+fn assert_contended(workload: &BankWorkload) {
+    assert!(
+        workload.contended_statements.load(Ordering::SeqCst) > 0,
+        "no statement was contended"
+    );
+}
+
+#[test]
+fn statements_keep_the_total() {
+    for workload in [stated_bank(), stated_bank_with_backups()] {
+        for seed in 0..8u64 {
+            let w = workload.clone();
+            block_on_with(TapeScheduler::new(tape(seed)), seed, async move {
+                run_and_assert(w).await
+            });
+        }
+        assert_contended(&workload);
+    }
+}
+
+#[test]
+fn statements_keep_the_total_under_crash_restart_and_outages() {
+    let workload = stated_bank();
+    for seed in 0..12u64 {
+        let w = workload.clone();
+        let ft = fault_tape(seed);
+        let faults = FaultConfig::failures(if seed % 2 == 0 { 40 } else { 200 });
+        block_on_with(TapeScheduler::new(tape(seed)), seed, async move {
+            run_and_assert_with_faults(w, faults, seed, ft).await
+        });
+    }
+}
+
+#[test]
+fn pct_seed_breadth_keeps_the_total_of_statements() {
+    pct_sweep(&stated_bank(), FaultConfig::none());
+}
+
+#[test]
+fn pct_seed_breadth_keeps_the_total_of_statements_among_backups_under_faults() {
+    pct_sweep(
+        &stated_bank_with_backups(),
         FaultConfig::failures(super::FAULT_INTENSITY),
     );
 }

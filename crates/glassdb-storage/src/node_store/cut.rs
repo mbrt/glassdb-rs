@@ -178,9 +178,9 @@ impl<'a> NodeCut<'a> {
         } else {
             target.raise_floor(floor);
         }
-        floor.add_recent_leaves(
+        self.store.add_recent_leaves(
+            floor,
             self.parts.iter().map(|(observed, _)| observed.path()),
-            self.store.parallelism,
         );
     }
 
@@ -208,20 +208,16 @@ impl<'a> NodeCut<'a> {
             .filter(|(observed, part)| part.reaches(observed, target))
             .map(|(observed, _)| observed.clone())
             .collect();
-        for path in floor.recent_leaves() {
-            if self
-                .parts
-                .iter()
-                .any(|(observed, _)| observed.path() == &path)
-            {
-                continue;
-            }
-            if let Some(cached) = self.store.nodes.peek(path)?
-                && cached.exists()
-            {
-                states.push(cached);
-            }
-        }
+        states.extend(
+            self.store
+                .recent_leaves(floor)?
+                .into_iter()
+                .filter(|recent| {
+                    self.parts
+                        .iter()
+                        .all(|(observed, _)| observed.path() != recent.path())
+                }),
+        );
         Ok(states)
     }
 

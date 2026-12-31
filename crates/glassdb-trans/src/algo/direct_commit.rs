@@ -315,7 +315,7 @@ impl DirectCommitOperation {
     }
 
     /// Admits a direct publication over the node locks, reporting whether a
-    /// live holder or a backup mark blocks it. A direct commit never waits or
+    /// live holder or the mark of an instant blocks it. A direct commit never waits or
     /// wounds.
     async fn reconcile_node_blockers(
         &self,
@@ -339,7 +339,7 @@ impl DirectCommitOperation {
         {
             return Ok(true);
         }
-        // A direct commit has no record that keeps a backup side. So on a
+        // A direct commit has no record that keeps its side of an instant. So on a
         // marked leaf, it needs a permit until it knows that the instant
         // committed, and else it takes the locked commit (ADR-132). Snapshots
         // give no permit (ADR-133). The draft drops the marks that have ended.

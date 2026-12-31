@@ -14,33 +14,68 @@ use glassdb_data::{CollectionAddress, LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{Requirement, StorageError, Timeline};
 
-use crate::access::{ReadEvidence, ScanMutation, ScanRange};
-use crate::error::trans_to_storage;
+use crate::access::{ReadEvidence, ScanEvidence, ScanMutation, ScanRange};
+use crate::collection_catalog::CollectionCatalog;
+use crate::collections::DirectorySnapshot;
+use crate::error::{TransError, trans_to_storage};
 use crate::key_resolver::{KeyResolver, ScanResult};
 use crate::key_state_resolver::PendingHolders;
 use crate::key_state_resolver::ResolvedValue;
+use crate::snapshot::SnapshotReads;
 
 const READ_UNAVAILABLE_RETRIES: usize = 5;
 
 /// Reads the keys of one execution of a transaction body. The reader is fixed
 /// for the execution: the first execution of a stale view call reads at the
 /// floor of the view (ADR-103), and a body replay gets another reader.
+///
+/// An execution can read a snapshot (ADR-133). An object that the snapshot does
+/// not have comes from the ordinary reads, so that one execution shows each
+/// object that the next snapshot needs.
 #[derive(Clone)]
 pub struct BodyReader {
     reader: Reader,
+    catalog: CollectionCatalog,
+    snapshot: Option<Arc<SnapshotReads>>,
 }
 
 impl BodyReader {
-    pub(crate) fn new(resolver: KeyResolver, timeline: Timeline, retry: RetrySchedule) -> Self {
+    pub(crate) fn new(
+        resolver: KeyResolver,
+        catalog: CollectionCatalog,
+        timeline: Timeline,
+        retry: RetrySchedule,
+    ) -> Self {
         Self {
             reader: Reader::new(resolver, timeline, retry),
+            catalog,
+            snapshot: None,
         }
+    }
+
+    /// Returns this reader for an execution that reads `snapshot`, if there is
+    /// one.
+    pub(crate) fn on_snapshot(mut self, snapshot: Option<Arc<SnapshotReads>>) -> Self {
+        self.snapshot = snapshot;
+        self
     }
 
     /// Reads one logical key from any usable cached state. The transaction
     /// validates the read later.
-    pub async fn read(&self, key: &LogicalKey) -> Result<ReadOutcome, StorageError> {
-        self.reader.read(key).await
+    pub async fn read(&self, key: &LogicalKey) -> Result<BodyRead, StorageError> {
+        if let Some(snapshot) = &self.snapshot
+            && let Some(value) = snapshot.value(key)?
+        {
+            return Ok(BodyRead {
+                value,
+                evidence: None,
+            });
+        }
+        let (value, evidence) = self.reader.read(key).await?.into_parts();
+        Ok(BodyRead {
+            value: value.map(|read| read.value),
+            evidence: Some(evidence),
+        })
     }
 
     /// Scans one logical key range and returns its validation evidence.
@@ -50,6 +85,12 @@ impl BodyReader {
         range: &ScanRange,
         overlay: &[ScanMutation],
     ) -> Result<ScanResult, StorageError> {
+        // Only a read-only transaction reads a snapshot, so it has no overlay.
+        if let Some(snapshot) = &self.snapshot
+            && let Some(keys) = snapshot.scan(collection, range)?
+        {
+            return Ok(ScanResult::new(ScanEvidence::new(keys, Vec::new(), None)));
+        }
         match self
             .reader
             .resolver
@@ -76,6 +117,31 @@ impl BodyReader {
             result => result,
         }
     }
+
+    /// Loads the direct-child directory of `parent` for a body of the
+    /// transaction identity `own`.
+    pub async fn directory(
+        &self,
+        parent: &CollectionAddress,
+        own: &TxId,
+    ) -> Result<DirectorySnapshot, TransError> {
+        if let Some(snapshot) = &self.snapshot
+            && let Some(directory) = snapshot.directory(parent)?
+        {
+            return Ok(directory);
+        }
+        self.catalog.snapshot(parent, own).await
+    }
+}
+
+/// What a transaction body reads for one key.
+#[derive(Debug, Clone)]
+pub struct BodyRead {
+    /// The value, or `None` when the key is absent or deleted.
+    pub value: Option<Arc<[u8]>>,
+    /// The evidence for the validation. A read on a snapshot has none, because
+    /// it needs no validation.
+    pub evidence: Option<ReadEvidence>,
 }
 
 /// The result of reading a key: the raw value and its writer. The writer is the

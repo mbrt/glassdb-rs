@@ -159,8 +159,8 @@ impl LeafOperation for MarkLeaf {
 
 /// The attempts of a mark after a transient error. A writer in the CAS round
 /// of the mark can fail with an error of its own, which the round gives to
-/// each member. A few attempts keep such an error from ending a backup, and an
-/// outage still ends it.
+/// each member. A few attempts keep such an error from ending a backup or a
+/// snapshot, and an outage still ends it.
 const MARK_ATTEMPTS: u32 = 8;
 
 /// What [`LeafMarker::mark_node`] did.

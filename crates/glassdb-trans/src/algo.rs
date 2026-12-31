@@ -9,7 +9,8 @@
 //! starts with optimistic validation. After [`LOCKED_READS_AFTER`] failed
 //! validations, later body replays use locked validation on their point reads
 //! and scan predicates so sustained churn cannot make them replay the body
-//! forever.
+//! forever. A stale read-only transaction reads a snapshot before that
+//! (ADR-133).
 //!
 //! Concurrency control (ADR-002 / ADR-020 / ADR-021 / ADR-024): strict two-phase
 //! locking with wound-wait and leases for crash recovery. On a conflict it cannot
@@ -22,12 +23,13 @@
 use std::time::Duration;
 
 use glassdb_concurr::probe;
-use glassdb_storage::{MonotonicFloor, NodeSizePolicy, StorageError};
+use glassdb_storage::{NodeSizePolicy, StorageError};
 
 use crate::access::AccessSet;
 use crate::collection_commit::CollectionCommit;
 use crate::collections::CatalogAccesses;
 use crate::error::TransError;
+use crate::snapshot::{Execution, SnapshotUse, Snapshots, ViewOrder};
 use crate::structural::StructuralHintSink;
 
 mod acquisition;
@@ -50,10 +52,11 @@ pub(crate) use validation::ReadValidator;
 use validation::ValidationContext;
 
 /// Failed optimistic validations of the reads of a transaction before its body
-/// replays use locked validation (ADR-091). A read lock on a hot leaf makes the
-/// direct commits of its writers fall back to locked commits, and their locks
-/// make more validations fail, so one near miss can keep the leaf locked. A few
-/// optimistic replays absorb a near miss and leave no lock. Each one costs a
+/// replays use a snapshot (ADR-133) or locked validation (ADR-091). A read lock
+/// on a hot leaf makes the direct commits of its writers fall back to locked
+/// commits, and their locks make more validations fail, so one near miss can
+/// keep the leaf locked. A few optimistic replays absorb a near miss and leave
+/// no lock. Each one costs a
 /// body replay and its validation reads, so the bound stays small; it matches
 /// `SERIAL_FALLBACK_AFTER`, the other point where a transaction gives up on
 /// its optimistic path.
@@ -78,6 +81,7 @@ pub struct Algo {
     identities: TxIdentities,
     collection_commit: CollectionCommit,
     sides: CommitSides,
+    snapshots: Snapshots,
     structural_hints: StructuralHintSink,
     node_size_policy: NodeSizePolicy,
 }
@@ -92,6 +96,7 @@ impl Algo {
         identities: TxIdentities,
         collection_commit: CollectionCommit,
         sides: CommitSides,
+        snapshots: Snapshots,
         structural_hints: StructuralHintSink,
         node_size_policy: NodeSizePolicy,
     ) -> Self {
@@ -102,6 +107,7 @@ impl Algo {
             identities,
             collection_commit,
             sides,
+            snapshots,
             structural_hints,
             node_size_policy,
         }
@@ -114,16 +120,22 @@ impl Algo {
 
     /// Starts a stale read-only transaction that accepts a cut point no older
     /// than `max_staleness` before this call (ADR-097), and not before
-    /// `floor`, the monotonic floor of its stale view (ADR-102). Replays of
-    /// its body keep the same cutoff. While the floor is within the bound, the
-    /// first body execution reads at it (ADR-103).
-    pub fn begin_stale(&self, max_staleness: Duration, floor: MonotonicFloor) -> Handle {
+    /// the monotonic floor of its stale view with the order `order` (ADR-102).
+    /// Replays of its body keep the same cutoff. While the floor is within the
+    /// bound, the first body execution reads at it (ADR-103), or a snapshot
+    /// (ADR-133).
+    pub(crate) fn begin_stale(&self, max_staleness: Duration, order: &ViewOrder) -> Handle {
+        let floor = order.floor().clone();
         let bounds = self.validator.stale_bounds(max_staleness, floor);
+        let snapshot = self
+            .snapshots
+            .begin(order.clone(), max_staleness, bounds.cutoff());
         self.identities.begin(
             AccessSet::default(),
             CatalogAccesses::default(),
             self.locks.new_locks(),
             bounds,
+            snapshot,
         )
     }
 
@@ -137,6 +149,7 @@ impl Algo {
             catalog_accesses,
             self.locks.new_locks(),
             self.validator.bounds(),
+            SnapshotUse::never(),
         )
     }
 
@@ -249,6 +262,8 @@ impl Algo {
         {
             return Err(error);
         }
+        // Without locks, this is a failed validation like any other (ADR-091).
+        tx.state.fail_optimistic_validation();
         tx.renew();
         Ok(BodyDecision::ReplayBody)
     }
@@ -259,7 +274,7 @@ impl Algo {
                 self.validate_coordination_keys(&pass.tx.accesses)?;
                 let outcome = self.commit_locked(pass).await;
                 if matches!(outcome, Ok(PassOutcome::Complete)) {
-                    self.validator.raise_floor_after_locks(&pass.tx.bounds);
+                    self.record_locked_point(pass.tx);
                 }
                 return outcome;
             }
@@ -327,7 +342,7 @@ impl Algo {
         if pass.tx.state.should_lock_reads() {
             let outcome = self.validate_locked_reads(pass).await;
             if matches!(outcome, Ok(PassOutcome::Complete)) {
-                self.validator.raise_floor_after_locks(&pass.tx.bounds);
+                self.record_locked_point(pass.tx);
             }
             return outcome;
         }
@@ -347,24 +362,48 @@ impl Algo {
         Ok(())
     }
 
+    /// Records in its stale view that a transaction validated its reads under
+    /// locks.
+    fn record_locked_point(&self, tx: &Handle) {
+        self.validator.raise_floor_after_locks(&tx.bounds);
+        tx.snapshot.record_other_point();
+    }
+
     /// Certifies the reads of a read-only pass without locks, or fails with
     /// [`TransError::Retry`]. The body executions take no locks until
-    /// [`LOCKED_READS_AFTER`] validations have failed; the replays after that
-    /// use locked validation.
+    /// [`LOCKED_READS_AFTER`] validations have failed. The replays after that
+    /// read a snapshot, or use locked validation if there can be none.
     ///
     /// A failed validation does not back off before it asks for a replay: the
     /// replay re-reads the authoritative values (the cache was just invalidated)
     /// rather than busy-spinning on the stale ones, and an idle delay would only
     /// add commit latency.
     async fn certify_reads(&self, tx: &mut Handle) -> Result<(), TransError> {
-        let valid = self
-            .validator
-            .certify(&tx.accesses, tx.collections.accesses(), &tx.bounds)
-            .await?;
-        if valid {
-            return Ok(());
+        let catalog = tx.collections.accesses();
+        match self.snapshots.end_execution(&mut tx.snapshot) {
+            Execution::OnSnapshot => return Ok(()),
+            Execution::Missed => {}
+            Execution::Ordinary => {
+                if self
+                    .validator
+                    .certify(&tx.accesses, catalog, &tx.bounds)
+                    .await?
+                {
+                    tx.snapshot.record_other_point();
+                    return Ok(());
+                }
+                if !tx.state.fail_optimistic_validation() {
+                    return Err(TransError::Retry);
+                }
+            }
         }
-        tx.state.fail_optimistic_validation();
+        if !self
+            .snapshots
+            .fall_back(&tx.id, &mut tx.snapshot, &tx.accesses, catalog)
+            .await?
+        {
+            tx.state.lock_reads();
+        }
         Err(TransError::Retry)
     }
 

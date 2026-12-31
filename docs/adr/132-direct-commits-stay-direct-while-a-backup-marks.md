@@ -9,6 +9,8 @@ marked leaf no longer always takes the locked commit before the backup instant.
 The other rules of ADR-126 do not change.
 [ADR-134](134-a-commit-before-the-backup-instant-lands-before-it.md) extends the
 participants to locked commits, and to the last attempt.
+[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) lets an object have the marks
+of several instants. A direct commit needs a permit for each pending one.
 
 ## Context
 

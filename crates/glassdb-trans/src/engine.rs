@@ -10,9 +10,9 @@ use glassdb_data::{CollectionAddress, CollectionId, DatabaseId, DbPrefix, TxId};
 use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
     BackupObjects, BackupRegistryStore, CacheStats, CachedStore, CollectionStore, InlinePolicy,
-    InstantBodyStore, MonotonicFloor, NodeReads, NodeSizePolicy, NodeStore, PersistentCache,
-    PersistentCacheConfig, PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore,
-    Timeline, TreeRouter, ViewRead, YieldRequestStore,
+    InstantBodyStore, NodeReads, NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig,
+    PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter,
+    ViewRead, YieldRequestStore,
 };
 
 use crate::access::AccessSet;
@@ -25,11 +25,12 @@ use crate::backup_participants::BackupParticipants;
 use crate::collection_catalog::CollectionCatalog;
 use crate::collection_commit::{CollectionCommit, CollectionReservations};
 use crate::collection_coordination::CollectionStateResolver;
-use crate::collections::{CatalogAccesses, CollectionLifecycle, DirectorySnapshot};
+use crate::collections::{CatalogAccesses, CollectionLifecycle};
 use crate::error::TransError;
 use crate::gc::{Gc, GcDiagnostics, GcLimits, GcReport, GcStats, Reclaimer};
 use crate::gc_hints::GcHints;
 use crate::instant_body_cleanup::InstantBodyCleanup;
+use crate::instant_reader::InstantReader;
 use crate::key_resolver::KeyResolver;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{
@@ -43,11 +44,15 @@ use crate::node_locking::GateLocker;
 use crate::parallelism::Parallelism;
 use crate::reader::BodyReader;
 use crate::retry_timing::RetryTiming;
+use crate::snapshot::{SnapshotTaker, Snapshots, ViewOrder};
 use crate::structural::{Restructurer, TopologyMembership, TopologyPolicy, TopologyStats};
 use crate::tlocker::{Locker, LockerStats};
 
 /// Balances backend traffic and memory use for a default production database instance.
 const DEFAULT_CACHE_SIZE: usize = 512 * 1024 * 1024;
+/// The snapshots of stale views use at most the cache size divided by this, in
+/// addition to the cache (ADR-133). So they stay small next to the cache.
+const SNAPSHOT_CACHE_DIVISOR: usize = 8;
 const DEFAULT_COLLECTION_RESERVATION_LIMIT: usize = 1024;
 /// The in-place retries of the permanent-collection check of an open.
 const CHECK_UNAVAILABLE_RETRIES: usize = 5;
@@ -159,14 +164,13 @@ impl Default for EngineConfig {
     }
 }
 
-/// A stale view: a staleness bound and the monotonic floor that orders the
-/// stale read-only transactions of the view. Clones share the floor, so they
-/// share the order of the view (ADR-102), and read at the floor while it is
-/// within the bound (ADR-103).
+/// A stale view: a staleness bound and the order of the stale read-only
+/// transactions of the view. Clones share the order (ADR-102), and read at its
+/// last point while it is within the bound (ADR-103, ADR-133).
 #[derive(Clone)]
 pub struct StaleView {
     max_staleness: Duration,
-    floor: MonotonicFloor,
+    order: ViewOrder,
 }
 
 /// An opaque transaction handle owned by [`Engine`]. It lives across all body
@@ -182,12 +186,6 @@ impl EngineTransaction {
     /// Returns collection-ID reservations owned by the current identity.
     pub fn collection_reservations(&self) -> CollectionReservations {
         self.0.collection_reservations()
-    }
-
-    /// Returns how the next body execution reads, for a stale read-only
-    /// transaction of a stale view (ADR-103). Call it once for each execution.
-    pub fn next_view_read(&mut self) -> Option<ViewRead> {
-        self.0.next_view_read()
     }
 }
 
@@ -224,6 +222,7 @@ pub struct EngineDiagnostics {
 struct ViewReaders {
     nodes: NodeStore,
     key_state: KeyStateResolver,
+    catalog: CollectionCatalog,
     parallelism: NonZeroUsize,
     timeline: Timeline,
     wait: RetrySchedule,
@@ -233,7 +232,12 @@ impl ViewReaders {
     fn body_reader(&self, view: ViewRead) -> BodyReader {
         let router = TreeRouter::new(NodeReads::for_view(&self.nodes, view), self.parallelism);
         let resolver = KeyResolver::new(router, self.key_state.clone(), self.parallelism);
-        BodyReader::new(resolver, self.timeline.clone(), self.wait)
+        BodyReader::new(
+            resolver,
+            self.catalog.clone(),
+            self.timeline.clone(),
+            self.wait,
+        )
     }
 }
 
@@ -244,7 +248,6 @@ pub struct Engine {
     monitor: Monitor,
     body: BodyReader,
     views: ViewReaders,
-    collection_catalog: CollectionCatalog,
     algo: Algo,
     coord: LeafCoordinator,
     locker: Locker,
@@ -282,13 +285,15 @@ impl Engine {
         NodeStore::ensure_root_on(backend, &collection).await
     }
 
-    /// Returns the reader of one execution of a transaction body. `view` is
-    /// how a stale read-only transaction of a stale view reads (ADR-103).
-    pub fn body_reader(&self, view: Option<ViewRead>) -> BodyReader {
-        match view {
+    /// Returns the reader of the next execution of the body of `tx`. A stale
+    /// read-only transaction reads at a point of its stale view (ADR-103,
+    /// ADR-133). Call it once for each execution.
+    pub fn body_reader(&self, tx: &mut EngineTransaction) -> BodyReader {
+        let reader = match tx.0.next_view_read() {
             Some(view) => self.views.body_reader(view),
             None => self.body.clone(),
-        }
+        };
+        reader.on_snapshot(tx.0.snapshot_reads())
     }
 
     /// Creates a stale view with the staleness bound `max_staleness`. While
@@ -297,17 +302,8 @@ impl Engine {
     pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
         StaleView {
             max_staleness,
-            floor: self.objects.view_floors().new_floor(),
+            order: ViewOrder::new(self.objects.view_floors().new_floor()),
         }
-    }
-
-    /// Loads a logical snapshot of a collection's direct-child directory.
-    pub async fn collection_snapshot(
-        &self,
-        parent: &CollectionAddress,
-        own: &TxId,
-    ) -> Result<DirectorySnapshot, TransError> {
-        self.collection_catalog.snapshot(parent, own).await
     }
 
     /// Starts a transaction from its collected logical accesses.
@@ -323,10 +319,7 @@ impl Engine {
     /// no older than the staleness bound of the view before this call
     /// (ADR-097), and not before the monotonic floor of the view (ADR-102).
     pub fn begin_stale_transaction(&self, view: &StaleView) -> EngineTransaction {
-        EngineTransaction(
-            self.algo
-                .begin_stale(view.max_staleness, view.floor.clone()),
-        )
+        EngineTransaction(self.algo.begin_stale(view.max_staleness, &view.order))
     }
 
     /// Replaces the logical accesses of an uncommitted transaction.
@@ -613,6 +606,7 @@ impl DormantEngine {
         managed_retirement: bool,
     ) -> Self {
         let EngineConfig {
+            cache_size,
             retry,
             batching_window,
             node_size_policy,
@@ -681,6 +675,7 @@ impl DormantEngine {
         let views = ViewReaders {
             nodes: nodes.clone(),
             key_state: key_state.clone(),
+            catalog: collection_catalog.clone(),
             parallelism: parallelism.transaction_leaf,
             timeline: timeline.clone(),
             wait: retry.wait,
@@ -692,7 +687,12 @@ impl DormantEngine {
             monitor.clone(),
         );
         let resolver = KeyResolver::new(router.clone(), key_state, parallelism.transaction_leaf);
-        let body = BodyReader::new(resolver.clone(), timeline.clone(), retry.wait);
+        let body = BodyReader::new(
+            resolver.clone(),
+            collection_catalog.clone(),
+            timeline.clone(),
+            retry.wait,
+        );
         let locker = Locker::new(
             coord.clone(),
             TreeRouter::new(nodes.clone(), parallelism.transaction_leaf),
@@ -729,6 +729,36 @@ impl DormantEngine {
             timeline.clone(),
             parallelism.backup,
         );
+        let instant_reader = InstantReader::new(
+            records.clone(),
+            nodes.clone(),
+            instant_bodies,
+            timeline.clone(),
+        );
+        let max_snapshot_bytes = cache_size / SNAPSHOT_CACHE_DIVISOR;
+        let snapshots = Snapshots::new(
+            SnapshotTaker {
+                records: records.clone(),
+                nodes: nodes.clone(),
+                router: router.clone(),
+                tx_records: tx_records.clone(),
+                marker: marker.clone(),
+                rules: marks.clone(),
+                reader: instant_reader.clone(),
+                cleanup: body_cleanup.clone(),
+                monitor: monitor.clone(),
+                timeline: timeline.clone(),
+                background: background_weak.clone(),
+                retry: retry.contention,
+                parallelism: parallelism.backup,
+                max_bytes: max_snapshot_bytes,
+            },
+            nodes.clone(),
+            background_weak.clone(),
+            monitor.protocol_timing().pending_timeout(),
+            retry.contention,
+            max_snapshot_bytes,
+        );
         let backups = Backups::new(
             db_prefix,
             records.clone(),
@@ -736,7 +766,7 @@ impl DormantEngine {
             tx_records.clone(),
             listed_backups.clone(),
             body_cleanup.clone(),
-            instant_bodies,
+            instant_reader,
             marks.clone(),
             marker.clone(),
             locker.clone(),
@@ -826,6 +856,7 @@ impl DormantEngine {
             identities,
             collection_commit,
             backup,
+            snapshots,
             restructurer.hint_sink(),
             node_size_policy,
         );
@@ -835,7 +866,6 @@ impl DormantEngine {
             monitor,
             body,
             views,
-            collection_catalog,
             algo,
             coord,
             locker,

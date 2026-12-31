@@ -275,8 +275,7 @@ impl BackupParticipants {
             }
             probe::count!("instant.commit_wait");
             // The wait for the status also ends the wait if the other side
-            // stopped:
-            // it wounds the instant identity when its lease expires.
+            // stopped: it wounds the instant identity when its lease expires.
             tokio::select! {
                 () = changed => {}
                 ended = inner.monitor.await_tx_final(&ids.instant) => drop(ended?),

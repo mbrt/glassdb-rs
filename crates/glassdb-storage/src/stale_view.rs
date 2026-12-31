@@ -39,11 +39,14 @@ impl MonotonicFloor {
     /// earlier transaction raised it and it is not older than `cutoff`
     /// (ADR-103).
     pub fn view_read(&self, cutoff: StalenessCutoff) -> ViewRead {
+        ViewRead(self.is_within(cutoff).then(|| FloorPoint(self.get())))
+    }
+
+    /// Reports whether an earlier transaction raised the floor and it is not
+    /// older than `cutoff`.
+    pub fn is_within(&self, cutoff: StalenessCutoff) -> bool {
         let floor = self.get();
-        ViewRead(
-            (floor != SequencePoint::default() && floor >= cutoff.point())
-                .then_some(FloorPoint(floor)),
-        )
+        floor != SequencePoint::default() && floor >= cutoff.point()
     }
 
     pub(crate) fn get(&self) -> SequencePoint {

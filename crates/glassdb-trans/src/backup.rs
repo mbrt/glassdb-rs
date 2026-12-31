@@ -21,12 +21,12 @@ use glassdb_concurr::{Background, RetrySchedule, rt};
 use glassdb_data::{DbPrefix, TxId};
 use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
-    BackupEntry, BackupManifest, BackupObjects, CollectionStore, InstantBodyStore, NodeStore,
-    Timeline,
+    BackupEntry, BackupManifest, BackupObjects, CollectionStore, NodeStore, Timeline,
 };
 
 use crate::error::TransError;
 use crate::instant_body_cleanup::InstantBodyCleanup;
+use crate::instant_reader::InstantReader;
 use crate::leaf_marker::LeafMarker;
 use crate::listed_backups::{ListedBackups, RunningBackup};
 use crate::mark_rules::MarkRules;
@@ -75,7 +75,7 @@ impl Backups {
         tx_records: TxRecordStore,
         listed: ListedBackups,
         cleanup: InstantBodyCleanup,
-        bodies: InstantBodyStore,
+        reader: InstantReader,
         marks: MarkRules,
         marker: LeafMarker,
         locker: Locker,
@@ -87,10 +87,8 @@ impl Backups {
     ) -> Self {
         let copy = CopyStores {
             db_prefix: db_prefix.clone(),
-            records: records.clone(),
-            nodes: nodes.clone(),
+            reader,
             tx_records: tx_records.clone(),
-            bodies,
             monitor: monitor.clone(),
             timeline: timeline.clone(),
             parallelism,

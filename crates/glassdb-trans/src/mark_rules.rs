@@ -372,13 +372,13 @@ impl KeptBody<'_> {
         ObjectPath::InstantBody {
             collection: self.collection.clone(),
             instant: *instant,
-            object: self.object.clone(),
+            object: self.object,
             sequence: self.sequence,
         }
     }
 }
 
-// Fixture: backup marks over the stores of a unit test.
+// Fixture: the mark rules over the stores of a unit test.
 #[cfg(test)]
 pub(crate) fn marks_fixture(
     monitor: &Monitor,

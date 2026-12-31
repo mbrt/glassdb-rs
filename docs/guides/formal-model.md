@@ -489,9 +489,7 @@ has no read-only transaction that locks its reads, which has no backup side.
 ## Model of a snapshot
 
 `spec/tla/SnapshotInstant.tla` is a separate model of the snapshots of
-[ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md), which is a
-proposal. No code follows this model yet, so `spec/tla/coverage.txt` does not
-list it. Two or three transactions run on three leaves while a snapshot marks
+[ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md). Two or three transactions run on three leaves while a snapshot marks
 two of them. The `Same`, `Shifted`, and `Backup` configs add a second snapshot of
 the same leaves, a snapshot that shares one leaf, or a backup. The `Ranked` configs give
 each transaction and each snapshot a priority, in every order. In the other configs,
@@ -544,7 +542,7 @@ The model does not check these parts:
 
 ## Drift check
 
-`spec/tla/coverage.txt` lists the files and the functions that the two models
+`spec/tla/coverage.txt` lists the files and the functions that the models
 follow, and the sync commit: the last commit where the model was checked
 against that code. `hack/tla/drift.sh` lists the changes to those functions
 since the sync commit, or between two commits:

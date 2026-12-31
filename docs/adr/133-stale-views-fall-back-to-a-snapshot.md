@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Accepted — implemented.
 
 Refines [ADR-091](091-read-only-validation-locks-after-repeated-failures.md): a
 stale read-only transaction takes a snapshot before it uses read locks. Refines
@@ -74,6 +74,15 @@ below a root that became an index, the children. If a merge removed the leaf, th
 transaction finds the leaves of the range again from the root. After the mark, a
 split gives it to the new leaf, as for a backup.
 
+A call that starts on a shared snapshot can also need an object that the snapshot does
+not have, for example a new child collection. It takes a new snapshot in the same way,
+without three more failures. But if the body read nothing from the shared snapshot, that
+snapshot is of another query, and the call goes on with ordinary validation.
+
+A validation can also find that a collection was dropped. It counts as one failed
+validation, for each read-only transaction that holds no locks. Before, such a
+transaction used read locks immediately.
+
 ### A commit before the instant lands before it
 
 As in ADR-134, a transaction is before the instant only if its commit lands before
@@ -96,8 +105,9 @@ The time when a commit lands is one order for all instants. So two snapshots nev
 disagree about the order of two writers, and no writer needs a special rule, for
 example for a change of a directory.
 
-After the instant, the reads do not wait for a pending holder: it can only commit
-after the instant.
+So the writers that the marks found, and that committed, are the only holders at the
+instant that are before it. The reads need no status of another holder: it is after the
+instant, or it did not commit.
 
 ### Wound-wait decides between a snapshot and a writer
 
@@ -182,12 +192,12 @@ snapshot means that the snapshot ended.
   bodies of other snapshots that ended: a stopped instance or a late create can
   leave some, and snapshots repeat more often than backups. Every cleanup of instant
   bodies skips the bodies of a snapshot whose copy identity is pending.
-- GC does not keep the records with values for a snapshot. So the record of any
-  transaction that a body names can be missing: a holder, the writer of a value
-  outside the leaf, or the holder of a drop intent. If it is missing, or another
-  instance replaced it with a wound because it was missing, its result is not known.
-  The transaction then does not use the snapshot, and takes a new one. It never reads
-  such a transaction as one that did not commit.
+- GC does not keep the records with values for a snapshot. So the record of a
+  transaction that committed before the instant can be missing: a holder, or the writer
+  of a value outside the leaf. If it is missing, or another instance replaced it with a
+  wound because it was missing, the value is not known. The transaction then does not use
+  the snapshot, and takes a new one. It never reads such a transaction as one that did
+  not commit.
 
 ### All views of an instance share its snapshots
 
@@ -199,6 +209,12 @@ instant is after the start of the call.
 
 When a call uses a snapshot, the floor moves to the end of the reads of the
 snapshot, so later cut points of the view are after the instant.
+
+An instance can have several snapshots, for queries that read different objects. A new
+one replaces the ones whose objects it has. All of them together have at most a fixed
+share of the cache size, in addition to the cache. An instance takes one snapshot at a
+time, so that it has one mark on each object, and calls that need the same objects share
+one.
 
 A view can use the same snapshot for many calls, but it cannot go back to it. A call
 at a cut point or on another snapshot can see a writer that the old snapshot does not
@@ -214,9 +230,10 @@ share the floor.
 If calls used a snapshot, the instance renews it in the background at half of the
 shortest bound among the views that used it. If no call used it since the last
 renewal, it does not renew it. A renewal first validates the leaves at a fresh
-barrier, without marks. If that succeeds, the barrier is the point that the bound
+barrier, without marks. It succeeds if no value, no key membership, and no directory
+changed, and no writer holds a lock. Then the barrier is the point that the bound
 and the floor use, and no mark is necessary. So the marks stop when the writers
-stop.
+stop, and the marks of other instances do not make a renewal fail.
 
 After a snapshot ends, the instance waits at least as long as that snapshot took
 before it renews it. Else a short bound would keep a mark on the leaves all the
@@ -248,6 +265,8 @@ time, and merges could wait forever.
 - The marks of a snapshot last until its reads end. Until then, merges of marked leaves
   wait, and so does the deletion of the objects of a dropped collection. The drop itself
   waits only for the instant.
+- Queries of one instance that need different snapshots at the same time wait for each
+  other.
 - Each instance marks the leaves for itself. If more than four instances
   snapshot a leaf at the same time, the others use read locks.
 - Strong read-only transactions do not change. Each one needs an instant after

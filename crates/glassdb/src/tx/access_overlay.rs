@@ -16,7 +16,8 @@ pub(super) enum OverlayRead {
 #[derive(Default)]
 pub(super) struct AccessOverlay {
     staged: HashMap<LogicalKey, StagedValue>,
-    reads: HashMap<LogicalKey, ReadEvidence>,
+    /// A read on a snapshot has no evidence.
+    reads: HashMap<LogicalKey, Option<ReadEvidence>>,
     scans: Vec<ScanAccess>,
 }
 
@@ -33,7 +34,7 @@ impl AccessOverlay {
     }
 
     /// Records an absent point read and its validation evidence.
-    pub(super) fn record_not_found(&mut self, key: LogicalKey, evidence: ReadEvidence) {
+    pub(super) fn record_not_found(&mut self, key: LogicalKey, evidence: Option<ReadEvidence>) {
         self.reads.insert(key, evidence);
     }
 
@@ -42,7 +43,7 @@ impl AccessOverlay {
         &mut self,
         key: LogicalKey,
         value: Arc<[u8]>,
-        evidence: ReadEvidence,
+        evidence: Option<ReadEvidence>,
     ) {
         self.staged.insert(key.clone(), StagedValue::Read(value));
         self.reads.insert(key, evidence);
@@ -95,6 +96,11 @@ impl AccessOverlay {
         })
     }
 
+    /// The number of keys that the body read outside its own writes.
+    pub(super) fn read_count(&self) -> usize {
+        self.reads.len()
+    }
+
     /// Builds the immutable access set for the commit engine.
     pub(super) fn accesses(&self) -> AccessSet {
         let mut writes = Vec::new();
@@ -109,7 +115,9 @@ impl AccessOverlay {
         }
         let mut reads = Vec::new();
         for (key, evidence) in &self.reads {
-            reads.push(ReadAccess::new(key.clone(), evidence.clone()));
+            if let Some(evidence) = evidence {
+                reads.push(ReadAccess::new(key.clone(), evidence.clone()));
+            }
         }
         AccessSet::new(reads, writes, self.scans.clone())
     }

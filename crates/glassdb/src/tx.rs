@@ -17,7 +17,7 @@ mod read;
 use std::sync::{Arc, Mutex};
 
 use glassdb_data::{CollectionAddress, CollectionName, LogicalKey, TxId};
-use glassdb_trans::{AccessSet, BodyReader, CatalogAccesses, CollectionReservations};
+use glassdb_trans::{AccessSet, BodyRead, BodyReader, CatalogAccesses, CollectionReservations};
 
 use self::access_overlay::{AccessOverlay, OverlayRead};
 use self::catalog::CatalogOverlay;
@@ -85,18 +85,16 @@ impl Transaction {
         }
 
         match self.reader.read(&key).await {
-            Ok(outcome) => {
-                let (value, evidence) = outcome.into_parts();
+            Ok(BodyRead { value, evidence }) => {
+                let mut inner = self.inner.lock().unwrap();
                 match value {
                     None => {
-                        let mut inner = self.inner.lock().unwrap();
                         inner.accesses.record_not_found(key, evidence);
                         Ok(None)
                     }
-                    Some(rv) => {
-                        let mut inner = self.inner.lock().unwrap();
-                        inner.accesses.record_found(key, rv.value.clone(), evidence);
-                        Ok(Some(rv.value.to_vec()))
+                    Some(value) => {
+                        inner.accesses.record_found(key, value.clone(), evidence);
+                        Ok(Some(value.to_vec()))
                     }
                 }
             }
@@ -354,6 +352,11 @@ impl Transaction {
         }
     }
 
+    /// The number of keys that the body read.
+    pub(crate) fn read_count(&self) -> usize {
+        self.inner.lock().unwrap().accesses.read_count()
+    }
+
     pub(crate) fn collect_accesses(&self) -> (AccessSet, CatalogAccesses) {
         let inner = self.inner.lock().unwrap();
         (inner.accesses.accesses(), inner.catalog.accesses())
@@ -426,9 +429,8 @@ impl Transaction {
         }
 
         let snapshot = self
-            .db
-            .engine
-            .collection_snapshot(parent, &self.identity)
+            .reader
+            .directory(parent, &self.identity)
             .await
             .map_err(|e| self.observe_error(Error::from_read_trans(e)))?;
         let mut inner = self.inner.lock().unwrap();

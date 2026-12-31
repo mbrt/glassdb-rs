@@ -129,7 +129,8 @@ flowchart TD
     Validator["ReadValidator<br/>read certification and validation"]
     Acquisition["LockAcquisition<br/>lock order and conflict policy"]
     Identities["TxIdentities<br/>identity life and commit point"]
-    Backup["CommitBackup<br/>side of a backup instant"]
+    Sides["CommitSides<br/>side of an instant"]
+    Snapshots["Snapshots<br/>snapshots of stale views"]
     Locker["Locker<br/>lock policy"]
     Direct["DirectCommit"]
     Monitor["Monitor<br/>transaction-record lifecycle"]
@@ -150,12 +151,15 @@ flowchart TD
     Validator -->|"status"| Monitor
     Algo -->|"take all locks"| Acquisition
     Algo -->|"engage · commit · renew"| Identities
-    Algo -->|"directly before the commit"| Backup
+    Algo -->|"directly before the commit"| Sides
+    Algo -->|"after failed validations"| Snapshots
+    Snapshots -->|"marks"| Coord
+    Snapshots -->|"instant · waits · wounds"| Monitor
     Acquisition -->|"lock access set"| Locker
     Acquisition -->|"wounds · lock set"| Monitor
     Identities -->|"write-back"| Locker
     Identities -->|"status"| Monitor
-    Backup -->|"marks of held locks"| Locker
+    Sides -->|"marks of held locks"| Locker
     Algo -->|"direct candidate"| Direct
     Identities --> Hints
     Direct --> Hints
@@ -210,7 +214,9 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `BackupInstants` | the marks of all objects, the wait for the writers that the marks find, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
 | `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `BackupParticipants` | whether a commit on a marked object can land before the instant, when this instance acknowledges its wound | the commit decision, how a backup runs |
-| `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
+| `CommitSides` | the side of each instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup or a snapshot runs |
+| `Snapshots` | when a stale read-only transaction uses, takes, or shares a snapshot, its renewal, the place of a snapshot in the order of a view | how a snapshot is taken, the validation of other reads |
+| `SnapshotTaker` | how a snapshot is taken: the marks, the writers that they find, the instant, the state at the instant | which calls use it |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
@@ -584,7 +590,8 @@ transaction returns with no locks and no writes. Each checked key costs one
 leaf read, plus one record read if the value is not inline. If the check fails,
 the transaction replays its body and checks again.
 After a few failed checks, its replays use the locked commit
-([ADR-091](adr/091-read-only-validation-locks-after-repeated-failures.md)).
+([ADR-091](adr/091-read-only-validation-locks-after-repeated-failures.md)), or
+a snapshot if it is stale with a bound above zero.
 A near miss then leaves no read lock, so it cannot push the writers of a hot
 leaf from direct commits to locked commits.
 
@@ -649,6 +656,25 @@ record C     [start ──────── watermark]
                 ^ cut point: no backend operation
 ```
 
+**A snapshot** replaces the cut point when writers of other instances change the
+leaves faster than a view can check them
+([ADR-133](adr/133-stale-views-fall-back-to-a-snapshot.md)). It is the state of the
+leaves and collection records of a query at one instant, in memory:
+
+```text
+mark each object ── settle the writers found ── commit the instant ── read ── end
+                    wait, or wound by priority   writers continue here
+```
+
+A snapshot uses the marks, the instant bodies, and the two identities of a
+[backup](#backups), but only for the objects of the query, and with wound-wait
+instead of participants: a locked commit that finds the mark of a pending snapshot
+waits for the instant, or wounds it. A snapshot has the priority of a
+transaction that started one pending timeout earlier. The body then runs on the
+snapshot with no validation. The views of an instance share its snapshots, and a
+background task renews each one while calls use it, so only the first read of a view
+waits. A renewal puts no marks if nothing changed.
+
 **Direct commit** applies when all point reads and point writes of a transaction
 route to one leaf. One leaf CAS validates every read and publishes every output,
 with no lock, transaction record, or write-back
@@ -656,7 +682,7 @@ with no lock, transaction record, or write-back
 inline value and every delete a tombstone. All values must fit the inline
 limits and the result must fit the leaf. Range scans, collection changes,
 directory reads that are not covered binding reads, cross-leaf access,
-structural gates, drop intents, backup marks whose instant is not known to
+structural gates, drop intents, instant marks whose instant is not known to
 have committed, and live or unknown holders use the locked commit. A direct
 commit never waits for or wounds a holder. A failed multi-key direct commit does not request a split, because a split can
 make the transaction ineligible. A failed single-key direct commit still reports
@@ -1284,7 +1310,7 @@ identities:
   backup registry `mydb/_b` lists it, so GC keeps the committed records that
   the marked objects name. Only one copy runs at a time.
 
-A writer on a marked object takes a backup side. It is before the instant only
+A writer on a marked object takes a side of the instant. It is before the instant only
 if its commit lands before the instant
 ([ADR-134](adr/134-a-commit-before-the-backup-instant-lands-before-it.md)). So it
 needs a permit of the backup participant with which its instance joined the backup

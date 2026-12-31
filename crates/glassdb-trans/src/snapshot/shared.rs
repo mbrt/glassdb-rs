@@ -1,0 +1,466 @@
+//! The snapshots that an instance keeps for its stale views, and the calls that
+//! use them (ADR-133).
+
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use glassdb_concurr::{Background, RetrySchedule, probe, rt};
+use glassdb_data::TxId;
+use glassdb_storage::{NodeStore, StalenessCutoff};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+
+use super::objects::SnapshotObjects;
+use super::taker::SnapshotTaker;
+use super::view_order::ViewOrder;
+use super::{Snapshot, SnapshotReads};
+use crate::access::AccessSet;
+use crate::collections::CatalogAccesses;
+use crate::error::TransError;
+
+/// The snapshots that a call can take without a result before it uses read
+/// locks.
+const COUNTED_SNAPSHOTS: u32 = 3;
+
+/// The longest sleep of a renewal task. A longer wait sleeps again.
+const MAX_SLEEP: Duration = Duration::from_secs(3600);
+
+/// How one transaction uses snapshots. Only a stale read-only transaction with
+/// a bound above zero uses them.
+pub(crate) struct SnapshotUse(Option<StaleCall>);
+
+struct StaleCall {
+    order: ViewOrder,
+    max_staleness: Duration,
+    cutoff: StalenessCutoff,
+    current: Option<Current>,
+    /// The snapshots that count against [`COUNTED_SNAPSHOTS`].
+    counted: u32,
+}
+
+/// The snapshot of the current body execution.
+struct Current {
+    reads: Arc<SnapshotReads>,
+    entry: Arc<SharedSnapshot>,
+}
+
+/// What one body execution read, for its validation.
+pub(crate) enum Execution {
+    /// Each read is from one snapshot, so the reads hold.
+    OnSnapshot,
+    /// The reads are not from a snapshot, and need validation.
+    Ordinary,
+    /// The snapshot has only some of the objects that the execution read. The
+    /// call needs one that has all of them.
+    Missed,
+}
+
+impl SnapshotUse {
+    /// Returns the use of a transaction that uses no snapshots.
+    pub(crate) fn never() -> Self {
+        Self(None)
+    }
+
+    /// Returns the snapshot that the next body execution reads.
+    pub(crate) fn reads(&self) -> Option<Arc<SnapshotReads>> {
+        let current = self.0.as_ref()?.current.as_ref()?;
+        Some(current.reads.clone())
+    }
+
+    /// Records that the transaction used a point that is not a snapshot, after
+    /// that point raised the floor of the view.
+    pub(crate) fn record_other_point(&self) {
+        if let Some(call) = &self.0 {
+            call.order.record_cut();
+        }
+    }
+}
+
+impl StaleCall {
+    fn use_snapshot(&mut self, entry: Arc<SharedSnapshot>) {
+        self.current = Some(Current {
+            reads: Arc::new(SnapshotReads::new(entry.snapshot())),
+            entry,
+        });
+    }
+}
+
+/// One snapshot in use, which its renewals replace.
+struct SharedSnapshot {
+    state: Mutex<SharedState>,
+    /// Tells the renewal task that the bound became shorter, or that the
+    /// instance dropped the snapshot.
+    changed: Arc<Notify>,
+}
+
+struct SharedState {
+    snapshot: Arc<Snapshot>,
+    /// The shortest bound among the views that used the snapshot since its last
+    /// renewal, if any did.
+    used: Option<Duration>,
+    /// The shortest bound of the users before that.
+    before: Duration,
+}
+
+/// What a renewal task does next.
+enum Next {
+    Wait(Duration),
+    Renew(Arc<Snapshot>),
+    Forget,
+}
+
+impl SharedSnapshot {
+    fn snapshot(&self) -> Arc<Snapshot> {
+        self.state.lock().unwrap().snapshot.clone()
+    }
+
+    fn record_use(&self, bound: Duration) {
+        let mut state = self.state.lock().unwrap();
+        if state.used.is_none_or(|used| bound < used) {
+            state.used = Some(bound);
+            self.changed.notify_one();
+        }
+    }
+
+    fn replace(&self, snapshot: Snapshot) {
+        let mut state = self.state.lock().unwrap();
+        state.before = state.used.take().unwrap_or(state.before);
+        state.snapshot = Arc::new(snapshot);
+    }
+
+    fn next(&self) -> Next {
+        let state = self.state.lock().unwrap();
+        let (snapshot, bound) = (&state.snapshot, state.used.unwrap_or(state.before));
+        let due = match state.used {
+            // After the snapshot ended, the objects have no mark for at least
+            // as long as it took, so that merges can go on.
+            Some(bound) => (bound / 2).max(snapshot.took.saturating_mul(2)),
+            None => bound,
+        };
+        let wait = due.saturating_sub(snapshot.begun.elapsed());
+        if !wait.is_zero() {
+            Next::Wait(wait)
+        } else if state.used.is_some() {
+            Next::Renew(snapshot.clone())
+        } else {
+            Next::Forget
+        }
+    }
+
+    /// Reports whether no view of the last users can start to use the snapshot.
+    fn is_expired(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.snapshot.begun.elapsed() > state.used.unwrap_or(state.before)
+    }
+}
+
+impl Drop for SharedSnapshot {
+    fn drop(&mut self) {
+        self.changed.notify_one();
+    }
+}
+
+/// The snapshots of one database instance.
+#[derive(Clone)]
+pub(crate) struct Snapshots {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    taker: SnapshotTaker,
+    nodes: NodeStore,
+    background: Weak<Background>,
+    pending_timeout: Duration,
+    retry: RetrySchedule,
+    /// The most bytes of all the snapshots.
+    max_bytes: usize,
+    /// One snapshot at a time, so that an instance has one mark on an object,
+    /// and calls that need the same objects share it.
+    taking: Semaphore,
+    /// The snapshots in use, the newest last.
+    shared: Mutex<Vec<Arc<SharedSnapshot>>>,
+}
+
+impl Snapshots {
+    pub(crate) fn new(
+        taker: SnapshotTaker,
+        nodes: NodeStore,
+        background: Weak<Background>,
+        pending_timeout: Duration,
+        retry: RetrySchedule,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                taker,
+                nodes,
+                background,
+                pending_timeout,
+                retry,
+                max_bytes,
+                taking: Semaphore::new(1),
+                shared: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Starts a stale read-only transaction with the bound `max_staleness` and
+    /// its cutoff `cutoff`, on a view with the order `order`. If the view
+    /// cannot use its last cut point, the first body execution reads a shared
+    /// snapshot that has the recent leaves of the view, if there is one.
+    pub(crate) fn begin(
+        &self,
+        order: ViewOrder,
+        max_staleness: Duration,
+        cutoff: StalenessCutoff,
+    ) -> SnapshotUse {
+        if max_staleness.is_zero() {
+            return SnapshotUse::never();
+        }
+        let mut call = StaleCall {
+            order,
+            max_staleness,
+            cutoff,
+            current: None,
+            counted: 0,
+        };
+        if self.inner.has_shared() && call.order.prefers_snapshot(cutoff) {
+            let mut objects = SnapshotObjects::default();
+            // Without the recent leaves, the ordinary path reports the error.
+            if self.inner.add_recent(&call.order, &mut objects).is_ok()
+                && let Some(entry) = self.inner.find(&call, &objects)
+            {
+                call.use_snapshot(entry);
+            }
+        }
+        SnapshotUse(Some(call))
+    }
+
+    /// Ends one body execution. If each read is from a snapshot, this records
+    /// the point of the call in its view.
+    pub(crate) fn end_execution(&self, snapshot: &mut SnapshotUse) -> Execution {
+        let Some(call) = &mut snapshot.0 else {
+            return Execution::Ordinary;
+        };
+        let Some(current) = &call.current else {
+            return Execution::Ordinary;
+        };
+        let reads = &current.reads;
+        if !reads.missed() {
+            current.entry.record_use(call.max_staleness);
+            call.order.record_snapshot(&reads.snapshot);
+            let used = reads.used();
+            let paths = used.leaves.keys();
+            self.inner
+                .nodes
+                .add_recent_leaves(call.order.floor(), paths);
+            return Execution::OnSnapshot;
+        }
+        probe::count!("snapshot.missed");
+        call.counted += 1;
+        if reads.found() {
+            return Execution::Missed;
+        }
+        // The snapshot is of another query. Each read has its evidence.
+        call.current = None;
+        Execution::Ordinary
+    }
+
+    /// Makes the next body execution of the transaction `id` read a snapshot
+    /// that has the objects of the last one, `accesses` and `catalog`, and the
+    /// recent leaves of its view. Returns whether there is one. If not, the
+    /// transaction uses read locks.
+    pub(crate) async fn fall_back(
+        &self,
+        id: &TxId,
+        snapshot: &mut SnapshotUse,
+        accesses: &AccessSet,
+        catalog: &CatalogAccesses,
+    ) -> Result<bool, TransError> {
+        let inner = &self.inner;
+        let Some(call) = &mut snapshot.0 else {
+            return Ok(false);
+        };
+        let mut objects = SnapshotObjects::of(accesses, catalog);
+        inner.add_recent(&call.order, &mut objects)?;
+        if let Some(last) = call.current.take() {
+            objects.extend(last.reads.used());
+        }
+        if objects.is_empty() {
+            return Ok(false);
+        }
+        let priority = id.with_head_start(inner.pending_timeout);
+        let mut backoff = inner.retry.backoff();
+        while call.counted < COUNTED_SNAPSHOTS {
+            let _taking = inner.take_turn().await?;
+            if let Some(entry) = inner.find(call, &objects) {
+                call.use_snapshot(entry);
+                return Ok(true);
+            }
+            let begun = rt::Instant::now();
+            match inner.taker.take(&objects, &priority).await {
+                Ok(Some(taken)) => {
+                    let entry = self.share(taken, call.max_staleness);
+                    call.use_snapshot(entry);
+                    return Ok(true);
+                }
+                Ok(None) => break,
+                Err(error) if is_transient(&error) => {
+                    // A snapshot that a writer wounds earlier does not count,
+                    // because its priority makes sure that it succeeds later.
+                    if begun.elapsed() > inner.pending_timeout {
+                        call.counted += 1;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            rt::sleep(backoff.next_delay()).await;
+        }
+        probe::count!("snapshot.read_locks");
+        Ok(false)
+    }
+
+    /// Shares `snapshot` with the views of the instance, and starts its
+    /// renewal. It replaces the snapshots whose objects it has.
+    fn share(&self, snapshot: Snapshot, bound: Duration) -> Arc<SharedSnapshot> {
+        let changed = Arc::new(Notify::new());
+        let state = snapshot.state.clone();
+        let entry = Arc::new(SharedSnapshot {
+            state: Mutex::new(SharedState {
+                snapshot: Arc::new(snapshot),
+                used: None,
+                before: bound,
+            }),
+            changed: changed.clone(),
+        });
+        {
+            let mut shared = self.inner.shared.lock().unwrap();
+            shared.retain(|other| !state.has(&other.snapshot().state.objects()));
+            shared.push(entry.clone());
+        }
+        self.inner.limit_size();
+        if let Some(background) = self.inner.background.upgrade() {
+            let (inner, entry) = (Arc::downgrade(&self.inner), Arc::downgrade(&entry));
+            background.spawn(keep_renewed(inner, entry, changed));
+        }
+        entry
+    }
+}
+
+/// Renews the snapshot of `entry` while calls use it, until the instance drops
+/// it.
+async fn keep_renewed(inner: Weak<Inner>, entry: Weak<SharedSnapshot>, changed: Arc<Notify>) {
+    loop {
+        let wait = {
+            let (Some(inner), Some(entry)) = (inner.upgrade(), entry.upgrade()) else {
+                return;
+            };
+            match entry.next() {
+                Next::Wait(wait) => wait.min(MAX_SLEEP),
+                Next::Forget => return inner.forget(&entry),
+                Next::Renew(snapshot) => {
+                    inner.renew(&entry, snapshot).await;
+                    continue;
+                }
+            }
+        };
+        tokio::select! {
+            _ = rt::sleep(wait) => {}
+            _ = changed.notified() => {}
+        }
+    }
+}
+
+impl Inner {
+    /// Waits until this instance takes no other snapshot.
+    async fn take_turn(&self) -> Result<SemaphorePermit<'_>, TransError> {
+        let turn = self.taking.acquire().await;
+        turn.map_err(|error| TransError::with_source("waiting to take a snapshot", error))
+    }
+
+    fn has_shared(&self) -> bool {
+        !self.shared.lock().unwrap().is_empty()
+    }
+
+    /// Returns the newest snapshot that `call` can use and that has `objects`.
+    fn find(&self, call: &StaleCall, objects: &SnapshotObjects) -> Option<Arc<SharedSnapshot>> {
+        let shared = self.shared.lock().unwrap();
+        let usable = |entry: &&Arc<SharedSnapshot>| {
+            let snapshot = entry.snapshot();
+            call.order.can_use(&snapshot, call.cutoff) && snapshot.state.has(objects)
+        };
+        shared.iter().rev().find(usable).cloned()
+    }
+
+    /// Adds the recent leaves of the view with `order` to `objects` (ADR-113).
+    fn add_recent(
+        &self,
+        order: &ViewOrder,
+        objects: &mut SnapshotObjects,
+    ) -> Result<(), TransError> {
+        for leaf in self.nodes.recent_leaves(order.floor())? {
+            objects.add_observed(&leaf);
+        }
+        Ok(())
+    }
+
+    fn forget(&self, entry: &Arc<SharedSnapshot>) {
+        let mut shared = self.shared.lock().unwrap();
+        shared.retain(|other| !Arc::ptr_eq(other, entry));
+    }
+
+    /// Drops the oldest snapshots while all of them together are too large.
+    fn limit_size(&self) {
+        let mut shared = self.shared.lock().unwrap();
+        let sizes = shared.iter().map(|entry| entry.snapshot().state.size);
+        let mut size: usize = sizes.sum();
+        while size > self.max_bytes && shared.len() > 1 {
+            size -= shared.remove(0).snapshot().state.size;
+        }
+    }
+
+    /// Replaces `snapshot`, the snapshot of `entry`, with a newer one. A
+    /// failure leaves it. When no view can start to use it any more, the
+    /// instance drops it.
+    async fn renew(&self, entry: &Arc<SharedSnapshot>, snapshot: Arc<Snapshot>) {
+        let _renew = probe::time!("snapshot.renew");
+        let priority = TxId::new_at(rt::WallTime::now()).with_head_start(self.pending_timeout);
+        let mut backoff = self.retry.backoff();
+        loop {
+            let renewed = async {
+                if let Some(same) = self.taker.revalidate(&snapshot).await? {
+                    return Ok(Some(same));
+                }
+                let _taking = self.take_turn().await?;
+                let objects = snapshot.state.objects();
+                self.taker.take(&objects, &priority).await
+            };
+            match renewed.await {
+                Ok(Some(renewed)) => {
+                    entry.replace(renewed);
+                    return self.limit_size();
+                }
+                Ok(None) => return self.forget(entry),
+                Err(error) => tracing::debug!(
+                    target: "glassdb::snapshot",
+                    %error,
+                    "renewal of a snapshot failed"
+                ),
+            }
+            if entry.is_expired() {
+                return self.forget(entry);
+            }
+            rt::sleep(backoff.next_delay()).await;
+        }
+    }
+}
+
+/// Reports whether another snapshot can work after `error`.
+fn is_transient(error: &TransError) -> bool {
+    matches!(
+        error,
+        TransError::Wounded
+            | TransError::Retry
+            | TransError::AlreadyFinalized
+            | TransError::MutationInDoubt(_)
+    )
+}

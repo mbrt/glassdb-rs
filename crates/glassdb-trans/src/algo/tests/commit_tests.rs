@@ -578,8 +578,21 @@ async fn transaction_path_reads_past_a_cached_absence() {
         KeyStateResolver::new(b.tmon.clone()),
         std::num::NonZeroUsize::MIN,
     );
-    let body =
-        crate::reader::BodyReader::new(resolver, b.timeline.clone(), RetrySchedule::default());
+    let state = CollectionStateResolver::new(
+        b.records.clone(),
+        b.tx_records.clone(),
+        b.timeline.clone(),
+        b.tmon.clone(),
+        b.marks.clone(),
+        RetrySchedule::default(),
+    );
+    let catalog = CollectionCatalog::new(state, b.timeline.clone());
+    let body = crate::reader::BodyReader::new(
+        resolver,
+        catalog,
+        b.timeline.clone(),
+        RetrySchedule::default(),
+    );
     body.scan(&scanned, &ScanRange::all(), &[]).await.unwrap();
 
     // The scan of `a` leaves the absence in the cache of `b`.

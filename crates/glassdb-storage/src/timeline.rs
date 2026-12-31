@@ -111,6 +111,11 @@ pub struct CurrentnessBarrier {
 }
 
 impl CurrentnessBarrier {
+    /// Reports whether this barrier was captured after `other`.
+    pub fn is_after(self, other: Self) -> bool {
+        self.point > other.point
+    }
+
     pub(crate) fn is_reached_by(self, point: SequencePoint) -> bool {
         point >= self.point
     }
@@ -160,6 +165,12 @@ impl StalenessCutoff {
     /// Accepts a cut point of any age, also from a previous open.
     pub const ANY: Self = Self(SequencePoint(0));
 
+    /// Reports whether the bound accepts a state that was current at `barrier`
+    /// (ADR-133).
+    pub fn accepts(self, barrier: CurrentnessBarrier) -> bool {
+        barrier.point >= self.0
+    }
+
     pub(crate) fn point(self) -> SequencePoint {
         self.0
     }
@@ -171,6 +182,11 @@ impl MonotonicFloor {
     /// Raises the floor to a barrier captured after completed work.
     pub fn raise_to_barrier(&self, barrier: CurrentnessBarrier) {
         self.raise(barrier.point);
+    }
+
+    /// Reports whether the floor is after `barrier` (ADR-133).
+    pub fn is_after(&self, barrier: CurrentnessBarrier) -> bool {
+        self.get() > barrier.point
     }
 }
 

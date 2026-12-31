@@ -11,10 +11,10 @@ This file is evidence, not a record of accepted behavior:
 
 ## 2026-12-29: a stale view falls back to a snapshot
 
-Status: proposed
+Status: accepted
 ([ADR-133](../../docs/adr/133-stale-views-fall-back-to-a-snapshot.md)). A stale view
-that takes read locks on busy leaves waits up to 32 s. A prototype that reads a
-snapshot instead waits up to 3.4 s.
+that takes read locks on busy leaves waits up to 32 s. With a snapshot, only its first
+read waits, for 0.5 to 2.7 s.
 
 ### Setup
 
@@ -106,11 +106,46 @@ can take, so the writers wait in a queue:
   and a part of that time is not in the design.
 - With 200 writes/s over 300 keys, no read needed a snapshot.
 
+### The implementation
+
+The harness and the loads of the second prototype, on 2026-12-31, with renewals. Each
+later read took 0.1 to 0.3 ms at the 99th percentile. No snapshot had a wrong total.
+
+| Load | Runs | First read | Writers, 99th percentile |
+| --- | --: | --: | --: |
+| 20 transfers/s | 4 | 0.5 to 0.9 s | 2.3 to 4.3 s |
+| 50 transfers/s | 7 | 0.7 to 1.0 s | 13 to 16 s |
+| 100 writes/s | 5 | 0.5 to 0.9 s | 0.8 to 2.2 s |
+| 200 writes/s | 20 | 0.6 to 2.7 s, median 0.9 s | 9.6 to 13 s |
+
+- Three of the 20 runs with 200 writes/s took more than 2 s. The mark of one busy leaf then
+  lost the CAS race against the writers again and again. The leaf coordinator already
+  handles this with a yield request (ADR-110). To settle the writers took one round
+  trip or less.
+- 200 writes/s committed at 107 to 139/s, and at 195 to 200/s without a reader.
+- With 200 writes/s over 300 keys, the worst read took 0.09 s, and the writers kept 200/s.
+
+**A large query.** The click-stream example read its whole state in one stale transaction
+with a bound of 5 s: about 11,000 micro-batches in 180 to 500 leaves and 13 to 17
+collections, while 10,000 streams wrote. Before, this query did not finish in 12 s, and
+the 99th percentile of the click-to-rollup lag went from 2.4 s to 6 to 8 s.
+
+- The first query of a new instance took 6 to 11 s in five runs. It reads about 10,000
+  transaction records into an empty cache, and fails three validations. The snapshot
+  itself took about 1 s.
+- Each later query took 0.05 to 0.15 s. When a producer had started a new collection, one
+  query took 1.5 to 2 s, because it needed a snapshot with the new collection.
+- The 99th percentile of the lag stayed at 2.6 to 3.1 s.
+
+The drop of a collection by the archiver first made such a query use read locks. A read
+that no longer finds a collection renews the identity of the transaction, and each
+renewal chose locked validation. Now a transaction without locks keeps the
+optimistic validation, and the drop counts as one failed validation.
+
 ### Not measured
 
-Scans, collection listings, two instances with snapshots of the same leaves, more than
-one writer instance, a renewal with the final rule, splits after the instant, crashes,
-and GC.
+Two instances with snapshots of the same leaves, more than one writer instance in the
+harness, splits after the instant, crashes, and GC.
 
 ## 2026-12-24: the first passes on hot leaves need a limit
 
