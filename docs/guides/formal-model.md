@@ -486,9 +486,63 @@ does not replay, and locks are taken in key order, so the model has no wound-wai
 The model has no splits, creates, removal of marks, in-doubt CASes, or GC. It also
 has no read-only transaction that locks its reads, which has no backup side.
 
+## Model of a snapshot
+
+`spec/tla/SnapshotInstant.tla` is a separate model of the snapshots of
+[ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md). Two or three transactions run on three leaves while a snapshot marks
+two of them. The `Same`, `Shifted`, and `Backup` configs add a second snapshot of
+the same leaves, a snapshot that shares one leaf, or a backup. The `Ranked` configs give
+each transaction and each snapshot a priority, in every order. In the other configs,
+each side can wound or wait, so their result does not depend on the priority. A write lock in the
+model stands for each lock that changes state, for example a create lock or the
+topology freeze of a drop.
+
+| Invariant | What it states |
+| --- | --- |
+| `Serializable` | Each edge of the precedence of the history goes forward in the commit order. This checks the model itself. |
+| `InstantIsPrefix` | No writer that a snapshot shows follows a writer that it does not show, also through transactions on leaves without a mark. |
+| `SnapshotMatchesInstant` | A snapshot that is used has the last value of each key before its instant. |
+| `SnapshotIsFresh` | A snapshot has each writer of its leaves that committed before the commit of its instant. |
+| `SideIsLanding` | A snapshot has only writers whose commit landed before the commit of its instant. |
+| `SnapshotsAgree` | Of two snapshots of the same leaves, one has all the writers that the other one has. |
+| `LaterInstantHasMore` | A snapshot whose instant commits after the reads of another one has each writer of the shared leaves that the other one has. |
+| `NoDeadlock` | The waits between the snapshots and the writers always end, without the expiry of a lease. |
+
+| Mutant | Rule that it turns off | Expected violation |
+| --- | --- | --- |
+| `MutantSnapshotInstantNoWait` | A snapshot waits for the writers that held a lock when its marks landed. | `InstantIsPrefix` |
+| `MutantSnapshotInstantNoInstantWait` | A writer that saw the mark of a pending snapshot waits for its instant. | `InstantIsPrefix` |
+| `MutantSnapshotInstantDisagree` | The same rule, with two snapshots. | `SnapshotsAgree` |
+| `MutantSnapshotInstantOlderWaits` | A writer that has priority over a pending snapshot wounds it. | `NoDeadlock` |
+| `MutantSnapshotInstantDirectoryWait` | A wait for a directory lock wounds a younger holder. | `NoDeadlock` |
+| `MutantSnapshotInstantOneSide` | A locked writer keeps its side of each instant. | `SnapshotMatchesInstant` |
+| `MutantSnapshotInstantOneBody` | A change keeps the instant body for each instant. | `SnapshotMatchesInstant` |
+| `MutantSnapshotInstantReadExpired` | A snapshot is used only if its copy identity was pending after its reads. | `SnapshotMatchesInstant` |
+
+The `ReachSnapshotInstant*` configs show that the base configs reach a writer that
+the snapshot waited for, a writer after two instants, a writer between two instants, a
+leaf with two instant bodies, a snapshot after another one that has a writer, and a
+writer that commits after it wounded a snapshot.
+
+The model does not check these parts:
+
+- The path of an instant body and the backup participants, which
+  `BackupInstant.tla` checks. Here, a CAS keeps the body in one step, and each
+  direct commit before an instant becomes a locked commit. A locked commit has a permit
+  of a backup from the time when it finds the pending instant.
+- The calls of a view: the floor, the cut points between two snapshots, the
+  bound, and the renewal.
+- Splits, GC of records, the deletion of a dropped collection, and the cache of
+  snapshots.
+- An expired identity together with a second instant.
+- A new snapshot after a wounded one, the head start, and starvation. The `Ranked`
+  configs have only locked writers, and no two equal priorities.
+- The split of a full leaf: a transaction waits for it without locks (ADR-135).
+- A read-only transaction that locks its reads.
+
 ## Drift check
 
-`spec/tla/coverage.txt` lists the files and the functions that the two models
+`spec/tla/coverage.txt` lists the files and the functions that the models
 follow, and the sync commit: the last commit where the model was checked
 against that code. `hack/tla/drift.sh` lists the changes to those functions
 since the sync commit, or between two commits:
