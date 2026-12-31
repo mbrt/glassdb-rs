@@ -250,9 +250,7 @@ impl Snapshots {
             call.order.record_snapshot(&reads.snapshot);
             let used = reads.used();
             let paths = used.leaves.keys();
-            self.inner
-                .nodes
-                .add_recent_leaves(call.order.floor(), paths);
+            call.order.floor().add_recent_leaves(paths);
             return Execution::OnSnapshot;
         }
         probe::count!("snapshot.missed");
@@ -435,8 +433,10 @@ impl Inner {
         order: &ViewOrder,
         objects: &mut SnapshotObjects,
     ) -> Result<(), TransError> {
-        for leaf in self.nodes.recent_leaves(order.floor())? {
-            objects.add_observed(&leaf);
+        for path in order.floor().recent_leaves() {
+            if let Some(leaf) = self.nodes.cached_node(path)? {
+                objects.add_observed(&leaf);
+            }
         }
         Ok(())
     }

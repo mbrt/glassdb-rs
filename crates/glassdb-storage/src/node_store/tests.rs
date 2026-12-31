@@ -78,7 +78,7 @@ async fn replaced_after_a_floor(
         timeline.clone(),
         None,
     );
-    let floor = objects.view_floors().new_floor();
+    let floor = objects.view_floors().new_floor(std::num::NonZeroUsize::MIN);
     let store = NodeStore::new(objects, std::num::NonZeroUsize::MIN);
     let id = node_id(1);
     let empty = Node::leaf(LeafBody::new());
@@ -164,7 +164,7 @@ async fn a_tree_root_that_became_an_index_keeps_no_earlier_states() {
         timeline.clone(),
         None,
     );
-    let floor = objects.view_floors().new_floor();
+    let floor = objects.view_floors().new_floor(std::num::NonZeroUsize::MIN);
     let store = NodeStore::new(objects, std::num::NonZeroUsize::MIN);
     let c = collection();
     let fresh = || Requirement::after(timeline.currentness_barrier());

@@ -178,10 +178,7 @@ impl<'a> NodeCut<'a> {
         } else {
             target.raise_floor(floor);
         }
-        self.store.add_recent_leaves(
-            floor,
-            self.parts.iter().map(|(observed, _)| observed.path()),
-        );
+        floor.add_recent_leaves(self.parts.iter().map(|(observed, _)| observed.path()));
     }
 
     /// Reports whether the floor of the view would stay older than the bound
@@ -208,16 +205,16 @@ impl<'a> NodeCut<'a> {
             .filter(|(observed, part)| part.reaches(observed, target))
             .map(|(observed, _)| observed.clone())
             .collect();
-        states.extend(
-            self.store
-                .recent_leaves(floor)?
-                .into_iter()
-                .filter(|recent| {
-                    self.parts
-                        .iter()
-                        .all(|(observed, _)| observed.path() != recent.path())
-                }),
-        );
+        for path in floor.recent_leaves() {
+            if self
+                .parts
+                .iter()
+                .any(|(observed, _)| observed.path() == &path)
+            {
+                continue;
+            }
+            states.extend(self.store.cached_node(path)?);
+        }
         Ok(states)
     }
 

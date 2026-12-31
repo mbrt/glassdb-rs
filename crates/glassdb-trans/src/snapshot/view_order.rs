@@ -88,7 +88,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 timeline: Timeline::new(),
-                view: ViewOrder::new(ViewFloors::default().new_floor()),
+                view: ViewOrder::new(ViewFloors::default().new_floor(std::num::NonZeroUsize::MIN)),
             }
         }
 

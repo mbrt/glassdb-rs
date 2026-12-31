@@ -26,12 +26,14 @@ use crate::timeline::{SequencePoint, StalenessCutoff};
 #[derive(Debug, Clone)]
 pub struct MonotonicFloor(Arc<FloorState>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FloorState {
     point: AtomicU64,
-    /// The leaves that the cuts of the view used since the floor last moved,
+    /// The leaves that calls of the view used since the floor last moved,
     /// the most recent last.
     recent: Mutex<Vec<ObjectPath>>,
+    /// The most leaves in `recent`.
+    recent_limit: NonZeroUsize,
 }
 
 impl MonotonicFloor {
@@ -68,17 +70,14 @@ impl MonotonicFloor {
         }
     }
 
-    /// The leaves that the cuts of the view used since the floor last moved.
-    pub(crate) fn recent_leaves(&self) -> Vec<ObjectPath> {
+    /// The leaves that calls of the view used since the floor last moved
+    /// (ADR-113).
+    pub fn recent_leaves(&self) -> Vec<ObjectPath> {
         self.0.recent.lock().unwrap().clone()
     }
 
-    /// Adds `paths` to the recent leaves, and keeps the `limit` most recent.
-    pub(crate) fn add_recent_leaves<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a ObjectPath>,
-        limit: NonZeroUsize,
-    ) {
+    /// Adds `paths` to the recent leaves, and keeps the most recent ones.
+    pub fn add_recent_leaves<'a>(&self, paths: impl IntoIterator<Item = &'a ObjectPath>) {
         let mut recent = self.0.recent.lock().unwrap();
         for path in paths {
             if let Some(index) = recent.iter().position(|recent| recent == path) {
@@ -88,7 +87,7 @@ impl MonotonicFloor {
                 recent.push(path.clone());
             }
         }
-        let excess = recent.len().saturating_sub(limit.get());
+        let excess = recent.len().saturating_sub(self.0.recent_limit.get());
         recent.drain(..excess);
     }
 }
@@ -134,9 +133,14 @@ impl FloorPoint {
 pub struct ViewFloors(Arc<Mutex<Vec<Weak<FloorState>>>>);
 
 impl ViewFloors {
-    /// Creates the floor of a new stale view. It admits every cut point.
-    pub fn new_floor(&self) -> MonotonicFloor {
-        let floor = MonotonicFloor(Arc::default());
+    /// Creates the floor of a new stale view, which keeps at most
+    /// `recent_limit` recent leaves (ADR-113). It admits every cut point.
+    pub fn new_floor(&self, recent_limit: NonZeroUsize) -> MonotonicFloor {
+        let floor = MonotonicFloor(Arc::new(FloorState {
+            point: AtomicU64::default(),
+            recent: Mutex::default(),
+            recent_limit,
+        }));
         let mut floors = self.0.lock().unwrap();
         floors.retain(|floor| floor.strong_count() > 0);
         floors.push(Arc::downgrade(&floor.0));
@@ -171,7 +175,7 @@ mod tests {
     #[test]
     fn a_floor_gives_a_read_point_only_within_the_cutoff() {
         let timeline = Timeline::new();
-        let floor = ViewFloors::default().new_floor();
+        let floor = ViewFloors::default().new_floor(NonZeroUsize::MIN);
         assert!(floor.view_read(StalenessCutoff::ANY).point().is_none());
         floor.raise(timeline.now());
         assert!(floor.view_read(StalenessCutoff::ANY).point().is_some());
@@ -181,22 +185,21 @@ mod tests {
 
     #[test]
     fn a_move_of_the_floor_clears_the_recent_leaves() {
-        let floor = ViewFloors::default().new_floor();
+        let floor = ViewFloors::default().new_floor(NonZeroUsize::new(2).unwrap());
         let paths: Vec<ObjectPath> = (1..=3)
             .map(|byte| ObjectPath::Node {
                 collection: glassdb_data::CollectionAddress::root("c"),
                 id: glassdb_data::NodeId::from_bytes([byte; 16]),
             })
             .collect();
-        let limit = NonZeroUsize::new(2).unwrap();
-        floor.add_recent_leaves(&paths, limit);
+        floor.add_recent_leaves(&paths);
         assert_eq!(floor.recent_leaves(), paths[1..]);
-        floor.add_recent_leaves(&paths[1..2], limit);
+        floor.add_recent_leaves(&paths[1..2]);
         assert_eq!(floor.recent_leaves(), [paths[2].clone(), paths[1].clone()]);
 
         floor.raise(SequencePoint::from_raw(4));
         assert!(floor.recent_leaves().is_empty());
-        floor.add_recent_leaves(&paths[..1], limit);
+        floor.add_recent_leaves(&paths[..1]);
         floor.raise(SequencePoint::from_raw(4));
         assert_eq!(floor.recent_leaves(), paths[..1]);
     }
@@ -204,7 +207,11 @@ mod tests {
     #[test]
     fn view_floors_list_the_raised_floors_of_the_live_views() {
         let views = ViewFloors::default();
-        let (low, high, _unraised) = (views.new_floor(), views.new_floor(), views.new_floor());
+        let (low, high, _unraised) = (
+            views.new_floor(NonZeroUsize::MIN),
+            views.new_floor(NonZeroUsize::MIN),
+            views.new_floor(NonZeroUsize::MIN),
+        );
         assert!(views.raised().is_empty());
         high.raise(SequencePoint::from_raw(9));
         low.raise(SequencePoint::from_raw(4));

@@ -339,31 +339,10 @@ impl NodeStore {
         NodeCut::new(self, floor)
     }
 
-    /// Returns the cached states of the recent leaves of the stale view of
-    /// `floor` (ADR-113), without backend I/O.
-    pub fn recent_leaves(
-        &self,
-        floor: &MonotonicFloor,
-    ) -> Result<Vec<LeafObservation>, StorageError> {
-        let mut leaves = Vec::new();
-        for path in floor.recent_leaves() {
-            if let Some(cached) = self.nodes.peek(path)?
-                && cached.exists()
-            {
-                leaves.push(cached);
-            }
-        }
-        Ok(leaves)
-    }
-
-    /// Adds `paths` to the recent leaves of the stale view of `floor`
-    /// (ADR-113).
-    pub fn add_recent_leaves<'a>(
-        &self,
-        floor: &MonotonicFloor,
-        paths: impl IntoIterator<Item = &'a ObjectPath>,
-    ) {
-        floor.add_recent_leaves(paths, self.parallelism);
+    /// Returns the latest cached state of the node at `path`, without backend
+    /// I/O. A node that the cache knows as absent has none.
+    pub fn cached_node(&self, path: ObjectPath) -> Result<Option<Observation<Node>>, StorageError> {
+        Ok(self.nodes.peek(path)?.filter(Observation::exists))
     }
 
     /// Returns the reads of this store, which never write.

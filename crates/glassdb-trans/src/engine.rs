@@ -302,7 +302,7 @@ impl Engine {
     pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
         StaleView {
             max_staleness,
-            order: ViewOrder::new(self.objects.view_floors().new_floor()),
+            order: ViewOrder::new(self.objects.view_floors().new_floor(self.views.parallelism)),
         }
     }
 
