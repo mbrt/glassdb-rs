@@ -37,7 +37,7 @@ fn new_catalog() -> (
         crate::monitor::ProtocolTiming::default(),
         crate::gc_hints::GcHints::default(),
     );
-    let marks = crate::mark_rules::marks_fixture(&monitor, &objects, &timeline);
+    let marks = crate::instant::marks_fixture(&monitor, &objects, &timeline);
     let state = CollectionStateResolver::new(
         records.clone(),
         transactions,

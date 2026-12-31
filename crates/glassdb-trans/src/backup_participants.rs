@@ -24,9 +24,9 @@ use glassdb_storage::{MarkIds, Requirement, StorageError, Timeline};
 use tokio::sync::Notify;
 
 use crate::error::TransError;
+use crate::instant::{MarkRules, MarkState};
 use crate::leaf_coord::LeafCoordinator;
 use crate::listed_backups::ListedBackups;
-use crate::mark_rules::{MarkRules, MarkState};
 use crate::monitor::{Monitor, OwnerOperation, TxRecoveryManifest};
 
 /// The longest time between two checks of a participant for the wound of its

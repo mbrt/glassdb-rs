@@ -23,7 +23,7 @@ use glassdb_storage::{
 use super::BackupStats;
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
-use crate::instant_reader::{InstantNode, InstantReader};
+use crate::instant::{InstantNode, InstantReader};
 use crate::monitor::{CommittedValue, Monitor};
 
 /// The encoded size after which a backup starts a new chunk.

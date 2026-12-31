@@ -577,7 +577,7 @@ async fn a_leaf_with_a_leftover_gate_is_not_quiet() {
         let (_, mon) = restructurer_and_monitor(&s, &bg, tiny());
         (mon.clone(), KeyStateResolver::new(mon))
     };
-    let marks = crate::mark_rules::marks_fixture(&mon, &s.objects, &s.timeline);
+    let marks = crate::instant::marks_fixture(&mon, &s.objects, &s.timeline);
     let coord = LeafCoordinator::with_hinter(
         s.nodes.clone(),
         s.foundation.yield_requests.clone(),

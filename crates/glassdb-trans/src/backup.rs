@@ -9,8 +9,8 @@
 //! state.
 
 mod copy;
-mod instant;
 mod record_marker;
+mod take_instant;
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Weak};
@@ -25,16 +25,14 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
-use crate::instant_body_cleanup::InstantBodyCleanup;
-use crate::instant_reader::InstantReader;
+use crate::instant::{InstantBodyCleanup, InstantReader, MarkRules};
 use crate::leaf_marker::LeafMarker;
 use crate::listed_backups::{ListedBackups, RunningBackup};
-use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, TxRecoveryManifest};
 use crate::tlocker::Locker;
 use copy::CopyStores;
-use instant::BackupInstants;
 use record_marker::RecordMarker;
+use take_instant::BackupInstants;
 
 /// What one backup did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

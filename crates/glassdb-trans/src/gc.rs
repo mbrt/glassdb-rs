@@ -23,7 +23,7 @@ use glassdb_storage::transaction::{TxListPage, TxRecordStore};
 
 use crate::error::TransError;
 use crate::gc_hints::{DEFAULT_CAPACITY, GcHints};
-use crate::instant_body_cleanup::InstantBodyCleanup;
+use crate::instant::InstantBodyCleanup;
 use budget::WriteBudget;
 use pipeline::CheckPipeline;
 use reclaim::GcOutcome;

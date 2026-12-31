@@ -11,11 +11,11 @@ use glassdb_storage::{
 };
 
 use crate::error::TransError;
+use crate::instant::MarkRules;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
     StageAdmission, StagedLeaf, Step,
 };
-use crate::mark_rules::MarkRules;
 use crate::monitor::Monitor;
 
 /// Puts the mark of a backup on one leaf, in the CAS rounds of the leaf

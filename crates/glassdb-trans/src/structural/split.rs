@@ -56,7 +56,7 @@ use glassdb_storage::{
 use tokio::sync::watch;
 
 use crate::error::TransError;
-use crate::mark_rules::{KnownSide, MarkRules};
+use crate::instant::{KnownSide, MarkRules};
 
 use super::candidates::{CandidateCause, MaintenanceCandidates};
 use super::change::{Applied, ParentRoute, Prepared};

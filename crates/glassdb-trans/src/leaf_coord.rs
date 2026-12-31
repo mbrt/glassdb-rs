@@ -45,8 +45,8 @@ use glassdb_storage::{
 use tokio::sync::Notify;
 
 use crate::error::TransError;
+use crate::instant::{KnownSide, MarkRules};
 use crate::key_state_resolver::KeyStateResolver;
-use crate::mark_rules::{KnownSide, MarkRules};
 use crate::monitor::Monitor;
 use crate::retry_timing::RetryTiming;
 

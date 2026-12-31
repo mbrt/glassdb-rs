@@ -137,7 +137,7 @@ fn lifecycle_over(
         store.nodes.clone(),
         YieldRequestStore::new(store.objects.clone()),
         monitor.clone(),
-        crate::mark_rules::marks_fixture(monitor, &store.objects, &store.timeline),
+        crate::instant::marks_fixture(monitor, &store.objects, &store.timeline),
         store.timeline.clone(),
         retry,
         crate::Parallelism::default().transaction_leaf,
