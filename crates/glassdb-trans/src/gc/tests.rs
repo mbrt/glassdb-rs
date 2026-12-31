@@ -365,6 +365,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
         collection_lifecycle.clone(),
         mon.clone(),
         backups,
+        foundation.marks.clone(),
     );
     let gc = Gc::new(
         tx_records.clone(),
@@ -378,7 +379,7 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             DbPrefix::try_from("db").unwrap(),
             glassdb_storage::InstantBodyStore::new(foundation.objects.clone()),
             tx_records.clone(),
-            mon.clone(),
+            foundation.marks.clone(),
             timeline.clone(),
             NonZeroUsize::MIN,
         ),

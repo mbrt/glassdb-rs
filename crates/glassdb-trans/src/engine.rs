@@ -725,7 +725,7 @@ impl DormantEngine {
             db_prefix.clone(),
             instant_bodies.clone(),
             tx_records.clone(),
-            monitor.clone(),
+            marks.clone(),
             timeline.clone(),
             parallelism.backup,
         );
@@ -786,6 +786,7 @@ impl DormantEngine {
             collection_lifecycle.clone(),
             monitor.clone(),
             listed_backups.clone(),
+            marks.clone(),
         );
         let gc = Gc::new(
             tx_records.clone(),

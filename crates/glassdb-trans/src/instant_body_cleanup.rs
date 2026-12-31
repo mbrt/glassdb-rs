@@ -10,7 +10,7 @@ use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{InstantBodyStore, Requirement, StorageError, Timeline};
 
 use crate::error::TransError;
-use crate::monitor::Monitor;
+use crate::mark_rules::MarkRules;
 
 /// Deletes the instant bodies that ended backups and snapshots leave.
 #[derive(Clone)]
@@ -18,7 +18,7 @@ pub(crate) struct InstantBodyCleanup {
     db_prefix: DbPrefix,
     bodies: InstantBodyStore,
     tx_records: TxRecordStore,
-    monitor: Monitor,
+    marks: MarkRules,
     timeline: Timeline,
     parallelism: NonZeroUsize,
 }
@@ -28,7 +28,7 @@ impl InstantBodyCleanup {
         db_prefix: DbPrefix,
         bodies: InstantBodyStore,
         tx_records: TxRecordStore,
-        monitor: Monitor,
+        marks: MarkRules,
         timeline: Timeline,
         parallelism: NonZeroUsize,
     ) -> Self {
@@ -36,7 +36,7 @@ impl InstantBodyCleanup {
             db_prefix,
             bodies,
             tx_records,
-            monitor,
+            marks,
             timeline,
             parallelism,
         }
@@ -95,7 +95,7 @@ impl InstantBodyCleanup {
             Err(error) => return Err(error.into()),
         };
         match record.value().and_then(|record| record.copy_identity) {
-            Some(copy) => Ok(self.monitor.persisted_status(&copy).await?.is_final()),
+            Some(copy) => self.marks.copy_identity_ended(&copy).await,
             // A peer wounded the identity after GC reclaimed its record.
             None => Ok(true),
         }

@@ -37,6 +37,7 @@ use glassdb_storage::{
 use crate::collections::CollectionLifecycle;
 use crate::error::TransError;
 use crate::listed_backups::ListedBackups;
+use crate::mark_rules::MarkRules;
 use crate::monitor::{Monitor, ProtocolTiming};
 use crate::structural::TopologyMembership;
 use crate::tlocker::Locker;
@@ -121,6 +122,7 @@ pub(crate) struct Reclaimer {
     monitor: Monitor,
     timeline: Timeline,
     backups: ListedBackups,
+    marks: MarkRules,
     // Where this clone counts its estimated writes. Background GC spends
     // them from its budget; full GCs count them only so that GC earns no
     // budget from them.
@@ -140,6 +142,7 @@ impl Reclaimer {
         collection_lifecycle: CollectionLifecycle,
         monitor: Monitor,
         backups: ListedBackups,
+        marks: MarkRules,
     ) -> Self {
         Self {
             tx_records,
@@ -151,6 +154,7 @@ impl Reclaimer {
             monitor,
             timeline,
             backups,
+            marks,
             own_writes: Arc::default(),
         }
     }
@@ -244,9 +248,9 @@ impl Reclaimer {
             if self.backups.lists(copy).await? {
                 return Ok(GcOutcome::Retained);
             }
-            // A missing record of a snapshot identity means that the snapshot
-            // ended (ADR-133), so its instant record stays until then.
-            if copy != tid && !self.monitor.persisted_status(copy).await?.is_final() {
+            // A missing instant record means that the snapshot ended (ADR-133),
+            // so the record stays until then.
+            if copy != tid && !self.marks.copy_identity_ended(copy).await? {
                 return Ok(GcOutcome::Deferred(COPY_PIN_DELAY));
             }
         }

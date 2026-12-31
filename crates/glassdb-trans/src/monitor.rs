@@ -862,13 +862,22 @@ impl Monitor {
             .status())
     }
 
-    /// Returns the commit status of `tid`, an identity whose pending record
-    /// exists before any object names it (ADR-133). So a missing record means
-    /// that GC reclaimed the record of an ended identity, and this returns
-    /// `Aborted` for it. Unlike [`Self::tx_status`], this does not wound the
-    /// missing record.
-    pub(crate) async fn persisted_status(&self, tid: &TxId) -> Result<TxCommitStatus, TransError> {
-        self.inner.peers.resolve_persisted_status(tid).await
+    /// Returns the commit status of `tid`, or `None` for a missing record.
+    /// Unlike [`Self::tx_status`], this neither waits for the missing record
+    /// nor wounds it, and the caller decides what it means. A pending record
+    /// whose lease expired is wounded.
+    pub(crate) async fn recorded_status(
+        &self,
+        tid: &TxId,
+    ) -> Result<Option<TxCommitStatus>, TransError> {
+        self.inner.peers.resolve_recorded_status(tid).await
+    }
+
+    /// Remembers that `tid` ended and that GC reclaimed its record, so that
+    /// this instance does not read the record again. Its status is then
+    /// `Aborted`, so use this only for an identity that committed no values.
+    pub(crate) fn remember_ended(&self, tid: &TxId) {
+        self.inner.local.statuses.note_ended(tid);
     }
 
     /// Reports whether the transaction record of `tid` is stored as pending

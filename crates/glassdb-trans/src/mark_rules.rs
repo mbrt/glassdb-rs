@@ -109,14 +109,12 @@ impl MarkRules {
                 if self.copy_ended(ids).await? {
                     return Ok(MarkState::Ended);
                 }
-                self.monitor.tx_status(&ids.instant).await?
+                Some(self.monitor.tx_status(&ids.instant).await?)
             }
             // Commits wait for this answer, so the two reads run together.
             MarkKind::Snapshot => {
-                let (ended, instant) = futures::try_join!(
-                    self.copy_ended(ids),
-                    self.monitor.persisted_status(&ids.instant)
-                )?;
+                let (ended, instant) =
+                    futures::try_join!(self.copy_ended(ids), self.snapshot_status(&ids.instant))?;
                 if ended {
                     return Ok(MarkState::Ended);
                 }
@@ -124,10 +122,18 @@ impl MarkRules {
             }
         };
         Ok(match instant {
-            TxCommitStatus::Committed => MarkState::AfterInstant,
-            TxCommitStatus::Pending => MarkState::Unknown,
+            Some(TxCommitStatus::Committed) => MarkState::AfterInstant,
+            Some(TxCommitStatus::Pending) => MarkState::Unknown,
             _ => MarkState::Ended,
         })
+    }
+
+    /// Reports whether the backup or snapshot with the copy identity `copy`
+    /// ended. A missing record means that it ended, because GC keeps the records
+    /// of a backup that the registry lists.
+    pub(crate) async fn copy_identity_ended(&self, copy: &TxId) -> Result<bool, TransError> {
+        let status = self.snapshot_status(copy).await?;
+        Ok(status.is_none_or(TxCommitStatus::is_final))
     }
 
     /// Reports whether a mark in `marks` can still have an effect.
@@ -252,26 +258,32 @@ impl MarkRules {
                 if !self.can_have_effect(ids).await? {
                     return Ok(false);
                 }
-                self.monitor.tx_status(&ids.instant).await?
+                Some(self.monitor.tx_status(&ids.instant).await?)
             }
-            MarkKind::Snapshot => self.monitor.persisted_status(&ids.instant).await?,
+            MarkKind::Snapshot => self.snapshot_status(&ids.instant).await?,
         };
-        Ok(status == TxCommitStatus::Committed)
+        Ok(status == Some(TxCommitStatus::Committed))
     }
 
     /// Reports whether the backup or snapshot of `ids` ended. It reads at a
     /// fresh barrier unless this instance knows a final status.
     async fn copy_ended(&self, ids: &MarkIds) -> Result<bool, TransError> {
-        let status = match ids.kind {
-            MarkKind::Backup => {
-                if !self.can_have_effect(ids).await? {
-                    return Ok(true);
-                }
-                self.monitor.tx_status(&ids.copy).await?
-            }
-            MarkKind::Snapshot => self.monitor.persisted_status(&ids.copy).await?,
-        };
-        Ok(status.is_final())
+        match ids.kind {
+            MarkKind::Backup => Ok(!self.can_have_effect(ids).await?
+                || self.monitor.tx_status(&ids.copy).await?.is_final()),
+            MarkKind::Snapshot => self.copy_identity_ended(&ids.copy).await,
+        }
+    }
+
+    /// Returns the status of `id`, an identity of a snapshot, or `None` if its
+    /// record is gone. The record exists before the first mark of the snapshot,
+    /// so GC reclaimed it after the identity ended (ADR-133).
+    async fn snapshot_status(&self, id: &TxId) -> Result<Option<TxCommitStatus>, TransError> {
+        let status = self.monitor.recorded_status(id).await?;
+        if status.is_none() {
+            self.monitor.remember_ended(id);
+        }
+        Ok(status)
     }
 
     /// Reports whether the mark `ids` of a backup can have an effect: this
