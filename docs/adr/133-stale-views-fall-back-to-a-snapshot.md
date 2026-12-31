@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Not implemented yet.
+Accepted — implemented.
 
 Refines [ADR-091](091-read-only-validation-locks-after-repeated-failures.md): a
 stale read-only transaction takes a snapshot before it uses read locks. Refines

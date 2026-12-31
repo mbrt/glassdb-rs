@@ -266,7 +266,8 @@ fn classify_object(path: &ObjectPath) -> ObjectRole {
         ObjectPath::StructuralIntent { .. } => ObjectRole::StructuralIntent,
         ObjectPath::YieldRequests { .. }
         | ObjectPath::BackupRegistry { .. }
-        | ObjectPath::InstantBody { .. } => ObjectRole::Other,
+        | ObjectPath::InstantBody { .. }
+        | ObjectPath::SnapshotObject { .. } => ObjectRole::Other,
     }
 }
 

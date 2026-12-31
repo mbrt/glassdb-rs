@@ -21,6 +21,7 @@ use crate::collections::CatalogAccesses;
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
 use crate::monitor::{Monitor, OwnerAbortOutcome, OwnerOperation};
+use crate::snapshot::{SnapshotReads, SnapshotUse};
 use crate::tlocker::{LockedTx, Locker};
 
 /// The non-error end of one commit pass.
@@ -74,6 +75,7 @@ pub struct Handle {
     pub(super) locks: TxLocks,
     /// The cut points that a read-only pass can use.
     pub(super) bounds: ReadBounds,
+    pub(super) snapshot: SnapshotUse,
 }
 
 impl Handle {
@@ -91,6 +93,11 @@ impl Handle {
     /// transaction of a stale view (ADR-103).
     pub(crate) fn next_view_read(&mut self) -> Option<ViewRead> {
         self.bounds.next_view_read()
+    }
+
+    /// Returns the snapshot that the next body execution reads (ADR-133).
+    pub(crate) fn snapshot_reads(&self) -> Option<Arc<SnapshotReads>> {
+        self.snapshot.reads()
     }
 
     /// Marks the transaction committed, without a write.
@@ -150,6 +157,7 @@ impl TxIdentities {
         catalog_accesses: CatalogAccesses,
         locks: TxLocks,
         bounds: ReadBounds,
+        snapshot: SnapshotUse,
     ) -> Handle {
         let id = TxId::new_at(rt::WallTime::now());
         Handle {
@@ -163,6 +171,7 @@ impl TxIdentities {
             id,
             locks,
             bounds,
+            snapshot,
         }
     }
 

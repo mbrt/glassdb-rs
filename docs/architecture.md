@@ -130,6 +130,7 @@ flowchart TD
     Acquisition["LockAcquisition<br/>lock order and conflict policy"]
     Identities["TxIdentities<br/>identity life and commit point"]
     Backup["CommitSides<br/>sides of the instants"]
+    Snapshots["Snapshots<br/>snapshots of stale views"]
     Locker["Locker<br/>lock policy"]
     Direct["DirectCommit"]
     Monitor["Monitor<br/>transaction-record lifecycle"]
@@ -151,6 +152,9 @@ flowchart TD
     Algo -->|"take all locks"| Acquisition
     Algo -->|"engage · commit · renew"| Identities
     Algo -->|"directly before the commit"| Backup
+    Algo -->|"after failed validations"| Snapshots
+    Snapshots -->|"marks"| Coord
+    Snapshots -->|"instant · waits · wounds"| Monitor
     Acquisition -->|"lock access set"| Locker
     Acquisition -->|"wounds · lock set"| Monitor
     Identities -->|"write-back"| Locker
@@ -212,6 +216,8 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `InstantCopy` | the copy of a backup: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `BackupParticipants` | whether a commit on a marked object can land before the instant, when this instance acknowledges its wound | the commit decision, how a backup runs |
 | `CommitSides` | the side of each instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup or a snapshot runs |
+| `Snapshots` | when a stale read-only transaction uses, takes, or shares a snapshot, its renewal, the place of a snapshot in the order of a view | how a snapshot is taken, the validation of other reads |
+| `SnapshotTaker` | how a snapshot is taken: the marks, the writers that they find, the instant, the state at the instant | which calls use it |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
@@ -585,7 +591,8 @@ transaction returns with no locks and no writes. Each checked key costs one
 leaf read, plus one record read if the value is not inline. If the check fails,
 the transaction replays its body and checks again.
 After a few failed checks, its replays use the locked commit
-([ADR-091](adr/091-read-only-validation-locks-after-repeated-failures.md)).
+([ADR-091](adr/091-read-only-validation-locks-after-repeated-failures.md)), or
+a snapshot if it is stale with a bound above zero.
 A near miss then leaves no read lock, so it cannot push the writers of a hot
 leaf from direct commits to locked commits.
 
@@ -649,6 +656,27 @@ leaf B          [start ──────────────── watermar
 record C     [start ──────── watermark]
                 ^ cut point: no backend operation
 ```
+
+**A snapshot** replaces the cut point when writers of other instances change the
+leaves faster than a view can check them
+([ADR-133](adr/133-stale-views-fall-back-to-a-snapshot.md)). It is the state of the
+leaves and collection records of a query at one instant, in the cache of the
+instance:
+
+```text
+mark each object ── settle the writers found ── commit the instant ── read ── end
+                    wait, or wound by priority   writers continue here
+```
+
+A snapshot uses the marks, the instant bodies, and the two identities of a
+[backup](#backups), but only for the objects of the query, and with wound-wait
+instead of participants: a locked commit that finds the mark of a pending snapshot
+waits for the instant, or wounds it. A snapshot has the priority of a
+transaction that started one pending timeout earlier. The body then runs on the
+snapshot with no validation. The views of an instance share its snapshots, and a
+background task renews each one while calls use it, so only the first read of a view
+waits. A renewal puts no marks if nothing changed. If the cache evicts an object of
+the snapshot, the next call that needs it takes a new snapshot.
 
 **Direct commit** applies when all point reads and point writes of a transaction
 route to one leaf. One leaf CAS validates every read and publishes every output,
@@ -1135,6 +1163,8 @@ The optional L2 stores encoded bodies, revisions, and currentness points on
 disk. It admits a body that a backend read returned, and a state that L1
 evicts when reads used it and L2 has no copy of it
 ([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
+The objects of a [snapshot](#fast-paths) have entries of their own, which no
+backend object holds, so L2 admits them without a read (ADR-133).
 One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB
 skips L2 instead of queuing blocking tasks without limit. A periodic sync is
@@ -1304,8 +1334,7 @@ node or collection gets the mark of its source or parent.
 An object can also have the marks of up to four snapshots
 ([ADR-133](adr/133-stale-views-fall-back-to-a-snapshot.md)). A snapshot has no
 participants: a commit on an object with the mark of a pending snapshot waits for the
-instant, or wounds the instant identity if it has priority over the snapshot. No
-component takes a snapshot yet.
+instant, or wounds the instant identity if it has priority over the snapshot.
 
 The first change of a marked object after the instant creates its instant
 body, with create-if-absent, before its CAS. The body is a separate object at

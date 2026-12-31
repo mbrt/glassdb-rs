@@ -299,9 +299,17 @@ pub enum ObjectPath {
         object: InstantObject,
         sequence: u32,
     },
+    /// The state of `object` of `collection` in the snapshot whose instant is
+    /// the commit of `instant` (ADR-133). Only the cache of a database instance
+    /// has it. No backend object has this path, so it does not parse.
+    SnapshotObject {
+        collection: CollectionAddress,
+        instant: TxId,
+        object: InstantObject,
+    },
 }
 
-/// The object of a collection that an instant body holds the state of.
+/// The object of a collection whose state at an instant a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InstantObject {
     /// The collection record.
@@ -403,6 +411,11 @@ impl std::fmt::Display for ObjectPath {
                 object,
                 sequence,
             } => instant::write_body(f, collection, instant, object, *sequence),
+            ObjectPath::SnapshotObject {
+                collection,
+                instant,
+                object,
+            } => instant::write_snapshot_object(f, collection, instant, object),
         }
     }
 }
@@ -721,6 +734,17 @@ mod tests {
             assert_eq!(ObjectPath::try_from(encoded.as_str()).unwrap(), path);
             assert_eq!(encoded.parse::<ObjectPath>().unwrap(), path);
         }
+    }
+
+    // A listing must never take an object of a snapshot for a backend object.
+    #[test]
+    fn a_snapshot_object_has_no_backend_path() {
+        let path = ObjectPath::SnapshotObject {
+            collection: CollectionAddress::root("db"),
+            instant: tx_id(4),
+            object: InstantObject::Node(None),
+        };
+        assert!(ObjectPath::try_from(path.to_string().as_str()).is_err());
     }
 
     #[test]

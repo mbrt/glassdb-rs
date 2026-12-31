@@ -1,4 +1,4 @@
-//! Reads the state of a marked object at an instant (ADR-126).
+//! Reads the state of a marked object at an instant (ADR-126, ADR-133).
 //!
 //! The mark of the instant names the instant body that a change after the
 //! instant kept. Without one, the current state holds the values at the
@@ -46,12 +46,21 @@ pub(crate) struct InstantLeafView<'a> {
 pub(crate) struct InstantDirectoryView {
     pub(crate) children: BTreeMap<CollectionName, CollectionId>,
     pub(crate) directory_lock: SharedExclusiveLock,
+    /// The directory generation of the current record, if it still holds the
+    /// directory at the instant.
+    pub(crate) generation: Option<u64>,
 }
 
 impl InstantNode {
     /// Returns the current node.
     pub(crate) fn node(&self) -> &Node {
         &self.node
+    }
+
+    /// Returns the membership generation of the current node, if it still holds
+    /// its values at the instant.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        (self.is_marked && self.kept.is_none()).then(|| self.node.locks().membership_generation())
     }
 
     /// Returns the state of the leaf at the instant. A node without the mark of
@@ -110,12 +119,7 @@ impl InstantReader {
         let is_marked = mark.is_some();
         let kept = match mark.and_then(InstantMark::instant_body) {
             Some(sequence) => {
-                let (collection, id) = match path {
-                    ObjectPath::TreeRoot { collection } => (collection, None),
-                    ObjectPath::Node { collection, id } => (collection, Some(*id)),
-                    _ => return Err(TransError::other(format!("not a tree node: {path}"))),
-                };
-                let object = InstantObject::Node(id);
+                let (collection, object) = node_object(path)?;
                 Some(
                     self.load_body(collection, instant, object, sequence)
                         .await?,
@@ -150,6 +154,7 @@ impl InstantReader {
                     .map(|(name, id)| (name.clone(), id))
                     .collect(),
                 directory_lock: record.directory_lock().clone(),
+                generation: Some(record.directory_generation()),
             }));
         };
         let body = self
@@ -163,6 +168,7 @@ impl InstantReader {
         Ok(Some(InstantDirectoryView {
             children: directory.children.clone(),
             directory_lock: directory.directory_lock.clone(),
+            generation: None,
         }))
     }
 
@@ -188,5 +194,17 @@ impl InstantReader {
         // Barrier: fresh state (a change after the instant, or a body that this
         // instance saw absent).
         Requirement::after(self.timeline.currentness_barrier())
+    }
+}
+
+/// Returns the object that `path`, the path of a tree node, names, and its
+/// collection.
+pub(crate) fn node_object(
+    path: &ObjectPath,
+) -> Result<(&CollectionAddress, InstantObject), TransError> {
+    match path {
+        ObjectPath::TreeRoot { collection } => Ok((collection, InstantObject::Node(None))),
+        ObjectPath::Node { collection, id } => Ok((collection, InstantObject::Node(Some(*id)))),
+        _ => Err(TransError::other(format!("not a tree node: {path}"))),
     }
 }

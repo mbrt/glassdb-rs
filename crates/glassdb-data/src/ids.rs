@@ -7,6 +7,7 @@
 use std::array::TryFromSliceError;
 use std::cmp::Ordering;
 use std::fmt;
+use std::time::Duration;
 
 use glassdb_concurr::entropy::fill_bytes;
 use glassdb_concurr::rt::WallTime;
@@ -277,6 +278,13 @@ impl TxId {
     /// partition.
     pub fn renew(&self) -> Self {
         Self::with_random_prefix(self.priority())
+    }
+
+    /// Returns a new identity whose priority is `ahead` before the priority of
+    /// this one (ADR-133).
+    pub fn with_head_start(&self, ahead: Duration) -> Self {
+        let ahead = u64::try_from(ahead.as_nanos()).unwrap_or(u64::MAX);
+        Self::with_random_prefix(self.priority().saturating_sub(ahead))
     }
 
     /// Reports whether `self` has strictly higher priority than `other`, i.e. it

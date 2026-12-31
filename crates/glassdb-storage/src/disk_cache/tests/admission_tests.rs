@@ -44,9 +44,7 @@ async fn a_stored_record_goes_in_only_while_its_path_does_not_change() {
     assert!(cache.lookup(Arc::from("db/pending")).await.is_none());
 
     // A path with no hit stays out.
-    let unused = Arc::new(PathChanges::default());
     assert!(!cache.wants("db/unused"));
-    assert!(!store("db/unused", &unused));
     cache.shutdown().await;
 }
 

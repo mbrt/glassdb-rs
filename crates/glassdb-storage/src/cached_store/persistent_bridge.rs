@@ -6,7 +6,7 @@ use std::time::Duration;
 use glassdb_backend as backend;
 use glassdb_concurr::rt;
 
-use super::entry::{EvictedState, EvictionSink};
+use super::entry::{CacheOnlyState, EvictedState, EvictionSink};
 use super::latest::{LatestStates, PresentSeed};
 use super::path_lane::{PathCoordinator, PathState};
 use super::{Codec, Evidence, ObjectKey, Revision};
@@ -106,14 +106,32 @@ impl PersistentBridge {
         if owner.path_changes().is_pending() {
             return None;
         }
-        let encoded = match rt::timeout(LOOKUP_TIMEOUT, cache.lookup(key.encoded().clone())).await {
-            Ok(encoded) => encoded?,
+        let encoded = Self::look_up(cache, key).await?;
+        self.decode_candidate::<C>(latest, key, cache, owner, encoded)
+    }
+
+    /// Reads the state of `key` that only the cache has, if the persistent tier
+    /// has it.
+    pub(super) async fn load_cache_only<C: Codec>(&self, key: &ObjectKey) -> Option<C::Value> {
+        let cache = self.cache.as_ref()?;
+        let encoded = Self::look_up(cache, key).await?;
+        match C::decode(key.object_path(), &encoded.body) {
+            Ok(decoded) => Some(decoded),
+            Err(error) => {
+                tracing::warn!(path = %key.as_str(), %error, "undecodable persistent-cache body");
+                None
+            }
+        }
+    }
+
+    async fn look_up(cache: &PersistentCache, key: &ObjectKey) -> Option<EncodedBody> {
+        match rt::timeout(LOOKUP_TIMEOUT, cache.lookup(key.encoded().clone())).await {
+            Ok(encoded) => encoded,
             Err(_) => {
                 cache.note_slow_lookup();
-                return None;
+                None
             }
-        };
-        self.decode_candidate::<C>(latest, key, cache, owner, encoded)
+        }
     }
 
     /// Starts a path-changing L2 transition before its corresponding L1 change.
@@ -206,6 +224,29 @@ impl EvictionSink for PersistentBridge {
         ) {
             evidence.persisted_at(watermark);
         }
+    }
+
+    /// Queues an evicted state that only the cache has, unless the persistent
+    /// cache has a copy. It needs no earlier hit, because no backend read can
+    /// supply the state again (ADR-133).
+    fn evicted_cache_only(&self, key: &ObjectKey, state: &CacheOnlyState) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        if state.is_persisted {
+            return;
+        }
+        let Some(body) = (state.encode)(key.object_path(), &state.value) else {
+            return;
+        };
+        let path = key.encoded().clone();
+        let owner = PathOwner::shared(&self.coordinator.state(&path));
+        let encoded = EncodedBody {
+            revision: Vec::new(),
+            body,
+            evidence: PersistedEvidence::none(),
+        };
+        cache.store(path, owner, encoded);
     }
 }
 

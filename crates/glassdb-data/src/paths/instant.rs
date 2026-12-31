@@ -9,6 +9,8 @@ const INSTANT_MARKER: &str = "_v";
 const RECORD_MARKER: &str = "i";
 const TREE_ROOT_MARKER: &str = "r";
 const NODE_MARKER: &str = "n";
+/// Takes the place of the sequence number, which it can never be.
+const SNAPSHOT_MARKER: &str = "s";
 /// The number of hexadecimal digits of a sequence number.
 const SEQUENCE_DIGITS: usize = 8;
 
@@ -24,6 +26,26 @@ pub(super) fn write_body(
     object: &InstantObject,
     sequence: u32,
 ) -> fmt::Result {
+    write_object(f, collection, instant, object)?;
+    write!(f, "{sequence:0SEQUENCE_DIGITS$x}")
+}
+
+pub(super) fn write_snapshot_object(
+    f: &mut fmt::Formatter<'_>,
+    collection: &CollectionAddress,
+    instant: &TxId,
+    object: &InstantObject,
+) -> fmt::Result {
+    write_object(f, collection, instant, object)?;
+    f.write_str(SNAPSHOT_MARKER)
+}
+
+fn write_object(
+    f: &mut fmt::Formatter<'_>,
+    collection: &CollectionAddress,
+    instant: &TxId,
+    object: &InstantObject,
+) -> fmt::Result {
     write!(
         f,
         "{}{}/",
@@ -31,13 +53,12 @@ pub(super) fn write_body(
         base64::encode(collection.id().as_bytes())
     )?;
     match object {
-        InstantObject::Record => write!(f, "{RECORD_MARKER}/")?,
-        InstantObject::Node(None) => write!(f, "{TREE_ROOT_MARKER}/")?,
+        InstantObject::Record => write!(f, "{RECORD_MARKER}/"),
+        InstantObject::Node(None) => write!(f, "{TREE_ROOT_MARKER}/"),
         InstantObject::Node(Some(id)) => {
-            write!(f, "{NODE_MARKER}/{}/", base64::encode(id.as_bytes()))?;
+            write!(f, "{NODE_MARKER}/{}/", base64::encode(id.as_bytes()))
         }
     }
-    write!(f, "{sequence:0SEQUENCE_DIGITS$x}")
 }
 
 pub(super) fn directory(db_prefix: &str) -> String {

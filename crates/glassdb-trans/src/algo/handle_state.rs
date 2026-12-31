@@ -57,15 +57,18 @@ impl HandleState {
         }
     }
 
-    /// Records a failed optimistic validation, and escalates later read
-    /// validation to locked validation after [`LOCKED_READS_AFTER`] of them.
-    pub(super) fn fail_optimistic_validation(&mut self) {
+    /// Records a failed optimistic validation. Returns whether there were
+    /// [`LOCKED_READS_AFTER`] of them.
+    pub(super) fn fail_optimistic_validation(&mut self) -> bool {
+        self.failed_optimistic_validations += 1;
+        self.failed_optimistic_validations >= LOCKED_READS_AFTER
+    }
+
+    /// Makes later read validations use locked validation.
+    pub(super) fn lock_reads(&mut self) {
         match self.phase {
             IdentityPhase::New | IdentityPhase::Engaged => {
-                self.failed_optimistic_validations += 1;
-                if self.failed_optimistic_validations >= LOCKED_READS_AFTER {
-                    self.validation_mode = ReadValidationMode::Locked;
-                }
+                self.validation_mode = ReadValidationMode::Locked;
             }
             IdentityPhase::Committed => {
                 panic!("cannot change read validation for a committed transaction")
@@ -73,19 +76,16 @@ impl HandleState {
         }
     }
 
-    /// Starts a fresh identity while preserving locked validation.
+    /// Starts a fresh identity. It keeps the validation mode: an engaged
+    /// identity already uses locked validation.
+    ///
+    /// The engine renewal boundary historically accepts any active opaque
+    /// handle. Wound handling may also discover a concurrent final status
+    /// before the driver consumes and renews the handle, so renewal must
+    /// remain valid from every phase.
     pub(super) fn renew(&mut self) {
-        match self.phase {
-            // The engine renewal boundary historically accepts any active
-            // opaque handle. Wound handling may also discover a concurrent
-            // final status before the driver consumes and renews the
-            // handle, so renewal must remain valid from every phase.
-            IdentityPhase::New | IdentityPhase::Engaged | IdentityPhase::Committed => {
-                self.phase = IdentityPhase::New;
-                self.validation_mode = ReadValidationMode::Locked;
-                self.renewals += 1;
-            }
-        }
+        self.phase = IdentityPhase::New;
+        self.renewals += 1;
     }
 
     pub(super) fn needs_abort(&self) -> bool {
@@ -121,10 +121,11 @@ mod tests {
 
         let mut replayed = HandleState::new();
         for _ in 1..LOCKED_READS_AFTER {
-            replayed.fail_optimistic_validation();
-            assert!(!replayed.should_lock_reads());
+            assert!(!replayed.fail_optimistic_validation());
         }
-        replayed.fail_optimistic_validation();
+        assert!(replayed.fail_optimistic_validation());
+        assert!(!replayed.should_lock_reads());
+        replayed.lock_reads();
         assert!(!replayed.needs_abort());
         assert!(replayed.should_lock_reads());
 

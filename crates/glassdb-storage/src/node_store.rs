@@ -339,6 +339,12 @@ impl NodeStore {
         NodeCut::new(self, floor)
     }
 
+    /// Returns the latest cached state of the node at `path`, without backend
+    /// I/O. A node that the cache knows as absent has none.
+    pub fn cached_node(&self, path: ObjectPath) -> Result<Option<Observation<Node>>, StorageError> {
+        Ok(self.nodes.peek(path)?.filter(Observation::exists))
+    }
+
     /// Returns the reads of this store, which never write.
     pub fn reads(&self) -> &NodeReads {
         &self.reads

@@ -213,11 +213,7 @@ impl<'a> NodeCut<'a> {
             {
                 continue;
             }
-            if let Some(cached) = self.store.nodes.peek(path)?
-                && cached.exists()
-            {
-                states.push(cached);
-            }
+            states.extend(self.store.cached_node(path)?);
         }
         Ok(states)
     }

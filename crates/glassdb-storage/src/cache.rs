@@ -10,9 +10,10 @@
 //! eviction gives a second chance to each entry with its access bit set: it
 //! clears the bit and moves the entry to the back (the CLOCK algorithm).
 //!
-//! Each path has two slots: its latest state and its earlier states (ADR-103).
-//! The two slots of a path are separate entries in one eviction order, and they
-//! are always in the same shard.
+//! Each path has a slot for its latest state and one for its earlier states
+//! (ADR-103), and a path that no backend object has uses a slot of its own
+//! (ADR-133). The slots of a path are separate entries in one eviction order,
+//! and they are always in the same shard.
 
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -36,6 +37,8 @@ pub enum Slot {
     Latest,
     /// The earlier states of the path that the stale views can use.
     Earlier,
+    /// The state of a path that only the cache has.
+    CacheOnly,
 }
 
 /// Hashes the paths to their shards. The seed is fixed, so that the shard of
@@ -321,7 +324,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
         (result, evicted)
     }
 
-    /// Updates both slots of `path` under one lock, and returns the entries
+    /// Updates the latest and the earlier slot of `path` under one lock, and returns the entries
     /// that the update evicted for capacity.
     fn update_both_evicting<Q, F, R>(&self, path: &Q, f: F) -> (R, Vec<Evicted<K, V>>)
     where
@@ -405,7 +408,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         }
     }
 
-    /// The shard of both slots of `path`.
+    /// The shard of the slots of `path`.
     fn shard<Q>(&self, path: &Q) -> &CacheShard<K, V>
     where
         K: Borrow<Q>,
@@ -473,7 +476,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         result
     }
 
-    /// Atomically updates both slots of `path`. The closure receives the old
+    /// Atomically updates the latest and the earlier slot of `path`. The closure receives the old
     /// latest and earlier values. It returns the new latest value, the new
     /// earlier value or `None` to leave the earlier slot as it is, and an
     /// auxiliary result.

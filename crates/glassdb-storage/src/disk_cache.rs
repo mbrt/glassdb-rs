@@ -94,6 +94,18 @@ pub(crate) struct PersistedEvidence {
     pub(crate) parts: PartStarts,
 }
 
+impl PersistedEvidence {
+    /// The evidence of a state that needs none (ADR-133): the earliest point
+    /// that a record can have.
+    pub(crate) fn none() -> Self {
+        Self {
+            current_after: SequencePoint::from_raw(1),
+            start: None,
+            parts: PartStarts::default(),
+        }
+    }
+}
+
 /// One state as the persistent cache keeps it.
 pub(crate) struct EncodedBody {
     pub(crate) revision: Vec<u8>,
@@ -360,9 +372,8 @@ impl PersistentCache {
         })
     }
 
-    /// Reports whether the persistent cache would store a new record of
-    /// `path`: reads hit the path (ADR-116). A caller uses it to skip the
-    /// encoding of a record that [`Self::store`] refuses.
+    /// Reports whether an evicted state of `path` is worth a new record: reads
+    /// hit the path (ADR-116).
     pub(crate) fn wants(&self, path: &str) -> bool {
         let Some(inner) = &self.inner else {
             return false;
@@ -374,10 +385,9 @@ impl PersistentCache {
                 .was_hit(inner.shared.disk.path_fingerprint(path))
     }
 
-    /// Queues `encoded` as the record of `path`, when [`Self::wants`] the path
-    /// and no change of it is pending. The worker writes it only when no
-    /// change of the path started since this call. Returns whether the work
-    /// was queued.
+    /// Queues `encoded` as the record of `path`, when no change of the path is
+    /// pending. The worker writes it only when no change of the path started
+    /// since this call. Returns whether the work was queued.
     ///
     /// The caller makes sure that `encoded` is the latest knowledge of `path`
     /// at this call, and that the persistent cache has no copy of it. This
@@ -391,7 +401,7 @@ impl PersistentCache {
         let Some(inner) = &self.inner else {
             return false;
         };
-        if !self.wants(&path) {
+        if u32::try_from(path.len()).is_err() {
             return false;
         }
         let (latest, pending) = owner.path_changes().snapshot();

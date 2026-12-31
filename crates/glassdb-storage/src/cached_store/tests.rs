@@ -14,6 +14,7 @@ use crate::disk_cache::PersistentCacheConfig;
 use crate::disk_cache::sim_media::{MediaFaultProfile, SimMedia};
 use crate::timeline::StalenessCutoff;
 
+mod cache_only_tests;
 mod conditional_mutation_tests;
 mod currentness_tests;
 mod earlier_state_tests;

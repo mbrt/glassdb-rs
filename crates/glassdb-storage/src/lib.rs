@@ -55,7 +55,9 @@ pub use disk_cache::{
 };
 pub use error::StorageError;
 pub use inline::InlinePolicy;
-pub use instant_body_store::{InstantBody, InstantBodyPage, InstantBodyStore};
+pub use instant_body_store::{
+    InstantBody, InstantBodyPage, InstantBodyStore, SnapshotObject, SnapshotObjectStore,
+};
 pub use instant_mark::{
     InstantDirectory, InstantLeaf, InstantMark, InstantMarks, MarkIds, MarkKind,
 };

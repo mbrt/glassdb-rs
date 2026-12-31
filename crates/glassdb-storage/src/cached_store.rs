@@ -42,6 +42,7 @@ use glassdb_backend::{self as backend, Backend, BackendError};
 use glassdb_concurr::map_all_bounded;
 use glassdb_data::{ObjectPath, PathError};
 
+mod cache_only;
 mod converge;
 mod cut;
 mod earlier;
@@ -52,6 +53,8 @@ mod mutation;
 mod path_lane;
 mod persistent_bridge;
 
+pub(crate) use cache_only::CacheOnly;
+use cache_only::CacheOnlyStates;
 pub(crate) use converge::Sequenced;
 pub use converge::{CasRetries, Converged, Decision, Fenced};
 pub use cut::{CutPart, CutSearch, CutTarget};
@@ -234,6 +237,7 @@ struct Inner {
     backend: Arc<dyn Backend>,
     latest: LatestStates,
     earlier: EarlierStates,
+    cache_only: CacheOnlyStates,
     timeline: Timeline,
     coordinator: PathCoordinator,
     metrics: Arc<CacheMetrics>,
@@ -265,6 +269,11 @@ impl CachedStore {
         CachedStore {
             inner: Arc::new(Inner {
                 backend,
+                cache_only: CacheOnlyStates::new(
+                    cache.clone(),
+                    persistent.clone(),
+                    metrics.clone(),
+                ),
                 latest: LatestStates::new(cache, earlier.clone(), timeline.clone()),
                 earlier,
                 timeline,
@@ -780,6 +789,19 @@ impl<C: Codec> TypedCachedStore<C> {
         let key = key.into();
         Self::check_path(&key)?;
         self.store.read::<C>(key, requirement).await
+    }
+
+    /// Puts `value` in the cache as the state of `key`, which no backend object
+    /// has (ADR-133). The state leaves the cache with the returned handle. Each
+    /// live handle has its own key.
+    pub(crate) fn insert_cache_only(
+        &self,
+        key: impl Into<ObjectKey>,
+        value: C::Value,
+    ) -> Result<CacheOnly<C>, StorageError> {
+        let key = key.into();
+        Self::check_path(&key)?;
+        Ok(self.store.inner.cache_only.insert(key, value))
     }
 
     /// Makes the decoded cache keep the states of `key` that newer states

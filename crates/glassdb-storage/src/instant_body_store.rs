@@ -6,13 +6,16 @@
 //! that names its sequence number in the mark. Its path names the instant,
 //! the object, and that sequence number, so a body never changes after its
 //! create.
+//!
+//! The objects of a snapshot have the same form, but only the cache of a database
+//! instance has them.
 
 use std::sync::Arc;
 
 use glassdb_backend as backend;
-use glassdb_data::{InstantObject, ObjectPath};
+use glassdb_data::{CollectionAddress, InstantObject, ObjectPath, TxId};
 
-use crate::cached_store::{CachedStore, CasResult, Codec, NoParts, TypedCachedStore};
+use crate::cached_store::{CacheOnly, CachedStore, CasResult, Codec, NoParts, TypedCachedStore};
 use crate::error::StorageError;
 use crate::instant_mark::{InstantDirectory, InstantLeaf};
 use crate::timeline::Requirement;
@@ -33,36 +36,19 @@ impl Codec for InstantBody {
     type Parts = NoParts;
 
     fn decode(path: &ObjectPath, body: &[u8]) -> Result<Self::Value, StorageError> {
-        match path {
-            ObjectPath::InstantBody {
-                object: InstantObject::Record,
-                ..
-            } => InstantDirectory::decode(body).map(InstantBody::Directory),
-            ObjectPath::InstantBody { .. } => InstantLeaf::decode(body).map(InstantBody::Leaf),
-            _ => Err(non_instant_path()),
+        match instant_object(path)? {
+            InstantObject::Record => InstantDirectory::decode(body).map(InstantBody::Directory),
+            InstantObject::Node(_) => InstantLeaf::decode(body).map(InstantBody::Leaf),
         }
     }
 
     fn encode(path: &ObjectPath, body: &Self::Value) -> Result<Vec<u8>, StorageError> {
-        match (path, body) {
-            (
-                ObjectPath::InstantBody {
-                    object: InstantObject::Record,
-                    ..
-                },
-                InstantBody::Directory(directory),
-            ) => Ok(directory.encode()),
-            (
-                ObjectPath::InstantBody {
-                    object: InstantObject::Node(_),
-                    ..
-                },
-                InstantBody::Leaf(leaf),
-            ) => Ok(leaf.encode()),
-            (ObjectPath::InstantBody { .. }, _) => Err(StorageError::other(
+        match (instant_object(path)?, body) {
+            (InstantObject::Record, InstantBody::Directory(directory)) => Ok(directory.encode()),
+            (InstantObject::Node(_), InstantBody::Leaf(leaf)) => Ok(leaf.encode()),
+            _ => Err(StorageError::other(
                 "instant body does not match the object of its path",
             )),
-            _ => Err(non_instant_path()),
         }
     }
 
@@ -74,7 +60,7 @@ impl Codec for InstantBody {
     }
 
     fn accepts(path: &ObjectPath) -> bool {
-        matches!(path, ObjectPath::InstantBody { .. })
+        instant_object(path).is_ok()
     }
 
     fn name() -> &'static str {
@@ -163,6 +149,49 @@ impl InstantBodyStore {
     }
 }
 
+/// Puts the objects of snapshots in the cache of a database instance (ADR-133).
+#[derive(Clone)]
+pub struct SnapshotObjectStore {
+    objects: TypedCachedStore<InstantBody>,
+}
+
+/// An object of a snapshot, as it was at the instant. The cache drops it with
+/// this handle, and can evict it earlier.
+pub struct SnapshotObject(CacheOnly<InstantBody>);
+
+impl SnapshotObjectStore {
+    /// Creates a store over the cache of `objects`.
+    pub fn new(objects: CachedStore) -> Self {
+        Self {
+            objects: objects.typed(),
+        }
+    }
+
+    /// Puts `body` in the cache as the state of `object` of `collection` at the
+    /// instant of `instant`. Each live handle is of another object or instant.
+    pub fn insert(
+        &self,
+        collection: &CollectionAddress,
+        instant: &TxId,
+        object: InstantObject,
+        body: InstantBody,
+    ) -> Result<SnapshotObject, StorageError> {
+        let path = ObjectPath::SnapshotObject {
+            collection: collection.clone(),
+            instant: *instant,
+            object,
+        };
+        Ok(SnapshotObject(self.objects.insert_cache_only(path, body)?))
+    }
+}
+
+impl SnapshotObject {
+    /// Returns the state at the instant, or `None` if the cache evicted it.
+    pub async fn load(&self) -> Option<Arc<InstantBody>> {
+        self.0.load().await
+    }
+}
+
 /// One page of the instant bodies that a listing finds.
 pub struct InstantBodyPage {
     /// The paths of the bodies in the page.
@@ -171,6 +200,14 @@ pub struct InstantBodyPage {
     pub next: Option<backend::ListCursor>,
 }
 
-fn non_instant_path() -> StorageError {
-    StorageError::other("instant body path is not an instant-body path")
+/// Returns the object whose state at an instant `path` names.
+fn instant_object(path: &ObjectPath) -> Result<InstantObject, StorageError> {
+    match path {
+        ObjectPath::InstantBody { object, .. } | ObjectPath::SnapshotObject { object, .. } => {
+            Ok(*object)
+        }
+        _ => Err(StorageError::other(
+            "instant body path is not an instant-body path",
+        )),
+    }
 }

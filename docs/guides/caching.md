@@ -464,6 +464,15 @@ skip each index bucket that can hold a superseded pointer, until a write clears
 it. L1 still owns decoded values and the live shared evidence.
 L2 adds no coordination and no freshness guarantee of its own.
 
+## Cache-only states have no evidence
+
+The objects of a snapshot are states that no backend object holds
+([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). Such a state never
+changes, so it has no revision, no currentness point, and no path lane. The
+snapshot has the evidence for all its objects: its two points, and its copy
+identity. A cache-only state is not a latest state of a path, so no requirement can
+accept it. If both L1 and L2 lost it, it is gone, and no backend read replaces it.
+
 ## Limits of the guarantee
 
 - `after(barrier)` means that the exact state was current at some point at or

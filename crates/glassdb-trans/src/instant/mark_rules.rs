@@ -31,6 +31,7 @@ use glassdb_storage::{
     Node, NodeLocks, Requirement, StorageError, Timeline,
 };
 
+use super::reader::node_object;
 use crate::error::TransError;
 use crate::listed_backups::ListedBackups;
 use crate::monitor::Monitor;
@@ -243,14 +244,10 @@ impl MarkRules {
         let (false, Some(leaf)) = (needing.is_empty(), observed.instant_leaf()) else {
             return Ok(());
         };
-        let (collection, id) = match path {
-            ObjectPath::TreeRoot { collection } => (collection, None),
-            ObjectPath::Node { collection, id } => (collection, Some(*id)),
-            _ => return Err(TransError::other(format!("not a tree node: {path}"))),
-        };
+        let (collection, object) = node_object(path)?;
         let kept = KeptBody {
             collection,
-            object: InstantObject::Node(id),
+            object,
             sequence: observed.node_sequence(),
             body: InstantBody::Leaf(leaf),
         };
