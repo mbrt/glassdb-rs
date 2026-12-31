@@ -37,7 +37,7 @@ and was 5,500 before.
 ## ADR-133: stale views fall back to a snapshot
 
 A stale read-only transaction with a bound above zero takes a snapshot after its third
-failed validation, and no longer takes read locks
+failed validation, and takes read locks only if it cannot use one
 ([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). The harness was
 temporary, so there is no command to measure this again. It read 10 keys in 10 leaves
 that another instance wrote, with the S3 latency model and a bound of 5 s:

@@ -545,6 +545,53 @@ fn a_paused_call_does_not_block_the_snapshot_of_another_call() {
     });
 }
 
+/// A call that ends while it waits for the turn of its snapshot takes none.
+#[test]
+fn a_dropped_call_leaves_the_queue_for_a_snapshot() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let (parked, waiting) = (f.reader.stale(BOUND), f.reader.stale(BOUND));
+        f.before_commit.arm();
+        let mut parked = std::pin::pin!(f.contended_read(&parked));
+        tokio::select! {
+            _ = &mut parked => panic!("the snapshot is parked"),
+            () = f.before_commit.arrived() => {}
+        }
+        // Other collections, so that the call cannot share the first snapshot, and
+        // its writers do not wait for the instant.
+        let (a, b) = (
+            &create_top(&f.writer, b"a").await,
+            &create_top(&f.writer, b"b").await,
+        );
+        let runs = &AtomicUsize::new(0);
+        let read = waiting.read_tx(|tx| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tx.read(a, b"k").await?;
+            let write = f.writer.tx(|tx| async move {
+                tx.write(a, b"k", b"v")?;
+                tx.write(b, b"k", b"v")
+            });
+            write.await?;
+            let strong = f.reader.tx(|tx| async move { tx.read(b, b"k").await });
+            strong.await?;
+            tx.read(b, b"k").await
+        });
+        let ended = rt::timeout(Duration::from_secs(1), read).await;
+        assert!(ended.is_err(), "the first snapshot keeps the turn");
+        assert_eq!(runs.load(Ordering::SeqCst), LOCKED_READS_AFTER);
+
+        f.take_writes();
+        f.before_commit.release();
+        parked.await;
+        rt::sleep(Duration::from_secs(1)).await;
+        let (records, leaves) = f.take_writes();
+        assert!(
+            records <= 2 && leaves == 0,
+            "{records} records, {leaves} leaves"
+        );
+    });
+}
+
 /// Scans and listings read the snapshot too, and agree with its point reads.
 #[test]
 fn scans_and_listings_read_the_snapshot() {

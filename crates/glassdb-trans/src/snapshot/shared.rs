@@ -328,11 +328,16 @@ impl Snapshots {
     ) -> Result<(Result<Option<Arc<SharedSnapshot>>, TransError>, Duration), TransError> {
         let (this, objects) = (self.clone(), objects.clone());
         let (order, cutoff, bound) = (call.order.clone(), call.cutoff, call.max_staleness);
-        let (result, taken) = oneshot::channel();
+        let (mut result, taken) = oneshot::channel();
         if let Some(background) = self.inner.background.upgrade() {
             background.spawn(async move {
                 let inner = &this.inner;
-                let _taking = inner.taking.acquire().await;
+                let _taking = tokio::select! {
+                    biased;
+                    // No caller waits for this snapshot any more.
+                    () = result.closed() => return,
+                    turn = inner.taking.acquire() => turn,
+                };
                 let begun = rt::Instant::now();
                 let entry = match inner.find(&order, cutoff, &objects) {
                     Some(entry) => Ok(Some(entry)),
@@ -345,6 +350,8 @@ impl Snapshots {
                 // snapshot.
                 let _ = result.send((entry, begun.elapsed()));
             });
+        } else {
+            drop(result);
         }
         let taken = taken.await;
         taken.map_err(|error| TransError::with_source("taking a snapshot", error))
