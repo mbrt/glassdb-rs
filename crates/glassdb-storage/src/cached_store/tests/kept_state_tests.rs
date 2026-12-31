@@ -210,3 +210,26 @@ async fn a_state_that_is_evicted_during_its_replacement_is_kept() {
         store.shutdown().await;
     }
 }
+
+/// The delete of an object that never changes does not put the persistent state
+/// in the decoded cache.
+#[tokio::test]
+async fn an_immutable_delete_does_not_fill_the_decoded_cache() {
+    let directory = TempDir::new().unwrap();
+    let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let written = backend.write_if_not_exists(PATH, large(b'p').to_vec());
+    written.await.unwrap();
+    let (store, ..) =
+        persistent_store_sized(&directory, backend.clone(), one_state_cache_size()).await;
+    let typed: TypedCachedStore<Bytes> = store.typed();
+    read(&typed, PATH).await;
+    evict(&typed, &*backend).await;
+    typed.delete_immutable(PATH).await.unwrap();
+    assert!(typed.peek(PATH).unwrap().is_none());
+    assert!(matches!(
+        backend.read(PATH).await,
+        Err(BackendError::NotFound)
+    ));
+    drop(typed);
+    store.shutdown().await;
+}

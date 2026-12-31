@@ -357,7 +357,7 @@ _Avoid_: Invocation watermark
 A backend result that shows the outcome of one operation: the state or absence that a read found, or an applied or rejected mutation. A result that does not show the outcome, such as an in-doubt mutation or a failed read, is not definitive.
 
 **Path lane**:
-The admission rule that lets only one backend read or conditional mutation of one stored object run at a time within one database instance. An operation gets its invocation point after it enters the lane, and updates what the instance knows about the object before it leaves. Thus the order of invocation points agrees with the order of the operations in the backend.
+The admission rule that lets only one backend read or conditional mutation of one stored object run at a time within one database instance. An operation gets its invocation point after it enters the lane, and updates what the instance knows about the object before it leaves, unless the object never changes. Thus the order of invocation points agrees with the order of the operations in the backend.
 
 **Currentness barrier**:
 A sequence point allocated to separate finished work from work not yet started: every operation that returned a definitive result before the allocation has an earlier invocation point, and every operation invoked after the allocation has an invocation point at or after it.

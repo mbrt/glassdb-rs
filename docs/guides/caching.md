@@ -119,6 +119,8 @@ Reconciliation never guesses:
   cannot know whether the mutation took effect.
 - Cancellation, panic, or task failure after dispatch is handled like an
   in-doubt result before the lane is released.
+- The delete of an instant body changes no knowledge, whatever its result. An
+  instant body never changes, so its cached state stays correct.
 - Cancellation before dispatch has no effect on the cache. A
   cancelled read needs no invalidation, because a read cannot change backend
   state.

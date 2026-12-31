@@ -121,9 +121,9 @@ impl SnapshotTaker {
             // that a mark names, and the read of it fails.
             Err(error) => {
                 let copy = self.tx_records.commit_status_at(&ids.copy, self.fresh());
-                return Err(match copy.await?.status() {
-                    Some(TxCommitStatus::Pending) => error,
-                    _ => TransError::Wounded,
+                return Err(match copy.await.map(|copy| copy.status()) {
+                    Err(_) | Ok(Some(TxCommitStatus::Pending)) => error,
+                    Ok(_) => TransError::Wounded,
                 });
             }
         };

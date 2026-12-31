@@ -493,15 +493,8 @@ impl CachedStore {
     /// Implements [`TypedCachedStore::delete_immutable`].
     async fn delete_immutable<C: Codec>(&self, key: &ObjectKey) -> Result<(), StorageError> {
         let inner = &self.inner;
-        let permit = inner.coordinator.acquire(key.encoded()).await;
-        let mut cached = inner.latest.present_seed::<C>(key, None)?;
-        if cached.is_none() {
-            let persistent = &inner.persistent;
-            cached = persistent
-                .load::<C>(&inner.latest, key, permit.state())
-                .await;
-        }
-        if let Some(cached) = cached {
+        let _permit = inner.coordinator.acquire(key.encoded()).await;
+        if let Some(cached) = inner.latest.present_seed::<C>(key, None)? {
             let revision = cached.revision().backend();
             match inner.backend.delete_if(key.as_str(), revision).await {
                 Ok(()) | Err(BackendError::NotFound) => return Ok(()),

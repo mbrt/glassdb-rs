@@ -1274,7 +1274,8 @@ The cache and the coordinator depend on, and keep, these properties:
    is reconciled. Different paths do not wait for each other.
 5. A cache entry that a lookup can find is always usable. A clean conflict
    cannot overwrite newer knowledge. An in-doubt or cancelled mutation leaves no
-   knowledge for its path.
+   knowledge for its path. The delete of an instant body is the only exception:
+   the body never changes, so the cached state stays correct.
 6. Evidence never goes past the invocation point that created it. Evidence for
    an unchanged state only increases.
 7. A successful mutation publishes the exact installed state, so its caller can
