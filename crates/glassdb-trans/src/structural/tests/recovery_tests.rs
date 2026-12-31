@@ -1463,10 +1463,12 @@ async fn recovery_reclaims_an_orphan_that_changes_before_its_delete() {
                 if freeze_first {
                     let (mut node, observed) =
                         peer.load_node(COLL, "R", Requirement::ANY).await.unwrap();
-                    assert!(
-                        node.locks_mut()
-                            .install_backup_mark(glassdb_storage::BackupMark::new(instant, copy))
-                    );
+                    assert!(node.locks_mut().marks_mut().install(
+                        glassdb_storage::InstantMark::new(glassdb_storage::MarkIds {
+                            instant,
+                            copy,
+                        })
+                    ));
                     assert!(
                         peer.store_node(COLL, "R", &node, Some(&observed))
                             .await

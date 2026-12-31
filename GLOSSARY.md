@@ -672,13 +672,13 @@ _Avoid_: Backup cut, snapshot time
 The transaction identity of a backup whose commit is the backup instant.
 _Avoid_: Cut identity
 
-**Backup mark**:
-A mark of a backup on a leaf or a collection record. Each writer of a marked object takes a backup side, and each change of the object after the backup instant keeps its instant body.
-_Avoid_: Backup fence
+**Instant mark**:
+A mark of a backup on a leaf or a collection record. Each writer of a marked object takes a side of the instant, and each change of the object after the instant keeps its instant body.
+_Avoid_: Backup mark, backup fence
 
-**Backup side**:
-Whether a writer is ordered before or after the backup instant.
-_Avoid_: Backup epoch
+**Side of an instant**:
+Whether a writer is ordered before or after the instant.
+_Avoid_: Backup side, backup epoch
 
 **Backup participant**:
 The transaction identity with which one database instance takes part in a backup, so that each of its commits that is before the backup instant also lands before it.
@@ -692,7 +692,7 @@ _Avoid_: Pre-image, snapshot
 The transaction identity that keeps GC from deleting the transaction records that a backup still reads, until the backup ends.
 
 **Backup registry**:
-The stored object that lists the copy identities of the backups of one database whose backup marks can exist, and the backup participants of each one.
+The stored object that lists the copy identities of the backups of one database whose marks can exist, and the backup participants of each one.
 
 **Restore**:
 The load of a backup into a new database.

@@ -6,7 +6,7 @@ use futures::FutureExt;
 use glassdb_concurr::{RetrySchedule, rt};
 use glassdb_data::{DbPrefix, TxId};
 use glassdb_storage::{
-    BackupMark, BackupRegistry, BackupRegistryStore, Requirement, StorageError, Timeline,
+    BackupRegistry, BackupRegistryStore, MarkIds, Requirement, StorageError, Timeline,
 };
 
 use crate::error::TransError;
@@ -15,22 +15,6 @@ use crate::monitor::Monitor;
 /// The attempts of a change of the backup registry after a transient error. A
 /// few attempts cover a short failure, and an outage still ends the backup.
 const REGISTRY_ATTEMPTS: u32 = 8;
-
-/// The identities that a mark names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct MarkIds {
-    pub(crate) instant: TxId,
-    pub(crate) copy: TxId,
-}
-
-impl MarkIds {
-    pub(crate) fn of(mark: &BackupMark) -> Self {
-        Self {
-            instant: *mark.instant(),
-            copy: *mark.copy(),
-        }
-    }
-}
 
 /// The backups of one database that the backup registry lists.
 ///

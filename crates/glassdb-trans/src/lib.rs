@@ -4,7 +4,6 @@
 mod access;
 mod algo;
 mod backup;
-mod backup_marks;
 mod backup_participants;
 mod collection_catalog;
 mod collection_commit;
@@ -20,6 +19,7 @@ mod key_state_resolver;
 mod leaf_coord;
 mod listed_backups;
 mod lock_admission;
+mod mark_rules;
 mod monitor;
 mod node_locking;
 mod parallelism;

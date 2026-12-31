@@ -37,12 +37,11 @@ use glassdb_concurr::{join_all_bounded, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, LeafRef, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxLock};
 use glassdb_storage::{
-    CurrentState, CurrentnessBarrier, KeyLockState, LeafEntry, LeafObservation, LockType,
+    CurrentState, CurrentnessBarrier, KeyLockState, LeafEntry, LeafObservation, LockType, MarkIds,
     Requirement, RoutedLeaf, StorageError, TreeRouter,
 };
 
 use crate::access::{AccessSet, ScanAccess, WriteOp};
-use crate::backup_marks::KnownSide;
 use crate::collection_coordination::{CollectionLocker, CollectionStateResolver};
 use crate::error::TransError;
 use crate::holder_wait::Reclaim;
@@ -50,8 +49,8 @@ use crate::leaf_coord::{
     CoordinatedOutcome, CoordinationEvidence, LeafCoordinator, LeafOperation, MemberOutcome,
     MemberPolicy, ResolveCtx, StageAdmission, StageDraft, StagedLeaf, Step,
 };
-use crate::listed_backups::MarkIds;
 use crate::lock_admission::{AdmissionLimit, LeafAdmission, LockAdmission, WaitReporter};
+use crate::mark_rules::KnownSide;
 use crate::monitor::Monitor;
 use crate::node_locking::{GateLocker, MembershipAccess, NodeLockReconciler, leaf_collection};
 use crate::retry_timing::RetryTiming;
@@ -163,7 +162,7 @@ struct HeldLockGroup {
 /// write-back.
 pub(crate) struct LockedTx {
     groups: BTreeMap<ObjectPath, HeldLockGroup>,
-    /// The backup side of the commit, once the owner took it (ADR-126).
+    /// The sides of the commit, once the owner took them (ADR-126).
     side: KnownSide,
 }
 
@@ -276,28 +275,28 @@ impl LockedTx {
             .map(|_| group.proof.held().prior_generation)
     }
 
-    /// Returns the backup marks that the held leaves had when this
-    /// transaction locked them, or later (ADR-126).
-    pub(crate) fn backup_marks(&self) -> BTreeSet<MarkIds> {
+    /// Returns the marks that the held leaves had when this transaction locked
+    /// them, or later (ADR-126).
+    pub(crate) fn marks(&self) -> BTreeSet<MarkIds> {
         self.groups
             .values()
             .filter_map(|group| group.proof.evidence.observation().value())
-            .filter_map(|node| node.locks().backup_mark().map(MarkIds::of))
+            .flat_map(|node| node.locks().marks().iter().map(|mark| *mark.ids()))
             .collect()
     }
 
-    /// Records the backup side of the commit, for its record and its
+    /// Records the instants that the commit is after, for its record and its
     /// write-back.
-    pub(crate) fn set_after_instant(&mut self, after_instant: Option<TxId>) {
-        self.side = KnownSide::Known { after_instant };
+    pub(crate) fn set_after_instants(&mut self, after_instants: Vec<TxId>) {
+        self.side = KnownSide::After(after_instants.into());
     }
 
-    /// Returns the instant identity of the backup instant that the commit is
-    /// after. Panics if the commit did not take its backup side.
-    pub(crate) fn after_instant(&self) -> Option<TxId> {
-        match self.side {
-            KnownSide::Known { after_instant } => after_instant,
-            KnownSide::Unknown => panic!("a locked commit takes its backup side first"),
+    /// Returns the instant identities of the instants that the commit is
+    /// after. Panics if the commit did not take its sides.
+    pub(crate) fn after_instants(&self) -> Vec<TxId> {
+        match &self.side {
+            KnownSide::After(after) => after.to_vec(),
+            _ => panic!("a locked commit takes its sides of the instants first"),
         }
     }
 
@@ -717,14 +716,14 @@ struct WriteBackOperation {
     /// the leaf, including the writes of `intents`. A merge can move the keys
     /// of another group into this leaf.
     writes: CollectionWrites,
-    /// The backup side of the commit, if the owner knows it.
+    /// The sides of the commit, if the owner knows them.
     side: KnownSide,
 }
 
 #[async_trait]
 impl MemberPolicy for WriteBackOperation {
-    fn backup_side(&self) -> KnownSide {
-        self.side
+    fn known_side(&self) -> KnownSide {
+        self.side.clone()
     }
 
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
@@ -1438,7 +1437,7 @@ impl KeyLocker {
                     &group.path,
                     Arc::new(group.intents.clone()),
                     writes,
-                    locked.side,
+                    locked.side.clone(),
                 )
                 .await
             });
@@ -1671,7 +1670,7 @@ impl KeyLocker {
         let mut superseded = Vec::new();
         while let Some((path, intents)) = pending.pop_front() {
             let outcome = match self
-                .write_back_leaf(id, &path, intents.clone(), writes.clone(), side)
+                .write_back_leaf(id, &path, intents.clone(), writes.clone(), side.clone())
                 .await
             {
                 Ok(outcome) => outcome,

@@ -129,7 +129,7 @@ flowchart TD
     Validator["ReadValidator<br/>read certification and validation"]
     Acquisition["LockAcquisition<br/>lock order and conflict policy"]
     Identities["TxIdentities<br/>identity life and commit point"]
-    Backup["CommitBackup<br/>side of a backup instant"]
+    Backup["CommitSides<br/>sides of the instants"]
     Locker["Locker<br/>lock policy"]
     Direct["DirectCommit"]
     Monitor["Monitor<br/>transaction-record lifecycle"]
@@ -201,7 +201,7 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `glassdb` (`tx_impl`) | admission, body execution, body replay, public handles and errors | stores, locks, nodes, transaction records, identity renewal |
 | `Engine` | runtime construction, lifetime, shutdown order, read entry points | transaction bodies, body-replay policy |
 | `AccessSet` | normalization, deterministic order, merged point facts, direct-commit shape | routing, locking, I/O, commit policy |
-| `Algo` | direct or locked commit, the order of the commit phases, when to validate and with which locks, when to replay the body or renew the identity | leaf routing, CAS details, caching, barriers, how reads are certified, transaction records, backup marks, GC |
+| `Algo` | direct or locked commit, the order of the commit phases, when to validate and with which locks, when to replay the body or renew the identity | leaf routing, CAS details, caching, barriers, how reads are certified, transaction records, instant marks, GC |
 | `LockAcquisition` | lock admission of an identity, order of directory and key locks, conflict policy, when an identity must be renewed for its locks | how a lock is taken, identity renewal, validation, commit policy |
 | `TxIdentities` | how an identity engages, commits, aborts, and is renewed, and the work after its commit | when to commit or renew, lock acquisition, validation |
 | `ListedBackups` | the backup registry: which backups run or can have marks, their participants | what a mark means, how a backup runs |
@@ -210,7 +210,7 @@ top-level modules of `glassdb-trans` have no import cycle.
 | `BackupInstants` | the marks of all objects, the wait for the writers that the marks find, the stop of the participants, the commit of the instant, its retries | the copy, the destination |
 | `InstantCopy` | the state at a backup instant: the walk of the trees, the side of each holder, the chunks and the manifest | how marks are put or replaced, locks, the registry, how the instant is taken |
 | `BackupParticipants` | whether a commit on a marked object can land before the instant, when this instance acknowledges its wound | the commit decision, how a backup runs |
-| `CommitBackup` | the side of a backup instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
+| `CommitSides` | the side of each instant that a locked commit is on, the marks of the collections that it creates | the commit decision, how a backup runs |
 | `ReadValidator` | whether key and directory reads hold at a cut point or at a validation barrier, the monotonic floor of a stale view | when to certify or validate, locks, commit policy |
 | `DirectCommit` | direct-commit eligibility, publication, recovery classification | transaction records, range validation, waiting on or wounding holders |
 | `CollectionCommit` | collection replay state, recovery manifest fields, drop intents, cleanup | key locking, the commit decision |
@@ -656,7 +656,7 @@ with no lock, transaction record, or write-back
 inline value and every delete a tombstone. All values must fit the inline
 limits and the result must fit the leaf. Range scans, collection changes,
 directory reads that are not covered binding reads, cross-leaf access,
-structural gates, drop intents, backup marks whose instant is not known to
+structural gates, drop intents, instant marks whose instant is not known to
 have committed, and live or unknown holders use the locked commit. A direct
 commit never waits for or wounds a holder. A failed multi-key direct commit does not request a split, because a split can
 make the transaction ineligible. A failed single-key direct commit still reports
@@ -1275,7 +1275,7 @@ writers continue through it
 ([ADR-126](adr/126-writers-continue-through-a-backup.md)). It uses two
 identities:
 
-- The instant identity. The backup puts a backup mark on each collection
+- The instant identity. The backup puts an instant mark on each collection
   record, parents first, and on each leaf, in parallel. A mark names both
   identities, and changes no key. A leaf mark goes through the leaf
   coordinator, so it shares the CAS of the writers of the leaf. When every object has a mark, the backup
@@ -1284,7 +1284,7 @@ identities:
   backup registry `mydb/_b` lists it, so GC keeps the committed records that
   the marked objects name. Only one copy runs at a time.
 
-A writer on a marked object takes a backup side. It is before the instant only
+A writer on a marked object takes a side of the instant. It is before the instant only
 if its commit lands before the instant
 ([ADR-134](adr/134-a-commit-before-the-backup-instant-lands-before-it.md)). So it
 needs a permit of the backup participant with which its instance joined the backup

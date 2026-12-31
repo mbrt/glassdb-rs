@@ -277,8 +277,8 @@ async fn round_trip() {
             op: TxCollectionOp::Create,
         }],
         prepared_collections: vec![child],
-        after_instant: None,
-        backup_copy: None,
+        after_instants: Vec::new(),
+        copy_identity: None,
     };
     t.set(&record).await.unwrap();
 

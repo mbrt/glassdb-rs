@@ -484,7 +484,7 @@ The constant `MaxAttempts` is the number of attempts. A config with
 Each other backend call is atomic and its reply arrives. A failed transaction
 does not replay, and locks are taken in key order, so the model has no wound-wait.
 The model has no splits, creates, removal of marks, in-doubt CASes, or GC. It also
-has no read-only transaction that locks its reads, which has no backup side.
+has no read-only transaction that locks its reads, which takes no side of an instant.
 
 ## Drift check
 

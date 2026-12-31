@@ -23,8 +23,8 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use glassdb_proto as pb;
 use prost::Message;
 
-use crate::backup_mark::{BackupMark, InstantLeaf};
 use crate::error::StorageError;
+use crate::instant_mark::{InstantLeaf, InstantMarks};
 use crate::leaf::{LeafBody, LeafEntry};
 use crate::lock::{ExclusiveGate, GroupLock, LockType};
 use crate::wire_id::{decode_id, decode_optional_id};
@@ -459,7 +459,7 @@ pub struct NodeLocks {
     membership_generation: u64,
     drop_intent: SoleHolder<TxId>,
     merge_reservation: SoleHolder<StructuralIntentId>,
-    backup_mark: Option<BackupMark>,
+    marks: InstantMarks,
 }
 
 /// A claim on a node that at most one holder has at a time. Another holder
@@ -540,42 +540,14 @@ impl NodeLocks {
         self.drop_intent.release(id)
     }
 
-    /// Returns the mark of a backup on this leaf (ADR-126).
-    pub fn backup_mark(&self) -> Option<&BackupMark> {
-        self.backup_mark.as_ref()
+    /// Returns the marks of instants on this leaf (ADR-126).
+    pub fn marks(&self) -> &InstantMarks {
+        &self.marks
     }
 
-    /// Puts `mark` on the leaf if it has no mark of another backup. Returns
-    /// whether the leaf has `mark` now. The caller removes a mark that has
-    /// no effect first.
-    #[must_use]
-    pub fn install_backup_mark(&mut self, mark: BackupMark) -> bool {
-        match &self.backup_mark {
-            Some(current) => current.instant() == mark.instant(),
-            None => {
-                self.backup_mark = Some(mark);
-                true
-            }
-        }
-    }
-
-    /// Removes the mark of the backup with the instant identity `instant`.
-    /// Returns whether it did.
-    pub fn remove_backup_mark(&mut self, instant: &TxId) -> bool {
-        if self.backup_mark().map(BackupMark::instant) != Some(instant) {
-            return false;
-        }
-        self.backup_mark = None;
-        true
-    }
-
-    /// Names the body at `sequence` as the instant body of the backup mark,
-    /// unless the mark names one (ADR-126). Returns whether it named
-    /// `sequence`.
-    pub fn keep_instant_body(&mut self, sequence: u32) -> bool {
-        self.backup_mark
-            .as_mut()
-            .is_some_and(|mark| mark.keep(sequence))
+    /// Returns the marks of this leaf for a change.
+    pub fn marks_mut(&mut self) -> &mut InstantMarks {
+        &mut self.marks
     }
 
     /// Closes the structural gate for one structural operation.
@@ -658,7 +630,7 @@ impl NodeLocks {
 
     /// Clears transient holders while preserving the membership generation.
     ///
-    /// The backup mark stays, so a split copies it to the new right sibling,
+    /// The marks of instants stay, so a split copies them to the new right sibling,
     /// without the instant body of the source.
     fn clear_holders(&mut self) {
         self.structure.clear();
@@ -1203,7 +1175,7 @@ impl Node {
                 .unwrap_or_default(),
             low_key: self.low_key.clone(),
             node_sequence: self.node_sequence,
-            backup_mark: self.locks.backup_mark().copied().map(BackupMark::to_pb),
+            instant_marks: self.locks.marks().to_pb(),
         }
     }
 
@@ -1244,7 +1216,7 @@ impl Node {
                 membership_generation: raw.membership_generation,
                 drop_intent: SoleHolder(drop_intent),
                 merge_reservation: SoleHolder(merge_reservation),
-                backup_mark: BackupMark::from_pb(raw.backup_mark)?,
+                marks: InstantMarks::from_pb(raw.instant_marks)?,
             },
             drained: raw.drained,
             node_sequence: raw.node_sequence,
@@ -1269,9 +1241,9 @@ impl Node {
             locks: {
                 let mut locks = self.locks.clone();
                 locks.clear_holders();
-                // The instant body is a state of this node, not of the new
+                // The instant bodies are states of this node, not of the new
                 // sibling.
-                locks.backup_mark = locks.backup_mark.map(|mark| mark.without_instant_body());
+                locks.marks = locks.marks.without_instant_bodies();
                 locks
             },
             drained: false,
@@ -1288,6 +1260,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instant_mark::{InstantMark, MarkIds};
 
     use glassdb_data::TxId;
 
@@ -1830,38 +1803,38 @@ mod tests {
         assert_eq!(right.right_sibling(), Some(id("oldRight")));
     }
 
+    fn mark(instant: &[u8], copy: &[u8]) -> InstantMark {
+        InstantMark::new(MarkIds {
+            instant: tx_id(instant),
+            copy: tx_id(copy),
+        })
+    }
+
     // ADR-126: a mark round-trips with the sequence number of its instant
     // body, it names one body once, and a split gives the new sibling the
     // mark without the body.
     #[test]
-    fn a_backup_mark_names_its_instant_body_once_and_a_split_does_not_copy_it() {
-        let (instant, copy) = (tx_id(b"instant"), tx_id(b"copy"));
+    fn a_mark_names_its_instant_body_once_and_a_split_does_not_copy_it() {
+        let instant = tx_id(b"instant");
         let mut node = Node::leaf(LeafBody::from_entries([entry(b"a", 1), entry(b"m", 2)]))
             .with_high_key(Some(b"z".to_vec()))
             .with_right_sibling(Some(id("next")));
-        assert!(
-            node.locks_mut()
-                .install_backup_mark(BackupMark::new(instant, copy))
-        );
-        assert!(
-            !node
-                .locks_mut()
-                .install_backup_mark(BackupMark::new(tx_id(b"other"), copy))
-        );
-        assert!(node.locks_mut().keep_instant_body(7));
-        assert!(!node.locks_mut().keep_instant_body(8));
-        let mark = *node.locks().backup_mark().unwrap();
-        assert_eq!(mark.instant_body(), Some(7));
+        let marks = node.locks_mut().marks_mut();
+        assert!(marks.install(mark(b"instant", b"copy")));
+        assert!(!marks.install(mark(b"other", b"copy")));
+        assert!(marks.keep_instant_body(&instant, 7));
+        assert!(!marks.keep_instant_body(&instant, 8));
+        let marked = *node.locks().marks().get(&instant).unwrap();
+        assert_eq!(marked.instant_body(), Some(7));
         assert_eq!(Node::decode(&node.encode()).unwrap(), node);
 
         let (right, _) = node.split(id("right")).expect("splittable");
-        assert_eq!(node.locks().backup_mark(), Some(&mark));
-        let right_mark = right.locks().backup_mark().unwrap();
-        assert_eq!(right_mark.instant(), &instant);
+        assert_eq!(node.locks().marks().get(&instant), Some(&marked));
+        let right_mark = right.locks().marks().get(&instant).unwrap();
         assert!(right_mark.instant_body().is_none());
 
-        assert!(node.locks_mut().remove_backup_mark(&instant));
-        assert!(node.locks().backup_mark().is_none());
+        assert!(node.locks_mut().marks_mut().remove(&instant));
+        assert!(node.locks().marks().is_empty());
     }
 
     // ADR-126: an instant body holds the leaf with its bounds.
@@ -1877,24 +1850,28 @@ mod tests {
         assert_eq!(InstantLeaf::decode(&body.encode()).unwrap(), body);
     }
 
-    // ADR-126: a mark names two different identities.
+    // ADR-126: a mark names two different identities, and a node has it once.
     #[test]
-    fn a_node_rejects_an_invalid_backup_mark() {
+    fn a_node_rejects_an_invalid_mark() {
         let mut node = Node::leaf(LeafBody::from_entries([entry(b"a", 1)]));
         assert!(
             node.locks_mut()
-                .install_backup_mark(BackupMark::new(tx_id(b"instant"), tx_id(b"copy")))
+                .marks_mut()
+                .install(mark(b"instant", b"copy"))
         );
         let valid = node.to_pb();
-        let reject = |change: fn(&mut pb::BackupMark)| {
+        let reject = |change: fn(&mut pb::InstantMark)| {
             let mut raw = valid.clone();
-            change(raw.backup_mark.as_mut().unwrap());
+            change(&mut raw.instant_marks[0]);
             Node::decode(&raw.encode_to_vec()).unwrap_err();
         };
 
         reject(|mark| mark.instant_identity = b"short".to_vec());
         reject(|mark| mark.copy_identity.clear());
         reject(|mark| mark.copy_identity = mark.instant_identity.clone());
+        let mut twice = valid.clone();
+        twice.instant_marks.push(valid.instant_marks[0].clone());
+        Node::decode(&twice.encode_to_vec()).unwrap_err();
     }
 
     #[test]

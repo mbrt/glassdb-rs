@@ -4,13 +4,12 @@ use glassdb_concurr::RetrySchedule;
 use glassdb_data::{CollectionAddress, CollectionId, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
 use glassdb_storage::{
-    BackupMark, CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced,
-    LockType, Requirement, StorageError, Timeline,
+    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, InstantMark,
+    LockType, MarkIds, Requirement, StorageError, Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
-use crate::listed_backups::MarkIds;
+use crate::mark_rules::MarkRules;
 use crate::monitor::Monitor;
 use crate::tlocker::Locker;
 
@@ -18,7 +17,7 @@ use crate::tlocker::Locker;
 #[derive(Clone)]
 pub(super) struct RecordMarker {
     pub(super) records: CollectionStore,
-    pub(super) marks: BackupMarks,
+    pub(super) marks: MarkRules,
     pub(super) tx_records: TxRecordStore,
     /// Writes back the committed directory changes that a mark waits for.
     pub(super) locker: Locker,
@@ -49,8 +48,16 @@ impl RecordMarker {
                     Requirement::ANY,
                     CasRetries::Unbounded(self.retry),
                     |mut record, _| async move {
-                        if !self.replace_mark(&mut record, ids).await? {
+                        if record.marks().get(&ids.instant).is_some() {
                             return Ok(Decision::Done(children(&record)));
+                        }
+                        let Some(removable) =
+                            self.marks.ended_marks_for_room(record.marks(), ids).await?
+                        else {
+                            return Err(TransError::BackupInProgress);
+                        };
+                        for ended in &removable {
+                            record.marks_mut().remove(ended);
                         }
                         if record.directory_lock().lock_type() == LockType::Write {
                             for holder in record.directory_lock().holders().to_vec() {
@@ -69,7 +76,7 @@ impl RecordMarker {
                                 }
                             }
                         }
-                        assert!(record.install_backup_mark(BackupMark::new(ids.instant, ids.copy)));
+                        assert!(record.marks_mut().install(InstantMark::new(*ids)));
                         let children = children(&record);
                         Ok::<_, TransError>(Decision::Write(record, children))
                     },
@@ -90,26 +97,6 @@ impl RecordMarker {
                 Fenced::InDoubt => continue,
             };
         }
-    }
-
-    /// Removes from `record` a mark of another backup that has no effect.
-    /// Returns whether the record needs the mark of `ids`.
-    async fn replace_mark(
-        &self,
-        record: &mut CollectionRecord,
-        ids: &MarkIds,
-    ) -> Result<bool, TransError> {
-        let Some(found) = record.backup_mark().map(MarkIds::of) else {
-            return Ok(true);
-        };
-        if found == *ids {
-            return Ok(false);
-        }
-        if self.marks.refreshed(&found).await? != MarkState::Ended {
-            return Err(TransError::BackupInProgress);
-        }
-        record.remove_backup_mark(&found.instant);
-        Ok(true)
     }
 
     /// Writes back the directory changes of the committed transaction `id`.

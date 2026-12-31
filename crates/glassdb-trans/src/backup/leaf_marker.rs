@@ -6,16 +6,16 @@ use async_trait::async_trait;
 use glassdb_concurr::{RetrySchedule, probe, rt};
 use glassdb_data::{CollectionAddress, ObjectPath, TxId};
 use glassdb_storage::{
-    BackupMark, LeafObservation, LockType, Node, NodeStore, Requirement, StorageError, Timeline,
+    InstantMark, LeafObservation, LockType, MarkIds, Node, NodeStore, Requirement, StorageError,
+    Timeline,
 };
 
-use crate::backup_marks::{BackupMarks, MarkState};
 use crate::error::TransError;
 use crate::leaf_coord::{
     CoordinatedOutcome, LeafCoordinator, LeafOperation, MemberOutcome, MemberPolicy, ResolveCtx,
     StageAdmission, StagedLeaf, Step,
 };
-use crate::listed_backups::MarkIds;
+use crate::mark_rules::MarkRules;
 use crate::monitor::Monitor;
 
 /// Puts the mark of a backup on one leaf, in the CAS rounds of the leaf
@@ -24,8 +24,8 @@ use crate::monitor::Monitor;
 struct MarkLeaf {
     path: ObjectPath,
     ids: MarkIds,
-    /// The mark of another backup that the caller read as ended.
-    ended: Option<MarkIds>,
+    /// The instant identities of other marks that the caller read as ended.
+    ended: Vec<TxId>,
 }
 
 /// What a [`MarkLeaf`] did.
@@ -46,7 +46,7 @@ enum LeafMarked {
 }
 
 impl MarkLeaf {
-    fn new(path: ObjectPath, ids: MarkIds, ended: Option<MarkIds>) -> Self {
+    fn new(path: ObjectPath, ids: MarkIds, ended: Vec<TxId>) -> Self {
         Self { path, ids, ended }
     }
 }
@@ -55,20 +55,22 @@ impl MarkLeaf {
 impl MemberPolicy for MarkLeaf {
     async fn resolve(&self, ctx: &ResolveCtx<'_>, staged: &StagedLeaf) -> Result<Step, TransError> {
         let mut draft = staged.draft();
-        if let Some(found) = draft.locks().backup_mark().map(MarkIds::of) {
-            if found == self.ids {
-                return Ok(Step::Skip {
-                    outcome: MemberOutcome::Marked,
-                });
-            }
-            // Only one copy runs at a time, so the copy of an old mark ended
-            // unless another backup runs. The caller reads its status.
-            if self.ended != Some(found) && ctx.marks.known(&found) != MarkState::Ended {
-                return Ok(Step::Skip {
-                    outcome: MemberOutcome::Conflict,
-                });
-            }
-            draft.locks_mut().remove_backup_mark(&found.instant);
+        let marks = draft.locks_mut().marks_mut();
+        if marks.get(&self.ids.instant).is_some() {
+            return Ok(Step::Skip {
+                outcome: MemberOutcome::Marked,
+            });
+        }
+        ctx.marks.prune(marks);
+        for ended in &self.ended {
+            marks.remove(ended);
+        }
+        // Only one copy runs at a time, so the copy of an old mark ended
+        // unless another backup runs. The caller reads its status.
+        if !marks.install(InstantMark::new(self.ids)) {
+            return Ok(Step::Skip {
+                outcome: MemberOutcome::Conflict,
+            });
         }
         // A mark does not land between the writes of a split or a merge.
         if let Some(holder) = draft.locks().structural_gate().holders().first().copied() {
@@ -87,11 +89,6 @@ impl MemberPolicy for MarkLeaf {
                 outcome: MemberOutcome::Conflict,
             });
         }
-        assert!(
-            draft
-                .locks_mut()
-                .install_backup_mark(BackupMark::new(self.ids.instant, self.ids.copy))
-        );
         Ok(draft.stage(StageAdmission::ExistingKeys, MemberOutcome::Marked))
     }
 
@@ -103,7 +100,7 @@ impl MemberPolicy for MarkLeaf {
     /// A mark is idempotent: the caller loads the leaf again.
     fn exhausted_outcome(&self, in_doubt: bool) -> MemberOutcome {
         if in_doubt {
-            MemberOutcome::InDoubt("the backup mark CAS can still land".into())
+            MemberOutcome::InDoubt("the CAS of the mark can still land".into())
         } else {
             MemberOutcome::Conflict
         }
@@ -144,14 +141,12 @@ impl LeafOperation for MarkLeaf {
 
     fn complete(&self, outcome: Option<CoordinatedOutcome>) -> Result<LeafMarked, TransError> {
         let Some(CoordinatedOutcome { outcome, evidence }) = outcome else {
-            return Err(TransError::other(
-                "coordinator shut down during a backup mark",
-            ));
+            return Err(TransError::other("coordinator shut down during a mark"));
         };
         Ok(match outcome {
             MemberOutcome::Marked => LeafMarked::Marked(
                 evidence
-                    .ok_or_else(|| TransError::other("a backup mark has no evidence"))?
+                    .ok_or_else(|| TransError::other("a mark has no evidence"))?
                     .into_observation(),
             ),
             MemberOutcome::Wait(holder) => LeafMarked::Wait(holder),
@@ -184,7 +179,7 @@ pub(super) struct MarkedNode {
 pub(crate) struct LeafMarker {
     nodes: NodeStore,
     coord: LeafCoordinator,
-    marks: BackupMarks,
+    marks: MarkRules,
     monitor: Monitor,
     timeline: Timeline,
     retry: RetrySchedule,
@@ -194,7 +189,7 @@ impl LeafMarker {
     pub(crate) fn new(
         nodes: NodeStore,
         coord: LeafCoordinator,
-        marks: BackupMarks,
+        marks: MarkRules,
         monitor: Monitor,
         timeline: Timeline,
         retry: RetrySchedule,
@@ -242,7 +237,7 @@ impl LeafMarker {
     ) -> Result<MarkedNode, TransError> {
         let collection = match path {
             ObjectPath::TreeRoot { collection } | ObjectPath::Node { collection, .. } => collection,
-            _ => return Err(TransError::other("a backup mark target is not a tree node")),
+            _ => return Err(TransError::other("a mark target is not a tree node")),
         };
         let marked_node = |node: &Node| -> MarkedNode {
             let linked = match node.as_index() {
@@ -273,7 +268,7 @@ impl LeafMarker {
         // drained leaf is one-way state, and a node that a split links later
         // has the mark of its source.
         let mut requirement = Requirement::ANY;
-        let mut ended = None;
+        let mut ended = Vec::new();
         loop {
             let observed = self
                 .nodes
@@ -292,7 +287,7 @@ impl LeafMarker {
             requirement = Requirement::after(self.timeline.currentness_barrier());
             let marked = match self
                 .coord
-                .coordinate(MarkLeaf::new(path.clone(), *ids, ended))
+                .coordinate(MarkLeaf::new(path.clone(), *ids, ended.clone()))
                 .await
             {
                 Ok(marked) => marked,
@@ -325,15 +320,18 @@ impl LeafMarker {
                 }
                 LeafMarked::Blocked => {
                     probe::count!("backup.leaf_wait");
-                    match node.locks().backup_mark().map(MarkIds::of) {
-                        Some(found) if found != *ids && ended != Some(found) => {
-                            if rules.refreshed(&found).await? != MarkState::Ended {
-                                return Err(TransError::BackupInProgress);
-                            }
-                            ended = Some(found);
-                        }
-                        _ => rt::sleep(backoff.next_delay()).await,
+                    let mut marks = node.locks().marks().clone();
+                    for ended in &ended {
+                        marks.remove(ended);
                     }
+                    let Some(removable) = rules.ended_marks_for_room(&marks, ids).await? else {
+                        return Err(TransError::BackupInProgress);
+                    };
+                    if removable.is_empty() {
+                        // The leaf has room, so something else blocks the mark.
+                        rt::sleep(backoff.next_delay()).await;
+                    }
+                    ended.extend(removable);
                 }
                 // The next load shows whether the mark landed, or the index
                 // that the leaf became.
@@ -358,7 +356,7 @@ mod tests {
             instant: TxId::from_bytes([1; 16]),
             copy: TxId::from_bytes([2; 16]),
         };
-        let marked = MarkLeaf::new(path, ids, None)
+        let marked = MarkLeaf::new(path, ids, Vec::new())
             .complete(Some(CoordinatedOutcome {
                 outcome: MemberOutcome::LeafFull,
                 evidence: None,

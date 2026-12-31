@@ -40,12 +40,12 @@ use glassdb_storage::{
 };
 use tokio::sync::{Notify, oneshot};
 
-use crate::backup_marks::BackupMarks;
 use crate::collections::TopologySettler;
 use crate::error::TransError;
 use crate::gc_hints::GcHints;
 use crate::key_state_resolver::KeyStateResolver;
 use crate::leaf_coord::{CoordinatorConfig, LeafCoordinator};
+use crate::mark_rules::MarkRules;
 use crate::monitor::Monitor;
 use crate::node_locking::GateLocker;
 
@@ -200,7 +200,7 @@ impl Restructurer {
         intent_store: StructuralIntentStore,
         timeline: Timeline,
         mon: Monitor,
-        marks: BackupMarks,
+        marks: MarkRules,
         key_state: KeyStateResolver,
         coordinator: CoordinatorConfig,
         db_prefix: DbPrefix,
@@ -312,7 +312,7 @@ impl Restructurer {
         intent_store: StructuralIntentStore,
         timeline: Timeline,
         mon: Monitor,
-        marks: BackupMarks,
+        marks: MarkRules,
         key_state: KeyStateResolver,
         db_prefix: DbPrefix,
         coord: LeafCoordinator,

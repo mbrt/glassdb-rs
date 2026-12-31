@@ -13,12 +13,12 @@ use glassdb_data::{CollectionAddress, CollectionId, CollectionName, ObjectPath, 
 use glassdb_proto as pb;
 use prost::Message;
 
-use crate::backup_mark::{BackupMark, InstantDirectory, decode_children, encode_children};
 use crate::cached_store::{
     CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
     Observation, Requirement, Sequenced,
 };
 use crate::error::StorageError;
+use crate::instant_mark::{InstantDirectory, InstantMarks, decode_children, encode_children};
 use crate::lock::SharedExclusiveLock;
 use crate::wire_id::{decode_id, decode_optional_id};
 
@@ -32,7 +32,7 @@ pub struct CollectionRecord {
     directory_lock: SharedExclusiveLock,
     directory_generation: u64,
     topology_freeze: Option<TxId>,
-    backup_mark: Option<BackupMark>,
+    marks: InstantMarks,
     topology_participants: BTreeSet<TxId>,
     /// Changes on each change of the record, from a random start at its
     /// creation (ADR-106, ADR-109). Only the collection store sets it.
@@ -58,7 +58,7 @@ impl CollectionRecord {
             directory_lock: SharedExclusiveLock::default(),
             directory_generation: 0,
             topology_freeze: None,
-            backup_mark: None,
+            marks: InstantMarks::default(),
             topology_participants: BTreeSet::new(),
             record_sequence: 0,
         }
@@ -165,42 +165,14 @@ impl CollectionRecord {
         true
     }
 
-    /// Returns the mark of a backup on this record (ADR-126).
-    pub fn backup_mark(&self) -> Option<&BackupMark> {
-        self.backup_mark.as_ref()
+    /// Returns the marks of instants on this record (ADR-126).
+    pub fn marks(&self) -> &InstantMarks {
+        &self.marks
     }
 
-    /// Puts `mark` on the record if it has no mark of another backup.
-    /// Returns whether the record has `mark` now. The caller removes a mark
-    /// that has no effect first.
-    #[must_use]
-    pub fn install_backup_mark(&mut self, mark: BackupMark) -> bool {
-        match &self.backup_mark {
-            Some(current) => current.instant() == mark.instant(),
-            None => {
-                self.backup_mark = Some(mark);
-                true
-            }
-        }
-    }
-
-    /// Removes the mark of the backup with the instant identity `instant`.
-    /// Returns whether it did.
-    pub fn remove_backup_mark(&mut self, instant: &TxId) -> bool {
-        if self.backup_mark.as_ref().map(BackupMark::instant) != Some(instant) {
-            return false;
-        }
-        self.backup_mark = None;
-        true
-    }
-
-    /// Names the record at `sequence` as the instant body of the backup mark,
-    /// unless the mark names one (ADR-126). Returns whether it named
-    /// `sequence`.
-    pub fn keep_instant_body(&mut self, sequence: u32) -> bool {
-        self.backup_mark
-            .as_mut()
-            .is_some_and(|mark| mark.keep(sequence))
+    /// Returns the marks of this record for a change.
+    pub fn marks_mut(&mut self) -> &mut InstantMarks {
+        &mut self.marks
     }
 
     /// Returns the record sequence. A state of the record never repeats while
@@ -273,7 +245,7 @@ impl CollectionRecord {
                 &raw.topology_freeze,
                 "collection record has an invalid topology freeze",
             )?,
-            backup_mark: BackupMark::from_pb(raw.backup_mark)?,
+            marks: InstantMarks::from_pb(raw.instant_marks)?,
             topology_participants: raw
                 .topology_participants
                 .iter()
@@ -300,7 +272,7 @@ impl CollectionRecord {
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),
             record_sequence: self.record_sequence,
-            backup_mark: self.backup_mark.map(BackupMark::to_pb),
+            instant_marks: self.marks.to_pb(),
         }
     }
 }
