@@ -675,8 +675,8 @@ waits for the instant, or wounds it. A snapshot has the priority of a
 transaction that started one pending timeout earlier. The body then runs on the
 snapshot with no validation. The views of an instance share its snapshots, and a
 background task renews each one while calls use it, so only the first read of a view
-waits. A renewal puts no marks if nothing changed. The decoded cache keeps the states of
-a snapshot as earlier states after newer ones replace them. If it loses one, the next
+waits. A renewal puts no marks if nothing changed. The decoded cache keeps the leaves
+and the records of a snapshot as earlier states after newer ones replace them. If it loses one, the next
 call that needs it takes a new snapshot.
 
 **Direct commit** applies when all point reads and point writes of a transaction
@@ -1164,8 +1164,8 @@ The optional L2 stores encoded bodies, revisions, and currentness points on
 disk. It admits a body that a backend read returned, and a state that L1
 evicts when reads used it and L2 has no copy of it
 ([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
-An evicted state that a [snapshot](#fast-paths) uses gets a record of its own, which
-no newer state of the path replaces (ADR-133).
+An evicted leaf or collection record that a [snapshot](#fast-paths) uses gets a record of its
+own, which no newer state of the path replaces (ADR-133).
 One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB
 skips L2 instead of queuing blocking tasks without limit. A periodic sync is

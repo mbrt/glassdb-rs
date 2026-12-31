@@ -440,7 +440,8 @@ impl<V: Send + Sync + 'static> SnapshotObject<V> {
                 .flatten()
                 .map(InstantState::Current),
             KeptObject::Body { bodies, path } => {
-                // Proof: the snapshot read the body, so a missing one is lost.
+                // Proof: stable fact (a body never changes after its create). A
+                // stale absence only makes the call take a new snapshot.
                 let body = bodies.read(path.clone(), Requirement::ANY).await;
                 let path = path.clone();
                 lost(body)?
@@ -498,7 +499,7 @@ mod tests {
                 sequence: 0,
             };
             bodies.create(path.clone(), body).await.unwrap();
-            bodies.delete(path.clone(), Requirement::ANY).await.unwrap();
+            bodies.delete(path.clone()).await.unwrap();
             path
         };
         let mut leaves = BTreeMap::new();

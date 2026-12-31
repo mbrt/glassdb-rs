@@ -242,7 +242,8 @@ its objects share the budget and the eviction of the cache with all other object
 memory limit of its own, and an unchanged leaf has one copy.
 
 An instant body never changes, so the cache keeps it as any other object. The deletion at the
-end of the snapshot removes the body only from the backend.
+end of the snapshot removes the body only from the backend. If the cache loses the body after
+that, the transaction takes a new snapshot.
 
 A writer can replace the state of the object itself. So a snapshot names this state by its path
 and its revision. While the snapshot uses the state, three rules apply:

@@ -723,7 +723,6 @@ impl DormantEngine {
             db_prefix.clone(),
             instant_bodies.clone(),
             marks.clone(),
-            timeline.clone(),
             parallelism.backup,
         );
         let instant_reader = InstantReader::new(

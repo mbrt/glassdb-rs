@@ -490,6 +490,37 @@ impl CachedStore {
         Ok(completed.unwrap_or(CasResult::Rejected))
     }
 
+    /// Implements [`TypedCachedStore::delete_immutable`].
+    async fn delete_immutable<C: Codec>(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let inner = &self.inner;
+        let permit = inner.coordinator.acquire(key.encoded()).await;
+        let mut cached = inner.latest.present_seed::<C>(key, None)?;
+        if cached.is_none() {
+            let persistent = &inner.persistent;
+            cached = persistent
+                .load::<C>(&inner.latest, key, permit.state())
+                .await;
+        }
+        if let Some(cached) = cached {
+            let revision = cached.revision().backend();
+            match inner.backend.delete_if(key.as_str(), revision).await {
+                Ok(()) | Err(BackendError::NotFound) => return Ok(()),
+                // Another create of the same state has another revision.
+                Err(BackendError::Precondition) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let current = match inner.backend.read(key.as_str()).await {
+            Ok(current) => current.revision,
+            Err(BackendError::NotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        match inner.backend.delete_if(key.as_str(), &current).await {
+            Ok(()) | Err(BackendError::NotFound | BackendError::Precondition) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Deletes the exact present observation and returns the installed absence.
     /// A missing object is successful convergence; a rejection invalidates the
     /// expected revision if still cached, while an in-doubt outcome makes all
@@ -1046,20 +1077,16 @@ impl<C: Codec> TypedCachedStore<C> {
         self.store.delete::<C>(expected).await
     }
 
-    /// Deletes the object of `expected` from the backend, and leaves its state in
-    /// the cache. The path must never name another state, so that the cached one
-    /// stays correct.
+    /// Deletes the object at `path`, if there is one, only from the backend. The
+    /// cache does not change, so it can still have the state. The path must
+    /// never name another state, so that the cached one stays correct.
     pub(crate) async fn delete_immutable(
         &self,
-        expected: &Observation<C::Value>,
+        path: impl Into<ObjectKey>,
     ) -> Result<(), StorageError> {
-        Self::check_path(&expected.key)?;
-        let Some(revision) = &expected.revision else {
-            return Err(StorageError::other("delete requires a present observation"));
-        };
-        let backend = &self.store.inner.backend;
-        let deleted = backend.delete_if(expected.key.as_str(), revision.backend());
-        Ok(deleted.await?)
+        let key = path.into();
+        Self::check_path(&key)?;
+        self.store.delete_immutable::<C>(&key).await
     }
 }
 

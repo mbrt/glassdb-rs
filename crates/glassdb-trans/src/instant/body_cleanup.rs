@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use glassdb_concurr::{map_all_bounded, rt};
 use glassdb_data::{DbPrefix, ObjectPath, TxId};
-use glassdb_storage::{InstantBodyStore, Requirement, Timeline};
+use glassdb_storage::InstantBodyStore;
 
 use super::MarkRules;
 use crate::error::TransError;
@@ -24,7 +24,6 @@ pub(crate) struct InstantBodyCleanup {
     db_prefix: DbPrefix,
     bodies: InstantBodyStore,
     marks: MarkRules,
-    timeline: Timeline,
     parallelism: NonZeroUsize,
     /// When the last pass over the bodies of all instants started.
     last_pass: Arc<Mutex<Option<rt::Instant>>>,
@@ -35,14 +34,12 @@ impl InstantBodyCleanup {
         db_prefix: DbPrefix,
         bodies: InstantBodyStore,
         marks: MarkRules,
-        timeline: Timeline,
         parallelism: NonZeroUsize,
     ) -> Self {
         Self {
             db_prefix,
             bodies,
             marks,
-            timeline,
             parallelism,
             last_pass: Arc::default(),
         }
@@ -102,9 +99,7 @@ impl InstantBodyCleanup {
             .collect::<Result<Vec<_>, _>>()?;
             let paths = ended.concat();
             deleted += paths.len();
-            // Barrier: fresh state (a body that this instance saw absent).
-            let fresh = Requirement::after(self.timeline.currentness_barrier());
-            map_all_bounded(paths, self.parallelism, |path| store.delete(path, fresh))
+            map_all_bounded(paths, self.parallelism, |path| store.delete(path))
                 .await
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?;
@@ -136,7 +131,6 @@ mod tests {
             prefix.clone(),
             bodies.clone(),
             fixture.marks.clone(),
-            fixture.timeline.clone(),
             NonZeroUsize::MIN,
         );
         let (own, other) = (TxId::from_bytes([1; 16]), TxId::from_bytes([2; 16]));

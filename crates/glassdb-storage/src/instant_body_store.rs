@@ -139,26 +139,12 @@ impl InstantBodyStore {
         })
     }
 
-    /// Deletes the instant body at `path`. A missing body is deleted already.
-    /// A body that a writer creates again after the read of `requirement`
-    /// stays for the next delete. The cache keeps the body, because a snapshot
-    /// can still use it (ADR-133).
-    pub async fn delete(
-        &self,
-        path: ObjectPath,
-        requirement: Requirement,
-    ) -> Result<(), StorageError> {
-        // Proof: the caller gives a fresh requirement. A writer that does not
-        // know that the copy ended can create the body again after a delete,
-        // so a cached revision can be gone.
-        let observed = self.bodies.read(path, requirement).await?;
-        if observed.exists() {
-            match self.bodies.delete_immutable(&observed).await {
-                Ok(()) | Err(StorageError::NotFound) | Err(StorageError::Precondition) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+    /// Deletes the instant body at `path`. A missing body is deleted already, and
+    /// one that a writer creates again during the call can stay for the next
+    /// delete. The cache does not change, because a snapshot can still use the
+    /// body (ADR-133).
+    pub async fn delete(&self, path: ObjectPath) -> Result<(), StorageError> {
+        self.bodies.delete_immutable(path).await
     }
 }
 
@@ -184,7 +170,7 @@ mod tests {
     use crate::timeline::Timeline;
 
     #[tokio::test]
-    async fn a_deleted_body_stays_only_in_the_cache() {
+    async fn a_delete_does_not_change_the_cache() {
         let backend = Arc::new(MemoryBackend::new());
         let store = || {
             let objects = CachedStore::new(backend.clone(), 1 << 20, Timeline::new(), None);
@@ -203,11 +189,18 @@ mod tests {
         });
         let (own, other) = (store(), store());
         own.create(path.clone(), body.clone()).await.unwrap();
-        own.delete(path.clone(), Requirement::ANY).await.unwrap();
+        // The second delete finds no body.
+        for _ in 0..2 {
+            own.delete(path.clone()).await.unwrap();
+            let cached = own.read(path.clone(), Requirement::ANY).await.unwrap();
+            assert_eq!(cached.as_deref(), Some(&body));
+        }
 
-        let cached = own.read(path.clone(), Requirement::ANY).await.unwrap();
-        assert_eq!(*cached.unwrap(), body);
-        let stored = other.read(path, Requirement::ANY).await.unwrap();
-        assert_eq!(stored, None);
+        // The new object has another revision than the cached state of `own`.
+        other.create(path.clone(), body).await.unwrap();
+        own.delete(path.clone()).await.unwrap();
+        let new = store();
+        new.delete(path.clone()).await.unwrap();
+        assert_eq!(new.read(path, Requirement::ANY).await.unwrap(), None);
     }
 }

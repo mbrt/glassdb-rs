@@ -103,8 +103,8 @@ and at clean shutdown, the persistent cache keeps a newer watermark for the
 same path and revision. It writes it only in the index slot, under the slot's
 integrity check, and the reopened timeline follows it too.
 
-While a snapshot uses a state, the decoded cache keeps the state as an earlier state after a
-replacement or an invalidation, and an evicted one goes to a persistent record
+While a snapshot uses a state of a leaf or a collection record, the decoded cache keeps it as
+an earlier state after a replacement or an invalidation, and an evicted one goes to a persistent record
 of its own. The state keeps its start and the watermark that it had. A state that
 comes back from that record is an earlier state, never the latest state of its path.
 
