@@ -115,7 +115,18 @@ impl SnapshotTaker {
         // starts after it.
         let started = self.timeline.currentness_barrier();
         self.finish(&ids.instant).await?;
-        let state = self.read(marked, ids).await?;
+        let state = match self.read(marked, ids).await {
+            Ok(state) => state,
+            // A peer that expired the copy identity can delete an instant body
+            // that a mark names, and the read of it fails.
+            Err(error) => {
+                let copy = self.tx_records.commit_status_at(&ids.copy, self.fresh());
+                return Err(match copy.await?.status() {
+                    Some(TxCommitStatus::Pending) => error,
+                    _ => TransError::Wounded,
+                });
+            }
+        };
         // Barrier: after the work (the reads).
         let ended = self.timeline.currentness_barrier();
         // A final status is final. So if the copy identity commits now, it was

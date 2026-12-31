@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use glassdb::backend::BackendError;
 use glassdb::backend::memory::MemoryBackend;
+use glassdb::backend::{BackendError, ListLimit};
 use glassdb::exec::block_on;
 use glassdb::middleware::{BackendOp, HookBackend};
 use glassdb::{
@@ -13,7 +13,7 @@ use glassdb::{
     StaleDatabaseView,
 };
 use glassdb_concurr::rt;
-use glassdb_data::{DbPrefix, ObjectPath};
+use glassdb_data::{DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecord, TxRecordStore};
 use glassdb_storage::{CachedStore, Requirement, Timeline};
 use glassdb_trans::LOCKED_READS_AFTER;
@@ -254,6 +254,21 @@ impl Fixture {
         }
     }
 
+    /// Returns the transaction of the record that the reader wrote last.
+    fn last_written_record(&self) -> TxId {
+        let path = self.reader_writes.lock().unwrap().last().unwrap().clone();
+        match ObjectPath::try_from(path.as_str()) {
+            Ok(ObjectPath::Transaction { id, .. }) => id,
+            _ => panic!("{path} is not a transaction record"),
+        }
+    }
+
+    /// Returns the transaction records, as another instance sees them.
+    fn peer_records(&self) -> TxRecordStore {
+        let objects = CachedStore::new(self.backend.clone(), 1 << 20, Timeline::new(), None);
+        TxRecordStore::new(objects, DbPrefix::try_from("example").unwrap())
+    }
+
     /// Returns the writes of the reader since the last call: the ones of
     /// transaction records, and the ones of leaves.
     fn take_writes(&self) -> (usize, usize) {
@@ -291,6 +306,13 @@ impl Fixture {
         let builder = Database::builder("example", hooked).inline_policy(InlinePolicy::none());
         (builder.open().await.unwrap(), park)
     }
+}
+
+/// Aborts the pending identity `id`, as a peer does after its lease expired.
+async fn abort_as_peer(records: &TxRecordStore, id: TxId) {
+    let pending = records.get_at(&id, Requirement::ANY).await.unwrap();
+    let aborted = TxRecord::new(id, TxCommitStatus::Aborted);
+    records.set_if(&aborted, &pending).await.unwrap();
 }
 
 /// Reads `other` of `x` in the execution on the snapshot of a contended call.
@@ -858,19 +880,36 @@ fn a_call_does_not_use_a_snapshot_whose_copy_identity_ended() {
         f.before_commit.arm();
         f.after_commit.release();
         f.before_commit.arrived().await;
-        let copy = f.reader_writes.lock().unwrap().last().unwrap().clone();
-        let Ok(ObjectPath::Transaction { id, .. }) = ObjectPath::try_from(copy.as_str()) else {
-            panic!("{copy} is not a transaction record");
-        };
-        let timeline = Timeline::new();
-        let objects = CachedStore::new(f.backend.clone(), 1 << 20, timeline, None);
-        let records = TxRecordStore::new(objects, DbPrefix::try_from("example").unwrap());
-        let pending = records.get_at(&id, Requirement::ANY).await.unwrap();
-        let aborted = TxRecord::new(id, TxCommitStatus::Aborted);
-        records.set_if(&aborted, &pending).await.unwrap();
+        let copy = f.last_written_record();
+        abort_as_peer(&f.peer_records(), copy).await;
 
         f.write_both().await;
         f.before_commit.release();
+        assert_eq!(read.await.unwrap(), b"4");
+    });
+}
+
+/// After a peer ended the copy identity, it can delete the instant bodies while
+/// the snapshot still reads them. The call then takes another snapshot.
+#[test]
+fn a_call_takes_a_new_snapshot_if_a_peer_deleted_its_instant_bodies() {
+    block_on(async {
+        let f = Arc::new(Fixture::new().await);
+        let read = park_at_instant(&f, &f.reader.stale(BOUND), &f.after_commit).await;
+        f.write_both().await;
+        let records = f.peer_records();
+        let instant = f.last_written_record();
+        let instant = records.get_at(&instant, Requirement::ANY).await.unwrap();
+        abort_as_peer(&records, instant.value().unwrap().copy_identity.unwrap()).await;
+        let limit = ListLimit::new(100).unwrap();
+        let bodies = f.backend.list("example/_v/", None, limit).await.unwrap();
+        assert_eq!(bodies.objects.len(), 2);
+        for body in &bodies.objects {
+            let revision = f.backend.read(body).await.unwrap().revision;
+            f.backend.delete_if(body, &revision).await.unwrap();
+        }
+
+        f.after_commit.release();
         assert_eq!(read.await.unwrap(), b"4");
     });
 }
