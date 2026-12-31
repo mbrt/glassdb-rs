@@ -6,10 +6,11 @@ use std::time::Duration;
 use glassdb_backend as backend;
 use glassdb_concurr::rt;
 
-use super::entry::{CacheOnlyState, EvictedState, EvictionSink};
+use super::entry::{EvictedState, EvictionSink};
+use super::kept::KeptRevisions;
 use super::latest::{LatestStates, PresentSeed};
 use super::path_lane::{PathCoordinator, PathState};
-use super::{Codec, Evidence, ObjectKey, Revision};
+use super::{Codec, Evidence, ObjectKey, Observation, Revision};
 use crate::cache_stats::CacheMetrics;
 use crate::disk_cache::{
     EncodedBody, PathChangeOwner, PathChanges, PendingChange, PersistedEvidence, PersistentCache,
@@ -30,11 +31,20 @@ pub(super) struct PersistentBridge {
     /// The path lane of the cached store, for the changes that eviction and
     /// shutdown queue.
     coordinator: PathCoordinator,
+    kept: KeptRevisions,
 }
 
 impl PersistentBridge {
-    pub(super) fn new(cache: Option<PersistentCache>, coordinator: PathCoordinator) -> Self {
-        Self { cache, coordinator }
+    pub(super) fn new(
+        cache: Option<PersistentCache>,
+        coordinator: PathCoordinator,
+        kept: KeptRevisions,
+    ) -> Self {
+        Self {
+            cache,
+            coordinator,
+            kept,
+        }
     }
 
     pub(super) fn metrics(&self) -> Option<Arc<CacheMetrics>> {
@@ -58,15 +68,6 @@ impl PersistentBridge {
             return;
         };
         cache.record_present_hit(path, PathOwner::shared(state));
-    }
-
-    /// Records a hit of a state that only the cache has, so that its persistent
-    /// copy stays while reads use the state.
-    pub(super) fn record_cache_only_hit(&self, key: &ObjectKey) {
-        if self.is_configured() {
-            let path = key.encoded();
-            self.record_present_hit(path, &self.coordinator.state(path));
-        }
     }
 
     /// Queues the newer watermarks of the present states that L1 still has,
@@ -115,30 +116,58 @@ impl PersistentBridge {
         if owner.path_changes().is_pending() {
             return None;
         }
-        let encoded = Self::look_up(cache, key).await?;
+        let encoded = look_up(cache, key.encoded().clone()).await?;
         self.decode_candidate::<C>(latest, key, cache, owner, encoded)
     }
 
-    /// Reads the state of `key` that only the cache has, if the persistent tier
-    /// has it.
-    pub(super) async fn load_cache_only<C: Codec>(&self, key: &ObjectKey) -> Option<C::Value> {
-        let cache = self.cache.as_ref()?;
-        let encoded = Self::look_up(cache, key).await?;
-        self.record_cache_only_hit(key);
-        match C::decode(key.object_path(), &encoded.body) {
-            Ok(decoded) => Some(decoded),
-            Err(error) => {
-                tracing::warn!(path = %key.as_str(), %error, "undecodable persistent-cache body");
-                None
-            }
+    /// Queues an evicted state that a snapshot uses as a record of its own,
+    /// unless L2 got one. A newer state of the path does not replace this
+    /// record.
+    fn store_kept(&self, cache: &PersistentCache, state: &EvictedState<'_>) {
+        let (key, revision, evidence) = (state.key(), state.revision(), state.evidence());
+        if self.kept.has_record(key, revision) != Some(false) {
+            return;
+        }
+        let Some(body) = state.body() else {
+            return;
+        };
+        let path = kept_path(key, revision);
+        let owner = PathOwner::shared(&self.coordinator.state(&path));
+        let encoded = EncodedBody {
+            revision: revision.serialize().as_bytes().to_vec(),
+            body,
+            evidence: evidence.to_persisted(evidence.get()),
+        };
+        if cache.store(path, owner, encoded) {
+            self.kept.set_has_record(key, revision, true);
         }
     }
 
-    async fn look_up(cache: &PersistentCache, key: &ObjectKey) -> Option<EncodedBody> {
-        match rt::timeout(LOOKUP_TIMEOUT, cache.lookup(key.encoded().clone())).await {
-            Ok(encoded) => encoded,
-            Err(_) => {
-                cache.note_slow_lookup();
+    /// Returns the state of `key` with `revision`, if L2 has a record of its own
+    /// for it.
+    pub(super) async fn load_kept<C: Codec>(
+        &self,
+        key: &ObjectKey,
+        revision: &Revision,
+    ) -> Option<Observation<C::Value>> {
+        let cache = self.cache.as_ref()?;
+        let path = kept_path(key, revision);
+        let Some(encoded) = look_up(cache, path.clone()).await else {
+            // L2 can evict it, and the state can come back from the backend.
+            self.kept.set_has_record(key, revision, false);
+            return None;
+        };
+        // The record stays while reads use it.
+        self.record_present_hit(&path, &self.coordinator.state(&path));
+        match C::decode(key.object_path(), &encoded.body) {
+            Ok(value) => Some(Observation {
+                key: key.clone(),
+                value: Some(Arc::new(value)),
+                revision: Some(revision.clone()),
+                evidence: Evidence::from_persisted(encoded.evidence),
+            }),
+            Err(error) => {
+                tracing::warn!(%path, %error, "undecodable persistent-cache body");
                 None
             }
         }
@@ -191,7 +220,8 @@ impl PersistentBridge {
 }
 
 /// A state that leaves L1 keeps its newest watermark in L2 (ADR-097), and a
-/// state that L2 has no copy of goes there when reads use its path.
+/// state that L2 has no copy of goes there when reads use its path. A state
+/// that a snapshot uses also gets a record of its own (ADR-133).
 impl EvictionSink for PersistentBridge {
     /// Queues the watermark of an evicted state for its persistent copy, when
     /// the watermark is newer than the one that the copy has. The persistent
@@ -201,6 +231,7 @@ impl EvictionSink for PersistentBridge {
         let Some(cache) = &self.cache else {
             return;
         };
+        self.store_kept(cache, state);
         let (revision, evidence) = (state.revision(), state.evidence());
         let path = state.key().encoded().clone();
         if !evidence.is_persisted() {
@@ -236,27 +267,26 @@ impl EvictionSink for PersistentBridge {
         }
     }
 
-    /// Queues an evicted state that only the cache has, unless the persistent
-    /// cache has a copy. It needs no earlier hit, because no backend read can
-    /// supply the state again (ADR-133).
-    fn evicted_cache_only(&self, key: &ObjectKey, state: &CacheOnlyState) {
-        let Some(cache) = &self.cache else {
-            return;
-        };
-        if state.is_persisted {
-            return;
+    fn evicted_earlier(&self, state: &EvictedState<'_>) {
+        if let Some(cache) = &self.cache {
+            self.store_kept(cache, state);
         }
-        let Some(body) = (state.encode)(key.object_path(), &state.value) else {
-            return;
-        };
-        let path = key.encoded().clone();
-        let owner = PathOwner::shared(&self.coordinator.state(&path));
-        let encoded = EncodedBody {
-            revision: Vec::new(),
-            body,
-            evidence: PersistedEvidence::none(),
-        };
-        cache.store(path, owner, encoded);
+    }
+}
+
+/// Returns the name of the persistent record of one state of `key`. The record of
+/// the path itself holds the latest state.
+fn kept_path(key: &ObjectKey, revision: &Revision) -> Arc<str> {
+    Arc::from(format!("{}@{}", key.as_str(), revision.serialize()))
+}
+
+async fn look_up(cache: &PersistentCache, path: Arc<str>) -> Option<EncodedBody> {
+    match rt::timeout(LOOKUP_TIMEOUT, cache.lookup(path)).await {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            cache.note_slow_lookup();
+            None
+        }
     }
 }
 

@@ -11,8 +11,8 @@ use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
     BackupObjects, BackupRegistryStore, CacheStats, CachedStore, CollectionStore, InlinePolicy,
     InstantBodyStore, NodeReads, NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig,
-    PersistentCacheMedia, Requirement, SnapshotObjectStore, StorageError, StructuralIntentStore,
-    Timeline, TreeRouter, ViewRead, YieldRequestStore,
+    PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter,
+    ViewRead, YieldRequestStore,
 };
 
 use crate::access::AccessSet;
@@ -729,7 +729,7 @@ impl DormantEngine {
         let instant_reader = InstantReader::new(
             records.clone(),
             nodes.clone(),
-            instant_bodies,
+            instant_bodies.clone(),
             timeline.clone(),
         );
         let snapshots = Snapshots::new(
@@ -741,7 +741,7 @@ impl DormantEngine {
                 marker: marker.clone(),
                 rules: marks.clone(),
                 reader: instant_reader.clone(),
-                objects: SnapshotObjectStore::new(objects.clone()),
+                bodies: instant_bodies,
                 cleanup: body_cleanup.clone(),
                 monitor: monitor.clone(),
                 timeline: timeline.clone(),

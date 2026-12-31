@@ -75,8 +75,15 @@ mod tests {
     use std::time::Duration;
 
     use glassdb_concurr::rt;
-    use glassdb_storage::{Timeline, ViewFloors};
+    use std::collections::{BTreeMap, BTreeSet};
 
+    use glassdb_backend::memory::MemoryBackend;
+    use glassdb_data::DbPrefix;
+    use glassdb_storage::transaction::TxRecordStore;
+    use glassdb_storage::{CachedStore, Timeline, ViewFloors};
+
+    use super::super::state::SnapshotState;
+    use super::super::writers::CommittedWriters;
     use super::*;
 
     struct Fixture {
@@ -93,8 +100,16 @@ mod tests {
         }
 
         fn snapshot(&self) -> Snapshot {
+            let cache = CachedStore::new(
+                Arc::new(MemoryBackend::new()),
+                0,
+                self.timeline.clone(),
+                None,
+            );
+            let records = TxRecordStore::new(cache, DbPrefix::try_from("db").unwrap());
+            let writers = CommittedWriters::new(BTreeSet::new(), records, self.timeline.clone());
             Snapshot {
-                state: Arc::default(),
+                state: Arc::new(SnapshotState::new(BTreeMap::new(), writers)),
                 started: self.timeline.currentness_barrier(),
                 ended: self.timeline.currentness_barrier(),
                 begun: rt::Instant::now(),

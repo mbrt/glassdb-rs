@@ -464,15 +464,15 @@ skip each index bucket that can hold a superseded pointer, until a write clears
 it. L1 still owns decoded values and the live shared evidence.
 L2 adds no coordination and no freshness guarantee of its own.
 
-## Cache-only states have no evidence
+## A snapshot names its states by revision
 
-The objects of a snapshot are states that no backend object holds
-([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). Such a state never
-changes, so it has no revision and no currentness point, and only its copy in L2 uses
-a path lane. The
-snapshot has the evidence for all its objects: its two points, and its copy
-identity. A cache-only state is not a latest state of a path, so no requirement can
-accept it. If both L1 and L2 lost it, it is gone, and no backend read replaces it.
+A snapshot of a stale view uses the exact states that its objects had at the instant
+([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). `KeptState::load` gives
+such a state from the latest state, an earlier state, a persistent record, or the
+backend, and accepts it only if its revision is the same. A revision names one state, so
+the load needs no currentness evidence and uses `Requirement::ANY`. The evidence that a
+snapshot is recent enough is its own: its two points, and its copy identity. A kept state is
+not a latest state after its replacement, so an ordinary read cannot get it.
 
 ## Limits of the guarantee
 

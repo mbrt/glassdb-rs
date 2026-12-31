@@ -440,14 +440,20 @@ impl LatestStates {
     }
 
     pub(super) fn invalidate_expected(&self, path: &ObjectKey, expected: &Expected) {
-        self.cache.update_latest(path, |old| match old {
-            Some(state) if expected.matches(&state) => (None, ()),
-            other => (other, ()),
-        });
+        self.remove_if(path, |state| expected.matches(state));
     }
 
     pub(super) fn invalidate(&self, path: &ObjectKey) {
-        self.cache.delete_latest(path.object_path());
+        self.remove_if(path, |_| true);
+    }
+
+    fn remove_if(&self, path: &ObjectKey, is_removed: impl FnOnce(&LatestState) -> bool) {
+        self.cache.update_both(path, |old, earlier| match old {
+            Some(state) if is_removed(&state) => {
+                (None, self.earlier.after_remove(path, state, earlier), ())
+            }
+            other => (other, None, ()),
+        });
     }
 
     /// Installs a present state that a backend operation of this open
@@ -469,8 +475,8 @@ impl LatestStates {
     /// Installs a present state, merging evidence when the latest state has
     /// the same revision. A different revision replaces the latest state, and
     /// the new state carries the starts of the parts that it shares with the
-    /// replaced state (ADR-115). When a stale view read the path, the
-    /// replaced state goes to the earlier states of the path in the same
+    /// replaced state (ADR-115). When a stale view read the path, or a snapshot
+    /// uses the replaced state, that state goes to the earlier states of the path in the same
     /// cache update (ADR-103).
     fn install_present<C: Codec>(
         &self,
@@ -480,7 +486,7 @@ impl LatestStates {
         revision: Revision,
         incoming: Evidence,
     ) -> Evidence {
-        self.cache.update_both(path, |old, kept| match old {
+        self.cache.update_both(path, |old, earlier| match old {
             Some(LatestState::Present {
                 value: old_value,
                 size: old_size,
@@ -497,7 +503,7 @@ impl LatestStates {
                     evidence,
                     encode,
                 };
-                (state, None, installed)
+                (Some(state), None, installed)
             }
             old => {
                 if let Some(LatestState::Present {
@@ -512,9 +518,8 @@ impl LatestStates {
                 {
                     incoming.carry_parts(old_evidence, &C::Parts::same_parts(old_value, new_value));
                 }
-                let earlier = old
-                    .zip(kept)
-                    .map(|(replaced, kept)| self.earlier.after_replace(replaced, &kept));
+                let earlier =
+                    old.and_then(|replaced| self.earlier.after_replace(path, replaced, earlier));
                 let installed = incoming.clone();
                 let state = LatestState::Present {
                     value,
@@ -523,7 +528,7 @@ impl LatestStates {
                     evidence: incoming,
                     encode: encoder::<C>(),
                 };
-                (state, earlier, installed)
+                (Some(state), earlier, installed)
             }
         })
     }
@@ -531,15 +536,18 @@ impl LatestStates {
     /// Installs confirmed absence, merging evidence with an existing absence.
     fn install_absent(&self, path: &ObjectKey, current_after: SequencePoint) -> Evidence {
         let incoming = Evidence::new(current_after);
-        let installed = self.cache.update_latest(path, |old| match old {
+        let installed = self.cache.update_both(path, |old, earlier| match old {
             Some(LatestState::Absent { evidence }) => {
                 evidence.advance(current_after);
                 let installed = evidence.clone();
-                (Some(LatestState::Absent { evidence }), installed)
+                (Some(LatestState::Absent { evidence }), None, installed)
             }
-            _ => {
+            old => {
                 let installed = incoming.clone();
-                (Some(LatestState::Absent { evidence: incoming }), installed)
+                let earlier =
+                    old.and_then(|removed| self.earlier.after_remove(path, removed, earlier));
+                let absent = LatestState::Absent { evidence: incoming };
+                (Some(absent), earlier, installed)
             }
         });
         installed.observed_by_completion(self.timeline.now());

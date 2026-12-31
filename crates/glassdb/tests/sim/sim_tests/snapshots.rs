@@ -943,8 +943,8 @@ async fn view_read(view: &StaleDatabaseView, c: &Collection, key: &[u8]) -> Opti
         .unwrap()
 }
 
-/// The cache cannot hold the objects of a snapshot, so no execution on one has a
-/// result, and the call goes on with read locks.
+/// The cache holds nothing and the leaves change after each instant, so no
+/// execution on a snapshot has a result, and the call goes on with read locks.
 #[test]
 fn three_snapshots_that_the_cache_cannot_hold_lead_to_read_locks() {
     block_on(async {
@@ -952,13 +952,29 @@ fn three_snapshots_that_the_cache_cannot_hold_lead_to_read_locks() {
         let view = &f.reader.stale(BOUND);
         let runs = &AtomicUsize::new(0);
         f.take_writes();
-        let read = view.read_tx(|tx| async move { f.read_both(&tx, runs).await });
-        assert_eq!(read.await.unwrap(), (b"3".to_vec(), b"3".to_vec()));
+        let read = view.read_tx(|tx| async move {
+            let run = runs.load(Ordering::SeqCst);
+            if (LOCKED_READS_AFTER..LOCKED_READS_AFTER + 3).contains(&run) {
+                f.write_both().await;
+            }
+            f.read_both(&tx, runs).await
+        });
+        assert_eq!(read.await.unwrap(), (b"6".to_vec(), b"6".to_vec()));
         assert_eq!(runs.load(Ordering::SeqCst), LOCKED_READS_AFTER + 4);
         assert!(f.take_writes().0 >= 12, "each snapshot writes 4 records");
         // No call used a snapshot, so the instance renews none.
         rt::sleep(BOUND * 10).await;
         assert_eq!(f.take_writes().0, 0);
+    });
+}
+
+/// The backend still has the state of an object that did not change, so the
+/// snapshot is good also with a cache that holds nothing.
+#[test]
+fn a_snapshot_of_unchanged_objects_needs_no_room_in_the_cache() {
+    block_on(async {
+        let f = &Fixture::with_reader_cache(64).await;
+        assert_eq!(f.contended_read(&f.reader.stale(BOUND)).await, b"3");
     });
 }
 
@@ -1013,6 +1029,40 @@ fn a_snapshot_without_the_record_of_a_value_is_not_used() {
         assert!(f.take_writes().0 >= 8, "the call takes another snapshot");
         let view = &f.reader.stale(BOUND);
         assert_eq!(view_read(view, &f.x, b"other").await.unwrap(), b"new");
+    });
+}
+
+/// GC can also delete the record after the snapshot, when a newer value replaced
+/// the one that it holds. A call that needs it takes another snapshot.
+#[test]
+fn a_call_that_finds_no_record_of_a_value_takes_a_new_snapshot() {
+    block_on(async {
+        // The cache holds no record.
+        let f = &Fixture::with_reader_cache(64).await;
+        // The value is only in the record.
+        let (external, _) = f.parked_writer(false).await;
+        let x = &open_top(&external, b"x").await;
+        x.write(b"other", b"new").await.unwrap();
+
+        let view = &f.reader.stale(BOUND);
+        let runs = &AtomicUsize::new(0);
+        let read = view.read_tx(|tx| async move {
+            let pair = f.read_both(&tx, runs).await?;
+            if runs.load(Ordering::SeqCst) <= LOCKED_READS_AFTER {
+                return Ok((pair, None));
+            }
+            if runs.load(Ordering::SeqCst) == LOCKED_READS_AFTER + 1 {
+                x.write(b"other", b"newer").await?;
+                // A cached read, and then a fresh one.
+                f.missing_records.store(2, Ordering::SeqCst);
+            }
+            Ok((pair, tx.read(&f.x, b"other").await?))
+        });
+        let (pair, other) = read.await.unwrap();
+        assert_eq!(pair, (b"3".to_vec(), b"3".to_vec()));
+        assert_eq!(other.unwrap(), b"newer");
+        assert_eq!(f.missing_records.load(Ordering::SeqCst), 0);
+        assert_eq!(runs.load(Ordering::SeqCst), LOCKED_READS_AFTER + 2);
     });
 }
 

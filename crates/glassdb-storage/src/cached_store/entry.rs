@@ -1,5 +1,5 @@
-//! The entries of the shared decoded cache: the latest state of a path, its
-//! earlier states (ADR-103), and the states that only the cache has (ADR-133).
+//! The entries of the shared decoded cache: the latest state of a path, and
+//! its earlier states (ADR-103).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -21,16 +21,15 @@ pub(super) fn encoder<C: Codec>() -> Encoder {
     |path, value| C::encode(path, value.downcast_ref::<C::Value>()?).ok()
 }
 
-/// Receives the states that the decoded cache evicts for capacity.
+/// Receives each present state that the decoded cache evicts for capacity,
+/// so that the persistent cache can keep its newest watermark (ADR-097), or
+/// the state itself when it has no copy of it (ADR-116).
 pub(super) trait EvictionSink: Send + Sync {
-    /// Receives a latest present state, so that the persistent cache can keep
-    /// its newest watermark (ADR-097), or the state itself when it has no copy
-    /// of it (ADR-116).
     fn evicted(&self, state: &EvictedState<'_>);
 
-    /// Receives a state that only the cache has, so that the persistent cache
-    /// can keep it (ADR-133).
-    fn evicted_cache_only(&self, key: &ObjectKey, state: &CacheOnlyState);
+    /// Receives an earlier state, so that the persistent cache can keep it for
+    /// a snapshot (ADR-133).
+    fn evicted_earlier(&self, state: &EvictedState<'_>);
 }
 
 /// A latest present state that the decoded cache evicted for capacity.
@@ -86,6 +85,7 @@ pub(super) struct EarlierState {
     pub(super) size: usize,
     pub(super) revision: Revision,
     pub(super) evidence: Evidence,
+    pub(super) encode: Encoder,
 }
 
 /// The earlier states of one path, newest first. A cache read clones the
@@ -93,46 +93,28 @@ pub(super) struct EarlierState {
 #[derive(Clone)]
 pub(super) struct PathEarlierStates(pub(super) Arc<[EarlierState]>);
 
-/// A state that no backend object holds. It never changes, so it has no
-/// revision and no evidence (ADR-133).
-#[derive(Clone)]
-pub(super) struct CacheOnlyState {
-    pub(super) value: ErasedValue,
-    pub(super) size: usize,
-    pub(super) encode: Encoder,
-    /// Whether the state came from the persistent cache.
-    pub(super) is_persisted: bool,
-}
-
-/// One entry of the decoded cache. Each [`Slot`] holds the entries of the
-/// variant with its name. Only [`DecodedCache`] builds and reads entries, so
+/// One entry of the decoded cache. A [`Slot::Latest`] entry holds a
+/// [`CacheEntry::Latest`], and a [`Slot::Earlier`] entry holds a
+/// [`CacheEntry::Earlier`]. Only [`DecodedCache`] builds and reads entries, so
 /// that each slot holds its own kind.
 #[derive(Clone)]
 enum CacheEntry {
     Latest(LatestState),
     Earlier(PathEarlierStates),
-    CacheOnly(CacheOnlyState),
 }
 
 impl CacheEntry {
     fn into_latest(self) -> Option<LatestState> {
         match self {
             CacheEntry::Latest(state) => Some(state),
-            CacheEntry::Earlier(_) | CacheEntry::CacheOnly(_) => None,
+            CacheEntry::Earlier(_) => None,
         }
     }
 
     fn into_earlier(self) -> Option<PathEarlierStates> {
         match self {
             CacheEntry::Earlier(states) => Some(states),
-            CacheEntry::Latest(_) | CacheEntry::CacheOnly(_) => None,
-        }
-    }
-
-    fn into_cache_only(self) -> Option<CacheOnlyState> {
-        match self {
-            CacheEntry::CacheOnly(state) => Some(state),
-            CacheEntry::Latest(_) | CacheEntry::Earlier(_) => None,
+            CacheEntry::Latest(_) => None,
         }
     }
 }
@@ -165,7 +147,6 @@ impl Weighable for CacheEntry {
                         })
                         .sum::<usize>()
             }
-            CacheEntry::CacheOnly(state) => state.size + OVERHEAD,
         }
     }
 }
@@ -176,8 +157,7 @@ fn part_bytes(evidence: &Evidence) -> usize {
 }
 
 /// The shared decoded cache: the latest state and the earlier states of each
-/// path, and the states that only the cache has, in one budget and one eviction
-/// order (ADR-103, ADR-133).
+/// path, in one budget and one eviction order (ADR-103).
 ///
 /// A lookup takes the path of an object, so that a hit formats no backend
 /// name. A change takes its key, which the cache keeps.
@@ -186,8 +166,7 @@ pub(super) struct DecodedCache(Arc<Cache<ObjectKey, CacheEntry>>);
 
 impl DecodedCache {
     /// Creates the decoded cache. When `sink` is set, the cache passes to it
-    /// each latest present state, and each state that only the cache has, that it
-    /// evicts for capacity.
+    /// each present state that it evicts for capacity.
     pub(super) fn new(max_size: usize, sink: Option<Arc<dyn EvictionSink>>) -> Self {
         let cache = match sink {
             Some(sink) => {
@@ -206,8 +185,17 @@ impl DecodedCache {
                             evidence: &evidence,
                             encode,
                         }),
-                        CacheEntry::CacheOnly(state) => sink.evicted_cache_only(key, &state),
-                        CacheEntry::Latest(LatestState::Absent { .. }) | CacheEntry::Earlier(_) => {
+                        CacheEntry::Latest(LatestState::Absent { .. }) => {}
+                        CacheEntry::Earlier(states) => {
+                            for state in states.0.iter() {
+                                sink.evicted_earlier(&EvictedState {
+                                    key,
+                                    value: &state.value,
+                                    revision: &state.revision,
+                                    evidence: &state.evidence,
+                                    encode: state.encode,
+                                });
+                            }
                         }
                     });
                 Cache::with_eviction(max_size, hook)
@@ -231,19 +219,6 @@ impl DecodedCache {
             .and_then(CacheEntry::into_earlier)
     }
 
-    /// Updates the latest state of `path` while holding the lock, and returns
-    /// an auxiliary result. `None` removes the state.
-    pub(super) fn update_latest<R>(
-        &self,
-        path: &ObjectKey,
-        f: impl FnOnce(Option<LatestState>) -> (Option<LatestState>, R),
-    ) -> R {
-        self.0.update_with_result(Slot::Latest, path, |old| {
-            let (state, result) = f(old.and_then(CacheEntry::into_latest));
-            (state.map(CacheEntry::Latest), result)
-        })
-    }
-
     /// Updates the earlier states of `path` while holding the lock. `None`
     /// removes them.
     pub(super) fn update_earlier(
@@ -265,7 +240,7 @@ impl DecodedCache {
         f: impl FnOnce(
             Option<LatestState>,
             Option<PathEarlierStates>,
-        ) -> (LatestState, Option<PathEarlierStates>, R),
+        ) -> (Option<LatestState>, Option<PathEarlierStates>, R),
     ) -> R {
         self.0.update_both(path, |latest, earlier| {
             let (latest, earlier, result) = f(
@@ -273,40 +248,11 @@ impl DecodedCache {
                 earlier.and_then(CacheEntry::into_earlier),
             );
             (
-                Some(CacheEntry::Latest(latest)),
+                latest.map(CacheEntry::Latest),
                 earlier.map(CacheEntry::Earlier),
                 result,
             )
         })
-    }
-
-    /// Removes the latest state of `path`.
-    pub(super) fn delete_latest(&self, path: &ObjectPath) {
-        self.0.delete(Slot::Latest, path);
-    }
-
-    /// Removes the earlier states of `path`.
-    pub(super) fn delete_earlier(&self, path: &ObjectPath) {
-        self.0.delete(Slot::Earlier, path);
-    }
-
-    /// Returns the state of `path` that only the cache has, and marks it as used.
-    pub(super) fn cache_only(&self, path: &ObjectPath) -> Option<CacheOnlyState> {
-        self.0
-            .get(Slot::CacheOnly, path)
-            .and_then(CacheEntry::into_cache_only)
-    }
-
-    /// Sets the state of `path` that only the cache has.
-    pub(super) fn set_cache_only(&self, path: &ObjectKey, state: CacheOnlyState) {
-        self.0.update(Slot::CacheOnly, path, |_| {
-            Some(CacheEntry::CacheOnly(state))
-        });
-    }
-
-    /// Removes the state of `path` that only the cache has.
-    pub(super) fn delete_cache_only(&self, path: &ObjectPath) {
-        self.0.delete(Slot::CacheOnly, path);
     }
 
     /// Returns a copy of the latest state of every path. Each shard is copied

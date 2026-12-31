@@ -47,7 +47,7 @@ pub use backup_registry::{BackupRegistry, BackupRegistryStore};
 pub use cache_stats::CacheStats;
 pub use cached_store::{
     CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutSearch, CutTarget, Decision,
-    Fenced, Observation, ObservationCheck, Revision,
+    Fenced, KeptState, Observation, ObservationCheck, Revision,
 };
 pub use collection_store::{CollectionRecord, CollectionStore};
 pub use disk_cache::{
@@ -55,9 +55,7 @@ pub use disk_cache::{
 };
 pub use error::StorageError;
 pub use inline::InlinePolicy;
-pub use instant_body_store::{
-    InstantBody, InstantBodyPage, InstantBodyStore, SnapshotObject, SnapshotObjectStore,
-};
+pub use instant_body_store::{InstantBody, InstantBodyPage, InstantBodyStore};
 pub use instant_mark::{
     InstantDirectory, InstantLeaf, InstantMark, InstantMarks, MarkIds, MarkKind,
 };

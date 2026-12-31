@@ -13,7 +13,7 @@ use glassdb_backend as backend;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, CutSearch, Decision, Fenced, Observation,
+    CachedStore, CasResult, CasRetries, Codec, CutSearch, Decision, Fenced, KeptState, Observation,
     ObservationCheck, Requirement, Sequenced,
 };
 use crate::error::StorageError;
@@ -343,6 +343,12 @@ impl NodeStore {
     /// I/O. A node that the cache knows as absent has none.
     pub fn cached_node(&self, path: ObjectPath) -> Result<Option<Observation<Node>>, StorageError> {
         Ok(self.nodes.peek(path)?.filter(Observation::exists))
+    }
+
+    /// Keeps the state of `observed` for a snapshot (ADR-133). Returns `None`
+    /// for an absence.
+    pub fn keep(&self, observed: &Observation<Node>) -> Option<KeptState<Node>> {
+        self.nodes.keep(observed)
     }
 
     /// Returns the reads of this store, which never write.

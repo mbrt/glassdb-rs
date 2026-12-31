@@ -1,29 +1,28 @@
 //! How an instance takes a snapshot: it marks the objects, settles the writers
 //! that the marks find, commits the instant, and reads the objects at the
-//! instant into the cache (ADR-133).
+//! instant (ADR-133).
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt;
 use glassdb_concurr::{Background, RetrySchedule, join_all_bounded, map_all_bounded, probe, rt};
-use glassdb_data::{CollectionAddress, InstantObject, ObjectPath, TxId};
-use glassdb_storage::transaction::{TxCollectionOp, TxCommitStatus, TxRecord, TxRecordStore};
+use glassdb_data::{CollectionAddress, ObjectPath, TxId};
+use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
 use glassdb_storage::{
-    CasRetries, CollectionStore, Converged, CurrentState, Decision, Fenced, InstantBody,
-    InstantDirectory, InstantLeaf, InstantMark, LeafBody, LeafEntry, LockType, MarkIds, MarkKind,
-    NodeStore, Requirement, SharedExclusiveLock, SnapshotObjectStore, StorageError, Timeline,
-    TreeRouter,
+    CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, InstantBodyStore,
+    InstantMark, KeptState, LockType, MarkIds, MarkKind, NodeStore, Observation, Requirement,
+    StorageError, Timeline, TreeRouter,
 };
 use tokio::sync::oneshot;
 
 use super::Snapshot;
 use super::objects::{LeafRange, SnapshotObjects};
-use super::state::{CachedLeaf, CachedObject, InstantCollection, SnapshotState, has_writer};
+use super::state::{InstantCollection, KeptObject, SnapshotLeaf, SnapshotObject, SnapshotState};
+use super::writers::CommittedWriters;
 use crate::error::TransError;
-use crate::instant::{InstantBodyCleanup, InstantReader, MarkRules, node_object};
+use crate::instant::{InstantBodyCleanup, InstantReader, InstantState, MarkRules};
 use crate::leaf_marker::{LeafMarker, Marking, key_writers};
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 
@@ -37,8 +36,7 @@ pub(crate) struct SnapshotTaker {
     pub(crate) marker: LeafMarker,
     pub(crate) rules: MarkRules,
     pub(crate) reader: InstantReader,
-    /// Where the snapshots put their objects.
-    pub(crate) objects: SnapshotObjectStore,
+    pub(crate) bodies: InstantBodyStore,
     pub(crate) cleanup: InstantBodyCleanup,
     pub(crate) monitor: Monitor,
     pub(crate) timeline: Timeline,
@@ -47,15 +45,11 @@ pub(crate) struct SnapshotTaker {
     pub(crate) parallelism: NonZeroUsize,
 }
 
-/// The writers that the marks of a snapshot found, and that committed. They
-/// committed before the instant. Each other holder at the instant is after it,
-/// or aborted.
-type Committed = BTreeSet<TxId>;
-
 /// What the marks of a snapshot found.
 #[derive(Default)]
 struct Marked {
-    committed: Committed,
+    /// The writers that committed.
+    committed: BTreeSet<TxId>,
     /// The collections of the marked records, and whether each one exists at
     /// the instant.
     collections: BTreeMap<CollectionAddress, bool>,
@@ -80,8 +74,8 @@ enum RecordMark {
     NoRoom,
 }
 
-/// The leaves that a snapshot read, by collection and low key.
-type CachedLeaves = BTreeMap<CollectionAddress, BTreeMap<Vec<u8>, CachedLeaf>>;
+/// The leaves of a snapshot, by collection and low key.
+type Leaves = BTreeMap<CollectionAddress, BTreeMap<Vec<u8>, SnapshotLeaf>>;
 
 impl SnapshotTaker {
     /// Takes a snapshot of `objects` with the wound-wait priority of
@@ -121,7 +115,7 @@ impl SnapshotTaker {
         // starts after it.
         let started = self.timeline.currentness_barrier();
         self.finish(&ids.instant).await?;
-        let state = self.read(&marked, ids).await?;
+        let state = self.read(marked, ids).await?;
         // Barrier: after the work (the reads).
         let ended = self.timeline.currentness_barrier();
         // A final status is final. So if the copy identity commits now, it was
@@ -148,37 +142,66 @@ impl SnapshotTaker {
         // Barrier: fresh state (a commit after the last snapshot).
         let barrier = self.timeline.currentness_barrier();
         let fresh = Requirement::after(barrier);
+        let state = &snapshot.state;
         // Without the boxes, the compiler cannot prove that the futures are
         // `Send`.
-        let leaves = snapshot.state.leaves().map(|(_, low, leaf)| {
+        let leaves = state.leaves().map(|leaf| {
             async move {
                 let reads = self.nodes.reads();
-                let after = reads.load_node_at_state(&leaf.path, fresh).await?;
-                Ok::<_, StorageError>(match after.value() {
-                    Some(after) => leaf.is_same(low, after).await,
-                    None => false,
+                let after = reads.load_node_at_state(&leaf.2.path, fresh).await?;
+                Ok::<_, StorageError>(match state.is_same_leaf(leaf, &after).await? {
+                    true => self.nodes.keep(&after),
+                    false => None,
                 })
             }
             .boxed()
         });
-        let records = snapshot.state.directories().map(|(collection, directory)| {
+        let directories = state.directories().map(|(collection, directory)| {
             async move {
                 let after = self.records.load_record_state(collection, fresh).await?;
-                Ok::<_, StorageError>(match after.value() {
-                    Some(after) => directory.is_same_directory(after).await,
-                    None => false,
+                let same = state.is_same_directory(collection, directory, &after);
+                Ok::<_, StorageError>(match same.await? {
+                    true => self.records.keep(&after),
+                    false => None,
                 })
             }
             .boxed()
         });
-        let checks: Vec<_> = leaves.chain(records).collect();
-        for same in join_all_bounded(checks, self.parallelism).await {
-            if !same? {
+        let (leaves, directories) = futures::join!(
+            join_all_bounded(leaves.collect::<Vec<_>>(), self.parallelism),
+            join_all_bounded(directories.collect::<Vec<_>>(), self.parallelism),
+        );
+        // The new snapshot uses the current states, so the cache keeps no
+        // earlier ones for it.
+        let mut same_leaves = Leaves::new();
+        for ((collection, low, leaf), same) in state.leaves().zip(leaves) {
+            let Some(same) = same? else {
                 return Ok(None);
-            }
+            };
+            let leaves = same_leaves.entry(collection.clone()).or_default();
+            let leaf = SnapshotLeaf {
+                path: leaf.path.clone(),
+                high: leaf.high.clone(),
+                object: SnapshotObject::new(KeptObject::Current(same)),
+            };
+            leaves.insert(low.to_vec(), leaf);
         }
+        let missing = state.missing().map(|collection| (collection.clone(), None));
+        let mut collections: BTreeMap<_, _> = missing.collect();
+        for ((collection, _), same) in state.directories().zip(directories) {
+            let Some(same) = same? else {
+                return Ok(None);
+            };
+            let same = InstantCollection {
+                directory: SnapshotObject::new(KeptObject::Current(same)),
+                leaves: same_leaves.remove(collection).unwrap_or_default(),
+            };
+            collections.insert(collection.clone(), Some(same));
+        }
+        // The current states name no writer.
+        let same = SnapshotState::new(collections, state.writers.without_writers());
         Ok(Some(Snapshot {
-            state: snapshot.state.clone(),
+            state: Arc::new(same),
             started: barrier,
             ended: barrier,
             begun,
@@ -257,7 +280,7 @@ impl SnapshotTaker {
             |collection| async move {
                 let holders = match self.mark_record(&collection, ids).await? {
                     RecordMark::Marked(holders) => holders,
-                    RecordMark::Missing => return Ok(Some((Committed::new(), false))),
+                    RecordMark::Missing => return Ok(Some((BTreeSet::new(), false))),
                     RecordMark::NoRoom => return Ok(None),
                 };
                 let committed = self.settle_all(holders.writers, ids).await?;
@@ -406,7 +429,7 @@ impl SnapshotTaker {
         &self,
         writers: BTreeSet<TxId>,
         ids: &MarkIds,
-    ) -> Result<Committed, TransError> {
+    ) -> Result<BTreeSet<TxId>, TransError> {
         let settled = map_all_bounded(writers, self.parallelism, |writer| async move {
             Ok::<_, TransError>((writer, self.settle(&writer, ids).await?))
         });
@@ -446,10 +469,17 @@ impl SnapshotTaker {
         }
     }
 
-    /// Reads the `marked` objects at the instant into the cache.
-    async fn read(&self, marked: &Marked, ids: &MarkIds) -> Result<SnapshotState, TransError> {
+    /// Reads the `marked` objects at the instant, and makes the cache keep their
+    /// states. It also loads the records that the values need, so that the calls
+    /// on the snapshot do not wait for them.
+    async fn read(&self, marked: Marked, ids: &MarkIds) -> Result<SnapshotState, TransError> {
         let _read = probe::time!("snapshot.read");
-        let committed = &marked.committed;
+        let writers = CommittedWriters::new(
+            marked.committed,
+            self.tx_records.clone(),
+            self.timeline.clone(),
+        );
+        let held = &writers;
         let directories = map_all_bounded(
             marked.collections.clone(),
             self.parallelism,
@@ -457,84 +487,60 @@ impl SnapshotTaker {
                 if !exists {
                     return Ok(None);
                 }
-                let read = self.read_directory(&collection, &ids.instant, committed);
-                Ok::<_, TransError>(Some(read.await?))
+                let directory = self.read_directory(&collection, &ids.instant, held).await?;
+                Ok::<_, TransError>(Some(directory))
             },
         );
-        let cached = &Mutex::new(CachedLeaves::new());
+        let kept = &Mutex::new(Leaves::new());
         let leaves = map_all_bounded(
-            marked.leaves.clone(),
+            marked.leaves,
             self.parallelism,
             |(first, range)| async move {
-                self.read_range(&first, &range, &ids.instant, committed, cached)
+                self.read_range(&first, &range, &ids.instant, held, kept)
                     .await
             },
         );
         let (directories, leaves) = futures::join!(directories, leaves);
         leaves.into_iter().collect::<Result<(), _>>()?;
 
-        let mut cached = std::mem::take(&mut *cached.lock().unwrap());
+        let mut kept = std::mem::take(&mut *kept.lock().unwrap());
         let mut collections = BTreeMap::new();
-        for (address, directory) in marked.collections.keys().zip(directories) {
+        for (address, directory) in marked.collections.into_keys().zip(directories) {
             let collection = directory?.map(|directory| InstantCollection {
                 directory,
-                leaves: cached.remove(address).unwrap_or_default(),
+                leaves: kept.remove(&address).unwrap_or_default(),
             });
-            collections.insert(address.clone(), collection);
+            collections.insert(address, collection);
         }
-        Ok(SnapshotState::new(collections))
+        Ok(SnapshotState::new(collections, writers))
     }
 
-    /// Reads the directory of `collection` at the instant of `instant` into the
-    /// cache.
+    /// Reads the directory of `collection` at the instant of `instant`.
     async fn read_directory(
         &self,
         collection: &CollectionAddress,
         instant: &TxId,
-        committed: &Committed,
-    ) -> Result<CachedObject, TransError> {
+        writers: &CommittedWriters,
+    ) -> Result<SnapshotObject<CollectionRecord>, TransError> {
         let loaded = self.reader.load_directory(collection, instant).await;
         // Without the mark, the copy identity ended.
-        let directory = missing_ends(loaded)?.flatten().ok_or(TransError::Retry)?;
-        let mut children = directory.children;
-        let lock = directory.directory_lock;
-        let writers = lock
-            .holders()
-            .iter()
-            .filter(|holder| lock.lock_type() == LockType::Write && committed.contains(holder));
-        for writer in writers {
-            let record = self.committed_record(writer).await?;
-            let changes = record.collection_changes.iter();
-            for change in changes.filter(|change| &change.parent == collection) {
-                match change.op {
-                    TxCollectionOp::Create => {
-                        children.insert(change.name.clone(), change.collection.id());
-                    }
-                    TxCollectionOp::Drop => {
-                        children.remove(&change.name);
-                    }
-                }
-            }
+        let state = missing_ends(loaded)?.flatten().ok_or(TransError::Retry)?;
+        if let Some(directory) = state.directory() {
+            let children = writers.children(collection, directory).await?;
+            children.ok_or(TransError::Retry)?;
         }
-        let body = InstantBody::Directory(InstantDirectory {
-            children,
-            directory_lock: SharedExclusiveLock::default(),
-        });
-        let object = self
-            .objects
-            .insert(collection, instant, InstantObject::Record, body)?;
-        Ok(CachedObject::new(object, directory.generation))
+        self.keep(&state, |record| self.records.keep(record))
     }
 
-    /// Reads the leaves of `range` at the instant of `instant` into the cache,
-    /// from its first marked leaf `first`, and adds them to `cached`.
+    /// Reads the leaves of `range` at the instant of `instant`, from its first
+    /// marked leaf `first`, and adds them to `kept`.
     async fn read_range(
         &self,
         first: &ObjectPath,
         range: &LeafRange,
         instant: &TxId,
-        committed: &Committed,
-        cached: &Mutex<CachedLeaves>,
+        writers: &CommittedWriters,
+        kept: &Mutex<Leaves>,
     ) -> Result<(), TransError> {
         let mut path = first.clone();
         let mut next = range.low.clone();
@@ -542,7 +548,7 @@ impl SnapshotTaker {
             let loaded = self.reader.load_node(&path, instant).await;
             let loaded = missing_ends(loaded)?.ok_or(TransError::Retry)?;
             let node = loaded.node();
-            let Some(view) = loaded.at_instant() else {
+            let (Some(view), Some(state)) = (loaded.at_instant(), loaded.state()) else {
                 // A root that a split made an index before the instant.
                 let child = node.as_index().and_then(|index| index.child_for(&next));
                 // Without the mark, the copy identity ended.
@@ -558,25 +564,20 @@ impl SnapshotTaker {
                 if node.is_below_range(&next) {
                     return Err(TransError::Retry);
                 }
-                let values = self.read_values(&range.collection, view.leaf, committed);
-                let body = InstantBody::Leaf(InstantLeaf {
-                    high_key: high.clone(),
-                    right_sibling: right,
-                    leaf: values.await?,
-                });
-                let mut cached = cached.lock().unwrap();
-                let leaves = cached.entry(range.collection.clone()).or_default();
+                let object = self.keep(state, |node| self.nodes.keep(node))?;
+                if !writers.load(view.leaf, self.parallelism).await? {
+                    return Err(TransError::Retry);
+                }
+                let leaf = SnapshotLeaf {
+                    path: path.clone(),
+                    high: high.clone(),
+                    object,
+                };
                 // Two ranges can end in the same leaf, for example after a split
                 // of a leaf that the body read before and after it.
-                if let Entry::Vacant(entry) = leaves.entry(node.low_key().to_vec()) {
-                    let (collection, object) = node_object(&path)?;
-                    let object = self.objects.insert(collection, instant, object, body)?;
-                    entry.insert(CachedLeaf {
-                        path: path.clone(),
-                        high: high.clone(),
-                        object: CachedObject::new(object, loaded.generation()),
-                    });
-                }
+                let mut kept = kept.lock().unwrap();
+                let leaves = kept.entry(range.collection.clone()).or_default();
+                leaves.entry(node.low_key().to_vec()).or_insert(leaf);
             }
             match (high, right) {
                 (Some(high), Some(right))
@@ -590,101 +591,18 @@ impl SnapshotTaker {
         }
     }
 
-    /// Returns the values of the keys of `leaf`, a state at the instant, each
-    /// one inline. A value can be in the record of its writer, or of a holder
-    /// that committed.
-    async fn read_values(
+    /// Makes the cache keep `state`. `keep` does it for a state of the object
+    /// itself.
+    fn keep<V: Send + Sync + 'static>(
         &self,
-        collection: &CollectionAddress,
-        leaf: &LeafBody,
-        committed: &Committed,
-    ) -> Result<LeafBody, TransError> {
-        let mut values = Vec::new();
-        let mut add = |key: Vec<u8>, writer, value| {
-            let value = CurrentState::Inline { writer, value };
-            values.push(LeafEntry::new(key).with_current(value));
+        state: &InstantState<V>,
+        keep: impl FnOnce(&Observation<V>) -> Option<KeptState<V>>,
+    ) -> Result<SnapshotObject<V>, TransError> {
+        let kept = match state {
+            InstantState::Current(observed) => keep(observed).map(KeptObject::Current),
+            InstantState::Body(body) => self.bodies.keep(body).map(KeptObject::Body),
         };
-        let mut held: BTreeMap<TxId, Vec<LeafEntry>> = BTreeMap::new();
-        let mut settled = Vec::new();
-        for entry in leaf.entries().cloned() {
-            let mut holders = entry.lock_holders().iter().copied();
-            let holder = holders.find(|holder| has_writer(&entry) && committed.contains(holder));
-            match holder {
-                Some(holder) => held.entry(holder).or_default().push(entry),
-                None => settled.push(entry),
-            }
-        }
-        for (writer, entry, value) in self.values_in_records(collection, held).await? {
-            match value {
-                Written::Value(value) => add(entry.key, writer, value),
-                Written::Deleted => {}
-                // The holder kept the lock from an earlier body execution.
-                Written::Nothing => settled.push(entry),
-            }
-        }
-        let mut external: BTreeMap<TxId, Vec<LeafEntry>> = BTreeMap::new();
-        for entry in settled {
-            match &entry.current {
-                CurrentState::Inline { writer, value } => {
-                    add(entry.key, *writer, value.clone());
-                }
-                CurrentState::External { writer } => {
-                    external.entry(*writer).or_default().push(entry.clone());
-                }
-                CurrentState::Absent | CurrentState::Tombstone { .. } => {}
-            }
-        }
-        for (writer, entry, value) in self.values_in_records(collection, external).await? {
-            if let Written::Value(value) = value {
-                add(entry.key, writer, value);
-            }
-        }
-        Ok(LeafBody::from_entries(values))
-    }
-
-    /// Returns what each writer of `entries` wrote to the keys of its entries.
-    async fn values_in_records(
-        &self,
-        collection: &CollectionAddress,
-        entries: BTreeMap<TxId, Vec<LeafEntry>>,
-    ) -> Result<Vec<(TxId, LeafEntry, Written)>, TransError> {
-        let read = map_all_bounded(entries, self.parallelism, |(writer, entries)| async move {
-            let record = self.committed_record(&writer).await?;
-            let writes: BTreeMap<_, _> = record
-                .writes
-                .iter()
-                .filter(|write| write.key.collection() == collection)
-                .map(|write| (write.key.key(), write))
-                .collect();
-            let written = entries.into_iter().map(|entry| {
-                let written = match writes.get(entry.key.as_slice()) {
-                    None => Written::Nothing,
-                    Some(write) if write.deleted => Written::Deleted,
-                    Some(write) => Written::Value(write.value.clone()),
-                };
-                (writer, entry, written)
-            });
-            Ok::<_, TransError>(written.collect::<Vec<_>>())
-        });
-        let read: Result<Vec<_>, _> = read.await.into_iter().collect();
-        Ok(read?.into_iter().flatten().collect())
-    }
-
-    /// Returns the record of `writer`, which committed. GC does not keep it for
-    /// a snapshot. If it is gone, or replaced after that, the result of the
-    /// writer is not known, and this returns [`TransError::Retry`].
-    async fn committed_record(&self, writer: &TxId) -> Result<Arc<TxRecord>, TransError> {
-        // Proof: stable fact (final committed contents). A cached record can
-        // still be pending.
-        for requirement in [Requirement::ANY, self.fresh()] {
-            let record = missing_ends(self.tx_records.get_at(writer, requirement).await)?;
-            let record = record.and_then(|observed| observed.value().cloned());
-            if let Some(record) = record.filter(|r| r.status == TxCommitStatus::Committed) {
-                return Ok(record);
-            }
-        }
-        probe::count!("snapshot.unknown_writer");
-        Err(TransError::Retry)
+        kept.map(SnapshotObject::new).ok_or(TransError::Retry)
     }
 
     fn fresh(&self) -> Requirement {
@@ -692,13 +610,6 @@ impl SnapshotTaker {
         // state can miss).
         Requirement::after(self.timeline.currentness_barrier())
     }
-}
-
-/// What a writer wrote to a key.
-enum Written {
-    Value(Arc<[u8]>),
-    Deleted,
-    Nothing,
 }
 
 /// Returns `None` for an object that is gone.

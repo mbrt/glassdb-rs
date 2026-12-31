@@ -50,8 +50,8 @@ pub(crate) enum Execution {
     OnSnapshot,
     /// The reads are not from a snapshot, and need validation.
     Ordinary,
-    /// The snapshot has only some of the objects that the execution read, or the
-    /// cache evicted one. The call needs a snapshot that has all of them.
+    /// The snapshot has only some of the objects that the execution read, or one
+    /// of them is lost. The call needs a snapshot that has all of them.
     Missed,
 }
 
@@ -284,7 +284,7 @@ impl Snapshots {
             return Execution::Ordinary;
         };
         let seen = current.reads.seen();
-        if !seen.missed && !seen.evicted {
+        if !seen.missed && !seen.lost {
             current.entry.record_use(call.max_staleness);
             call.order.record_snapshot(&current.reads.snapshot);
             call.order
@@ -292,13 +292,13 @@ impl Snapshots {
                 .add_recent_leaves(seen.used.leaves.keys());
             return Execution::OnSnapshot;
         }
-        if seen.evicted {
-            probe::count!("snapshot.evicted");
+        if seen.lost {
+            probe::count!("snapshot.lost");
         } else {
             probe::count!("snapshot.missed");
         }
         call.counted += 1;
-        if seen.found || seen.evicted {
+        if seen.found || seen.lost {
             return Execution::Missed;
         }
         // The snapshot is of another query. Each read has its evidence.

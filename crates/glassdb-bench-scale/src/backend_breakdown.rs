@@ -264,9 +264,9 @@ fn classify_object(path: &ObjectPath) -> ObjectRole {
         ObjectPath::TreeRoot { .. } | ObjectPath::Node { .. } => ObjectRole::Node,
         ObjectPath::Transaction { .. } => ObjectRole::TransactionRecord,
         ObjectPath::StructuralIntent { .. } => ObjectRole::StructuralIntent,
-        // A comparison builds this harness also against a main that does not have
-        // the newest kinds of objects, so it does not name the others.
-        _ => ObjectRole::Other,
+        ObjectPath::YieldRequests { .. }
+        | ObjectPath::BackupRegistry { .. }
+        | ObjectPath::InstantBody { .. } => ObjectRole::Other,
     }
 }
 

@@ -25,8 +25,8 @@ to any decision: what this ADR called a "validation watermark" is a *currentness
 watermark*, distinct from the *validation barrier* a transaction allocates to
 open validation. `LogicalTime` is now `SequencePoint`, retained here as written.
 
-[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) adds entries for the objects of a
-snapshot, which need no evidence.
+[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) also keeps the replaced states that
+a snapshot uses.
 
 ## Context
 

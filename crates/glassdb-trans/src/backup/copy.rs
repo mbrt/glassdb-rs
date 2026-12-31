@@ -181,12 +181,12 @@ impl InstantCopy<'_> {
         &self,
         collection: &CollectionAddress,
     ) -> Result<BTreeMap<CollectionName, CollectionId>, TransError> {
-        let Some(directory) = self
+        let state = self
             .stores
             .reader
             .load_directory(collection, &self.ids.instant)
-            .await?
-        else {
+            .await?;
+        let Some(directory) = state.and_then(|state| state.directory()) else {
             return Err(TransError::other(format!(
                 "a collection of the backup instant has no mark: {collection:?}"
             )));

@@ -15,4 +15,4 @@ pub(crate) use body_cleanup::InstantBodyCleanup;
 #[cfg(test)]
 pub(crate) use mark_rules::marks_fixture;
 pub(crate) use mark_rules::{KnownSide, MarkRules, MarkState};
-pub(crate) use reader::{InstantNode, InstantReader, node_object};
+pub(crate) use reader::{InstantDirectoryView, InstantNode, InstantReader, InstantState};

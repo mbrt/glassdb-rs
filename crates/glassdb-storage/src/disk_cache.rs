@@ -94,18 +94,6 @@ pub(crate) struct PersistedEvidence {
     pub(crate) parts: PartStarts,
 }
 
-impl PersistedEvidence {
-    /// The evidence of a state that needs none (ADR-133): the earliest point
-    /// that a record can have.
-    pub(crate) fn none() -> Self {
-        Self {
-            current_after: SequencePoint::from_raw(1),
-            start: None,
-            parts: PartStarts::default(),
-        }
-    }
-}
-
 /// One state as the persistent cache keeps it.
 pub(crate) struct EncodedBody {
     pub(crate) revision: Vec<u8>,

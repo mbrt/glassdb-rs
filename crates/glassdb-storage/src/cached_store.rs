@@ -42,19 +42,17 @@ use glassdb_backend::{self as backend, Backend, BackendError};
 use glassdb_concurr::map_all_bounded;
 use glassdb_data::{ObjectPath, PathError};
 
-mod cache_only;
 mod converge;
 mod cut;
 mod earlier;
 mod entry;
 mod evidence;
+mod kept;
 mod latest;
 mod mutation;
 mod path_lane;
 mod persistent_bridge;
 
-pub(crate) use cache_only::CacheOnly;
-use cache_only::CacheOnlyStates;
 pub(crate) use converge::Sequenced;
 pub use converge::{CasRetries, Converged, Decision, Fenced};
 pub use cut::{CutPart, CutSearch, CutTarget};
@@ -63,6 +61,8 @@ pub use evidence::{CasReceipt, CasResult, Observation, ObservationCheck, Revisio
 
 use earlier::EarlierStates;
 use entry::{DecodedCache, EvictionSink};
+use kept::KeptRevisions;
+pub use kept::KeptState;
 use latest::{FetchResult, LatestStates, PresentSeed};
 use mutation::{MutationOutcome, MutationRound};
 use path_lane::{FlightOutcome, PathCoordinator, PathState, ReadAdmission};
@@ -237,7 +237,8 @@ struct Inner {
     backend: Arc<dyn Backend>,
     latest: LatestStates,
     earlier: EarlierStates,
-    cache_only: CacheOnlyStates,
+    /// The states that snapshots use.
+    kept: KeptRevisions,
     timeline: Timeline,
     coordinator: PathCoordinator,
     metrics: Arc<CacheMetrics>,
@@ -257,7 +258,8 @@ impl CachedStore {
         persistent: Option<PersistentCache>,
     ) -> Self {
         let coordinator = PathCoordinator::new();
-        let persistent = PersistentBridge::new(persistent, coordinator.clone());
+        let kept = KeptRevisions::default();
+        let persistent = PersistentBridge::new(persistent, coordinator.clone(), kept.clone());
         let metrics = persistent
             .metrics()
             .unwrap_or_else(|| Arc::new(CacheMetrics::new()));
@@ -265,17 +267,13 @@ impl CachedStore {
             .is_configured()
             .then(|| Arc::new(persistent.clone()) as Arc<dyn EvictionSink>);
         let cache = DecodedCache::new(max_size, sink);
-        let earlier = EarlierStates::new(cache.clone(), ViewFloors::default());
+        let earlier = EarlierStates::new(cache.clone(), ViewFloors::default(), kept.clone());
         CachedStore {
             inner: Arc::new(Inner {
                 backend,
-                cache_only: CacheOnlyStates::new(
-                    cache.clone(),
-                    persistent.clone(),
-                    metrics.clone(),
-                ),
                 latest: LatestStates::new(cache, earlier.clone(), timeline.clone()),
                 earlier,
+                kept,
                 timeline,
                 coordinator,
                 metrics,
@@ -791,17 +789,11 @@ impl<C: Codec> TypedCachedStore<C> {
         self.store.read::<C>(key, requirement).await
     }
 
-    /// Puts `value` in the cache as the state of `key`, which no backend object
-    /// has (ADR-133). The state leaves the cache with the returned handle. Each
-    /// live handle has its own key.
-    pub(crate) fn insert_cache_only(
-        &self,
-        key: impl Into<ObjectKey>,
-        value: C::Value,
-    ) -> Result<CacheOnly<C>, StorageError> {
-        let key = key.into();
-        Self::check_path(&key)?;
-        Ok(self.store.inner.cache_only.insert(key, value))
+    /// Keeps the state of `observed` in the cache tiers until the result drops,
+    /// also after a newer state replaces it (ADR-133). Returns `None` for an
+    /// absence.
+    pub(crate) fn keep(&self, observed: &Observation<C::Value>) -> Option<KeptState<C::Value>> {
+        KeptState::new::<C>(&self.store, observed)
     }
 
     /// Makes the decoded cache keep the states of `key` that newer states

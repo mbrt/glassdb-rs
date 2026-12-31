@@ -17,8 +17,8 @@ copy of.
 supersedes the disable after failed required work: L2 skips dirty index
 buckets instead.
 
-[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) also stores the objects of a snapshot,
-which have no revision in the backend.
+[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) also stores an evicted state that a
+snapshot uses, as a record of its own with the revision in its name.
 
 ## Context
 

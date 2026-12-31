@@ -8,8 +8,8 @@ Changes [ADR-045](045-optional-persistent-encoded-body-l2-cache.md): an
 ordinary capacity eviction of the decoded cache can now write a body to the
 persistent cache.
 
-[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) stores an evicted object of a snapshot
-also without an earlier hit.
+[ADR-133](133-stale-views-fall-back-to-a-snapshot.md) stores an evicted state that a
+snapshot uses, also without an earlier hit.
 
 ## Context
 

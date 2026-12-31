@@ -1,7 +1,7 @@
 //! The snapshots of a database instance for its stale views (ADR-133).
 //!
 //! A snapshot is the state of some leaves and collection records at one
-//! instant, in the cache. [`taker`] takes one, [`shared`] keeps the snapshots in
+//! instant, which the cache keeps. [`taker`] takes one, [`shared`] keeps the snapshots in
 //! use for all views of the instance and renews them, and [`view_order`] says
 //! which views can use one.
 
@@ -10,6 +10,7 @@ mod shared;
 mod state;
 mod taker;
 mod view_order;
+mod writers;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,8 +56,8 @@ struct Seen {
     found: bool,
     /// Whether it read an object that the snapshot never had.
     missed: bool,
-    /// Whether it read an object of the snapshot that the cache evicted.
-    evicted: bool,
+    /// Whether it read an object of the snapshot that is lost.
+    lost: bool,
 }
 
 impl SnapshotReads {
@@ -111,8 +112,8 @@ impl SnapshotReads {
                 seen.missed = true;
                 return Ok(None);
             }
-            Ok(Lookup::Evicted) => {
-                seen.evicted = true;
+            Ok(Lookup::Lost) => {
+                seen.lost = true;
                 return Ok(None);
             }
             Ok(Lookup::Found(value, leaves)) => {

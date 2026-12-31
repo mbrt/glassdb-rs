@@ -1,4 +1,5 @@
-//! The earlier states of the paths that the stale views can use (ADR-103).
+//! The earlier states of the paths that the stale views (ADR-103) and the
+//! snapshots (ADR-133) can use.
 //!
 //! Changes to this module require the review in
 //! `docs/guides/storage-consistency.md` (E5).
@@ -10,9 +11,10 @@ use crate::stale_view::{FloorPoint, ViewFloors};
 use crate::timeline::SequencePoint;
 
 use super::entry::{
-    DecodedCache, EarlierState, ErasedValue, LatestState, PathEarlierStates, downcast,
+    DecodedCache, EarlierState, ErasedValue, LatestState, PathEarlierStates, downcast, encoder,
 };
-use super::{Codec, Evidence, ObjectKey, Observation, Requirement};
+use super::kept::KeptRevisions;
+use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision};
 
 /// The interval over which one part of a state kept the value that it has in
 /// an observation, across the known states of the path (ADR-103).
@@ -25,18 +27,20 @@ pub(super) struct PartInterval {
 }
 
 /// Keeps, in the decoded cache, the replaced states that the floors of the
-/// live stale views can use.
+/// live stale views and the snapshots can use.
 #[derive(Clone)]
 pub(super) struct EarlierStates {
     cache: DecodedCache,
     /// The floors of the live stale views, which decide the earlier states to
     /// keep.
     views: ViewFloors,
+    /// The states that snapshots use, which stay also without a floor.
+    kept: KeptRevisions,
 }
 
 impl EarlierStates {
-    pub(super) fn new(cache: DecodedCache, views: ViewFloors) -> Self {
-        Self { cache, views }
+    pub(super) fn new(cache: DecodedCache, views: ViewFloors, kept: KeptRevisions) -> Self {
+        Self { cache, views, kept }
     }
 
     pub(super) fn view_floors(&self) -> ViewFloors {
@@ -46,7 +50,7 @@ impl EarlierStates {
     /// Makes the cache keep the replaced states of `key`, by giving the path
     /// an entry of earlier states, empty at first. The cache captures a
     /// replaced state only for a path with that entry, so only for an object
-    /// that a stale view read.
+    /// that a stale view read, or if a snapshot uses the state.
     pub(super) fn keep(&self, key: &ObjectKey) {
         if self.earlier(key).is_some() {
             return;
@@ -56,14 +60,76 @@ impl EarlierStates {
         });
     }
 
-    /// Removes the earlier states of `key` and its mark.
+    /// Removes the earlier states of `key` and its mark, except for the states
+    /// that snapshots use.
     pub(super) fn drop(&self, key: &ObjectKey) {
-        self.cache.delete_earlier(key.object_path());
+        self.cache.update_earlier(key, |old| {
+            let mut used = old?.0.to_vec();
+            used.retain(|state| self.kept.has(key, &state.revision));
+            (!used.is_empty()).then(|| PathEarlierStates(used.into()))
+        });
     }
 
-    /// Returns the earlier states of a path after `replaced` stops being its
-    /// latest state, from `kept`, the earlier states that the path had. For
-    /// each floor of the live views, a path keeps the newest state that
+    /// Removes the earlier states of `key` that nothing uses, after a snapshot
+    /// stops using one. If none stays, the next read of a view marks the path
+    /// again.
+    pub(super) fn drop_unused(&self, key: &ObjectKey) {
+        self.cache.update_earlier(key, |old| {
+            let used = self.used(key, old?.0.to_vec());
+            (!used.0.is_empty()).then_some(used)
+        });
+    }
+
+    /// Adds `observed`, a state that a snapshot starts to use, to the earlier
+    /// states of its path, unless it is still the latest state.
+    pub(super) fn add_kept<C: Codec>(&self, observed: &Observation<C::Value>) {
+        let Some(state) = earlier_state::<C>(observed) else {
+            return;
+        };
+        self.cache.update_both(&observed.key, |latest, earlier| {
+            let is_latest = matches!(
+                &latest,
+                Some(LatestState::Present { revision: latest, .. }) if *latest == state.revision
+            );
+            let states = (!is_latest).then(|| insert(earlier, state));
+            (latest, states, ())
+        });
+    }
+
+    /// Puts back `observed`, an evicted state that a snapshot uses and that the
+    /// persistent cache supplied.
+    pub(super) fn restore<C: Codec>(&self, observed: &Observation<C::Value>) {
+        if let Some(state) = earlier_state::<C>(observed) {
+            self.cache
+                .update_earlier(&observed.key, |earlier| Some(insert(earlier, state)));
+        }
+    }
+
+    /// Returns the earlier states of `key` after `removed` stops being its
+    /// latest state because no newer state is known, or `None` to leave them as
+    /// they are. Only a snapshot can use such a state.
+    pub(super) fn after_remove(
+        &self,
+        key: &ObjectKey,
+        removed: LatestState,
+        earlier: Option<PathEarlierStates>,
+    ) -> Option<PathEarlierStates> {
+        self.is_kept(key, &removed)
+            .then(|| self.after_replace(key, removed, earlier))
+            .flatten()
+    }
+
+    fn is_kept(&self, key: &ObjectKey, state: &LatestState) -> bool {
+        matches!(state, LatestState::Present { revision, .. } if self.kept.has(key, revision))
+    }
+
+    /// Returns the earlier states of `key` after `replaced` stops being its
+    /// latest state, from `earlier`, the earlier states that the path had.
+    /// Returns `None` if no view marked the path and no snapshot uses
+    /// `replaced`.
+    ///
+    /// The path keeps each state that a snapshot uses. For each floor of the
+    /// live views, it also keeps the newest state that
     /// started at or before it, and the next newer state. The first covers the
     /// floor when the cache has a state that covers it, and gives the key
     /// intervals of the floor their earliest start. The second ends the
@@ -75,16 +141,21 @@ impl EarlierStates {
     /// state.
     pub(super) fn after_replace(
         &self,
+        key: &ObjectKey,
         replaced: LatestState,
-        kept: &PathEarlierStates,
-    ) -> PathEarlierStates {
-        let mut states = Vec::with_capacity(kept.0.len() + 1);
+        earlier: Option<PathEarlierStates>,
+    ) -> Option<PathEarlierStates> {
+        if earlier.is_none() && !self.is_kept(key, &replaced) {
+            return None;
+        }
+        let earlier = earlier.map_or_else(|| Arc::from([]), |earlier| earlier.0);
+        let mut states = Vec::with_capacity(earlier.len() + 1);
         if let LatestState::Present {
             value,
             size,
             revision,
             evidence,
-            ..
+            encode,
         } = replaced
         {
             states.push(EarlierState {
@@ -92,15 +163,28 @@ impl EarlierStates {
                 size,
                 revision,
                 evidence,
+                encode,
             });
         }
-        states.extend(kept.0.iter().cloned());
-        if states.is_empty() {
-            return kept.clone();
-        }
+        // A state that a mutation in doubt removed can be the latest one again.
+        let is_new = |state: &&EarlierState| states.iter().all(|s| s.revision != state.revision);
+        let earlier: Vec<_> = earlier.iter().filter(is_new).cloned().collect();
+        states.extend(earlier);
+        Some(self.used(key, states))
+    }
+
+    /// Returns the ones of `states`, the earlier states of `key` with the newest
+    /// first, that a view or a snapshot can use, as [`Self::after_replace`]
+    /// describes.
+    fn used(&self, key: &ObjectKey, mut states: Vec<EarlierState>) -> PathEarlierStates {
         let floors = self.views.raised();
-        let mut keep = vec![false; states.len()];
-        keep[0] = !floors.is_empty();
+        let mut keep: Vec<_> = states
+            .iter()
+            .map(|state| self.kept.has(key, &state.revision))
+            .collect();
+        if let Some(newest) = keep.first_mut() {
+            *newest |= !floors.is_empty();
+        }
         for floor in floors {
             if let Some(newest) = states
                 .iter()
@@ -117,6 +201,19 @@ impl EarlierStates {
         let mut keep = keep.into_iter();
         states.retain(|_| keep.next().unwrap_or(false));
         PathEarlierStates(states.into())
+    }
+
+    /// Returns the earlier state of `key` with `revision`.
+    pub(super) fn state_with<C: Codec>(
+        &self,
+        key: &ObjectKey,
+        revision: &Revision,
+    ) -> Result<Option<Observation<C::Value>>, StorageError> {
+        let Some(states) = self.earlier(key) else {
+            return Ok(None);
+        };
+        let state = states.0.iter().find(|state| &state.revision == revision);
+        state.map(|state| observe::<C>(key, state)).transpose()
     }
 
     /// Returns the earlier state of `key` whose currentness interval covers
@@ -145,12 +242,7 @@ impl EarlierStates {
         }) else {
             return Ok(None);
         };
-        Ok(Some(Observation {
-            key: key.clone(),
-            value: Some(downcast::<C>(key.object_path(), state.value.clone())?),
-            revision: Some(state.revision.clone()),
-            evidence: state.evidence.clone(),
-        }))
+        observe::<C>(key, state).map(Some)
     }
 
     /// Returns the interval over which the part of the state that `part`
@@ -215,4 +307,39 @@ impl EarlierStates {
     fn earlier(&self, key: &ObjectKey) -> Option<PathEarlierStates> {
         self.cache.earlier(key.object_path())
     }
+}
+
+fn observe<C: Codec>(
+    key: &ObjectKey,
+    state: &EarlierState,
+) -> Result<Observation<C::Value>, StorageError> {
+    Ok(Observation {
+        key: key.clone(),
+        value: Some(downcast::<C>(key.object_path(), state.value.clone())?),
+        revision: Some(state.revision.clone()),
+        evidence: state.evidence.clone(),
+    })
+}
+
+fn earlier_state<C: Codec>(observed: &Observation<C::Value>) -> Option<EarlierState> {
+    let value = observed.value.clone()?;
+    Some(EarlierState {
+        size: C::size(&value),
+        value,
+        revision: observed.revision.clone()?,
+        evidence: observed.evidence.clone(),
+        encode: encoder::<C>(),
+    })
+}
+
+/// Returns `earlier` with `state`, the newest state first. The currentness
+/// intervals of two states of a path do not overlap.
+fn insert(earlier: Option<PathEarlierStates>, state: EarlierState) -> PathEarlierStates {
+    let mut states = earlier.map_or_else(Vec::new, |earlier| earlier.0.to_vec());
+    if states.iter().all(|other| other.revision != state.revision) {
+        let watermark = state.evidence.get();
+        let index = states.partition_point(|other| other.evidence.get() > watermark);
+        states.insert(index, state);
+    }
+    PathEarlierStates(states.into())
 }

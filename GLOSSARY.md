@@ -385,7 +385,7 @@ The span of sequence points over which one observed state of an object is known 
 _Avoid_: Validity window, version lifetime
 
 **Earlier state**:
-An observed state of one object that a newer observed state replaced in the decoded cache, kept with its currentness interval.
+An observed state of one object that is not the latest known state any more, because a newer state replaced it or a mutation made it uncertain. The cache keeps it with its currentness interval, for stale views and snapshots.
 _Avoid_: Version, history entry, old revision
 
 **Carried start**:
