@@ -40,11 +40,9 @@ pub struct NodeStore {
 
 /// Reads B-link nodes, and never writes them. Routing reads through it.
 ///
-/// For a stale read-only transaction of a stale view, it reads each leaf at
+/// For a stale read-only transaction of a stale view, it reads each node at
 /// the floor of the view when the decoded cache has a state that covers the
-/// floor, and marks each leaf that it reads, so that the cache keeps the
-/// earlier states of the leaf (ADR-103). It reads index nodes at their latest
-/// state.
+/// floor (ADR-103), and otherwise at its latest state.
 #[derive(Clone)]
 pub struct NodeReads {
     nodes: crate::cached_store::TypedCachedStore<Node>,
@@ -224,20 +222,10 @@ impl NodeReads {
         let Some(view) = self.view else {
             return self.nodes.read(path, requirement).await;
         };
-        let observed = match view.point() {
-            Some(point) => self.nodes.read_at(path, requirement, point).await?,
-            None => self.nodes.read(path, requirement).await?,
-        };
-        match observed.value() {
-            Some(node) if node.as_leaf().is_some() => self.nodes.keep_earlier_states(path),
-            // A split turns the tree root into an index node in place. Its
-            // index states need no earlier states.
-            Some(_) if matches!(path, ObjectPath::TreeRoot { .. }) => {
-                self.nodes.drop_earlier_states(path)
-            }
-            _ => {}
+        match view.point() {
+            Some(point) => self.nodes.read_at(path, requirement, point).await,
+            None => self.nodes.read(path, requirement).await,
         }
-        Ok(observed)
     }
 
     /// Loads the non-root node's exact observation.

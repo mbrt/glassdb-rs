@@ -11,7 +11,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use glassdb_data::ObjectPath;
 
@@ -22,7 +22,7 @@ use crate::timeline::{SequencePoint, StalenessCutoff};
 /// (ADR-113). Clones share one floor.
 ///
 /// It only rises. Use it only with the timeline of the database instance of
-/// its view. [`ViewFloors::new_floor`] creates it.
+/// its view.
 #[derive(Debug, Clone)]
 pub struct MonotonicFloor(Arc<FloorState>);
 
@@ -37,6 +37,16 @@ struct FloorState {
 }
 
 impl MonotonicFloor {
+    /// Creates the floor of a new stale view, which keeps at most
+    /// `recent_limit` recent leaves (ADR-113). It admits every cut point.
+    pub fn new(recent_limit: NonZeroUsize) -> Self {
+        Self(Arc::new(FloorState {
+            point: AtomicU64::default(),
+            recent: Mutex::default(),
+            recent_limit,
+        }))
+    }
+
     /// Captures how one stale read-only transaction reads: at the floor, if an
     /// earlier transaction raised it and it is not older than `cutoff`
     /// (ADR-103).
@@ -122,45 +132,6 @@ impl FloorPoint {
     }
 }
 
-/// The monotonic floors of the live stale views of one database instance.
-/// When a path that a view read changes, the decoded cache keeps only the
-/// earlier states that these floors can use (ADR-103).
-#[derive(Debug, Clone, Default)]
-pub struct ViewFloors(Arc<Mutex<Vec<Weak<FloorState>>>>);
-
-impl ViewFloors {
-    /// Creates the floor of a new stale view, which keeps at most
-    /// `recent_limit` recent leaves (ADR-113). It admits every cut point.
-    pub fn new_floor(&self, recent_limit: NonZeroUsize) -> MonotonicFloor {
-        let floor = MonotonicFloor(Arc::new(FloorState {
-            point: AtomicU64::default(),
-            recent: Mutex::default(),
-            recent_limit,
-        }));
-        let mut floors = self.0.lock().unwrap();
-        floors.retain(|floor| floor.strong_count() > 0);
-        floors.push(Arc::downgrade(&floor.0));
-        floor
-    }
-
-    /// The distinct floors that calls of the live views raised, in ascending
-    /// order.
-    pub(crate) fn raised(&self) -> Vec<SequencePoint> {
-        let mut floors = self.0.lock().unwrap();
-        floors.retain(|floor| floor.strong_count() > 0);
-        let mut raised: Vec<_> = floors
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|floor| floor.point.load(Ordering::SeqCst))
-            .filter(|point| *point != 0)
-            .map(SequencePoint::from_raw)
-            .collect();
-        raised.sort_unstable();
-        raised.dedup();
-        raised
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -171,7 +142,7 @@ mod tests {
     #[test]
     fn a_floor_gives_a_read_point_only_within_the_cutoff() {
         let timeline = Timeline::new();
-        let floor = ViewFloors::default().new_floor(NonZeroUsize::MIN);
+        let floor = MonotonicFloor::new(NonZeroUsize::MIN);
         assert!(floor.view_read(StalenessCutoff::ANY).point().is_none());
         floor.raise(timeline.now());
         assert!(floor.view_read(StalenessCutoff::ANY).point().is_some());
@@ -181,7 +152,7 @@ mod tests {
 
     #[test]
     fn a_move_of_the_floor_clears_the_recent_leaves() {
-        let floor = ViewFloors::default().new_floor(NonZeroUsize::new(2).unwrap());
+        let floor = MonotonicFloor::new(NonZeroUsize::new(2).unwrap());
         let paths: Vec<ObjectPath> = (1..=3)
             .map(|byte| ObjectPath::Node {
                 collection: glassdb_data::CollectionAddress::root("c"),
@@ -198,26 +169,5 @@ mod tests {
         floor.add_recent_leaves(&paths[..1]);
         floor.raise(SequencePoint::from_raw(4));
         assert_eq!(floor.recent_leaves(), paths[..1]);
-    }
-
-    #[test]
-    fn view_floors_list_the_raised_floors_of_the_live_views() {
-        let views = ViewFloors::default();
-        let (low, high, _unraised) = (
-            views.new_floor(NonZeroUsize::MIN),
-            views.new_floor(NonZeroUsize::MIN),
-            views.new_floor(NonZeroUsize::MIN),
-        );
-        assert!(views.raised().is_empty());
-        high.raise(SequencePoint::from_raw(9));
-        low.raise(SequencePoint::from_raw(4));
-        let same = high.clone();
-        same.raise(SequencePoint::from_raw(9));
-        assert_eq!(
-            views.raised(),
-            [SequencePoint::from_raw(4), SequencePoint::from_raw(9)]
-        );
-        drop(low);
-        assert_eq!(views.raised(), [SequencePoint::from_raw(9)]);
     }
 }

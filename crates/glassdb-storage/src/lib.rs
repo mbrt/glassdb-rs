@@ -69,7 +69,7 @@ pub use node_store::{
     LeafEdit, LeafObservation, LeafObservationCheck, LoadedLeaf, NodeCut, NodePage, NodeReads,
     NodeStore,
 };
-pub use stale_view::{MonotonicFloor, ViewFloors, ViewRead};
+pub use stale_view::{MonotonicFloor, ViewRead};
 pub use structural_intent::{
     MergeTarget, StructuralChange, StructuralIntent, StructuralIntentPhase,
 };

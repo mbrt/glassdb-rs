@@ -292,13 +292,11 @@ impl Engine {
         }
     }
 
-    /// Creates a stale view with the staleness bound `max_staleness`. While
-    /// the view lives, the decoded cache keeps the earlier states that its
-    /// floor can use (ADR-103).
+    /// Creates a stale view with the staleness bound `max_staleness`.
     pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
         StaleView {
             max_staleness,
-            floor: self.objects.view_floors().new_floor(self.recent_leaves),
+            floor: MonotonicFloor::new(self.recent_leaves),
         }
     }
 

@@ -156,12 +156,13 @@ time
 
 A stale view reads at its floor after a transaction of the view raised the
 floor, while the floor is within the staleness bound. The floor is not a
-requirement. It selects an earlier state that the cache keeps for the view,
+requirement. It selects an earlier state that the cache still has,
 when that state's currentness interval contains the floor point and the state
 satisfies the requirement of the read. Otherwise the read is an ordinary read
 with its requirement
 ([ADR-102](../adr/102-a-stale-view-orders-its-stale-read-only-transactions.md),
-[ADR-103](../adr/103-a-stale-view-keeps-its-cut-point.md)).
+[ADR-103](../adr/103-a-stale-view-keeps-its-cut-point.md),
+[ADR-136](../adr/136-a-replaced-state-stays-until-the-cache-evicts-it.md)).
 
 When the cached evidence is too old for `after`, `CachedStore`
 checks the backend. For a present state, it does a revision-conditional read,
