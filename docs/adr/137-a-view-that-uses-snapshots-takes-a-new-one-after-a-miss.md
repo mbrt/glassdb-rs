@@ -26,9 +26,17 @@ and misses takes a new snapshot immediately.** The new one has the objects of bo
 The last call shows that runs without a snapshot fail for this view. The view already
 records this to order its calls.
 
-As in ADR-133, if the shared snapshot answered none of the reads, the call validates them
-first. They have evidence, so this needs no other run. And the shared snapshot that a call
-starts on does not count against the three snapshots that the call can take.
+Two cases keep the rule of ADR-133, with a new snapshot only after three failed
+validations:
+
+- The shared snapshot has none of the objects that the call read. The reads then have
+  evidence, and the call validates them with no other run. This is not so if the cache lost
+  a state: the call then takes a new snapshot immediately.
+- The call starts without a snapshot, for example because another call found that the cache
+  lost a state of the shared one.
+
+The shared snapshot that a call starts on does not count against the three snapshots that
+the call can take.
 
 Each other call keeps the rule of ADR-133. In particular, the first call of a new view
 does not take a snapshot only because it missed on a shared one.

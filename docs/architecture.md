@@ -673,8 +673,7 @@ background task renews each one while calls use it, so only the first read of a 
 waits. A renewal puts no marks if nothing changed. A snapshot names each of its states by
 revision, and reads it from the cache also after a newer one replaced it. A
 call that needs more than its shared snapshot has takes a new one immediately if the last
-call of its view used a snapshot. If not, it runs without one first. If the shared
-snapshot answered none of the reads, the call validates them first
+call of its view used a snapshot. If not, it runs without one first
 ([ADR-137](adr/137-a-view-that-uses-snapshots-takes-a-new-one-after-a-miss.md)).
 
 **Direct commit** applies when all point reads and point writes of a transaction

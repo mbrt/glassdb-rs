@@ -45,8 +45,8 @@ takes a new one immediately, in place of after three failed validations
   base (4 runs), and 1.6 to 2.6 s on the target (7 runs), with one query of 4.3 s.
 - **Views that read random keys lose reads.** In
   [`stale-reads-random-keys`](../../hack/perf/experiments/stale-reads-random-keys.toml), with
-  `--runs=8 --time=virtual --latency-jitter=true`, the median falls from 6.3 to 3.2 reads/s
-  with a bound of 1 s, and from 7.2 to 3.2 with a bound of 5 s. The writers keep their
+  `--runs=8 --time=virtual --latency-jitter=true`, the median falls from 6.3 to 3.0 reads/s
+  with a bound of 1 s, and from 7.2 to 3.5 with a bound of 5 s. The writers keep their
   throughput.
 
 The [investigation log](../../hack/perf/investigations.md) has the alternatives.
