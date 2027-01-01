@@ -551,6 +551,30 @@ fn a_contended_call_that_missed_a_shared_snapshot_takes_a_new_one() {
     });
 }
 
+/// If the last call of the view used a snapshot, such a call takes a new one
+/// immediately.
+#[test]
+fn a_view_that_used_a_snapshot_takes_a_new_one_after_a_miss() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let extra = &create_top(&f.reader, b"extra").await;
+        extra.write(b"k", b"v").await.unwrap();
+        let view = f.reader.stale(BOUND);
+        assert_eq!(f.contended_read(&view).await, b"3");
+        f.take_writes();
+
+        let runs = &AtomicUsize::new(0);
+        let value = view.read_tx(|tx| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tx.read(&f.x, b"k").await?;
+            tx.read(extra, b"k").await
+        });
+        assert_eq!(value.await.unwrap().as_deref(), Some(b"v".as_slice()));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(f.take_writes(), (4, 3), "a snapshot of three leaves");
+    });
+}
+
 /// The drop of a collection that the body reads is a failed validation like any
 /// other one. It does not make the call use read locks.
 #[test]

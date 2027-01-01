@@ -36,8 +36,9 @@ struct StaleCall {
     current: Option<Current>,
     /// The snapshots that count against [`COUNTED_SNAPSHOTS`].
     counted: u32,
-    /// Whether the validations of the call failed, so that it needs a snapshot.
-    /// A call that only started on a shared one does not.
+    /// Whether the call needs a snapshot: its validations failed, or the last
+    /// call of its view used one (ADR-137). Another call that starts on a shared
+    /// snapshot and misses an object runs again without one.
     needs_snapshot: bool,
 }
 
@@ -262,12 +263,12 @@ impl Snapshots {
             return SnapshotUse::never();
         }
         let mut call = StaleCall {
+            needs_snapshot: order.last_used_snapshot(),
             order,
             max_staleness,
             cutoff,
             current: None,
             counted: 0,
-            needs_snapshot: false,
         };
         if self.inner.has_shared() && call.order.prefers_snapshot(cutoff) {
             let mut objects = SnapshotObjects::default();

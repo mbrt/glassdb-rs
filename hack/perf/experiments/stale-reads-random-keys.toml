@@ -1,0 +1,53 @@
+# Stale views that stay open and read 10 random keys of 100 in each transaction,
+# while another database instance writes the same keys, each in its own leaf. A
+# shared snapshot seldom has all the keys of a call, so each view takes
+# many snapshots (ADR-137). Compare the throughput of the readers and of the writers.
+# `stale-reads-hot-keys` has the view that always reads the same keys.
+tags = ["extra", "area/read"]
+include = ["../configs/default.toml"]
+
+[pools.hot]
+keys = 100
+value-bytes = 256
+
+# One entry for each leaf.
+[seed.database]
+leaf-max-entries = 1
+
+[cell.database]
+leaf-max-entries = 1
+
+[shapes.reader]
+kind = "read"
+pool = "hot"
+source = "pool"
+keys = 10
+staleness = "5s"
+view = "worker"
+
+[shapes.writer]
+kind = "read-modify-write"
+pool = "hot"
+source = "pool"
+keys = 1
+
+[workloads.hot-keys.groups.readers]
+instances = 1
+shapes = { reader = 4 }
+
+[workloads.hot-keys.groups.writers]
+instances = 1
+shapes = { writer = 16 }
+
+[cell]
+workload = "hot-keys"
+collections = 1
+gc = true
+
+[cell.measure]
+duration = "10s"
+max-duration = "10s"
+
+[[axes]]
+path = "shapes.reader.staleness"
+values = ["1s", "5s"]

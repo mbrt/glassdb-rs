@@ -9,6 +9,40 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2027-01-01: a new snapshot directly after a miss
+
+Status: complete. The base is `ee8f5807f`. The target takes a new snapshot directly after a
+miss, if the last call of the view used a snapshot
+([ADR-137](../../docs/adr/137-a-view-that-uses-snapshots-takes-a-new-one-after-a-miss.md)).
+The milder variant takes one after the first failed validation that follows a miss.
+
+**The click-stream query after a new collection**, `glassdb-example-clickstream --seconds 90`,
+with one or two such queries in each run:
+
+| Version | Runs | Query after a new collection |
+| --- | --: | --: |
+| Base | 4 | 4.8 to 7.2 s |
+| One failed validation | 3 | 2.3 to 4.3 s |
+| Target | 4 | 1.6 to 2.6 s |
+
+One other query of the target took 4.3 s, near the end of a run. The cause is not known.
+
+**Views that read random keys**, `stale-reads-random-keys --runs=8 --time=virtual
+--latency-jitter=true`, as the median and the range:
+
+| Bound | Version | Reads/s | Worst read | Writes/s |
+| --: | --- | --: | --: | --: |
+| 1 s | Base | 6.3 (5.1 to 9.1) | 2.9 s | 225 |
+| 1 s | Target | 3.2 (2.3 to 4.3) | 3.1 s | 217 |
+| 5 s | Base | 7.2 (5.4 to 9.3) | 3.5 s | 224 |
+| 5 s | Target | 3.2 (2.2 to 3.7) | 3.6 s | 224 |
+
+- The milder variant lost the same share of the reads in four runs of an earlier version
+  of this experiment.
+- `stale-reads-view`, `stale-reads-view-foreign`, and `stale-reads-shared-leaves` show no
+  clear change in six runs.
+- A query larger than the cache still takes 5.0 s, with read locks at the end.
+
 ## 2027-01-01: large queries on the merged snapshots
 
 Status: complete. The engine is `b1cd81cbd`, with ADR-133 and ADR-136. All runs use the S3

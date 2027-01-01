@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted — implemented.
+Accepted — implemented. [ADR-137](137-a-view-that-uses-snapshots-takes-a-new-one-after-a-miss.md)
+changes which call takes a new snapshot after a miss.
 
 Refines [ADR-091](091-read-only-validation-locks-after-repeated-failures.md): a
 stale read-only transaction takes a snapshot before it uses read locks. Refines
