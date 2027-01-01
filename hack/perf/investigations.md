@@ -9,6 +9,63 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2027-01-01: large queries on the merged snapshots
+
+Status: complete. The engine is `b1cd81cbd`, with ADR-133 and ADR-136. All runs use the S3
+latency model on the memory backend. `stale-reads-hot-keys` has the results for a small
+query ([perf.md](../../docs/guides/perf.md)).
+
+### The click-stream example
+
+`glassdb-example-clickstream --seconds 90` reads the whole pipeline every second, in one
+transaction on a view with a bound of 5 s. 10,000 streams write at the same time. Up to
+30,000 micro-batches wait for the archiver. Three runs, with 62 to 65 queries each. The latency
+includes the read of the archive files from the local disk:
+
+| Query | Latency |
+| --- | --: |
+| First of the instance | 2.9 to 3.1 s |
+| First after a producer starts a new collection, once in each run | 5.3 to 7.2 s |
+| Others, median | 0.14 to 0.16 s |
+
+The 99th percentile of the click-to-rollup lag was 2.9 to 3.4 s. Five earlier runs without
+queries had 2.7 to 3.1 s. Each query counted each click once.
+
+- **A new collection is slow.** The shared snapshot does not have the new collection, so
+  the query runs again without a snapshot. Three validations fail, and each body
+  execution reads thousands of new transaction records. This takes 4 to 6 s. Then the
+  new snapshot takes about 0.7 s. An earlier version took a snapshot directly after the
+  miss, and needed 1.5 to 2 s. That version took snapshots that other loads did not
+  need, so ADR-133 rejects it.
+- **Files outside GlassDB need their own rule.** The compactor deleted the small files
+  directly after a compaction. A query on a stale view then missed a file, and read
+  again with a shorter bound, which the shared snapshot did not satisfy. In the worst
+  case, this took 24 s. Now the compactor keeps replaced files for 30 s.
+
+### Queries larger than the cache
+
+A temporary harness read all keys of a collection in one transaction every 0.5 s for
+22 s, on a view with a bound of 5 s. Another instance wrote random keys. One run each:
+
+| Data | Writes/s | Cache | First query | Later, median | Read locks |
+| --- | --: | --- | --: | --: | --- |
+| 1,000 values of 4 kB | 200 | 64 MiB | 1.7 s | 6 ms | no |
+| 1,000 values of 4 kB | 200 | 2 MiB | 7.5 s | 5.0 s | yes |
+| 1,000 values of 4 kB | 200 | 2 MiB and disk | 1.7 s | 0.13 s | no |
+| 200 values of 100 kB | 50 | 512 MiB | 2.1 s | 4 ms | no |
+| 200 values of 100 kB | 50 | 8 MiB | 5.0 s | 2.9 s | yes |
+| 200 values of 100 kB | 50 | 8 MiB and disk | 3.0 s | 0.04 s | no |
+
+- If the cache cannot hold the query, each call takes three snapshots that lose objects,
+  and then uses read locks. A disk cache avoids this.
+- Large values need no special care: each transaction record is its own cache entry.
+
+### Listings
+
+Each snapshot lists its instant bodies once, to delete them. In `stale-reads-hot-keys`,
+the instance of the reader made 11 to 19 list requests in 20 s. Without snapshots, it made
+5 to 11.
+
 ## 2026-12-29: a stale view falls back to a snapshot
 
 Status: accepted

@@ -30,6 +30,9 @@ const PAGES: [&str; 4] = ["/", "/cart", "/docs", "/pricing"];
 const CRASHING_PRODUCER: u32 = 0;
 const CRASH_AFTER: Duration = Duration::from_millis(400);
 
+/// The staleness bound of the queries that run beside the pipeline.
+const QUERY_STALENESS: Duration = Duration::from_millis(200);
+
 /// Short segments and epochs, so that a run of a few seconds crosses many
 /// epochs: producers move to new epoch collections, and the archiver drops
 /// epochs while producers write the next ones.
@@ -276,7 +279,7 @@ async fn each_click_counts_once_under_faults() {
     let compactions = Arc::new(AtomicU64::new(0));
     {
         let (pipeline, _) = open(&memory, 5).await;
-        let compactor = Compactor::new(pipeline, lake.clone());
+        let compactor = Compactor::new(pipeline, lake.clone(), Duration::ZERO);
         let (stop, calm, done) = (stop.clone(), calm.clone(), compactions.clone());
         let lake = lake.clone();
         worker_tasks.push(tokio::spawn(async move {
@@ -286,7 +289,7 @@ async fn each_click_counts_once_under_faults() {
                     pause().await;
                     continue;
                 };
-                let (merged, rows) = compactor.merge(&files).unwrap();
+                let (merged, rows) = lake.merge(&files).unwrap();
                 let calm = calm.load(Ordering::Relaxed);
                 if !calm && rng.random_range(0..4) == 0 {
                     continue;
@@ -313,14 +316,16 @@ async fn each_click_counts_once_under_faults() {
         let (ledger, lake, stop) = (ledger.clone(), lake.clone(), stop.clone());
         tokio::spawn(async move {
             let mut checked = 0;
+            let view = queries.db().stale(QUERY_STALENESS);
             while !stop.load(Ordering::Relaxed) {
                 let acked_before = ledger.lock().unwrap().clone();
-                if let Ok(snapshot) = queries.snapshot(&lake).await {
+                // After the bound, the view must see these clicks. A query reads
+                // every key and every file, so this also spaces the queries out.
+                tokio::time::sleep(QUERY_STALENESS).await;
+                if let Ok(snapshot) = queries.snapshot(&view, &lake).await {
                     check_snapshot(&snapshot, &acked_before);
                     checked += 1;
                 }
-                // A snapshot reads every key and every file, so space them out.
-                tokio::time::sleep(Duration::from_millis(200)).await;
             }
             checked
         })
@@ -361,9 +366,11 @@ async fn each_click_counts_once_under_faults() {
     for closer in closers {
         closer.await.unwrap();
     }
+    let latest = consumers.db().stale(Duration::ZERO);
     let faulty_until = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < faulty_until {
-        let consumed = matches!(consumers.snapshot(&lake).await, Ok(s) if s.pending.is_empty());
+        let consumed =
+            matches!(consumers.snapshot(&latest, &lake).await, Ok(s) if s.pending.is_empty());
         if consumed && archive_steps.load(Ordering::Relaxed) >= 3 {
             break;
         }
@@ -377,7 +384,7 @@ async fn each_click_counts_once_under_faults() {
         transport.settle().await;
     }
     let final_snapshot = loop {
-        let snapshot = consumers.snapshot(&lake).await.unwrap();
+        let snapshot = consumers.snapshot(&latest, &lake).await.unwrap();
         if snapshot.pending.is_empty() && snapshot.consumed.is_empty() {
             break snapshot;
         }

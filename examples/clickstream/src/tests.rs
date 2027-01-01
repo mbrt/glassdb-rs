@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use glassdb::Database;
 use glassdb::memory::MemoryBackend;
+use glassdb::{Database, StaleDatabaseView};
 
 use crate::model::{ClickId, epoch_name, producer_name};
 use crate::{
@@ -21,6 +21,11 @@ const TIMING: Timing = Timing {
 async fn pipeline(memory: &Arc<MemoryBackend>) -> Pipeline {
     let db = Database::open("late", memory.clone()).await.unwrap();
     Pipeline::open_with_timing(db, TIMING).await.unwrap()
+}
+
+/// Returns a view that sees every committed transaction.
+fn latest(pipeline: &Pipeline) -> StaleDatabaseView {
+    pipeline.db().stale(Duration::ZERO)
 }
 
 fn clicks(page: &str, n: u64) -> Vec<Click> {
@@ -175,7 +180,10 @@ async fn a_late_copy_counts_once() {
         "the pipeline did not drain"
     );
 
-    let snapshot = consumers.snapshot(&lake).await.unwrap();
+    let snapshot = consumers
+        .snapshot(&latest(&consumers), &lake)
+        .await
+        .unwrap();
     let expected = [&first_one, &first_two, &late_one, &late_two]
         .iter()
         .map(|b| b.clicks.len() as u64)
@@ -242,7 +250,7 @@ async fn the_archiver_writes_full_chunks() {
     assert_eq!(rolled_up().await, SENT, "the consumer took all");
 
     let file_rows = async || {
-        let files = p.snapshot(&lake).await.unwrap().files;
+        let files = p.snapshot(&latest(&p), &lake).await.unwrap().files;
         let mut rows: Vec<_> = files
             .iter()
             .map(|f| lake.read(f).unwrap().unwrap().len())
@@ -272,9 +280,9 @@ async fn the_archiver_writes_full_chunks() {
     assert!(p.is_drained().await.unwrap(), "the epoch is dropped");
 }
 
-/// A query that read the manifest before a compaction finds the small files
-/// deleted, and does not count their clicks as gone. A new snapshot names the
-/// merged file, which holds each click once.
+/// A query whose view is older than a compaction reads the small files while
+/// the compactor keeps them. Without them, the query does not count their
+/// clicks as gone: it finds the merged file, which holds each click once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_manifest_finds_files_missing() {
     let memory = Arc::new(MemoryBackend::new());
@@ -298,15 +306,28 @@ async fn a_stale_manifest_finds_files_missing() {
             .unwrap();
     }
 
-    let before = p.read_state().await.unwrap();
-    let compactor = Compactor::new(p.clone(), lake.clone());
+    // The query has its own instance, as a separate process would, so its view
+    // does not see the compaction within the bound.
+    let queries = pipeline(&memory).await;
+    let view = queries.db().stale(Duration::from_secs(60));
+    let before = queries.read_state(&view).await.unwrap();
+    let keep_replaced = Duration::from_millis(100);
+    let mut compactor = Compactor::new(p.clone(), lake.clone(), keep_replaced);
     assert!(compactor.run_once().await.unwrap(), "the small files merge");
+    let snapshot = queries.snapshot(&view, &lake).await.unwrap();
+    assert_eq!(snapshot.files, before.files);
+    assert_eq!(snapshot.archive.len(), COMPACT_FILES);
+
+    tokio::time::sleep(keep_replaced).await;
+    assert!(!compactor.run_once().await.unwrap(), "no small files left");
     assert!(
         read_files(&lake, &before.files).await.unwrap().is_err(),
         "the small files are deleted"
     );
 
-    let snapshot = p.snapshot(&lake).await.unwrap();
+    let again = queries.read_state(&view).await.unwrap();
+    assert_eq!(again.files, before.files, "the view names the small files");
+    let snapshot = queries.snapshot(&view, &lake).await.unwrap();
     assert_eq!(snapshot.files.len(), 1);
     assert_eq!(snapshot.archive.len(), COMPACT_FILES);
 }
@@ -322,6 +343,6 @@ async fn a_lost_file_fails_the_query() {
         .write(b"lost.parquet", &1u64.to_be_bytes())
         .await
         .unwrap();
-    let err = p.snapshot(&lake).await.unwrap_err();
+    let err = p.snapshot(&latest(&p), &lake).await.unwrap_err();
     assert!(err.to_string().contains("lost.parquet"), "{err}");
 }

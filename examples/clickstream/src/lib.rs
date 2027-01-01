@@ -30,9 +30,9 @@
 //! - The [`Compactor`] merges small files of the manifest into larger ones.
 //!   Then one transaction replaces the small files with the larger one.
 //!
-//! A large read-only transaction reads only data that does not change, such as
-//! closed segments. A key that other transactions write, such as `progress`,
-//! is read in a small transaction. Then the large reads validate cheaply.
+//! A large read of a stage reads only data that does not change, such as closed
+//! segments. A key that other transactions write, such as `progress`, is read in
+//! a small transaction. Then the large reads validate cheaply.
 //!
 //! Two rules make each click count exactly once:
 //!
@@ -46,7 +46,9 @@
 //!    keep the highest sequence number that they took for each stream
 //!    ([`Marks`]), and skip a micro-batch at or below it.
 //!
-//! A [`Snapshot`] reads the whole pipeline at one point in time.
+//! A [`Snapshot`] is the whole pipeline at one point in time. One read-only
+//! transaction of a stale view reads it while the producers write, so it does
+//! not need to avoid the data that changes.
 
 mod archive;
 mod consumer;
@@ -177,37 +179,55 @@ impl Pipeline {
         .await
     }
 
-    /// Reads the whole state of the pipeline at one point in time, with the
-    /// clicks of the archive.
+    /// Reads the whole state of the pipeline at one point in time through
+    /// `view`, with the clicks of the archive.
+    ///
+    /// While producers write, use a view with a bound above zero. The
+    /// micro-batches change faster than a large query can read them, and only
+    /// such a view then falls back to a snapshot that GlassDB keeps in its
+    /// cache, in place of read locks. The result does not depend on that.
     ///
     /// All the micro-batches in GlassDB count against the operation limit of
-    /// one transaction, so the consumers and the archiver must keep up.
-    pub async fn snapshot(&self, lake: &Lake) -> Result<Snapshot, BoxError> {
+    /// one transaction. Raise [`TransactionLimits::max_operations`] of the
+    /// database when more of them can wait for the archiver.
+    ///
+    /// [`TransactionLimits::max_operations`]: glassdb::TransactionLimits::max_operations
+    pub async fn snapshot(
+        &self,
+        view: &StaleDatabaseView,
+        lake: &Lake,
+    ) -> Result<Snapshot, BoxError> {
+        let mut view = view.clone();
         let mut missing: Option<String> = None;
         loop {
-            let mut snapshot = self.read_state().await?;
+            let mut snapshot = self.read_state(&view).await?;
             // The compactor deletes a file only after the manifest stops
             // naming it. Thus a missing file that the manifest still names is
             // lost.
             if let Some(file) = missing.filter(|f| snapshot.files.contains(f)) {
                 return Err(format!("the archive file {file} is missing").into());
             }
-            // When a file is missing, a compaction replaced it after the read
-            // of the manifest. A new read names the merged file.
             match read_files(lake, &snapshot.files).await? {
                 Ok(archive) => {
                     snapshot.archive = archive;
                     return Ok(snapshot);
                 }
-                Err(file) => missing = Some(file),
+                // A compaction replaced the file after the state that this read
+                // saw. A view with the bound of the sleep sees the compaction,
+                // and so names the merged file.
+                Err(file) => {
+                    missing = Some(file);
+                    tokio::time::sleep(FILE_RETRY).await;
+                    view = self.db.stale(FILE_RETRY);
+                }
             }
         }
     }
 
     /// Reads the state of the pipeline in GlassDB, without the clicks of the
     /// archive.
-    async fn read_state(&self) -> Result<Snapshot, Error> {
-        self.read(|tx| async move {
+    async fn read_state(&self, view: &StaleDatabaseView) -> Result<Snapshot, Error> {
+        view.read_tx(|tx| async move {
             let files = scan_all(&tx, &self.manifest, KeyScan::all()).await?;
             let files = files
                 .into_iter()
@@ -371,6 +391,10 @@ async fn read_values(
 }
 
 const PAGE: usize = 1000;
+
+/// The wait before a query reads the manifest again after it found a file
+/// missing.
+const FILE_RETRY: Duration = Duration::from_millis(100);
 
 async fn scan_all(
     tx: &ReadTransaction,

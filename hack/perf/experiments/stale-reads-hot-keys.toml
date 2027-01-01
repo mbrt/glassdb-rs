@@ -1,0 +1,59 @@
+# The worst read of a stale view while another database instance writes the
+# same keys (ADR-133). The writers use 10 keys, each in its own leaf, and the
+# reader reads all 10 in each transaction, so that almost no set of cached
+# states holds at one point in time. With a bound of 5 s, the reader falls back to
+# a snapshot. With a bound of zero, it falls back to read locks. Most reads use
+# cached states, so compare the maximum latency of the reader, and the throughput
+# of the writers.
+tags = ["extra", "area/read"]
+include = ["../configs/default.toml"]
+
+[pools.hot]
+keys = 10
+value-bytes = 256
+
+# One entry for each leaf.
+[seed.database]
+leaf-max-entries = 1
+
+[cell.database]
+leaf-max-entries = 1
+
+[shapes.reader]
+kind = "read"
+pool = "hot"
+source = "pool"
+keys = 10
+staleness = "5s"
+view = "worker"
+
+[shapes.writer]
+kind = "read-modify-write"
+pool = "hot"
+source = "pool"
+keys = 1
+
+[workloads.hot-keys.groups.readers]
+instances = 1
+shapes = { reader = 1 }
+
+[workloads.hot-keys.groups.writers]
+instances = 1
+shapes = { writer = "cell" }
+
+[cell]
+workload = "hot-keys"
+collections = 1
+gc = true
+
+[cell.measure]
+duration = "20s"
+max-duration = "20s"
+
+[[axes]]
+path = "shapes.reader.staleness"
+values = ["0s", "5s"]
+
+[[axes]]
+path = "cell.workers"
+values = [4, 16, 64]
