@@ -146,9 +146,11 @@ impl Drop for PathState {
             return;
         };
         let mut paths = paths.for_key(self.path.as_bytes()).lock().unwrap();
+        // An upgrade could make this the last owner of a newer state. Its drop
+        // would then wait for the lock that this drop holds.
         if paths
             .get(self.path.as_ref())
-            .is_some_and(|state| state.upgrade().is_none())
+            .is_some_and(|state| state.strong_count() == 0)
         {
             paths.remove(self.path.as_ref());
         }
@@ -266,5 +268,34 @@ mod tests {
             drop(permit);
             assert_eq!(coordinator.tracked_path_count(), 0);
         }
+    }
+
+    /// Only threads in parallel can show it, so this does not run in the
+    /// simulation. A pass does not prove that no deadlock is possible: with few
+    /// CPUs, the threads can miss it.
+    #[cfg(not(sim))]
+    #[test]
+    fn threads_that_release_one_path_do_not_deadlock() {
+        const THREADS: usize = 16;
+        let coordinator = PathCoordinator::new();
+        let (done, finished) = std::sync::mpsc::channel();
+        for _ in 0..THREADS {
+            let (coordinator, done) = (coordinator.clone(), done.clone());
+            std::thread::spawn(move || {
+                let path: Arc<str> = Arc::from("path");
+                for _ in 0..100_000 {
+                    drop(coordinator.state(&path));
+                }
+                done.send(()).unwrap();
+            });
+        }
+        drop(done);
+        for _ in 0..THREADS {
+            let limit = std::time::Duration::from_secs(60);
+            finished
+                .recv_timeout(limit)
+                .expect("a thread is blocked or panicked");
+        }
+        assert_eq!(coordinator.tracked_path_count(), 0);
     }
 }
