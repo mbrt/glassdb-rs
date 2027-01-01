@@ -115,6 +115,13 @@ stay. Each owner must also give its record a final status, so no pending record
 can stay. A wounded record can stay, because a wound stays pinned when its
 owner instance has shut down (ADR-059).
 
+The API workload keeps, for each client, every state that its programs can
+reach. An in-doubt program can still land after a later program, unless the
+later program wrote the same key or collection. A collection program that finds
+nothing to change can commit as a read-only transaction, so an earlier in-doubt
+program can land after it
+([ADR-120](../adr/120-read-only-validation-does-not-wait-for-a-pending-directory-holder.md)).
+
 The history target additionally generates collection lifecycle operations
 (creation, drop, recreation, nested children, collection values) on shared
 names, and can couple them with a key write in another collection or an explicit

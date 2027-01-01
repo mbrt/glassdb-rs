@@ -118,7 +118,7 @@ async fn run_api_step(
     state: &Mutex<ApiAcct>,
 ) -> Result<(), Error> {
     let (before, after) = if program.abort {
-        let before = state.lock().unwrap().possible(program.client).clone();
+        let before = state.lock().unwrap().possible(program.client);
         let after = ApiAcct::project(&before, program);
         (before, after)
     } else {
@@ -126,7 +126,7 @@ async fn run_api_step(
     };
 
     match executor::execute_step(db, program, &before, &after).await? {
-        StepResult::Committed => state.lock().unwrap().confirm(program.client, after),
+        StepResult::Committed => state.lock().unwrap().confirm(program.client),
         StepResult::ExplicitlyAborted => {}
     }
     Ok(())
