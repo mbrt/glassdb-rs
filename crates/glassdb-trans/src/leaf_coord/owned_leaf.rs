@@ -21,7 +21,7 @@ impl OwnedLeaf {
         path: &ObjectPath,
         requirement: Requirement,
     ) -> Result<Self, StorageError> {
-        let edit = nodes.load_leaf(path, requirement).await?.into_edit();
+        let edit = nodes.load_leaf(path, requirement).await?;
         Ok(Self { nodes, edit })
     }
 

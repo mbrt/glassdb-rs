@@ -363,7 +363,7 @@ async fn leaf_capacity_retry_episode_is_bounded() {
     );
 
     let path = test_root_path();
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(
             &path,
@@ -371,7 +371,6 @@ async fn leaf_capacity_retry_episode_is_bounded() {
         )
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::from_entries([unsafe_entry]));
     assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 

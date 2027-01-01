@@ -216,7 +216,7 @@ async fn record_and_tree_root_have_independent_cas_revisions() {
         timeline.clone(),
         None,
     );
-    let records = CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN);
+    let records = CollectionStore::new(objects.clone());
     let nodes = NodeStore::new(objects, std::num::NonZeroUsize::MIN);
     let collection = CollectionAddress::new("db", collection_id(9));
 
@@ -275,9 +275,14 @@ async fn record_and_tree_root_have_independent_cas_revisions() {
     root.locks_mut().add_membership_reader(tx_id(&[1]));
     assert!(
         nodes
-            .store_root(&collection, &root, &root_after_record_write)
+            .store_node_at(
+                root_after_record_write.path(),
+                &root,
+                &root_after_record_write
+            )
             .await
             .unwrap()
+            .is_some()
     );
     let (_, record_after_root_write) = records
         .load_record(
@@ -301,7 +306,7 @@ async fn converge_proves_a_record_that_needs_no_change() {
     let local_timeline = Timeline::new();
     let store = |timeline| {
         let objects = CachedStore::new(backend.clone(), 1 << 20, timeline, None);
-        CollectionStore::new(objects, NonZeroUsize::MIN)
+        CollectionStore::new(objects)
     };
     let local = store(local_timeline.clone());
     let peer = store(Timeline::new());
@@ -352,7 +357,7 @@ async fn converge_proves_a_record_that_needs_no_change() {
 /// A collection store over `backend`, with its own cache.
 fn store_over(backend: Arc<dyn glassdb_backend::Backend>) -> CollectionStore {
     let objects = CachedStore::new(backend, 1 << 20, Timeline::new(), None);
-    CollectionStore::new(objects, std::num::NonZeroUsize::MIN)
+    CollectionStore::new(objects)
 }
 
 /// Adds `reader` as a directory reader, unless it already reads.

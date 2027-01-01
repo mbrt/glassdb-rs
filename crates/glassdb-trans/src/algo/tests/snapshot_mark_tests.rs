@@ -44,8 +44,8 @@ impl PendingSnapshot {
             .unwrap();
         let mark = InstantMark::new(self.ids);
         assert!(root.locks_mut().marks_mut().install(mark));
-        let stored = nodes.store_root(&test_collection(), &root, &observed).await;
-        assert!(stored.unwrap());
+        let stored = nodes.store_node_at(observed.path(), &root, &observed).await;
+        assert!(stored.unwrap().is_some());
     }
 
     async fn mark_record(&self, collection: &CollectionAddress) {

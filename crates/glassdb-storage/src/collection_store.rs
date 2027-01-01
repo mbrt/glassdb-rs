@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use glassdb_data::{CollectionAddress, CollectionId, CollectionName, ObjectPath, TxId};
@@ -14,8 +13,8 @@ use glassdb_proto as pb;
 use prost::Message;
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
-    Observation, Requirement, Sequenced, StateRef,
+    CachedStore, CasResult, CasRetries, Codec, Decision, Fenced, NoParts, Observation, Requirement,
+    Sequenced, StateRef,
 };
 use crate::error::StorageError;
 use crate::instant_mark::{InstantDirectory, InstantMarks, decode_children, encode_children};
@@ -313,8 +312,6 @@ impl Codec for CollectionRecord {
 #[derive(Clone)]
 pub struct CollectionStore {
     records: crate::cached_store::TypedCachedStore<CollectionRecord>,
-    /// The bound on the parallel checks of one batch of records.
-    parallelism: NonZeroUsize,
 }
 
 impl CollectionStore {
@@ -346,33 +343,11 @@ impl CollectionStore {
         }
     }
 
-    /// Creates a collection store over the shared decoded-object cache. A
-    /// batch of record checks runs at most `parallelism` checks at a time.
-    pub fn new(objects: CachedStore, parallelism: NonZeroUsize) -> Self {
+    /// Creates a collection store over the shared decoded-object cache.
+    pub fn new(objects: CachedStore) -> Self {
         CollectionStore {
             records: objects.typed(),
-            parallelism,
         }
-    }
-
-    /// Adds retained record observations to a cut search (ADR-097).
-    pub fn add_records_to_cut(
-        &self,
-        search: &mut CutSearch,
-        observations: &[Observation<CollectionRecord>],
-    ) -> Result<(), StorageError> {
-        self.records.add_to_cut(search, observations)
-    }
-
-    /// Checks the record observations that do not reach a cut target.
-    pub async fn refresh_records_for_cut(
-        &self,
-        observations: &[Observation<CollectionRecord>],
-        target: &CutTarget,
-    ) -> Result<bool, StorageError> {
-        self.records
-            .refresh_for_cut(observations, target, self.parallelism)
-            .await
     }
 
     /// Loads a collection record, or returns [`StorageError::NotFound`].

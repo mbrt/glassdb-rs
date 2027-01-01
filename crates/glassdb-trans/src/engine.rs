@@ -11,8 +11,8 @@ use glassdb_storage::transaction::TxRecordStore;
 use glassdb_storage::{
     BackupObjects, BackupRegistryStore, CacheStats, CachedStore, CollectionStore, InlinePolicy,
     InstantBodyStore, NodeReads, NodeSizePolicy, NodeStore, PersistentCache, PersistentCacheConfig,
-    PersistentCacheMedia, Requirement, StorageError, StructuralIntentStore, Timeline, TreeRouter,
-    ViewRead, YieldRequestStore,
+    PersistentCacheMedia, ReadCuts, Requirement, StorageError, StructuralIntentStore, Timeline,
+    TreeRouter, ViewRead, YieldRequestStore,
 };
 
 use crate::access::AccessSet;
@@ -437,7 +437,7 @@ impl AssemblyFoundation {
         let dyn_backend: Arc<dyn Backend> = backend.clone();
         let objects =
             CachedStore::new(dyn_backend, config.cache_size, timeline.clone(), persistent);
-        let records = CollectionStore::new(objects.clone(), config.parallelism.transaction_leaf);
+        let records = CollectionStore::new(objects.clone());
         let nodes = NodeStore::new(objects.clone(), config.parallelism.transaction_leaf);
         let structural_intents = StructuralIntentStore::new(objects.clone());
         let yield_requests = YieldRequestStore::new(objects.clone());
@@ -794,7 +794,7 @@ impl DormantEngine {
             CollectionCommit::new(collection_lifecycle.clone(), monitor.clone());
         let validator = ReadValidator::new(
             nodes,
-            records,
+            ReadCuts::new(&objects, parallelism.transaction_leaf),
             resolver.clone(),
             collection_catalog.clone(),
             node_size_policy,

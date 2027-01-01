@@ -5,7 +5,7 @@ use super::*;
 // stable membership baseline.
 async fn seed_live_keys(tctx: &Tctx, keys: &[&[u8]]) {
     let path = test_root_path();
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(
             &path,
@@ -13,7 +13,7 @@ async fn seed_live_keys(tctx: &Tctx, keys: &[&[u8]]) {
         )
         .await
         .unwrap();
-    let mut entries: std::collections::BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: std::collections::BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -27,7 +27,6 @@ async fn seed_live_keys(tctx: &Tctx, keys: &[&[u8]]) {
         );
     }
     let leaf = LeafBody::from_entries(entries.into_values());
-    let mut edit = loaded.into_edit();
     edit.set_entries(leaf);
     assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 }
@@ -543,11 +542,8 @@ async fn locked_scan_locks_a_missed_leaf_that_has_a_key_lock() {
         (b"m".to_vec(), s1_id),
         (b"p".to_vec(), s2_id),
     ]));
-    let stored = tctx
-        .nodes
-        .store_root(&test_collection(), &index, &root)
-        .await;
-    assert!(stored.unwrap());
+    let stored = tctx.nodes.store_node_at(root.path(), &index, &root).await;
+    assert!(stored.unwrap().is_some());
     let (cached, _) = tctx
         .nodes
         .load_node(&test_collection(), &s1_id, Requirement::ANY)
@@ -744,7 +740,7 @@ async fn seed_two_leaf_tree(tctx: &Tctx) -> (NodeId, NodeId) {
         .await
         .unwrap();
     tctx.nodes
-        .store_root(&test_collection(), &root, cur.observation())
+        .store_node_at(cur.observation().path(), &root, cur.observation())
         .await
         .unwrap();
     (s0_id, s1_id)
@@ -791,9 +787,10 @@ async fn split_root_in_place(tctx: &Tctx) {
     ]));
     assert!(
         tctx.nodes
-            .store_root(&test_collection(), &root, loaded.observation())
+            .store_node_at(loaded.observation().path(), &root, loaded.observation())
             .await
-            .unwrap(),
+            .unwrap()
+            .is_some(),
         "root split CAS must win"
     );
 }

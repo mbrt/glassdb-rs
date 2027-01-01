@@ -846,7 +846,7 @@ mod tests {
             timeline.clone(),
             None,
         );
-        let records = CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN);
+        let records = CollectionStore::new(objects.clone());
         let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(
@@ -1382,7 +1382,7 @@ mod tests {
     fn instance(backend: Arc<dyn glassdb_backend::Backend>) -> Instance {
         let timeline = Timeline::new();
         let objects = CachedStore::new(backend, 1 << 20, timeline.clone(), None);
-        let records = CollectionStore::new(objects.clone(), NonZeroUsize::MIN);
+        let records = CollectionStore::new(objects.clone());
         let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
         let background = Arc::new(Background::new());
         let monitor = Monitor::with_config(

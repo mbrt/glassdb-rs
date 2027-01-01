@@ -498,7 +498,7 @@ impl Inner {
         objects: &mut SnapshotObjects,
     ) -> Result<(), TransError> {
         for path in order.floor().recent_leaves() {
-            if let Some(leaf) = self.nodes.cached_node(path)? {
+            if let Some(leaf) = self.nodes.reads().cached_node(path)? {
                 objects.add_observed(&leaf);
             }
         }

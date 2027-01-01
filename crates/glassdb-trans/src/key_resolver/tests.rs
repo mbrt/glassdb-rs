@@ -114,14 +114,14 @@ async fn effective_writer(resolver: &KeyResolver, key: &LogicalKey) -> Option<Tx
 // whether that writer recorded a live value or tombstone.
 async fn seed_writer(store: &TestStore, key: &[u8], writer: &TxId, deleted: bool) {
     let path = root_path();
-    let loaded = store
+    let mut edit = store
         .load_leaf(
             &path,
             Requirement::after(store.timeline.currentness_barrier()),
         )
         .await
         .unwrap();
-    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -134,7 +134,6 @@ async fn seed_writer(store: &TestStore, key: &[u8], writer: &TxId, deleted: bool
     };
     entries.insert(key.to_vec(), LeafEntry::new(key).with_current(current));
     let new_leaf = LeafBody::from_entries(entries.into_values());
-    let mut edit = loaded.into_edit();
     edit.set_entries(new_leaf);
     assert!(store.commit_leaf(edit).await.unwrap().is_applied());
 }
@@ -171,14 +170,14 @@ async fn seed_hold(store: &TestStore, key: &[u8], holder: &TxId) {
 // Replaces `key`'s entry in the collection's leaf `_r` with `entry`.
 async fn seed_entry(store: &TestStore, key: &[u8], entry: LeafEntry) {
     let path = root_path();
-    let loaded = store
+    let mut edit = store
         .load_leaf(
             &path,
             Requirement::after(store.timeline.currentness_barrier()),
         )
         .await
         .unwrap();
-    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -186,7 +185,6 @@ async fn seed_entry(store: &TestStore, key: &[u8], entry: LeafEntry) {
         .collect();
     entries.insert(key.to_vec(), entry);
     let new_leaf = LeafBody::from_entries(entries.into_values());
-    let mut edit = loaded.into_edit();
     edit.set_entries(new_leaf);
     assert!(store.commit_leaf(edit).await.unwrap().is_applied());
 }
@@ -211,14 +209,14 @@ async fn commit_value(mon: &Monitor, key: &[u8], writer: &TxId, deleted: bool) {
 // (stale, absent) current state.
 async fn seed_locked(store: &TestStore, key: &[u8], holder: &TxId) {
     let path = root_path();
-    let loaded = store
+    let mut edit = store
         .load_leaf(
             &path,
             Requirement::after(store.timeline.currentness_barrier()),
         )
         .await
         .unwrap();
-    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -228,7 +226,6 @@ async fn seed_locked(store: &TestStore, key: &[u8], holder: &TxId) {
     entry.replace_write_lock(*holder);
     entries.insert(key.to_vec(), entry);
     let new_leaf = LeafBody::from_entries(entries.into_values());
-    let mut edit = loaded.into_edit();
     edit.set_entries(new_leaf);
     assert!(store.commit_leaf(edit).await.unwrap().is_applied());
 }

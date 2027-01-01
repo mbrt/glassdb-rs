@@ -170,7 +170,7 @@ async fn the_round_fences_an_in_doubt_cas_before_a_decision_that_writes_nothing(
 
     let current = nodes.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
     assert_eq!(current.entries(), expected.entries(), "nothing landed");
-    let mut late = expected.into_edit();
+    let mut late = expected;
     late.set_entries(LeafBody::from_entries([entry(
         b"k",
         LockType::Write,
@@ -210,7 +210,7 @@ async fn any_change_fences_an_in_doubt_cas() {
     assert_eq!(released.entries(), expected.entries());
     assert!(fences(expected.observation(), released.observation()));
 
-    let mut late = expected.into_edit();
+    let mut late = expected;
     late.set_entries(LeafBody::from_entries([entry(
         b"k",
         LockType::Write,

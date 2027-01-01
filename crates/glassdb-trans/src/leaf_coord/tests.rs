@@ -187,9 +187,8 @@ async fn store_leaf_entries(store: &NodeStore, path: &ObjectPath, entries: Vec<L
         )
         .await
         .unwrap();
-    let loaded = store.load_leaf(path, Requirement::ANY).await.unwrap();
+    let mut edit = store.load_leaf(path, Requirement::ANY).await.unwrap();
     let leaf = LeafBody::from_entries(entries);
-    let mut edit = loaded.into_edit();
     edit.set_entries(leaf);
     assert!(store.commit_leaf(edit).await.unwrap().is_applied());
 }

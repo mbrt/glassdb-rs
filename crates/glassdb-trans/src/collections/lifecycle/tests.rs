@@ -107,7 +107,7 @@ fn store(backend: Arc<dyn Backend>) -> TestStore {
     let timeline = Timeline::new();
     let objects = CachedStore::new(backend, 1 << 20, timeline.clone(), None);
     TestStore {
-        records: CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN),
+        records: CollectionStore::new(objects.clone()),
         nodes: NodeStore::new(objects.clone(), std::num::NonZeroUsize::MIN),
         objects,
         timeline,
@@ -232,9 +232,10 @@ async fn refence_final_drop(status: TxCommitStatus, with_child: bool, reclamatio
         assert!(
             owner
                 .nodes
-                .store_root(&collection, &root, &observed)
+                .store_node_at(observed.path(), &root, &observed)
                 .await
                 .unwrap()
+                .is_some()
         );
         paths.push(ObjectPath::Node {
             collection: collection.clone(),

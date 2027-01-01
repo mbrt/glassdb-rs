@@ -1468,13 +1468,12 @@ impl CasWorker {
             .await;
         // Absence cannot supply a leaf CAS precondition or reach persist's
         // no-change check. Preserve the submitted bound on this error path.
-        let loaded = match loaded {
+        match loaded {
             Err(StorageError::NotFound) if round.load_requirement != round.requirement => {
                 self.core.nodes.load_leaf(path, round.requirement).await
             }
             result => result,
-        };
-        loaded.map(|loaded| loaded.into_edit())
+        }
     }
 }
 

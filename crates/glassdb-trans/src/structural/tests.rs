@@ -154,9 +154,11 @@ impl TestStore {
         node: &Node,
         expected: &LeafObservation,
     ) -> Result<bool, StorageError> {
-        self.nodes
-            .store_root(&collection_at(prefix), node, expected)
-            .await
+        let root = ObjectPath::TreeRoot {
+            collection: collection_at(prefix),
+        };
+        let stored = self.nodes.store_node_at(&root, node, expected).await?;
+        Ok(stored.is_some())
     }
 
     async fn load_node(
@@ -187,9 +189,19 @@ impl TestStore {
         prefix: &str,
         requirement: Requirement,
     ) -> Result<Vec<(NodeId, Observation<Node>)>, StorageError> {
-        self.nodes
-            .list_nodes(&collection_at(prefix), requirement)
-            .await
+        let collection = collection_at(prefix);
+        let (mut nodes, mut cursor) = (Vec::new(), None);
+        loop {
+            let page = self
+                .nodes
+                .scan_nodes(&collection, cursor.as_ref(), requirement)
+                .await?;
+            nodes.extend(page.nodes);
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(nodes),
+            }
+        }
     }
 
     async fn write_structural_intent(

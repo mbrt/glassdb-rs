@@ -123,7 +123,6 @@ const DIRECT_NODE_WRITERS: &[&str] = &[
 const NODE_WRITES: &[(&str, &[&str])] = &[
     ("store_node", DIRECT_NODE_WRITERS),
     ("store_node_at", DIRECT_NODE_WRITERS),
-    ("store_root", DIRECT_NODE_WRITERS),
     ("delete_node", DIRECT_NODE_WRITERS),
     ("create_root", DIRECT_NODE_WRITERS),
     // The CAS of a coordinator round.
@@ -165,7 +164,7 @@ const ALGO_FORBIDDEN: &[&str] = &[
     "NodeStore",
     "CollectionStore",
     "KeyResolver",
-    "CutSearch",
+    "ReadCuts",
     "CachedStore",
     "TreeRouter",
     "Monitor",

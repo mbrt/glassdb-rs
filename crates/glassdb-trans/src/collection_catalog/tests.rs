@@ -26,7 +26,7 @@ fn new_catalog() -> (
         timeline.clone(),
         None,
     );
-    let records = CollectionStore::new(objects.clone(), std::num::NonZeroUsize::MIN);
+    let records = CollectionStore::new(objects.clone());
     let background = Arc::new(Background::new());
     let transactions = TxRecordStore::new(objects.clone(), DbPrefix::try_from("db").unwrap());
     let monitor = Monitor::with_config(

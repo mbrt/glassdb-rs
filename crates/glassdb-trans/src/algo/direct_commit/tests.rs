@@ -565,9 +565,10 @@ async fn single_rw_observing_a_gate_uses_a_locked_commit() {
     root.locks_mut().set_structural_gate(gate);
     assert!(
         tctx.nodes
-            .store_root(&test_collection(), &root, &root_observation)
+            .store_node_at(root_observation.path(), &root, &root_observation)
             .await
             .unwrap()
+            .is_some()
     );
 
     tctx.locker.stats_and_reset();
@@ -599,9 +600,10 @@ async fn single_rw_observing_a_gate_uses_a_locked_commit() {
     assert!(root.locks_mut().remove_structural_gate(&gate));
     assert!(
         tctx.nodes
-            .store_root(&test_collection(), &root, &root_observation)
+            .store_node_at(root_observation.path(), &root, &root_observation)
             .await
             .unwrap()
+            .is_some()
     );
     tctx.tmon
         .commit_tx(TxRecord::new(gate, TxCommitStatus::Committed))
@@ -704,7 +706,7 @@ async fn a_committed_holder_keeps_the_next_writer_on_direct_commit() {
 
     // Recreate the commit window before write-back: the lock is still held by
     // the committed H1 while the current state lags at its predecessor H0.
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(
             &leaf_path,
@@ -712,14 +714,13 @@ async fn a_committed_holder_keeps_the_next_writer_on_direct_commit() {
         )
         .await
         .unwrap();
-    let windowed = LeafBody::from_entries(loaded.entries().entries().cloned().map(|mut e| {
+    let windowed = LeafBody::from_entries(edit.entries().entries().cloned().map(|mut e| {
         if e.key == raw {
             e.replace_write_lock(h1);
             e.current = CurrentState::External { writer: h0 };
         }
         e
     }));
-    let mut edit = loaded.into_edit();
     edit.set_entries(windowed);
     assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 
@@ -806,7 +807,7 @@ async fn direct_commit_replaces_a_committed_holder() {
 
     // Locked commit's commit window: the lock is still held by the committed
     // H1 while the current state lags at its predecessor H0.
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(
             &leaf_path,
@@ -814,14 +815,13 @@ async fn direct_commit_replaces_a_committed_holder() {
         )
         .await
         .unwrap();
-    let windowed = LeafBody::from_entries(loaded.entries().entries().cloned().map(|mut e| {
+    let windowed = LeafBody::from_entries(edit.entries().entries().cloned().map(|mut e| {
         if e.key == raw {
             e.replace_write_lock(h1);
             e.current = CurrentState::External { writer: h0 };
         }
         e
     }));
-    let mut edit = loaded.into_edit();
     edit.set_entries(windowed);
     assert!(tctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 
@@ -969,12 +969,11 @@ async fn direct_overwrite_removes_membership_readers_known_to_be_final() {
     }
     tctx.tmon.abort_owned_tx(&aborted).await.unwrap();
     let fresh = || Requirement::after(tctx.timeline.currentness_barrier());
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(&test_root_path(), fresh())
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     let mut locks = edit.locks().clone();
     locks.add_membership_reader(aborted);
     locks.add_membership_reader(live);
@@ -1987,13 +1986,14 @@ async fn direct_commit_reroutes_once_then_falls_back() {
         .unwrap();
     assert!(
         tctx.nodes
-            .store_root(
-                &test_collection(),
+            .store_node_at(
+                root.observation().path(),
                 &Node::index(IndexNode::from_children([(Vec::new(), l0,)])),
-                root.observation(),
+                root.observation()
             )
             .await
             .unwrap()
+            .is_some()
     );
 
     // This independent cache mutates topology while the main coordinator's

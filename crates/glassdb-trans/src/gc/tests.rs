@@ -419,7 +419,7 @@ fn write_lock(k: &[u8]) -> TxLock {
 
 async fn store_entry(ctx: &Ctx, _key: &[u8], entry: LeafEntry) {
     let path = root_path();
-    let loaded = ctx
+    let mut edit = ctx
         .nodes
         .load_leaf(
             &path,
@@ -427,7 +427,7 @@ async fn store_entry(ctx: &Ctx, _key: &[u8], entry: LeafEntry) {
         )
         .await
         .unwrap();
-    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -435,7 +435,6 @@ async fn store_entry(ctx: &Ctx, _key: &[u8], entry: LeafEntry) {
         .collect();
     entries.insert(entry.key.clone(), entry);
     let leaf = LeafBody::from_entries(entries.into_values());
-    let mut edit = loaded.into_edit();
     edit.set_entries(leaf);
     assert!(ctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 }
@@ -1013,9 +1012,10 @@ async fn replace_root(nodes: &NodeStore, node: &Node) {
         .unwrap();
     assert!(
         nodes
-            .store_root(&collection(), node, &observed)
+            .store_node_at(observed.path(), node, &observed)
             .await
             .unwrap()
+            .is_some()
     );
 }
 
@@ -1742,14 +1742,13 @@ async fn committed_membership_lock_is_released_before_deletion() {
     });
     ctx.tx_records.set(&record).await.unwrap();
     store_entry(&ctx, b"k", writer_entry(b"k", &tx(2))).await;
-    let loaded = ctx
+    let mut edit = ctx
         .nodes
         .load_leaf(&root_path(), Requirement::ANY)
         .await
         .unwrap();
-    let mut locks = loaded.locks().clone();
+    let mut locks = edit.locks().clone();
     locks.add_membership_writer(id);
-    let mut edit = loaded.into_edit();
     edit.set_locks(locks);
     assert!(ctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 
@@ -3086,9 +3085,10 @@ async fn reclaim_aborted_drop(with_child: bool, durable_locks: bool, case: DropR
         assert!(
             owner
                 .nodes
-                .store_root(&target, &root, &observed)
+                .store_node_at(observed.path(), &root, &observed)
                 .await
                 .unwrap()
+                .is_some()
         );
         node_paths.push(ObjectPath::Node {
             collection: target.clone(),
@@ -3562,7 +3562,7 @@ async fn gc_release_merges_into_live_acquire_round() {
     let dead = tx(1);
     let seed = tx(9);
     let leaf = LeafBody::from_entries([locked_entry(&ka, &dead), writer_entry(&kb, &seed)]);
-    let loaded = ctx
+    let mut edit = ctx
         .nodes
         .load_leaf(
             &leaf_path,
@@ -3570,7 +3570,6 @@ async fn gc_release_merges_into_live_acquire_round() {
         )
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     edit.set_entries(leaf);
     assert!(ctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 
@@ -3986,8 +3985,7 @@ async fn reference_checks_follow_candidate_filtering() {
         .nodes
         .load_leaf(&root_path(), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     edit.set_entries(LeafBody::from_entries([locked_entry(b"k", &id)]));
     assert!(peer.nodes.commit_leaf(edit).await.unwrap().is_applied());
     record.status = TxCommitStatus::Committed;
@@ -4091,8 +4089,7 @@ async fn a_barrier_follows_the_status_read_that_it_serves() {
         .nodes
         .load_leaf(&root_path(), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()

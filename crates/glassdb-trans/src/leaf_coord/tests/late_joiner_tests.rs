@@ -157,15 +157,14 @@ async fn joined_no_change_plan(retry: bool, change: JoinedLeafChange) {
     entered.notified().await;
     let peer = cold_store(memory);
     if matches!(change, JoinedLeafChange::Entry) {
-        let loaded = peer.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
-        let mut entries = loaded.entries().entries().cloned().collect::<Vec<_>>();
+        let mut edit = peer.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
+        let mut entries = edit.entries().entries().cloned().collect::<Vec<_>>();
         entries.push(entry(
             b"peer",
             LockType::Write,
             Some(&TxId::with_priority(3, b"peer")),
             None,
         ));
-        let mut edit = loaded.into_edit();
         edit.set_entries(LeafBody::from_entries(entries));
         assert!(peer.commit_leaf(edit).await.unwrap().is_applied());
     }
@@ -487,11 +486,7 @@ async fn joined_requirement_bounds_dependencies_while_cas_supplies_leaf_evidence
     });
     entered.notified().await;
     let peer = cold_store(memory);
-    let mut edit = peer
-        .load_leaf(&dependency, Requirement::ANY)
-        .await
-        .unwrap()
-        .into_edit();
+    let mut edit = peer.load_leaf(&dependency, Requirement::ANY).await.unwrap();
     edit.set_entries(LeafBody::from_entries([entry(
         b"peer",
         LockType::Write,

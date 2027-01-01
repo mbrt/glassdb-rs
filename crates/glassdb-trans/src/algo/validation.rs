@@ -11,9 +11,9 @@ use glassdb_concurr::probe;
 use glassdb_data::{LogicalKey, TxId};
 use glassdb_storage::transaction::TxCommitStatus;
 use glassdb_storage::{
-    CollectionRecord, CollectionStore, CurrentnessBarrier, LeafObservation, LeafObservationCheck,
-    LockType, MonotonicFloor, NodeSizePolicy, NodeStore, Observation, Requirement, StalenessCutoff,
-    StorageError, Timeline, ViewRead,
+    CurrentnessBarrier, LeafObservation, LeafObservationCheck, LockType, MonotonicFloor,
+    NodeSizePolicy, NodeStore, ReadCut, ReadCuts, Requirement, StalenessCutoff, StorageError,
+    Timeline, ViewRead,
 };
 
 use crate::access::{AccessSet, LeafCoverage, ReadAccess};
@@ -103,63 +103,6 @@ enum ReadCertification {
     ValidateAt(CurrentnessBarrier),
 }
 
-/// The observed states that the reads of a read-only pass
-/// depend on, when no holder can change what the reads found (ADR-097).
-struct CutStates {
-    /// The leaf state and the key of each point read.
-    keys: Vec<(LeafObservation, Vec<u8>)>,
-    /// The leaf states of the scan coverage.
-    leaves: Vec<LeafObservation>,
-    records: Vec<Observation<CollectionRecord>>,
-}
-
-impl CutStates {
-    /// Returns `None` when a read depends on a holder or found a missing
-    /// collection, which needs a fresh barrier. Every directory read needs its
-    /// record, also a binding read that a key access covers: that coverage
-    /// needs a lock or a CAS (ADR-092), and a cut has neither.
-    fn collect(
-        accesses: &AccessSet,
-        catalog: &CatalogAccesses,
-    ) -> Result<Option<Self>, TransError> {
-        // The body can read a binding at a past cut point and then find that
-        // the bound collection is missing now. The cut point does not explain
-        // that absence, so only a fresh barrier can certify it.
-        if catalog.missing_collection {
-            return Ok(None);
-        }
-        let mut keys = Vec::new();
-        for read in accesses.point_reads() {
-            if read_depends_on_holder(read)? {
-                return Ok(None);
-            }
-            keys.push((read.observation().clone(), read.key().key().to_vec()));
-        }
-        let mut leaves = Vec::new();
-        for scan in accesses.range_scans() {
-            for coverage in scan.covered() {
-                if !coverage.pending_membership.is_empty() || has_drop_intent(&coverage.observation)
-                {
-                    return Ok(None);
-                }
-                leaves.push(coverage.observation.clone());
-            }
-        }
-        let mut records = Vec::new();
-        for read in &catalog.reads {
-            let Some(record) = &read.evidence.0 else {
-                return Ok(None);
-            };
-            records.push(record.clone());
-        }
-        Ok(Some(Self {
-            keys,
-            leaves,
-            records,
-        }))
-    }
-}
-
 /// Reports whether the observed leaf has a drop intent. The commit of the drop
 /// removes the keys without a new leaf state, so an unchanged leaf proves
 /// nothing about them.
@@ -191,8 +134,7 @@ fn read_depends_on_holder(read: &ReadAccess) -> Result<bool, TransError> {
 #[derive(Clone)]
 pub(crate) struct ReadValidator {
     nodes: NodeStore,
-    /// The collection records behind the directory reads of a cut.
-    records: CollectionStore,
+    cuts: ReadCuts,
     resolver: KeyResolver,
     catalog: CollectionCatalog,
     node_size_policy: NodeSizePolicy,
@@ -203,7 +145,7 @@ pub(crate) struct ReadValidator {
 impl ReadValidator {
     pub(crate) fn new(
         nodes: NodeStore,
-        records: CollectionStore,
+        cuts: ReadCuts,
         resolver: KeyResolver,
         catalog: CollectionCatalog,
         node_size_policy: NodeSizePolicy,
@@ -212,7 +154,7 @@ impl ReadValidator {
     ) -> Self {
         Self {
             nodes,
-            records,
+            cuts,
             resolver,
             catalog,
             node_size_policy,
@@ -324,66 +266,80 @@ impl ReadValidator {
         catalog: &CatalogAccesses,
         bounds: &ReadBounds,
     ) -> Result<ReadCertification, TransError> {
-        let floor = bounds.floor.as_ref();
         // Barrier: after the work (the body).
         let fresh = || {
             Ok(ReadCertification::ValidateAt(
                 self.timeline.currentness_barrier(),
             ))
         };
-        let Some(CutStates {
-            keys,
-            mut leaves,
-            records,
-        }) = CutStates::collect(accesses, catalog)?
-        else {
+        let Some(cut) = self.cut_of(accesses, catalog, bounds.floor.as_ref())? else {
             probe::count!("cut.no_states");
             return fresh();
         };
-        let mut search = self.nodes.cut_search();
-        let mut nodes = self.nodes.cut(floor);
-        // A stale view cuts a point read with the interval of its key, which
-        // spans the writes of the other keys of the leaf (ADR-103), and a
-        // covered leaf with the interval of its key membership, which spans
-        // the writes that do not create or delete keys (ADR-114).
-        if floor.is_some() {
-            for (observed, key) in &keys {
-                nodes.add_key(&mut search, observed, key)?;
-            }
-            for observed in &leaves {
-                nodes.add_coverage(&mut search, observed)?;
-            }
-        } else {
-            leaves.extend(keys.into_iter().map(|(observed, _)| observed));
-            nodes.add_leaves(&mut search, &leaves)?;
-        }
-        self.records.add_records_to_cut(&mut search, &records)?;
-        let Some(target) = search.plan(bounds.cutoff, floor) else {
+        let Some(cut) = cut.plan(bounds.cutoff)? else {
             probe::count!("cut.no_target");
             return fresh();
         };
         // A cached leaf state already shows that a part changed after its
         // interval, so no check can make the part reach the target. A replay
         // reads the cached states with no check.
-        if nodes.cached_changed(&target) {
+        if cut.cached_changed() {
             probe::count!("cut.cached_changed");
             return Err(TransError::Retry);
         }
-        let (leaves_reach, records_reach) = {
+        let reached = {
             let _phase = probe::time!("cut.refresh");
-            futures::future::join(
-                nodes.refresh(&target),
-                self.records.refresh_records_for_cut(&records, &target),
-            )
-            .await
+            cut.refresh().await?
         };
-        if !(leaves_reach? && records_reach?) {
+        if !reached {
             probe::count!("cut.not_reached");
-            return Ok(ReadCertification::ValidateAt(target.barrier()));
+            return Ok(ReadCertification::ValidateAt(cut.barrier()));
         }
         probe::count!("cut.reached");
-        nodes.raise_floor(&target);
+        cut.raise_floor();
         Ok(ReadCertification::AtCutPoint)
+    }
+
+    /// Starts the cut of the states that the reads of a read-only pass depend
+    /// on (ADR-097). Returns `None` when a read depends on a holder or found a
+    /// missing collection, which needs a fresh barrier. Every directory read
+    /// needs its record, also a binding read that a key access covers: that
+    /// coverage needs a lock or a CAS (ADR-092), and a cut has neither.
+    fn cut_of<'a>(
+        &'a self,
+        accesses: &AccessSet,
+        catalog: &CatalogAccesses,
+        floor: Option<&'a MonotonicFloor>,
+    ) -> Result<Option<ReadCut<'a>>, TransError> {
+        // The body can read a binding at a past cut point and then find that
+        // the bound collection is missing now. The cut point does not explain
+        // that absence, so only a fresh barrier can certify it.
+        if catalog.missing_collection {
+            return Ok(None);
+        }
+        let mut cut = self.cuts.start(floor);
+        for read in accesses.point_reads() {
+            if read_depends_on_holder(read)? {
+                return Ok(None);
+            }
+            cut.add_key(read.observation().clone(), read.key().key());
+        }
+        for scan in accesses.range_scans() {
+            for coverage in scan.covered() {
+                if !coverage.pending_membership.is_empty() || has_drop_intent(&coverage.observation)
+                {
+                    return Ok(None);
+                }
+                cut.add_coverage(coverage.observation.clone());
+            }
+        }
+        for read in &catalog.reads {
+            let Some(record) = &read.evidence.0 else {
+                return Ok(None);
+            };
+            cut.add_record(record.clone());
+        }
+        Ok(Some(cut))
     }
 
     /// Reports whether the directory accesses of a body hold at `barrier`: its
