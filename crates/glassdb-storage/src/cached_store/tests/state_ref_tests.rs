@@ -138,6 +138,27 @@ async fn the_persistent_cache_keeps_an_evicted_state_that_a_snapshot_uses() {
     store.shutdown().await;
 }
 
+/// Parallel loads can restore one state more than once. The copies would take
+/// the place of other states.
+#[tokio::test]
+async fn a_state_that_is_restored_again_takes_no_more_space() {
+    let small = Arc::new(vec![b'p'; SHARD_BUDGET / 4]);
+    let store = |size| {
+        let backend = Arc::new(MemoryBackend::new());
+        CachedStore::new(backend, size, Timeline::new(), None)
+    };
+    let old = create_value(&store(1 << 20).typed(), PATH, small.clone()).await;
+
+    let store = store(one_state_cache_size());
+    let typed: TypedCachedStore<Bytes> = store.typed();
+    let neighbor = path_in_shard_of(PATH);
+    create_value(&typed, &neighbor, small).await;
+    for _ in 0..8 {
+        store.inner.earlier.restore::<Bytes>(&old);
+    }
+    assert!(typed.peek(neighbor.as_str()).unwrap().is_some());
+}
+
 /// The decoded cache evicts the state while an operation replaces it, so only
 /// the persistent cache still has it.
 #[tokio::test]

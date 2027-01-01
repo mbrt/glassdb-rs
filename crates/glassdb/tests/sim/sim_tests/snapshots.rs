@@ -547,7 +547,7 @@ fn a_contended_call_that_missed_a_shared_snapshot_takes_a_new_one() {
 
         let view = &f.reader.stale(BOUND);
         assert_eq!(f.contended_read_with(view, extra).await, b"6");
-        assert_ne!(f.take_writes(), (0, 0), "the marks of a new snapshot");
+        assert_eq!(f.take_writes(), (4, 3), "a snapshot of three leaves");
     });
 }
 

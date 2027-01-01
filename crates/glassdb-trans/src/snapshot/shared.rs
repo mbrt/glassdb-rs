@@ -56,8 +56,8 @@ pub(crate) enum Execution {
     /// The snapshot has only some of the objects that the execution read, or one
     /// of them is lost. The call needs a snapshot that has all of them.
     Missed,
-    /// As `Missed`, for a call that did not need a snapshot yet. It runs again
-    /// without one.
+    /// The snapshot has only some of the objects, but the call did not need a
+    /// snapshot yet. It runs again without one.
     Replay,
 }
 
@@ -304,17 +304,15 @@ impl Snapshots {
         } else {
             probe::count!("snapshot.missed");
         }
-        // If nothing was found or lost, the snapshot is of another query, and
-        // each read has its evidence.
-        let has_some = seen.found || seen.lost;
         if call.needs_snapshot {
             call.counted += 1;
-            if has_some {
+            if seen.found || seen.lost {
                 return Execution::Missed;
             }
         }
         call.current = None;
-        if has_some {
+        // Only a read that the snapshot answered has no evidence.
+        if seen.found {
             Execution::Replay
         } else {
             Execution::Ordinary

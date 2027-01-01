@@ -84,8 +84,8 @@ split gives it to the new leaf, as for a backup.
 A call that starts on a shared snapshot can also need an object that the snapshot does
 not have, for example a new child collection, or an object that the cache lost. It then
 runs again without a snapshot, and takes one only after three failed validations, as a
-call that starts without one. If the body read nothing from the shared snapshot, that
-snapshot is of another query, and the call validates these reads without another run. So
+call that starts without one. If the shared snapshot answered none of the reads, the call
+validates them without another run. So
 a call never makes writers wait only because it found a shared snapshot.
 
 A validation can also find that a collection was dropped. It counts as one failed
@@ -245,7 +245,7 @@ memory limit of its own, and an unchanged leaf has one copy.
 
 An instant body never changes, so the cache keeps it as any other object. The deletion at the
 end of the snapshot removes the body only from the backend. If the cache loses the body after
-that, the transaction takes a new snapshot.
+that, the snapshot does not have the object any more.
 
 A writer can replace the state of the object itself. So a snapshot names this state by its path
 and its revision, and nothing else keeps the state:
@@ -257,8 +257,8 @@ and its revision, and nothing else keeps the state:
   When an index bucket is full, its oldest superseded record goes first. When the memory
   evicts an earlier state that a read used after its replacement, the state goes to the disk.
 - **The backend supplies the state only while it is the current one.** If none of the three
-  has the revision, the snapshot does not have the object any more, and the transaction takes a
-  new snapshot. This is so also if the body read nothing before.
+  has the revision, the snapshot does not have the object any more. A transaction that needs
+  a snapshot then takes a new one, also if the body read nothing before.
 
 A state at the instant can name a holder that committed before the instant. The snapshot
 keeps the list of these holders, and a read takes what they wrote from their transaction
@@ -316,8 +316,8 @@ time, and merges could wait forever.
   guarantees nothing: it can skip a write when it is busy.
 - A value outside the leaf is only in the record of its writer, and each read of the key
   finds it there. GC can delete the record while the snapshot is in use, if a newer value
-  replaced the one in it. If the cache does not have the record then, the transaction takes a
-  new snapshot.
+  replaced the one in it. If the cache does not have the record then, the snapshot does not
+  have the value any more.
 - The disk cache keeps records of replaced states, which use its space until a newer
   record needs it.
 - Queries of one instance that need different snapshots at the same time wait for each

@@ -441,7 +441,7 @@ impl<V: Send + Sync + 'static> SnapshotObject<V> {
                 .map(InstantState::Current),
             ObjectRef::Body { bodies, path } => {
                 // Proof: stable fact (a body never changes after its create). A
-                // stale absence only makes the call take a new snapshot.
+                // stale absence only makes the call not use the snapshot.
                 let body = bodies.read(path.clone(), Requirement::ANY).await;
                 let path = path.clone();
                 lost(body)?

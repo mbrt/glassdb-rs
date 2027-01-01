@@ -205,7 +205,7 @@ pub(super) fn has_writer(entry: &LeafEntry) -> bool {
 }
 
 /// Returns `None` for an object that is gone, or that the backend cannot supply
-/// now. The transaction then takes a new snapshot.
+/// now. The transaction then does not use the snapshot.
 pub(super) fn lost<T>(loaded: Result<T, StorageError>) -> Result<Option<T>, StorageError> {
     match loaded {
         Ok(loaded) => Ok(Some(loaded)),
