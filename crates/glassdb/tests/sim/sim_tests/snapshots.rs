@@ -575,6 +575,32 @@ fn a_view_that_used_a_snapshot_takes_a_new_one_after_a_miss() {
     });
 }
 
+/// The shared snapshot that a call starts on is not one of the three that the
+/// call can take.
+#[test]
+fn the_shared_snapshot_of_a_call_does_not_lead_to_read_locks_earlier() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let parts = &futures::future::join_all((0..8).map(|i| {
+            let (reader, name) = (f.reader.clone(), format!("part{i}"));
+            async move { create_top(&reader, name.as_bytes()).await }
+        }))
+        .await;
+        let view = f.reader.stale(BOUND);
+        f.contended_read(&view).await;
+
+        let runs = &AtomicUsize::new(0);
+        let read = view.read_tx(|tx| async move {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            tx.read(&f.x, b"k").await?;
+            tx.read(&parts[run], b"k").await
+        });
+        read.await.unwrap();
+        // One on the shared snapshot, three on new ones, and one under locks.
+        assert_eq!(runs.load(Ordering::SeqCst), 5);
+    });
+}
+
 /// The drop of a collection that the body reads is a failed validation like any
 /// other one. It does not make the call use read locks.
 #[test]

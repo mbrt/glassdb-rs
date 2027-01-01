@@ -34,6 +34,23 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## ADR-137: a view that uses snapshots takes a new one after a miss
+
+If the last call of a stale view used a snapshot, a call that misses on a shared snapshot
+takes a new one immediately, in place of after three failed validations
+([ADR-137](../adr/137-a-view-that-uses-snapshots-takes-a-new-one-after-a-miss.md)).
+
+- base: `ee8f5807f`; target: the commit that adds ADR-137.
+- **The click-stream query after a new collection**, in runs of 90 s: 4.8 to 7.2 s on the
+  base (4 runs), and 1.6 to 2.6 s on the target (7 runs), with one query of 4.3 s.
+- **Views that read random keys lose reads.** In
+  [`stale-reads-random-keys`](../../hack/perf/experiments/stale-reads-random-keys.toml), with
+  `--runs=8 --time=virtual --latency-jitter=true`, the median falls from 6.3 to 3.2 reads/s
+  with a bound of 1 s, and from 7.2 to 3.2 with a bound of 5 s. The writers keep their
+  throughput.
+
+The [investigation log](../../hack/perf/investigations.md) has the alternatives.
+
 ## ADR-133: stale views fall back to a snapshot
 
 A stale read-only transaction with a bound above zero takes a snapshot after three

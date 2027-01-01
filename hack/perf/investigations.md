@@ -23,9 +23,11 @@ with one or two such queries in each run:
 | --- | --: | --: |
 | Base | 4 | 4.8 to 7.2 s |
 | One failed validation | 3 | 2.3 to 4.3 s |
-| Target | 4 | 1.6 to 2.6 s |
+| Target | 7 | 1.6 to 2.6 s, and 4.3 s one time |
 
-One other query of the target took 4.3 s, near the end of a run. The cause is not known.
+A trace of three runs of the target shows one miss and one new snapshot for each such
+query. The snapshot took 0.6 to 0.7 s. These runs did not repeat the query of 4.3 s, so its
+cause is not known.
 
 **Views that read random keys**, `stale-reads-random-keys --runs=8 --time=virtual
 --latency-jitter=true`, as the median and the range:

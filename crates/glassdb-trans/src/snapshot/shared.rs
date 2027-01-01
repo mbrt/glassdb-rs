@@ -34,7 +34,8 @@ struct StaleCall {
     max_staleness: Duration,
     cutoff: StalenessCutoff,
     current: Option<Current>,
-    /// The snapshots that count against [`COUNTED_SNAPSHOTS`].
+    /// The snapshots that count against [`COUNTED_SNAPSHOTS`], without the
+    /// shared one that the call started on.
     counted: u32,
     /// Whether the call needs a snapshot: its validations failed, or the last
     /// call of its view used one (ADR-137). Another call that starts on a shared
@@ -305,11 +306,8 @@ impl Snapshots {
         } else {
             probe::count!("snapshot.missed");
         }
-        if call.needs_snapshot {
-            call.counted += 1;
-            if seen.found || seen.lost {
-                return Execution::Missed;
-            }
+        if call.needs_snapshot && (seen.found || seen.lost) {
+            return Execution::Missed;
         }
         call.current = None;
         // Only a read that the snapshot answered has no evidence.
@@ -350,6 +348,7 @@ impl Snapshots {
             let (taken, took) = self.find_or_take(call, &objects, priority).await?;
             match taken {
                 Ok(Some(entry)) => {
+                    call.counted += 1;
                     call.use_snapshot(entry);
                     return Ok(true);
                 }
