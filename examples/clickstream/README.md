@@ -49,14 +49,14 @@ click once.
 ## Compare with the basic example
 
 These numbers come from 90 s runs of both demos. The `clickstream` numbers are
-from five runs.
+from three runs, with the queries of the whole pipeline.
 
 | | Basic, 100 streams | Basic, 10,000 streams | `clickstream`, 10,000 streams |
 |---|---|---|---|
-| Micro-batches acknowledged | 863 | 86,629 | 86,050 to 86,091 |
-| Click-to-rollup lag, p50 and p99 | 0.37 s and 1.7 s | Grows without bound | 1.7 to 1.8 s, and 2.7 to 3.1 s |
-| Producer writes to object storage for each micro-batch | 1.74 | Not measured: the run did not finish | 1.22 to 1.37 |
-| Archive files | 1, of 8,781 clicks | Not measured: the run did not finish | 8 to 10, of 90,000 to 113,000 clicks on average |
+| Micro-batches acknowledged | 863 | 86,629 | 86,936 to 86,966 |
+| Click-to-rollup lag, p50 and p99 | 0.37 s and 1.7 s | Grows without bound | 1.7 to 1.8 s, and 2.9 to 3.4 s |
+| Producer writes to object storage for each micro-batch | 1.74 | Not measured: the run did not finish | 1.22 to 1.24 |
+| Archive files | 1, of 8,781 clicks | Not measured: the run did not finish | 8 to 13, of 70,000 to 114,000 clicks on average |
 
 At 10,000 streams, the basic consumer took about 70 micro-batches per second,
 against about 960 that the producer sent. When the streams stopped, it had

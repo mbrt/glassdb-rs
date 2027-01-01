@@ -368,13 +368,14 @@ pub const SMALL_ROWS: u64 = COMPACT_ROWS / COMPACT_FILES as u64;
 ///
 /// 1. [`plan`](Self::plan): one read-only transaction picks the oldest small
 ///    files of the manifest, up to [`COMPACT_ROWS`] clicks in all.
-/// 2. [`merge`](Self::merge): writes their clicks to one new file.
+/// 2. [`Lake::merge`]: writes their clicks to one new file.
 /// 3. [`commit`](Self::commit): one transaction replaces the small files with
 ///    the new one in the manifest. Queries see the small files or the new one,
 ///    never both.
 ///
-/// After the commit, the step deletes the small files from the lake. When it
-/// stops before, they stay as orphans, which queries ignore.
+/// A later step deletes the small files from the lake, after the time that
+/// [`new`](Self::new) sets. When the compactor stops before, they stay as
+/// orphans, which queries ignore.
 pub struct Compactor {
     pipeline: Pipeline,
     lake: Lake,

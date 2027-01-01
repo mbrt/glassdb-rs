@@ -43,7 +43,8 @@ busy view falls from 8 to 10 s to about 1 s.
 
 ### Setup
 
-- base: `bd280be9e`, before the snapshots; target: `b1cd81cbd`.
+- base: `bd280be9e`, before the snapshots; target: `b1cd81cbd`,
+  which also has the cache policy of ADR-136.
 - [`stale-reads-hot-keys`](../../hack/perf/experiments/stale-reads-hot-keys.toml): one
   stale view with a bound of 5 s reads 10 keys in 10 leaves, while another database
   instance writes the same keys.

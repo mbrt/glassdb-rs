@@ -184,7 +184,8 @@ impl Pipeline {
     ///
     /// While producers write, use a view with a bound above zero. The
     /// micro-batches change faster than a large query can read them, and only
-    /// such a view then falls back to a snapshot in place of read locks.
+    /// such a view then falls back to a snapshot that GlassDB keeps in its
+    /// cache, in place of read locks. The result does not depend on that.
     ///
     /// All the micro-batches in GlassDB count against the operation limit of
     /// one transaction. Raise [`TransactionLimits::max_operations`] of the

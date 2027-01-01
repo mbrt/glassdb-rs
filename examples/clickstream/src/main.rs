@@ -397,6 +397,7 @@ struct Queries {
     latencies: Vec<Duration>,
     /// The queries whose rollups did not count each click of the query once.
     mismatches: u64,
+    failures: u64,
 }
 
 /// Reads the whole pipeline every second, and checks each answer, until the
@@ -418,9 +419,14 @@ async fn run_queries(pipeline: Pipeline, lake: Lake, streams_done: Arc<AtomicBoo
                     snapshot.files.len(),
                 );
                 queries.latencies.push(latency);
-                queries.mismatches += u64::from(!counts_match(&snapshot));
+                let matches = tokio::task::spawn_blocking(move || counts_match(&snapshot));
+                let matches = matches.await.expect("the check does not panic");
+                queries.mismatches += u64::from(!matches);
             }
-            Err(e) => eprintln!("query: {e}"),
+            Err(e) => {
+                eprintln!("query: {e}");
+                queries.failures += 1;
+            }
         }
     }
     queries
@@ -533,6 +539,7 @@ impl Report<'_> {
         let ok = clicks == rolled_up
             && clicks == archived
             && archived == unique
+            && self.queries.failures == 0
             && self.queries.mismatches == 0;
         println!("exactly once:           {}", if ok { "yes" } else { "NO" });
         ok
@@ -540,17 +547,21 @@ impl Report<'_> {
 
     fn print_queries(&self) {
         let Some((first, later)) = self.queries.latencies.split_first() else {
-            println!("whole-pipeline queries: none finished while producing");
+            println!(
+                "whole-pipeline queries: none finished while producing, {} failed",
+                self.queries.failures
+            );
             return;
         };
         let mut later = later.to_vec();
         later.sort_unstable();
         println!(
             "whole-pipeline queries: {} (first {first:.2?}, later median {:.2?} and worst {:.2?}), \
-             {} with wrong counts",
+             {} failed, {} with wrong counts",
             self.queries.latencies.len(),
             later.get(later.len() / 2).copied().unwrap_or_default(),
             later.last().copied().unwrap_or_default(),
+            self.queries.failures,
             self.queries.mismatches,
         );
     }

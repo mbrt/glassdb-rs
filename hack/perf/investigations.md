@@ -19,7 +19,8 @@ query ([perf.md](../../docs/guides/perf.md)).
 
 `glassdb-example-clickstream --seconds 90` reads the whole pipeline every second, in one
 transaction on a view with a bound of 5 s. 10,000 streams write at the same time. Up to
-30,000 micro-batches wait for the archiver. Three runs, with 62 to 65 queries each:
+30,000 micro-batches wait for the archiver. Three runs, with 62 to 65 queries each. The latency
+includes the read of the archive files from the local disk:
 
 | Query | Latency |
 | --- | --: |

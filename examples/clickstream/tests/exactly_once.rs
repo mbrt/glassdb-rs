@@ -319,8 +319,8 @@ async fn each_click_counts_once_under_faults() {
             let view = queries.db().stale(QUERY_STALENESS);
             while !stop.load(Ordering::Relaxed) {
                 let acked_before = ledger.lock().unwrap().clone();
-                // After the bound, the view must see these clicks. A snapshot
-                // also reads every key and every file, so this spaces them out.
+                // After the bound, the view must see these clicks. A query reads
+                // every key and every file, so this also spaces the queries out.
                 tokio::time::sleep(QUERY_STALENESS).await;
                 if let Ok(snapshot) = queries.snapshot(&view, &lake).await {
                     check_snapshot(&snapshot, &acked_before);
