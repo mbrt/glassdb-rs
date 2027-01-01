@@ -1103,31 +1103,39 @@ fn a_snapshot_of_unchanged_objects_needs_no_room_in_the_cache() {
 }
 
 /// Without the state of an object, a snapshot has no use for a call that needs
-/// it. The call runs without one, and does not read at its last cut point.
+/// it. A call of a new view runs without one. If the last call of the view used
+/// the snapshot, the call takes a new one.
 #[test]
-fn a_call_that_finds_an_evicted_object_runs_without_a_snapshot() {
+fn a_call_that_finds_an_evicted_object_does_not_use_the_snapshot() {
     block_on(async {
-        let f = &Fixture::with_reader_cache(1 << 20).await;
-        let view = &f.reader.stale(BOUND);
-        assert_eq!(f.contended_read(view).await, b"3");
-        let newest = f.write_both().await;
-        assert_eq!(f.read(view).await, b"3");
+        for (new_view, writes) in [(true, (0, 0)), (false, (4, 2))] {
+            let f = &Fixture::with_reader_cache(1 << 20).await;
+            let view = f.reader.stale(BOUND);
+            assert_eq!(f.contended_read(&view).await, b"3");
+            let newest = f.write_both().await;
+            assert_eq!(f.read(&view).await, b"3");
 
-        // Other objects take all of the cache.
-        let mut large = Vec::new();
-        for i in 0..32 {
-            let c = create_top(&f.writer, format!("large-{i}").as_bytes()).await;
-            c.write(b"k", &vec![0; 128 << 10]).await.unwrap();
-            large.push(open_top(&f.reader, format!("large-{i}").as_bytes()).await);
-        }
-        for _ in 0..3 {
-            for c in &large {
-                c.read(b"k").await.unwrap();
+            // Other objects take all of the cache.
+            let mut large = Vec::new();
+            for i in 0..32 {
+                let c = create_top(&f.writer, format!("large-{i}").as_bytes()).await;
+                c.write(b"k", &vec![0; 128 << 10]).await.unwrap();
+                large.push(open_top(&f.reader, format!("large-{i}").as_bytes()).await);
             }
+            for _ in 0..3 {
+                for c in &large {
+                    c.read(b"k").await.unwrap();
+                }
+            }
+            f.take_writes();
+            let view = if new_view {
+                f.reader.stale(BOUND)
+            } else {
+                view
+            };
+            assert_eq!(f.read(&view).await, newest);
+            assert_eq!(f.take_writes(), writes, "new view: {new_view}");
         }
-        f.take_writes();
-        assert_eq!(f.read(view).await, newest);
-        assert_eq!(f.take_writes(), (0, 0), "no snapshot and no locks");
     });
 }
 
@@ -1302,8 +1310,9 @@ fn an_instance_does_not_renew_a_replaced_snapshot() {
         });
         rt::sleep(Duration::from_millis(1)).await;
 
-        // This call takes a snapshot that has more objects.
-        assert_eq!(f.contended_read_with(&view, &extra).await, b"6");
+        // This call of another view takes a snapshot that has more objects.
+        let other = f.reader.stale(BOUND);
+        assert_eq!(f.contended_read_with(&other, &extra).await, b"6");
         f.write_both().await;
         f.take_writes();
         // The new snapshot has one renewal: 4 records, and a mark on 3 leaves.
