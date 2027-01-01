@@ -103,6 +103,12 @@ and at clean shutdown, the persistent cache keeps a newer watermark for the
 same path and revision. It writes it only in the index slot, under the slot's
 integrity check, and the reopened timeline follows it too.
 
+The persistent cache keeps the record of a replaced state, and can store an earlier
+state that the decoded cache evicted. Both are marked as superseded in the index, so
+only a read by revision finds them. The state keeps its start and the watermark that it
+had. A state that comes back from such a record is an earlier state, never the latest
+state of its path.
+
 A leaf state can also keep a carried start for each of its parts: a key with
 a committed writer, the membership generation, or the key membership. Only
 the install that makes a new state the latest state of its path sets them,
@@ -130,7 +136,9 @@ plan instead, which follows the target, when an earlier cut raised the floor,
 the floor and the latest start of the states are older than the staleness
 cutoff, and a state of the cut did not reach the target before its check. A
 fallback to optimistic validation raises it to the validation barrier, and a
-locked validation raises it to a barrier captured after the locked pass.
+locked validation raises it to a barrier captured after the locked pass. A
+body that ran on a snapshot raises it to the barrier captured after the reads
+of the snapshot (`ViewOrder::record_snapshot`).
 
 The floor exposes its point only to storage modules. Do not convert it to a
 barrier or a requirement, and do not raise it from a requirement.

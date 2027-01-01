@@ -26,6 +26,7 @@ mod node_locking;
 mod parallelism;
 mod reader;
 mod retry_timing;
+mod snapshot;
 mod structural;
 mod tlocker;
 
@@ -49,7 +50,7 @@ pub use key_resolver::ScanResult;
 pub use leaf_coord::CoordinatorStats;
 pub use monitor::{MonitorStats, ProtocolTiming};
 pub use parallelism::Parallelism;
-pub use reader::{BodyReader, ReadOutcome, ReadValue};
+pub use reader::{BodyRead, BodyReader, ReadOutcome, ReadValue};
 pub use retry_timing::RetryTiming;
 pub use structural::{MergeStats, SplitCauseStats, SplitStats, TopologyPolicy, TopologyStats};
 pub use tlocker::LockerStats;

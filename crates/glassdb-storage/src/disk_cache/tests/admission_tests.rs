@@ -29,24 +29,28 @@ async fn a_stored_record_goes_in_only_while_its_path_does_not_change() {
     hit("db/changed", &changed);
     assert!(store("db/changed", &changed));
     drop(cache.begin_change("db/changed", changed.clone()).unwrap());
-    // So can a change that is pending at the call.
+    // So can a change that is pending at the call. Then only a lookup of the
+    // revision finds the record.
     let pending = Arc::new(PathChanges::default());
     hit("db/pending", &pending);
     let change = cache.begin_change("db/pending", pending.clone()).unwrap();
-    assert!(!store("db/pending", &pending));
+    assert!(store("db/pending", &pending));
     drop(change);
 
     let record = cache.lookup(Arc::from("db/kept")).await.unwrap();
     assert_eq!(record.body, b"body");
     assert_eq!(record.evidence.start, Some(point(10)));
     assert_eq!(record.evidence.parts, parts());
-    assert!(cache.lookup(Arc::from("db/changed")).await.is_none());
-    assert!(cache.lookup(Arc::from("db/pending")).await.is_none());
+    for path in ["db/changed", "db/pending"] {
+        assert!(cache.lookup(Arc::from(path)).await.is_none());
+        let state = cache.lookup_state(Arc::from(path), b"r1".to_vec()).await;
+        assert_eq!(state.unwrap().body, b"body");
+        let other = cache.lookup_state(Arc::from(path), b"r2".to_vec()).await;
+        assert!(other.is_none());
+    }
 
     // A path with no hit stays out.
-    let unused = Arc::new(PathChanges::default());
     assert!(!cache.wants("db/unused"));
-    assert!(!store("db/unused", &unused));
     cache.shutdown().await;
 }
 
@@ -94,6 +98,32 @@ async fn full_index_bucket_evicts_its_oldest_pointer() {
             .body,
         b"body"
     );
+    cache.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_full_index_bucket_evicts_its_oldest_superseded_pointer_first() {
+    let dir = TempDir::new().unwrap();
+    let cache = open(&dir, id(1)).await;
+    let disk = &cache.inner.as_ref().unwrap().shared.disk;
+    let bucket = |path: &str| disk.path_fingerprint(path) % disk.format.bucket_count();
+    let hot = "db/hot";
+    let older = (0..)
+        .map(|index| format!("db/older-{index}"))
+        .find(|path| bucket(path) == bucket(hot))
+        .unwrap();
+    publish(&cache, &older, b"r1", b"body");
+    for version in 0..100_u32 {
+        publish(&cache, hot, &version.to_le_bytes(), b"body");
+    }
+
+    let state = async |version: u32| {
+        let revision = version.to_le_bytes().to_vec();
+        cache.lookup_state(Arc::from(hot), revision).await.is_some()
+    };
+    assert!(cache.lookup(Arc::from(older.as_str())).await.is_some());
+    assert!(!state(0).await);
+    assert!(state(98).await && state(99).await);
     cache.shutdown().await;
 }
 

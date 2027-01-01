@@ -379,7 +379,6 @@ async fn new_ctx_with_config(backend: Arc<dyn Backend>, config: &EngineConfig) -
             DbPrefix::try_from("db").unwrap(),
             glassdb_storage::InstantBodyStore::new(foundation.objects.clone()),
             foundation.marks.clone(),
-            timeline.clone(),
             NonZeroUsize::MIN,
         ),
     );

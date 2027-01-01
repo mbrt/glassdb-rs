@@ -14,7 +14,7 @@ use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 
 use crate::cached_store::{
     CachedStore, CasResult, CasRetries, Codec, CutSearch, Decision, Fenced, Observation,
-    ObservationCheck, Requirement, Sequenced,
+    ObservationCheck, Requirement, Sequenced, StateRef,
 };
 use crate::error::StorageError;
 use crate::leaf::LeafBody;
@@ -325,6 +325,18 @@ impl NodeStore {
     /// of `floor` if there is one.
     pub fn cut<'a>(&'a self, floor: Option<&'a MonotonicFloor>) -> NodeCut<'a> {
         NodeCut::new(self, floor)
+    }
+
+    /// Returns the latest cached state of the node at `path`, without backend
+    /// I/O. A node that the cache knows as absent has none.
+    pub fn cached_node(&self, path: ObjectPath) -> Result<Option<Observation<Node>>, StorageError> {
+        Ok(self.nodes.peek(path)?.filter(Observation::exists))
+    }
+
+    /// Names the state of `observed` for a snapshot (ADR-133). Returns `None`
+    /// for an absence.
+    pub fn state_ref(&self, observed: &Observation<Node>) -> Option<StateRef<Node>> {
+        self.nodes.state_ref(observed)
     }
 
     /// Returns the reads of this store, which never write.

@@ -190,6 +190,20 @@ impl PersistentCache {
     }
 
     pub(crate) async fn lookup(&self, path: Arc<str>) -> Option<EncodedBody> {
+        self.look_up(path, None).await
+    }
+
+    /// Returns the record of `path` with `revision`, also after a newer record
+    /// superseded it.
+    pub(crate) async fn lookup_state(
+        &self,
+        path: Arc<str>,
+        revision: Vec<u8>,
+    ) -> Option<EncodedBody> {
+        self.look_up(path, Some(revision)).await
+    }
+
+    async fn look_up(&self, path: Arc<str>, revision: Option<Vec<u8>>) -> Option<EncodedBody> {
         let inner = self.inner.as_ref()?;
         if u32::try_from(path.len()).is_err() || inner.shared.stalled.load(Ordering::Acquire) {
             self.metrics.l2_miss();
@@ -199,6 +213,7 @@ impl PersistentCache {
         inner
             .enqueue_optional(move |optional| Work::Lookup {
                 path,
+                revision,
                 completion,
                 optional,
             })
@@ -360,9 +375,8 @@ impl PersistentCache {
         })
     }
 
-    /// Reports whether the persistent cache would store a new record of
-    /// `path`: reads hit the path (ADR-116). A caller uses it to skip the
-    /// encoding of a record that [`Self::store`] refuses.
+    /// Reports whether an evicted state of `path` is worth a new record: reads
+    /// hit the path (ADR-116).
     pub(crate) fn wants(&self, path: &str) -> bool {
         let Some(inner) = &self.inner else {
             return false;
@@ -374,10 +388,9 @@ impl PersistentCache {
                 .was_hit(inner.shared.disk.path_fingerprint(path))
     }
 
-    /// Queues `encoded` as the record of `path`, when [`Self::wants`] the path
-    /// and no change of it is pending. The worker writes it only when no
-    /// change of the path started since this call. Returns whether the work
-    /// was queued.
+    /// Queues `encoded` as the record of `path`. It becomes a superseded record
+    /// if a change of the path is pending, or starts before the worker writes it.
+    /// Returns whether the work was queued.
     ///
     /// The caller makes sure that `encoded` is the latest knowledge of `path`
     /// at this call, and that the persistent cache has no copy of it. This
@@ -391,12 +404,12 @@ impl PersistentCache {
         let Some(inner) = &self.inner else {
             return false;
         };
-        if !self.wants(&path) {
+        if u32::try_from(path.len()).is_err() {
             return false;
         }
         let (latest, pending) = owner.path_changes().snapshot();
         if pending {
-            return false;
+            return self.store_earlier(path, encoded);
         }
         let Some(size) = encoded.record_bytes(&inner.shared.disk.format) else {
             return false;
@@ -408,6 +421,29 @@ impl PersistentCache {
             path,
             owner,
             latest,
+            encoded,
+            optional,
+            payload,
+        })
+    }
+
+    /// Queues `encoded` as a superseded record of `path`. Only a lookup of its
+    /// revision finds it. Returns whether the work was queued.
+    pub(crate) fn store_earlier(&self, path: Arc<str>, encoded: EncodedBody) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        if u32::try_from(path.len()).is_err() {
+            return false;
+        }
+        let Some(size) = encoded.record_bytes(&inner.shared.disk.format) else {
+            return false;
+        };
+        let Some(payload) = inner.shared.admission.reserve_payload(size) else {
+            return false;
+        };
+        inner.enqueue_optional(move |optional| Work::StoreEarlier {
+            path,
             encoded,
             optional,
             payload,

@@ -10,14 +10,12 @@ use std::time::Duration;
 use glassdb_concurr::{RetrySchedule, map_all_bounded, probe, rt};
 use glassdb_data::{CollectionAddress, CollectionId, DbPrefix, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
-use glassdb_storage::{
-    LockType, MarkIds, MarkKind, Node, NodeStore, Requirement, StorageError, Timeline,
-};
+use glassdb_storage::{MarkIds, MarkKind, NodeStore, Requirement, StorageError, Timeline};
 
 use super::abort;
 use super::record_marker::RecordMarker;
 use crate::error::TransError;
-use crate::leaf_marker::{LeafMarker, linked_nodes};
+use crate::leaf_marker::{LeafMarker, Marking, key_writers, linked_nodes};
 use crate::listed_backups::RunningBackup;
 use crate::monitor::{Monitor, TxFinalStatus, TxRecoveryManifest};
 
@@ -224,8 +222,10 @@ impl BackupInstants {
         path: &ObjectPath,
         ids: &MarkIds,
     ) -> Result<Vec<ObjectPath>, TransError> {
-        let Some(node) = self.leaf_marker.mark_node(path, ids).await? else {
-            return Ok(Vec::new());
+        let node = match self.leaf_marker.mark_node(path, ids).await? {
+            Marking::Marked(Some(node)) => node,
+            Marking::Marked(None) => return Ok(Vec::new()),
+            Marking::NoRoom => return Err(TransError::BackupInProgress),
         };
         for writer in &key_writers(&node) {
             // The wait wounds a writer whose lease expired.
@@ -281,15 +281,4 @@ impl BackupInstants {
         // Barrier: fresh state (an acknowledgement of a participant).
         Requirement::after(self.timeline.currentness_barrier())
     }
-}
-
-/// Returns the writers that hold a key lock of `node`. One that locked its keys
-/// before a mark does not know of the mark.
-fn key_writers(node: &Node) -> BTreeSet<TxId> {
-    node.as_leaf()
-        .into_iter()
-        .flat_map(|leaf| leaf.entries())
-        .filter(|entry| matches!(entry.lock_type(), LockType::Write | LockType::Create))
-        .flat_map(|entry| entry.lock_holders().iter().copied())
-        .collect()
 }

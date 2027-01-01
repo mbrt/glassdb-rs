@@ -15,11 +15,12 @@
 //! after its replacement gets no second chance.
 
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use foldhash::fast::FixedState;
 use glassdb_concurr::shard::{self, Sharded};
@@ -38,6 +39,16 @@ enum Slot {
     Latest,
     /// An earlier version, with a number that is unique in its shard.
     Earlier(u64),
+}
+
+/// How a version of a path left the cache for capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictedVersion {
+    Latest,
+    /// An earlier version, and whether it was read after its replacement.
+    Earlier {
+        was_read: bool,
+    },
 }
 
 /// Hashes the paths to their shards. The seed is fixed, so that the shard of
@@ -94,10 +105,15 @@ impl<K> Key<K> {
     }
 }
 
+/// An entry that the cache evicted for capacity.
+type Evicted<K, V> = (EvictedVersion, K, V);
+
 /// A value and whether it was used after the eviction last passed it.
 struct Entry<V> {
     value: V,
     accessed: AtomicBool,
+    /// Whether the eviction ever found the access bit set.
+    was_read: bool,
 }
 
 impl<V> Entry<V> {
@@ -107,6 +123,7 @@ impl<V> Entry<V> {
         Self {
             value,
             accessed: AtomicBool::new(true),
+            was_read: false,
         }
     }
 
@@ -115,14 +132,15 @@ impl<V> Entry<V> {
         Self {
             value,
             accessed: AtomicBool::new(false),
+            was_read: false,
         }
     }
 
     /// Sets the access bit. It writes only a clear bit, so that the hits of a
     /// hot entry do not write to its memory.
     fn mark(&self) {
-        if !self.accessed.load(Ordering::Relaxed) {
-            self.accessed.store(true, Ordering::Relaxed);
+        if !self.accessed.load(Relaxed) {
+            self.accessed.store(true, Relaxed);
         }
     }
 }
@@ -224,7 +242,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
         path: &Q,
         old_size: usize,
         new: Option<V>,
-        evicted: &mut Vec<(K, V)>,
+        evicted: &mut Vec<Evicted<K, V>>,
     ) -> bool
     where
         K: Borrow<Q>,
@@ -239,7 +257,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
         if self.max_size == 0 || new_size > self.max_size {
             // Keeping an old value here could hide a completed mutation.
             self.delete_entry(slot, path);
-            evicted.push((path.to_owned(), new));
+            evicted.push((EvictedVersion::Latest, path.to_owned(), new));
             return false;
         }
         let replacement = replace_weight(self.curr_size, old_size, new_size);
@@ -256,15 +274,37 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
         replacement.overflowed
     }
 
+    /// Adds `value` as an earlier version of `path`. `compare` orders another
+    /// version against it, and an equal one means that the cache has it already.
+    /// Returns whether the total weight overflowed.
+    fn add_earlier(&mut self, path: K, value: V, compare: impl Fn(&V) -> Ordering) -> bool {
+        if value.size() > self.max_size {
+            return false;
+        }
+        let mut index = 0;
+        for version in self.earlier.get(&path).into_iter().flatten() {
+            match self.peek(Slot::Earlier(*version), &path).map(&compare) {
+                Some(Ordering::Greater) => index += 1,
+                Some(Ordering::Equal) => return false,
+                Some(Ordering::Less) | None => break,
+            }
+        }
+        self.insert_earlier(path, value, index)
+    }
+
     /// Adds `value`, which was the latest state of `path` until now, to its
     /// earlier versions. Returns whether the total weight overflowed.
     fn supersede(&mut self, path: K, value: V) -> bool {
+        self.insert_earlier(path, value, 0)
+    }
+
+    fn insert_earlier(&mut self, path: K, value: V, index: usize) -> bool {
         let version = self.next_version;
         self.next_version += 1;
         self.earlier
             .entry(path.clone())
             .or_default()
-            .push_front(version);
+            .insert(index, version);
         let replacement = replace_weight(self.curr_size, 0, value.size());
         self.curr_size = replacement.size;
         let key = Key {
@@ -303,7 +343,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
         overflowed
     }
 
-    fn remove_oldest(&mut self, mut overflowed: bool, evicted: &mut Vec<(K, V)>) {
+    fn remove_oldest(&mut self, mut overflowed: bool, evicted: &mut Vec<Evicted<K, V>>) {
         while overflowed || self.curr_size > self.max_size {
             let Some((key, mut entry)) = self.map.pop_front() else {
                 return;
@@ -312,6 +352,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
                 // A second chance. The bit is clear when the eviction comes
                 // back to the entry, so the loop ends.
                 *entry.accessed.get_mut() = false;
+                entry.was_read = true;
                 self.map.insert(key, entry);
                 continue;
             }
@@ -325,10 +366,16 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
                 self.curr_size = replacement.size;
                 overflowed = replacement.overflowed;
             }
-            match key.slot {
-                Slot::Latest => evicted.push((key.path, v)),
-                Slot::Earlier(version) => self.forget_version(&key.path, version),
-            }
+            let version = match key.slot {
+                Slot::Latest => EvictedVersion::Latest,
+                Slot::Earlier(version) => {
+                    self.forget_version(&key.path, version);
+                    EvictedVersion::Earlier {
+                        was_read: entry.was_read,
+                    }
+                }
+            };
+            evicted.push((version, key.path, v));
         }
     }
 }
@@ -386,7 +433,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
 
     /// Updates the latest state of `path` and returns the entries that the
     /// update evicted for capacity, including a new value that does not fit.
-    fn update_evicting<Q, F, R>(&self, path: &Q, f: F) -> (R, Vec<(K, V)>)
+    fn update_evicting<Q, F, R>(&self, path: &Q, f: F) -> (R, Vec<Evicted<K, V>>)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
@@ -406,6 +453,19 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
         }
         inner.remove_oldest(overflowed, &mut evicted);
         (result, evicted)
+    }
+
+    fn add_earlier(
+        &self,
+        path: K,
+        value: V,
+        compare: impl Fn(&V) -> Ordering,
+    ) -> Vec<Evicted<K, V>> {
+        let mut inner = self.inner.write().unwrap();
+        let mut evicted = Vec::new();
+        let overflowed = inner.add_earlier(path, value, compare);
+        inner.remove_oldest(overflowed, &mut evicted);
+        evicted
     }
 
     fn delete<Q>(&self, path: &Q)
@@ -431,9 +491,9 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
     }
 }
 
-/// Receives each latest state that the cache evicts for capacity. The cache
-/// calls it after it releases the shard lock.
-pub type EvictionHook<K, V> = Box<dyn Fn(&K, V) + Send + Sync>;
+/// Receives each entry that the cache evicts for capacity. The cache calls it
+/// after it releases the shard lock.
+pub type EvictionHook<K, V> = Box<dyn Fn(EvictedVersion, &K, V) + Send + Sync>;
 
 /// A thread-safe cache that evicts entries in an order near least-recently-used
 /// (see the module) once the total size exceeds the configured maximum. It is partitioned into
@@ -451,7 +511,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         Self::build(max_size, None)
     }
 
-    /// Creates a cache like [`Self::new`] that passes each latest state it evicts for
+    /// Creates a cache like [`Self::new`] that passes each entry it evicts for
     /// capacity to `on_evict`. A new value that does not fit its shard's
     /// budget counts as evicted. Explicit removals and replacements do not.
     pub fn with_eviction(max_size: usize, on_evict: EvictionHook<K, V>) -> Self {
@@ -496,6 +556,13 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.shard(path).find_earlier(path, f)
+    }
+
+    /// Adds an earlier version of `path`. `compare` orders another version
+    /// against it, and an equal one means that the cache has it already.
+    pub(crate) fn add_earlier(&self, path: K, value: V, compare: impl Fn(&V) -> Ordering) {
+        let evicted = self.shard(&path).add_earlier(path, value, compare);
+        self.evicted(evicted);
     }
 
     /// Updates the latest state of `path` while holding the lock. The closure
@@ -545,12 +612,16 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         F: FnOnce(Option<V>) -> (Option<V>, Option<V>, R),
     {
         let (result, evicted) = self.shard(path).update_evicting(path, f);
+        self.evicted(evicted);
+        result
+    }
+
+    fn evicted(&self, evicted: Vec<Evicted<K, V>>) {
         if let Some(on_evict) = &self.on_evict {
-            for (path, value) in evicted {
-                on_evict(&path, value);
+            for (version, path, value) in evicted {
+                on_evict(version, &path, value);
             }
         }
-        result
     }
 }
 
@@ -787,6 +858,14 @@ mod tests {
         assert_eq!(c.size(), 12);
         c.delete(&p);
         assert_eq!(earlier(&c, &p), [e("bbbb"), e("aaa")]);
+        let compare = |other: &TestEntry| match other.0.as_str() {
+            "new" => Ordering::Equal,
+            "aaa" => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        c.add_earlier(p.clone(), e("new"), compare);
+        c.add_earlier(p.clone(), e("new"), compare);
+        assert_eq!(earlier(&c, &p), [e("bbbb"), e("new"), e("aaa")]);
     }
 
     #[test]
@@ -952,7 +1031,7 @@ mod tests {
         let sink = evicted.clone();
         let c = Cache::with_eviction(
             6 * n,
-            Box::new(move |key: &String, value: TestEntry| {
+            Box::new(move |_: EvictedVersion, key: &String, value: TestEntry| {
                 sink.lock().unwrap().push((key.to_owned(), value));
             }),
         );

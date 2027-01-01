@@ -589,6 +589,13 @@ impl StaleDatabaseView {
     /// validates its reads like [`Database::tx`]. The body can run more than
     /// once, as in [`Database::tx`].
     ///
+    /// If other instances write the same data all the time, this validation
+    /// fails. After a few times, the call takes a snapshot of the objects that
+    /// the body read. Writers of these objects wait for a short time. The
+    /// instance keeps the snapshot in its cache and renews it in the background
+    /// while calls use it, so later calls with the same reads do not wait. Use the
+    /// same bound for these calls.
+    ///
     /// With a view whose bound is `Duration::ZERO`, the result and the cost
     /// are the same as those of a read-only [`Database::tx`]. The result
     /// contains every transaction of any instance that committed before the
@@ -829,13 +836,13 @@ impl DbInner {
                 self.clone(),
                 *driver.handle.id(),
                 driver.handle.collection_reservations(),
-                self.engine.body_reader(driver.handle.next_view_read()),
+                self.engine.body_reader(&mut driver.handle),
             );
             let body_outcome = f(tx.handle()).await;
 
             // Collect the accesses produced by the transaction body.
             let (accesses, catalog_accesses) = tx.collect_accesses();
-            stats.reads += accesses.read_count() as u64;
+            stats.reads += tx.read_count() as u64;
             stats.writes += accesses.write_count() as u64;
 
             if body_outcome.is_ok() {

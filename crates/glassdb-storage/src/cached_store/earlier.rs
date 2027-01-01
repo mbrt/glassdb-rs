@@ -1,16 +1,18 @@
-//! The earlier states of the paths that the stale views can use (ADR-103).
+//! The earlier states of the paths that the stale views (ADR-103) and the
+//! snapshots (ADR-133) can use.
 //!
 //! Changes to this module require the review in
 //! `docs/guides/storage-consistency.md` (E5).
 
+use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use crate::error::StorageError;
 use crate::stale_view::FloorPoint;
 use crate::timeline::SequencePoint;
 
-use super::entry::{CachedState, DecodedCache, ErasedValue, downcast};
-use super::{Codec, Evidence, ObjectKey, Observation, Requirement};
+use super::entry::{CachedState, DecodedCache, ErasedValue, downcast, encoder};
+use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision};
 
 /// The interval over which one part of a state kept the value that it has in
 /// an observation, across the known states of the path (ADR-103).
@@ -30,6 +32,52 @@ pub(super) struct EarlierStates(DecodedCache);
 impl EarlierStates {
     pub(super) fn new(cache: DecodedCache) -> Self {
         Self(cache)
+    }
+
+    /// Puts back `observed`, an evicted state that the persistent cache
+    /// supplied.
+    pub(super) fn restore<C: Codec>(&self, observed: &Observation<C::Value>) {
+        let (Some(value), Some(revision)) = (&observed.value, &observed.revision) else {
+            return;
+        };
+        let state = CachedState::Present {
+            size: C::size(value),
+            value: value.clone(),
+            revision: revision.clone(),
+            evidence: observed.evidence.clone(),
+            encode: encoder::<C>(),
+        };
+        // The currentness intervals of two states of a path do not overlap, but
+        // a CAS of this instance gives the replaced state and the new one the
+        // same watermark.
+        let age = |evidence: &Evidence| (evidence.get(), evidence.start());
+        let restored = age(&observed.evidence);
+        self.0
+            .add_earlier(&observed.key, state, |other| match other {
+                // Another load of the same state can end first.
+                CachedState::Present {
+                    revision: other, ..
+                } if other == revision => Ordering::Equal,
+                CachedState::Present { evidence, .. } if age(evidence) > restored => {
+                    Ordering::Greater
+                }
+                _ => Ordering::Less,
+            });
+    }
+
+    /// Returns the earlier state of `key` with `revision`.
+    pub(super) fn state_with<C: Codec>(
+        &self,
+        key: &ObjectKey,
+        revision: &Revision,
+    ) -> Result<Option<Observation<C::Value>>, StorageError> {
+        let found = self.0.find_earlier(key.object_path(), |state| match state {
+            CachedState::Present {
+                revision: other, ..
+            } if other == revision => ControlFlow::Break(Some(state.clone())),
+            _ => ControlFlow::Continue(()),
+        });
+        found.map(|state| observe::<C>(key, state)).transpose()
     }
 
     /// Returns the earlier state of `key` whose currentness interval covers

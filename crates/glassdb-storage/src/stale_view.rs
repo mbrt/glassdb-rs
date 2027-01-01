@@ -29,7 +29,7 @@ pub struct MonotonicFloor(Arc<FloorState>);
 #[derive(Debug)]
 struct FloorState {
     point: AtomicU64,
-    /// The leaves that the cuts of the view used since the floor last moved,
+    /// The leaves that calls of the view used since the floor last moved,
     /// the most recent last.
     recent: Mutex<Vec<ObjectPath>>,
     /// The most leaves in `recent`.
@@ -51,11 +51,14 @@ impl MonotonicFloor {
     /// earlier transaction raised it and it is not older than `cutoff`
     /// (ADR-103).
     pub fn view_read(&self, cutoff: StalenessCutoff) -> ViewRead {
+        ViewRead(self.is_within(cutoff).then(|| FloorPoint(self.get())))
+    }
+
+    /// Reports whether an earlier transaction raised the floor and it is not
+    /// older than `cutoff`.
+    pub fn is_within(&self, cutoff: StalenessCutoff) -> bool {
         let floor = self.get();
-        ViewRead(
-            (floor != SequencePoint::default() && floor >= cutoff.point())
-                .then_some(FloorPoint(floor)),
-        )
+        floor != SequencePoint::default() && floor >= cutoff.point()
     }
 
     pub(crate) fn get(&self) -> SequencePoint {
@@ -77,13 +80,14 @@ impl MonotonicFloor {
         }
     }
 
-    /// The leaves that the cuts of the view used since the floor last moved.
-    pub(crate) fn recent_leaves(&self) -> Vec<ObjectPath> {
+    /// The leaves that calls of the view used since the floor last moved
+    /// (ADR-113).
+    pub fn recent_leaves(&self) -> Vec<ObjectPath> {
         self.0.recent.lock().unwrap().clone()
     }
 
     /// Adds `paths` to the recent leaves, and keeps the most recent ones.
-    pub(crate) fn add_recent_leaves<'a>(&self, paths: impl IntoIterator<Item = &'a ObjectPath>) {
+    pub fn add_recent_leaves<'a>(&self, paths: impl IntoIterator<Item = &'a ObjectPath>) {
         let mut recent = self.0.recent.lock().unwrap();
         for path in paths {
             if let Some(index) = recent.iter().position(|recent| recent == path) {

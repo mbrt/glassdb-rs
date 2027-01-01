@@ -39,7 +39,9 @@ crates/glassdb-storage/src/transaction/store.rs set set_if delete commit_status_
 crates/glassdb-trans/src/instant/mark_rules.rs known instant_committed copy_ended refreshed identity_status copy_identity_ended prune can_have_effect without_body prepare_node prepare_record keep : BackupInstant.Check BackupInstant.Observe BackupInstant.Direct BackupInstant.CreateBody SnapshotInstant.Check SnapshotInstant.Observe SnapshotInstant.Direct SnapshotInstant.WriteBack
 crates/glassdb-trans/src/leaf_marker.rs resolve complete mark_node : BackupInstant.Mark SnapshotInstant.Mark
 crates/glassdb-trans/src/backup/copy.rs write_to copy_collection next_in_order load instant_value settle : BackupInstant.Copy BackupInstant.Wound
-crates/glassdb-trans/src/instant/reader.rs at_instant load_node load_directory load_body : BackupInstant.Copy
+crates/glassdb-trans/src/instant/reader.rs at_instant load_node load_directory load_body : BackupInstant.Copy SnapshotInstant.Copy
+crates/glassdb-trans/src/snapshot/taker.rs take finish mark mark_record mark_range settle_all settle read read_directory read_range : SnapshotInstant.Begin SnapshotInstant.Mark SnapshotInstant.Instant SnapshotInstant.Copy SnapshotInstant.Finish
+crates/glassdb-trans/src/snapshot/writers.rs holder held_writes settled_value children record : SnapshotInstant.Copy
 crates/glassdb-trans/src/backup/take_instant.rs take try_take mark_leaf stop_participants stop_participant : BackupInstant.Mark BackupInstant.Instant BackupInstant.Close BackupInstant.Again
 crates/glassdb-trans/src/listed_backups.rs open close accepts_participants add_participant : BackupInstant.Join BackupInstant.Close BackupInstant.Again
 crates/glassdb-trans/src/backup_participants.rs permit admit_locked take_part join stay fence_commits fence_leaf : SnapshotInstant.Check SnapshotInstant.WoundInstant BackupInstant.Check BackupInstant.Join BackupInstant.Send BackupInstant.Fence BackupInstant.Ack

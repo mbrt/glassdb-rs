@@ -27,10 +27,17 @@
 //! the other one has. A backup can hold a transfer that was in flight at its
 //! instant and miss a later one that an audit saw first. Only this check finds
 //! that, because no finished transfer is missing.
+//!
+//! A statement reads the marks and the accounts through the stale view of its
+//! instance. It must show the starting total, and it has a place in the same
+//! order. A later statement of the view must not miss a transfer that an earlier
+//! one shows. While other clients transfer, a statement needs a snapshot
+//! (ADR-133).
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use arbitrary::{Arbitrary, Unstructured};
 use glassdb_backend::Backend;
@@ -38,8 +45,9 @@ use glassdb_backend::memory::MemoryBackend;
 use glassdb_concurr::rt;
 use glassdb_data::DbPrefix;
 use glassdb_storage::{BackupRegistryStore, CachedStore, NodeSizePolicy, Requirement, Timeline};
+use glassdb_trans::LOCKED_READS_AFTER;
 
-use crate::{CollectionPath, Database, Error, KeyScan, Parallelism};
+use crate::{CollectionPath, Database, Error, KeyScan, Parallelism, StaleDatabaseView};
 
 use super::harness::{DB_NAME, InstanceId, SimCaches, SimWorkload, det_db_builder};
 use super::{
@@ -56,6 +64,11 @@ const START_BALANCE: i64 = 100;
 const BANK_COLLECTION: &[u8] = b"bank";
 /// The name of each backup in its own destination.
 const BACKUP_NAME: &str = "backup";
+/// The staleness bound of the statements. It is short, so that most statements
+/// need a newer state.
+const STATEMENT_STALENESS: Duration = Duration::from_millis(20);
+/// The reads of one statement, one after the other.
+const READS_PER_STATEMENT: usize = 2;
 /// The collection of the transfer marks: for each client, the start of its
 /// last transfer that committed. A backup marks its leaves before the leaves of
 /// the bank, because of its name. So an instance that meets a mark there can join
@@ -78,6 +91,9 @@ pub enum BankOp {
     Stamp { client: usize },
     /// Reads the marks of all clients in a read-only transaction.
     Audit,
+    /// Reads the marks of all clients and the accounts through the stale view
+    /// of the instance, [`READS_PER_STATEMENT`] times.
+    Statement,
     /// Takes a backup.
     Backup,
     /// Waits, so that background structural changes can land. The generator
@@ -96,6 +112,10 @@ pub struct BankWorkload {
     /// The number of runs of this workload and its clones where a database
     /// instance joined the last backup as a participant (ADR-132).
     pub joined_runs: Arc<AtomicUsize>,
+    /// The number of reads of statements in the runs of this workload and its
+    /// clones whose body ran again after [`LOCKED_READS_AFTER`] failed
+    /// validations, on a snapshot or with read locks.
+    pub contended_statements: Arc<AtomicUsize>,
 }
 
 impl Default for BankWorkload {
@@ -104,6 +124,7 @@ impl Default for BankWorkload {
             clients: vec![Vec::new(); CLIENT_COUNT],
             verified_backups: Arc::default(),
             joined_runs: Arc::default(),
+            contended_statements: Arc::default(),
         }
     }
 }
@@ -115,10 +136,11 @@ impl<'a> Arbitrary<'a> for BankWorkload {
             let count = u.arbitrary::<u8>()? as usize % (MAX_OPS_PER_CLIENT + 1);
             let mut ops = Vec::with_capacity(count);
             for _ in 0..count {
-                ops.push(match u.arbitrary::<u8>()? % 6 {
+                ops.push(match u.arbitrary::<u8>()? % 7 {
                     0 => BankOp::Backup,
                     1 => BankOp::Stamp { client },
                     2 | 3 => BankOp::Audit,
+                    4 => BankOp::Statement,
                     _ => BankOp::Transfer {
                         client,
                         from: u.arbitrary::<u8>()? as usize % BANK_ACCOUNTS,
@@ -133,6 +155,7 @@ impl<'a> Arbitrary<'a> for BankWorkload {
             clients,
             verified_backups: Arc::default(),
             joined_runs: Arc::default(),
+            contended_statements: Arc::default(),
         })
     }
 }
@@ -142,6 +165,19 @@ impl<'a> Arbitrary<'a> for BankWorkload {
 struct Completed {
     start: i64,
     end: i64,
+}
+
+/// One read of a statement.
+struct Statement {
+    marks: Vec<i64>,
+    total: i64,
+    /// How many times the body ran.
+    executions: usize,
+}
+
+/// The stale view of an instance.
+pub struct BankInstance {
+    view: StaleDatabaseView,
 }
 
 /// A backup that completed.
@@ -154,11 +190,12 @@ struct TakenBackup {
 }
 
 /// The shared clock, the transfers that completed for each client, and the
-/// audits and the backups that completed.
+/// audits, the statements, and the backups that completed.
 pub struct BankState {
     clock: AtomicI64,
     completed: Mutex<Vec<Vec<Completed>>>,
     audits: Mutex<Vec<Vec<i64>>>,
+    statements: Mutex<Vec<Statement>>,
     backups: Mutex<Vec<TakenBackup>>,
     /// The store of the run, without the faults of the instances.
     backbone: OnceLock<Arc<dyn Backend>>,
@@ -249,11 +286,42 @@ async fn read_marks(db: &Database, clients: usize) -> Result<Vec<i64>, Error> {
     .await
 }
 
+/// Reads the marks of `clients` clients and the total balance through `view`.
+async fn read_statement(view: &StaleDatabaseView, clients: usize) -> Result<Statement, Error> {
+    let executions = &AtomicUsize::new(0);
+    let (marks, total) = view
+        .read_tx(|tx| async move {
+            executions.fetch_add(1, Ordering::SeqCst);
+            let root = tx.root_collection();
+            let marks = &tx.open_collection(&root, MARK_COLLECTION).await?;
+            let bank = &tx.open_collection(&root, BANK_COLLECTION).await?;
+            let mut read = Vec::with_capacity(clients);
+            for client in 0..clients {
+                read.push(balance(tx.read(marks, &key_name(client)).await?)?);
+            }
+            let mut total = 0;
+            for key in tx.scan_keys(bank, KeyScan::all()).await?.keys() {
+                total += balance(tx.read(bank, key).await?)?;
+            }
+            Ok((read, total))
+        })
+        .await?;
+    Ok(Statement {
+        marks,
+        total,
+        executions: executions.load(Ordering::SeqCst),
+    })
+}
+
+/// Reports whether `a` has each transfer of `b`.
+fn covers(a: &[i64], b: &[i64]) -> bool {
+    a.iter().zip(b).all(|(a, b)| a >= b)
+}
+
 /// Asserts that the marks that audits and backups read have one order: of each
 /// two reads, one has no mark that is older than in the other one. The marks of
 /// a client only grow.
 fn assert_ordered(reads: &[(String, Vec<i64>)]) {
-    let covers = |a: &[i64], b: &[i64]| a.iter().zip(b).all(|(a, b)| a >= b);
     for (i, (name, marks)) in reads.iter().enumerate() {
         for (other_name, other) in &reads[..i] {
             assert!(
@@ -343,7 +411,7 @@ async fn assert_cut(
 impl SimWorkload for BankWorkload {
     type Op = BankOp;
     type State = BankState;
-    type Instance = ();
+    type Instance = BankInstance;
 
     fn clients(&self) -> &[Vec<BankOp>] {
         &self.clients
@@ -354,6 +422,7 @@ impl SimWorkload for BankWorkload {
             clock: AtomicI64::new(0),
             completed: Mutex::new(vec![Vec::new(); self.clients.len()]),
             audits: Mutex::new(Vec::new()),
+            statements: Mutex::new(Vec::new()),
             backups: Mutex::new(Vec::new()),
             backbone: OnceLock::new(),
         }
@@ -376,7 +445,11 @@ impl SimWorkload for BankWorkload {
         .await
     }
 
-    fn open_instance(_db: &Database, _id: InstanceId) {}
+    fn open_instance(db: &Database, _id: InstanceId) -> BankInstance {
+        BankInstance {
+            view: db.stale(STATEMENT_STALENESS),
+        }
+    }
 
     async fn seed(&self, db: &Database) {
         let bank = db
@@ -401,7 +474,7 @@ impl SimWorkload for BankWorkload {
 
     async fn run_op(
         db: &Database,
-        _instance: &(),
+        instance: &BankInstance,
         op: &BankOp,
         state: &BankState,
     ) -> Result<(), Error> {
@@ -429,6 +502,21 @@ impl SimWorkload for BankWorkload {
                 let clients = state.completed.lock().unwrap().len();
                 let marks = read_marks(db, clients).await?;
                 state.audits.lock().unwrap().push(marks);
+                Ok(())
+            }
+            BankOp::Statement => {
+                let clients = state.completed.lock().unwrap().len();
+                let mut last = vec![0; clients];
+                for _ in 0..READS_PER_STATEMENT {
+                    let statement = read_statement(&instance.view, clients).await?;
+                    assert!(
+                        covers(&statement.marks, &last),
+                        "a statement after {last:?} shows {:?}",
+                        statement.marks
+                    );
+                    last.clone_from(&statement.marks);
+                    state.statements.lock().unwrap().push(statement);
+                }
                 Ok(())
             }
             BankOp::Backup => {
@@ -464,6 +552,17 @@ impl SimWorkload for BankWorkload {
         let mut reads = Vec::new();
         for (index, marks) in state.audits.lock().unwrap().drain(..).enumerate() {
             reads.push((format!("audit {index}"), marks));
+        }
+        for (index, read) in state.statements.lock().unwrap().drain(..).enumerate() {
+            assert_eq!(
+                read.total,
+                START_BALANCE * BANK_ACCOUNTS as i64,
+                "the total of statement {index}"
+            );
+            if read.executions > LOCKED_READS_AFTER {
+                self.contended_statements.fetch_add(1, Ordering::SeqCst);
+            }
+            reads.push((format!("statement {index}"), read.marks));
         }
         for (index, backup) in backups.iter().enumerate() {
             let context = format!("backup {index}");

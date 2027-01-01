@@ -16,7 +16,8 @@ pub struct Parallelism {
     /// [`GcLimits::base_write_rate`](crate::GcLimits::base_write_rate)). Each
     /// candidate check can issue multiple backend operations.
     pub gc: NonZeroUsize,
-    /// Maximum concurrent requests of each step of a backup. Defaults to 256.
+    /// Maximum concurrent requests of each step of a backup, and of a snapshot
+    /// of a stale view (ADR-133). Defaults to 256.
     /// The backup marks the leaves in about the leaf count divided by this
     /// limit, times one backend round trip. Then it reads the values with the
     /// same limit. Transactions run all the time and share the backend with

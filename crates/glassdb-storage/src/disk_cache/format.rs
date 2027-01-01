@@ -10,9 +10,9 @@ use crate::timeline::{PartStarts, SequencePoint};
 use super::disk::{Record, RecordPrefix, Slot};
 use super::{EncodedBody, PersistedEvidence};
 
-const SLOT_BYTES: u64 = 56;
+const SLOT_BYTES: u64 = 64;
 // The slot fields before its integrity check.
-const SLOT_FIELD_BYTES: usize = 48;
+const SLOT_FIELD_BYTES: usize = 56;
 // The record fields before its digest.
 const RECORD_FIELD_BYTES: usize = 32;
 const RECORD_DIGEST: std::ops::Range<usize> = 32..64;
@@ -246,6 +246,14 @@ impl CacheFormat {
         u64::from_le_bytes(digest[..8].try_into().unwrap())
     }
 
+    pub(super) fn revision_hash(&self, revision: &[u8]) -> u64 {
+        let mut digest = Sha256::new();
+        digest.update(self.identity);
+        digest.update(revision);
+        let digest = digest.finalize();
+        u64::from_le_bytes(digest[..8].try_into().unwrap())
+    }
+
     pub(super) fn encode_file_header(&self) -> Vec<u8> {
         let mut header = vec![0; self.geometry.block_bytes as usize];
         header[0..8].copy_from_slice(&self.geometry.magic);
@@ -413,7 +421,8 @@ impl CacheFormat {
                 bytes[32..40].try_into().unwrap(),
             )),
             start: decode_start(u64::from_le_bytes(bytes[40..48].try_into().unwrap())),
-            check: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            revision_hash: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            check: u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
         }
     }
 
@@ -537,6 +546,7 @@ impl CacheFormat {
         bytes[24..32].copy_from_slice(&slot.record_bytes.to_le_bytes());
         bytes[32..40].copy_from_slice(&slot.current_after.raw().to_le_bytes());
         bytes[40..48].copy_from_slice(&encode_start(slot.start).to_le_bytes());
+        bytes[48..56].copy_from_slice(&slot.revision_hash.to_le_bytes());
         bytes
     }
 

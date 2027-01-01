@@ -24,6 +24,7 @@ mod persistent_cache_tests;
 mod read_protocol_tests;
 #[cfg(sim)]
 mod sim_tests;
+mod state_ref_tests;
 
 // A trivial identity codec so the concurrency layer can be exercised in
 // isolation from any real object type.

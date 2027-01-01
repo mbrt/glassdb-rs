@@ -1,4 +1,4 @@
-//! Reads the state of a marked object at an instant (ADR-126).
+//! Reads the state of a marked object at an instant (ADR-126, ADR-133).
 //!
 //! The mark of the instant names the instant body that a change after the
 //! instant kept. Without one, the current state holds the values at the
@@ -12,8 +12,8 @@ use glassdb_data::{
     CollectionAddress, CollectionId, CollectionName, InstantObject, NodeId, ObjectPath, TxId,
 };
 use glassdb_storage::{
-    CollectionStore, InstantBody, InstantBodyStore, InstantMark, LeafBody, Node, NodeStore,
-    Requirement, SharedExclusiveLock, StorageError, Timeline,
+    CollectionRecord, CollectionStore, InstantBody, InstantBodyStore, LeafBody, Node, NodeStore,
+    Observation, Requirement, SharedExclusiveLock, StorageError, Timeline,
 };
 
 use crate::error::TransError;
@@ -29,9 +29,20 @@ pub(crate) struct InstantReader {
 
 /// A loaded node, with its state at the instant.
 pub(crate) struct InstantNode {
-    node: Arc<Node>,
-    is_marked: bool,
-    kept: Option<Arc<InstantBody>>,
+    node: Observation<Node>,
+    /// `None` for a node without the mark of the instant.
+    state: Option<InstantState<Node>>,
+}
+
+/// The state of an object of type `V` at an instant.
+pub(crate) enum InstantState<V> {
+    /// The current object at the load still holds its values at the instant.
+    Current(Observation<V>),
+    /// A change after the instant kept them in the instant body at `path`.
+    Body {
+        path: ObjectPath,
+        body: Arc<InstantBody>,
+    },
 }
 
 /// The state of a leaf at an instant.
@@ -51,28 +62,66 @@ pub(crate) struct InstantDirectoryView {
 impl InstantNode {
     /// Returns the current node.
     pub(crate) fn node(&self) -> &Node {
-        &self.node
+        self.node.value().expect("a loaded node exists")
+    }
+
+    /// Returns the state of the node at the instant. A node without the mark of
+    /// the instant has none.
+    pub(crate) fn state(&self) -> Option<&InstantState<Node>> {
+        self.state.as_ref()
     }
 
     /// Returns the state of the leaf at the instant. A node without the mark of
     /// the instant has none, and also an index node that was not a leaf at the
     /// instant.
     pub(crate) fn at_instant(&self) -> Option<InstantLeafView<'_>> {
-        if !self.is_marked {
-            return None;
+        self.state.as_ref()?.leaf()
+    }
+}
+
+impl InstantState<Node> {
+    /// Returns the state of the leaf, or `None` for an index node.
+    pub(crate) fn leaf(&self) -> Option<InstantLeafView<'_>> {
+        match self {
+            Self::Current(node) => {
+                let node = node.value()?;
+                Some(InstantLeafView {
+                    high_key: node.high_key(),
+                    right_sibling: node.right_sibling(),
+                    leaf: node.as_leaf()?,
+                })
+            }
+            Self::Body { body, .. } => match body.as_ref() {
+                InstantBody::Leaf(leaf) => Some(InstantLeafView {
+                    high_key: leaf.high_key.as_deref(),
+                    right_sibling: leaf.right_sibling,
+                    leaf: &leaf.leaf,
+                }),
+                InstantBody::Directory(_) => None,
+            },
         }
-        match self.kept.as_deref() {
-            Some(InstantBody::Leaf(leaf)) => Some(InstantLeafView {
-                high_key: leaf.high_key.as_deref(),
-                right_sibling: leaf.right_sibling,
-                leaf: &leaf.leaf,
-            }),
-            Some(InstantBody::Directory(_)) => None,
-            None => Some(InstantLeafView {
-                high_key: self.node.high_key(),
-                right_sibling: self.node.right_sibling(),
-                leaf: self.node.as_leaf()?,
-            }),
+    }
+}
+
+impl InstantState<CollectionRecord> {
+    /// Returns the directory.
+    pub(crate) fn directory(&self) -> Option<InstantDirectoryView> {
+        match self {
+            Self::Current(record) => {
+                let record = record.value()?;
+                let children = record.children().map(|(name, id)| (name.clone(), id));
+                Some(InstantDirectoryView {
+                    children: children.collect(),
+                    directory_lock: record.directory_lock().clone(),
+                })
+            }
+            Self::Body { body, .. } => match body.as_ref() {
+                InstantBody::Directory(directory) => Some(InstantDirectoryView {
+                    children: directory.children.clone(),
+                    directory_lock: directory.directory_lock.clone(),
+                }),
+                InstantBody::Leaf(_) => None,
+            },
         }
     }
 }
@@ -100,33 +149,26 @@ impl InstantReader {
     ) -> Result<InstantNode, TransError> {
         // A cached node can miss the instant body of a change after the
         // instant.
-        let observation = self
+        let observed = self
             .nodes
             .reads()
             .load_node_at_state(path, self.fresh())
             .await?;
-        let node = observation.value().ok_or(StorageError::NotFound)?.clone();
-        let mark = node.locks().marks().get(instant);
-        let is_marked = mark.is_some();
-        let kept = match mark.and_then(InstantMark::instant_body) {
-            Some(sequence) => {
-                let (collection, id) = match path {
-                    ObjectPath::TreeRoot { collection } => (collection, None),
-                    ObjectPath::Node { collection, id } => (collection, Some(*id)),
-                    _ => return Err(TransError::other(format!("not a tree node: {path}"))),
-                };
-                let object = InstantObject::Node(id);
-                Some(
-                    self.load_body(collection, instant, object, sequence)
-                        .await?,
-                )
-            }
+        let node = observed.value().ok_or(StorageError::NotFound)?;
+        let state = match node.locks().marks().get(instant) {
             None => None,
+            Some(mark) => Some(match mark.instant_body() {
+                None => InstantState::Current(observed.clone()),
+                Some(sequence) => {
+                    let (collection, object) = node_object(path)?;
+                    self.load_body(collection, instant, object, sequence)
+                        .await?
+                }
+            }),
         };
         Ok(InstantNode {
-            node,
-            is_marked,
-            kept,
+            node: observed,
+            state,
         })
     }
 
@@ -136,57 +178,63 @@ impl InstantReader {
         &self,
         collection: &CollectionAddress,
         instant: &TxId,
-    ) -> Result<Option<InstantDirectoryView>, TransError> {
+    ) -> Result<Option<InstantState<CollectionRecord>>, TransError> {
         // A cached record can miss the instant body of a change after the
         // instant.
-        let (record, _) = self.records.load_record(collection, self.fresh()).await?;
+        let observed = self
+            .records
+            .load_record_state(collection, self.fresh())
+            .await?;
+        let record = observed.value().ok_or(StorageError::NotFound)?;
         let Some(mark) = record.marks().get(instant) else {
             return Ok(None);
         };
-        let Some(sequence) = mark.instant_body() else {
-            return Ok(Some(InstantDirectoryView {
-                children: record
-                    .children()
-                    .map(|(name, id)| (name.clone(), id))
-                    .collect(),
-                directory_lock: record.directory_lock().clone(),
-            }));
-        };
-        let body = self
-            .load_body(collection, instant, InstantObject::Record, sequence)
-            .await?;
-        let InstantBody::Directory(directory) = body.as_ref() else {
-            return Err(TransError::other(
-                "an instant body of a record is not a directory",
-            ));
-        };
-        Ok(Some(InstantDirectoryView {
-            children: directory.children.clone(),
-            directory_lock: directory.directory_lock.clone(),
+        Ok(Some(match mark.instant_body() {
+            None => InstantState::Current(observed),
+            Some(sequence) => {
+                self.load_body(collection, instant, InstantObject::Record, sequence)
+                    .await?
+            }
         }))
     }
 
     /// Loads the instant body of `object` of `collection` that the mark of
     /// `instant` names with `sequence`.
-    async fn load_body(
+    async fn load_body<V>(
         &self,
         collection: &CollectionAddress,
         instant: &TxId,
         object: InstantObject,
         sequence: u32,
-    ) -> Result<Arc<InstantBody>, TransError> {
+    ) -> Result<InstantState<V>, TransError> {
         let path = ObjectPath::InstantBody {
             collection: collection.clone(),
             instant: *instant,
             object,
             sequence,
         };
-        Ok(self.bodies.read(path, self.fresh()).await?)
+        // A mark names a body only after its create.
+        let body = self.bodies.read(path.clone(), self.fresh()).await?;
+        let body =
+            body.ok_or_else(|| StorageError::other("a mark names an instant body that is gone"))?;
+        Ok(InstantState::Body { path, body })
     }
 
     fn fresh(&self) -> Requirement {
         // Barrier: fresh state (a change after the instant, or a body that this
         // instance saw absent).
         Requirement::after(self.timeline.currentness_barrier())
+    }
+}
+
+/// Returns the object that `path`, the path of a tree node, names, and its
+/// collection.
+pub(super) fn node_object(
+    path: &ObjectPath,
+) -> Result<(&CollectionAddress, InstantObject), TransError> {
+    match path {
+        ObjectPath::TreeRoot { collection } => Ok((collection, InstantObject::Node(None))),
+        ObjectPath::Node { collection, id } => Ok((collection, InstantObject::Node(Some(*id)))),
+        _ => Err(TransError::other(format!("not a tree node: {path}"))),
     }
 }

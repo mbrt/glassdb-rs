@@ -47,7 +47,7 @@ pub use backup_registry::{BackupRegistry, BackupRegistryStore};
 pub use cache_stats::CacheStats;
 pub use cached_store::{
     CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutSearch, CutTarget, Decision,
-    Fenced, Observation, ObservationCheck, Revision,
+    Fenced, Observation, ObservationCheck, Revision, StateRef,
 };
 pub use collection_store::{CollectionRecord, CollectionStore};
 pub use disk_cache::{

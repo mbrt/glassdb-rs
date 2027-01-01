@@ -2,12 +2,13 @@
 //! its earlier states (ADR-103).
 
 use std::any::Any;
+use std::cmp::Ordering;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use glassdb_data::ObjectPath;
 
-use crate::cache::{Cache, EvictionHook, Weighable};
+use crate::cache::{Cache, EvictedVersion, EvictionHook, Weighable};
 use crate::error::StorageError;
 
 use super::{Codec, Evidence, ObjectKey, Revision};
@@ -27,9 +28,12 @@ pub(super) fn encoder<C: Codec>() -> Encoder {
 /// the state itself when it has no copy of it (ADR-116).
 pub(super) trait EvictionSink: Send + Sync {
     fn evicted(&self, state: &EvictedState<'_>);
+
+    /// Receives an earlier state that was read after its replacement.
+    fn evicted_earlier(&self, state: &EvictedState<'_>);
 }
 
-/// A latest present state that the decoded cache evicted for capacity.
+/// A present state that the decoded cache evicted for capacity.
 pub(super) struct EvictedState<'a> {
     key: &'a ObjectKey,
     value: &'a ErasedValue,
@@ -108,28 +112,38 @@ pub(super) struct DecodedCache(Arc<Cache<ObjectKey, CachedState>>);
 
 impl DecodedCache {
     /// Creates the decoded cache. When `sink` is set, the cache passes to it
-    /// each latest present state that it evicts for capacity.
+    /// the present states that it evicts for capacity, except for the earlier
+    /// ones that nothing read.
     pub(super) fn new(max_size: usize, sink: Option<Arc<dyn EvictionSink>>) -> Self {
         let cache = match sink {
             Some(sink) => {
-                let hook: EvictionHook<ObjectKey, CachedState> = Box::new(move |key, state| {
-                    if let CachedState::Present {
-                        value,
-                        revision,
-                        evidence,
-                        encode,
-                        ..
-                    } = state
-                    {
-                        sink.evicted(&EvictedState {
+                let hook: EvictionHook<ObjectKey, CachedState> =
+                    Box::new(move |version, key, state| {
+                        let CachedState::Present {
+                            value,
+                            revision,
+                            evidence,
+                            encode,
+                            ..
+                        } = state
+                        else {
+                            return;
+                        };
+                        let state = EvictedState {
                             key,
                             value: &value,
                             revision: &revision,
                             evidence: &evidence,
                             encode,
-                        });
-                    }
-                });
+                        };
+                        match version {
+                            EvictedVersion::Latest => sink.evicted(&state),
+                            EvictedVersion::Earlier { was_read: true } => {
+                                sink.evicted_earlier(&state)
+                            }
+                            EvictedVersion::Earlier { was_read: false } => {}
+                        }
+                    });
                 Cache::with_eviction(max_size, hook)
             }
             None => Cache::new(max_size),
@@ -150,6 +164,17 @@ impl DecodedCache {
         f: impl FnMut(&CachedState) -> ControlFlow<Option<R>>,
     ) -> Option<R> {
         self.0.find_earlier(path, f)
+    }
+
+    /// Adds an earlier state of `path`. `compare` orders another state against
+    /// it, and an equal one means that the cache has it already.
+    pub(super) fn add_earlier(
+        &self,
+        path: &ObjectKey,
+        state: CachedState,
+        compare: impl Fn(&CachedState) -> Ordering,
+    ) {
+        self.0.add_earlier(path.clone(), state, compare);
     }
 
     /// Updates the latest state of `path` in one step. The closure returns the

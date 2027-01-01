@@ -51,6 +51,7 @@ mod latest;
 mod mutation;
 mod path_lane;
 mod persistent_bridge;
+mod state_ref;
 
 pub(crate) use converge::Sequenced;
 pub use converge::{CasRetries, Converged, Decision, Fenced};
@@ -64,6 +65,7 @@ use latest::{FetchResult, LatestStates, PresentSeed};
 use mutation::{MutationOutcome, MutationRound};
 use path_lane::{FlightOutcome, PathCoordinator, PathState, ReadAdmission};
 use persistent_bridge::PersistentBridge;
+pub use state_ref::StateRef;
 
 /// A physical object address carried in both its semantic and backend forms.
 ///
@@ -476,6 +478,30 @@ impl CachedStore {
         Ok(completed.unwrap_or(CasResult::Rejected))
     }
 
+    /// Implements [`TypedCachedStore::delete_immutable`].
+    async fn delete_immutable<C: Codec>(&self, key: &ObjectKey) -> Result<(), StorageError> {
+        let inner = &self.inner;
+        let _permit = inner.coordinator.acquire(key.encoded()).await;
+        if let Some(cached) = inner.latest.present_seed::<C>(key, None)? {
+            let revision = cached.revision().backend();
+            match inner.backend.delete_if(key.as_str(), revision).await {
+                Ok(()) | Err(BackendError::NotFound) => return Ok(()),
+                // Another create of the same state has another revision.
+                Err(BackendError::Precondition) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let current = match inner.backend.read(key.as_str()).await {
+            Ok(current) => current.revision,
+            Err(BackendError::NotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        match inner.backend.delete_if(key.as_str(), &current).await {
+            Ok(()) | Err(BackendError::NotFound | BackendError::Precondition) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Deletes the exact present observation and returns the installed absence.
     /// A missing object is successful convergence; a rejection invalidates the
     /// expected revision if still cached, while an in-doubt outcome makes all
@@ -775,6 +801,12 @@ impl<C: Codec> TypedCachedStore<C> {
         self.store.read::<C>(key, requirement).await
     }
 
+    /// Names the state of `observed`, for a read of it also after a newer state
+    /// replaces it (ADR-133). Returns `None` for an absence.
+    pub(crate) fn state_ref(&self, observed: &Observation<C::Value>) -> Option<StateRef<C::Value>> {
+        StateRef::new::<C>(&self.store, observed)
+    }
+
     /// Reads the state whose currentness interval covers `point`, for a call
     /// of a stale view (ADR-103). Reads the current state when the latest
     /// state started at or before `point`, or when no earlier state covers it.
@@ -1011,6 +1043,18 @@ impl<C: Codec> TypedCachedStore<C> {
             return Err(StorageError::other("delete requires a present observation"));
         }
         self.store.delete::<C>(expected).await
+    }
+
+    /// Deletes the object at `path`, if there is one, only from the backend. The
+    /// cache does not change, so it can still have the state. The path must
+    /// never name another state, so that the cached one stays correct.
+    pub(crate) async fn delete_immutable(
+        &self,
+        path: impl Into<ObjectKey>,
+    ) -> Result<(), StorageError> {
+        let key = path.into();
+        Self::check_path(&key)?;
+        self.store.delete_immutable::<C>(&key).await
     }
 }
 

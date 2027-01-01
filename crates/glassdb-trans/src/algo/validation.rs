@@ -82,6 +82,10 @@ impl ReadBounds {
         view_read
     }
 
+    pub(super) fn cutoff(&self) -> StalenessCutoff {
+        self.cutoff
+    }
+
     /// Raises the monotonic floor of the stale view after its transaction
     /// validated its reads at `barrier` (ADR-097, ADR-102).
     fn raise_floor(&self, barrier: CurrentnessBarrier) {

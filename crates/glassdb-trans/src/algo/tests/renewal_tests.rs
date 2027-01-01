@@ -370,9 +370,10 @@ async fn cas_contention_renews_before_serial_acquisition() {
     )
     .await
     .unwrap();
+    let mut idle = observer.begin_transaction(AccessSet::default(), CatalogAccesses::default());
     for key in [&keyp, &keyp2] {
-        let read = observer.body_reader(None).read(key).await.unwrap();
-        assert_eq!(read.value.unwrap().value.as_ref(), b"v2");
+        let read = observer.body_reader(&mut idle).read(key).await.unwrap();
+        assert_eq!(read.value.unwrap().as_ref(), b"v2");
     }
     observer.shutdown().await;
     engine.shutdown().await;

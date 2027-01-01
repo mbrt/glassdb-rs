@@ -15,7 +15,7 @@ use prost::Message;
 
 use crate::cached_store::{
     CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
-    Observation, Requirement, Sequenced,
+    Observation, Requirement, Sequenced, StateRef,
 };
 use crate::error::StorageError;
 use crate::instant_mark::{InstantDirectory, InstantMarks, decode_children, encode_children};
@@ -387,6 +387,15 @@ impl CollectionStore {
             .map(|record| record.as_ref().clone())
             .ok_or(StorageError::NotFound)?;
         Ok((record, observed))
+    }
+
+    /// Names the state of `observed` for a snapshot (ADR-133). Returns `None`
+    /// for an absence.
+    pub fn state_ref(
+        &self,
+        observed: &Observation<CollectionRecord>,
+    ) -> Option<StateRef<CollectionRecord>> {
+        self.records.state_ref(observed)
     }
 
     /// Loads the exact record observation, including observed absence.
