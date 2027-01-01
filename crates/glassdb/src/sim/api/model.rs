@@ -599,6 +599,15 @@ mod sim_tests {
             ]),
             BTreeSet::from([model(&[], &[(0, Some(7), None)])])
         );
+        // The drop is a write only because it finds the collection.
+        assert_eq!(
+            reachable_after(&[
+                confirmed(ApiAction::CreateCollection(0)),
+                in_doubt(ApiAction::WriteCollection(0, 7)),
+                confirmed(ApiAction::DropCollection(0)),
+            ]),
+            BTreeSet::from([model(&[], &[])])
+        );
     }
 
     #[test]
