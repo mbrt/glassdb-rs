@@ -71,7 +71,10 @@ evidence, so each use of it has the same proof as before.
 - A read at an old floor looks at each newer state of its leaf. For a hot leaf and a
   large staleness bound, these can be many states. The cache holds the shared lock of
   the shard during this search. For most states, the search compares only their starts.
-- The persistent cache still gets only latest states.
+- This decision is only about the decoded cache. ADR-133 applies the same idea to the
+  persistent cache: an earlier state that a read used after its replacement goes to disk
+  when the decoded cache evicts it, and a replaced record stays on disk until its place is
+  needed.
 
 ## Alternatives considered
 
