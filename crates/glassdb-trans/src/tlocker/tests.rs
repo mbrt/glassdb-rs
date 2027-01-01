@@ -227,9 +227,10 @@ async fn replace_root(ctx: &TlCtx, root: &Node) {
         .unwrap();
     assert!(
         ctx.nodes
-            .store_root(&collection(), root, &observed)
+            .store_node_at(observed.path(), root, &observed)
             .await
             .unwrap()
+            .is_some()
     );
 }
 
@@ -286,7 +287,7 @@ async fn seed_committed(ctx: &TlCtx, key: &[u8], value: &[u8]) {
 
 // Replaces the root leaf entries with the same keys as `installed`.
 async fn install_entries(ctx: &TlCtx, installed: impl IntoIterator<Item = LeafEntry>) {
-    let loaded = ctx
+    let mut edit = ctx
         .nodes
         .load_leaf(
             &root_path(),
@@ -294,7 +295,7 @@ async fn install_entries(ctx: &TlCtx, installed: impl IntoIterator<Item = LeafEn
         )
         .await
         .unwrap();
-    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -303,7 +304,6 @@ async fn install_entries(ctx: &TlCtx, installed: impl IntoIterator<Item = LeafEn
     for entry in installed {
         entries.insert(entry.key.clone(), entry);
     }
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::from_entries(entries.into_values()));
     assert!(ctx.nodes.commit_leaf(edit).await.unwrap().is_applied());
 }

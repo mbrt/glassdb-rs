@@ -55,7 +55,7 @@ mod state_ref;
 
 pub(crate) use converge::Sequenced;
 pub use converge::{CasRetries, Converged, Decision, Fenced};
-pub use cut::{CutPart, CutSearch, CutTarget};
+pub(crate) use cut::{CutPart, CutSearch, CutTarget};
 use evidence::Evidence;
 pub use evidence::{CasReceipt, CasResult, Observation, ObservationCheck, Revision};
 

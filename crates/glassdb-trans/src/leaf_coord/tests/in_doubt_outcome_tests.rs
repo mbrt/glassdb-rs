@@ -754,11 +754,10 @@ fn in_doubt_then_peer_wins_forever(inner: Arc<dyn Backend>) -> Arc<HookBackend> 
 // Replaces the writer of the `peer` entry with a plain CAS, as a commit
 // of another database instance would.
 async fn commit_peer_writer(store: &NodeStore, writer: &TxId) {
-    let loaded = store.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
-    let mut entries: Vec<LeafEntry> = loaded.entries().entries().cloned().collect();
+    let mut edit = store.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
+    let mut entries: Vec<LeafEntry> = edit.entries().entries().cloned().collect();
     entries.retain(|entry| entry.key != b"peer");
     entries.push(entry(b"peer", LockType::None, None, Some(writer)));
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::from_entries(entries));
     assert!(matches!(
         store.commit_leaf(edit).await.unwrap(),

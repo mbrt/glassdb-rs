@@ -1470,7 +1470,7 @@ MembershipLeavesWithKeyLocks == [][MembershipStep]_leaf
 \* (ADR-104). A holder that reads as Pending, for example after the cache
 \* entry was evicted and GC deleted the record, keeps the earlier writer.
 \* Validation rejects that read, because its observation has an exclusive
-\* holder (CutStates::collect in algo/validation.rs). The model does not
+\* holder (ReadValidator::cut_of in algo/validation.rs). The model does not
 \* have validation, so it does not check that case.
 NoCommittedValueDropped == ~rd.dropped
 

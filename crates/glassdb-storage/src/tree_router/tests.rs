@@ -601,16 +601,17 @@ async fn leaf_observation_refreshes_a_stale_root_before_routing() {
         .unwrap();
     assert!(
         writer
-            .store_root(
-                &collection(),
+            .store_node_at(
+                observation.path(),
                 &Node::index(IndexNode::from_children([
                     (Vec::new(), node_id(0)),
                     (b"m".to_vec(), node_id(1)),
                 ])),
-                &observation,
+                &observation
             )
             .await
             .unwrap()
+            .is_some()
     );
     take_reads(&log);
 
@@ -1533,9 +1534,10 @@ async fn reconcile_merge(s: &TestStore, source: u8) {
     index.reconcile(&[(source, &drained), (target, &absorbed)]);
     assert!(index.children().all(|(_, child)| child != source));
     let stored = s
-        .store_root(&collection(), &Node::index(index), &observed)
+        .store_node_at(observed.path(), &Node::index(index), &observed)
         .await
-        .unwrap();
+        .unwrap()
+        .is_some();
     assert!(stored);
 }
 

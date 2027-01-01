@@ -97,15 +97,14 @@ async fn applied_evidence_keeps_its_installed_state_when_a_peer_writes_before_th
         let peer = cold_store(memory.clone());
         let future: HookFuture = Box::pin(async move {
             if overwrite {
-                let loaded = peer.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
-                let mut entries = loaded.entries().entries().cloned().collect::<Vec<_>>();
+                let mut edit = peer.load_leaf(&leaf(), Requirement::ANY).await.unwrap();
+                let mut entries = edit.entries().entries().cloned().collect::<Vec<_>>();
                 entries.push(entry(
                     b"peer",
                     LockType::None,
                     None,
                     Some(&TxId::with_priority(2, b"peer")),
                 ));
-                let mut edit = loaded.into_edit();
                 edit.set_entries(LeafBody::from_entries(entries));
                 assert!(peer.commit_leaf(edit).await.unwrap().is_applied());
             }

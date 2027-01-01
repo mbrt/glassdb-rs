@@ -59,7 +59,7 @@ impl LeafParts {
     /// The state of `key` in a leaf state and its part slot: the slot of its
     /// entry for a key with a writer, and the slot of the membership
     /// generation for a key with none.
-    pub(super) fn key(node: &Node, key: &[u8]) -> Option<(KeyState, usize)> {
+    pub(crate) fn key(node: &Node, key: &[u8]) -> Option<(KeyState, usize)> {
         let state = key_state(node, key)?;
         let leaf = node.as_leaf()?;
         let slot = match state {
@@ -70,7 +70,7 @@ impl LeafParts {
     }
 
     /// The key membership of a leaf state and its part slot.
-    pub(super) fn membership(node: &Node) -> Option<(MembershipState, usize)> {
+    pub(crate) fn membership(node: &Node) -> Option<(MembershipState, usize)> {
         let state = membership_state(node)?;
         Some((state, LeafSlots::of(node.as_leaf()?).membership()))
     }
@@ -86,7 +86,7 @@ impl LeafParts {
 /// the leaf. The range is part of the state because an abandoned merge
 /// restores the range of a leaf without a new generation. A drain keeps the
 /// generation and the range, but the keys of the range move to the target.
-pub(super) fn membership_state(node: &Node) -> Option<MembershipState> {
+pub(crate) fn membership_state(node: &Node) -> Option<MembershipState> {
     if node.as_leaf().is_none() || node.is_drained() || is_dropping(node) {
         return None;
     }
@@ -102,10 +102,10 @@ pub(super) fn membership_state(node: &Node) -> Option<MembershipState> {
 }
 
 /// The key membership of a leaf state, as [`membership_state`] gives it.
-pub(super) type MembershipState = (u64, Vec<u8>, Option<Vec<u8>>);
+pub(crate) type MembershipState = (u64, Vec<u8>, Option<Vec<u8>>);
 
 /// The state of a key in a leaf state, as [`key_state`] gives it.
-pub(super) type KeyState = (Option<TxId>, Option<u64>);
+pub(crate) type KeyState = (Option<TxId>, Option<u64>);
 
 /// The part slots of a leaf state (ADR-115): one for each entry, in key
 /// order, then one for the membership generation, which the absent keys
@@ -141,7 +141,7 @@ impl LeafSlots {
 /// key state show the key unchanged between them. It is `None` when the leaf
 /// state does not hold the key, or when an exclusive holder or a drop can change
 /// the key without a new leaf state.
-pub(super) fn key_state(node: &Node, key: &[u8]) -> Option<KeyState> {
+pub(crate) fn key_state(node: &Node, key: &[u8]) -> Option<KeyState> {
     let leaf = node.as_leaf()?;
     if is_dropping(node) || node.is_below_range(key) || !node.covers(key) {
         return None;

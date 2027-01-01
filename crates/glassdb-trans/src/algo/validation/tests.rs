@@ -251,14 +251,14 @@ async fn newer_shared_evidence_runs_logical_validation_without_io() {
         std::num::NonZeroUsize::MIN,
     );
     let leaf_path = test_root_path();
-    let loaded = external
+    let mut edit = external
         .load_leaf(
             &leaf_path,
             Requirement::after(external_timeline.currentness_barrier()),
         )
         .await
         .unwrap();
-    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = loaded
+    let mut entries: BTreeMap<Vec<u8>, LeafEntry> = edit
         .entries()
         .entries()
         .cloned()
@@ -267,7 +267,6 @@ async fn newer_shared_evidence_runs_logical_validation_without_io() {
     entries.get_mut(b"b".as_slice()).unwrap().current = CurrentState::External {
         writer: TxId::with_priority(3, b"external"),
     };
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::from_entries(entries.into_values()));
     assert!(external.commit_leaf(edit).await.unwrap().is_applied());
 

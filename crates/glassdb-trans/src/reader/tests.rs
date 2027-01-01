@@ -76,7 +76,7 @@ async fn reclaimed_transaction_bodies_refresh_cached_writers_and_holders() {
                 value: Arc::from(&b"new"[..]),
             })]));
         peer.nodes
-            .store_root(&collection, &updated, &root)
+            .store_node_at(root.path(), &updated, &root)
             .await
             .unwrap();
         let observed = peer
@@ -286,7 +286,7 @@ async fn a_stray_holder_of_a_reclaimed_commit_does_not_block_its_key() {
             held,
         ]));
         peer.nodes
-            .store_root(&collection, &updated, &root)
+            .store_node_at(root.path(), &updated, &root)
             .await
             .unwrap();
         local.tx_records.delete(&local_record).await.unwrap();
@@ -415,7 +415,7 @@ async fn a_read_resolves_again_while_gc_reclaims_each_writer_that_it_names() {
                     .await
                     .unwrap();
                 peer.nodes
-                    .store_root(&collection, &leaf_of(writers[n + 1]), &root)
+                    .store_node_at(root.path(), &leaf_of(writers[n + 1]), &root)
                     .await
                     .unwrap();
                 let observed = peer

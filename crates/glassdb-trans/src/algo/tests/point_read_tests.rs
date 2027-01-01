@@ -68,12 +68,11 @@ async fn unmarked_absence_validates_representation_churn_but_not_membership_aba(
     let accesses = AccessSet::new(vec![read], Vec::new(), Vec::new());
 
     let barrier = tctx.timeline.currentness_barrier();
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(&test_root_path(), Requirement::ANY)
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::from_entries([LeafEntry::new(b"other")
         .with_current(CurrentState::Tombstone {
             writer: TxId::with_priority(1, b"representation"),
@@ -93,12 +92,11 @@ async fn unmarked_absence_validates_representation_churn_but_not_membership_aba(
     );
 
     let barrier = tctx.timeline.currentness_barrier();
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(&test_root_path(), Requirement::ANY)
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::new());
     let mut locks = edit.locks().clone();
     locks.advance_membership_generation();
@@ -124,12 +122,11 @@ async fn tombstone_read_is_invalidated_when_its_exact_marker_is_reclaimed() {
     let (tm, tctx) = new_algo().await;
     let key = logical_key(b"deleted");
     let writer = TxId::with_priority(1, b"deleter");
-    let loaded = tctx
+    let mut edit = tctx
         .nodes
         .load_leaf(&test_root_path(), Requirement::ANY)
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::from_entries([
         LeafEntry::new(b"deleted").with_current(CurrentState::Tombstone { writer })
     ]));
@@ -151,14 +148,13 @@ async fn tombstone_read_is_invalidated_when_its_exact_marker_is_reclaimed() {
         ),
         std::num::NonZeroUsize::MIN,
     );
-    let loaded = external
+    let mut edit = external
         .load_leaf(
             &test_root_path(),
             Requirement::after(external_timeline.currentness_barrier()),
         )
         .await
         .unwrap();
-    let mut edit = loaded.into_edit();
     edit.set_entries(LeafBody::new());
     assert!(external.commit_leaf(edit).await.unwrap().is_applied());
 

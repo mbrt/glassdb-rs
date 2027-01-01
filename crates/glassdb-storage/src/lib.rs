@@ -16,6 +16,7 @@ mod leaf;
 mod lock;
 mod node;
 mod node_store;
+mod read_cut;
 mod sequence;
 mod stale_view;
 mod structural_intent;
@@ -46,8 +47,8 @@ pub use backup_format::{
 pub use backup_registry::{BackupRegistry, BackupRegistryStore};
 pub use cache_stats::CacheStats;
 pub use cached_store::{
-    CachedStore, CasReceipt, CasResult, CasRetries, Converged, CutSearch, CutTarget, Decision,
-    Fenced, Observation, ObservationCheck, Revision, StateRef,
+    CachedStore, CasReceipt, CasResult, CasRetries, Converged, Decision, Fenced, Observation,
+    ObservationCheck, Revision, StateRef,
 };
 pub use collection_store::{CollectionRecord, CollectionStore};
 pub use disk_cache::{
@@ -66,9 +67,9 @@ pub use node::{
     NodeSizePolicyBuilder,
 };
 pub use node_store::{
-    LeafEdit, LeafObservation, LeafObservationCheck, LoadedLeaf, NodeCut, NodePage, NodeReads,
-    NodeStore,
+    LeafEdit, LeafObservation, LeafObservationCheck, NodePage, NodeReads, NodeStore,
 };
+pub use read_cut::{PlannedCut, ReadCut, ReadCuts};
 pub use stale_view::{MonotonicFloor, ViewRead};
 pub use structural_intent::{
     MergeTarget, StructuralChange, StructuralIntent, StructuralIntentPhase,

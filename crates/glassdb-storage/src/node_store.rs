@@ -13,20 +13,18 @@ use glassdb_backend as backend;
 use glassdb_data::{CollectionAddress, NodeId, ObjectPath, TxId};
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, CutSearch, Decision, Fenced, Observation,
-    ObservationCheck, Requirement, Sequenced, StateRef,
+    CachedStore, CasResult, CasRetries, Codec, Decision, Fenced, Observation, ObservationCheck,
+    Requirement, Sequenced, StateRef,
 };
 use crate::error::StorageError;
 use crate::leaf::LeafBody;
 use crate::lock::LockType;
 use crate::node::{Node, NodeLocks};
-use crate::stale_view::{MonotonicFloor, ViewRead};
+use crate::stale_view::ViewRead;
 
-mod cut;
 mod parts;
 
-pub use cut::NodeCut;
-use parts::LeafParts;
+pub(crate) use parts::{LeafParts, key_state, membership_state};
 
 const NODE_LIST_PAGE_SIZE: usize = 128;
 
@@ -55,11 +53,6 @@ pub struct NodePage {
     pub next: Option<backend::ListCursor>,
 }
 
-/// A B-link leaf loaded for one coordination round.
-pub struct LoadedLeaf {
-    edit: LeafEdit,
-}
-
 /// A leaf mutation bound to the exact node state it will compare-and-swap.
 pub struct LeafEdit {
     observation: LeafObservation,
@@ -71,45 +64,6 @@ pub type LeafObservation = Observation<Node>;
 
 /// The outcome of checking a retained leaf observation.
 pub type LeafObservationCheck = ObservationCheck<Node>;
-
-impl LoadedLeaf {
-    /// Returns the object path of this loaded leaf.
-    pub fn path(&self) -> &ObjectPath {
-        self.edit.path()
-    }
-
-    /// Returns the complete node carrying this leaf's entries and coordination.
-    pub fn node(&self) -> &Node {
-        self.edit.node()
-    }
-
-    /// Returns the loaded leaf entries.
-    pub fn entries(&self) -> &LeafBody {
-        self.edit.entries()
-    }
-
-    /// Returns the loaded node-level coordination state.
-    pub fn locks(&self) -> &NodeLocks {
-        self.edit.locks()
-    }
-
-    /// Returns the exact observation from which this leaf was loaded.
-    pub fn observation(&self) -> &LeafObservation {
-        self.edit.observation()
-    }
-
-    /// Reports whether this loaded leaf still covers `key` below its high-key.
-    /// A `false` result means a split moved `key` to a right
-    /// sibling after the key was routed here, so a caller must re-descend.
-    pub fn covers(&self, key: &[u8]) -> bool {
-        self.edit.covers(key)
-    }
-
-    /// Converts this loaded leaf into an observation-bound mutation.
-    pub fn into_edit(self) -> LeafEdit {
-        self.edit
-    }
-}
 
 impl LeafEdit {
     /// Returns the immutable object path to which this edit is bound.
@@ -245,6 +199,12 @@ impl NodeReads {
         }
         Ok(observed)
     }
+
+    /// Returns the latest cached state of the node at `path`, without backend
+    /// I/O. A node that the cache knows as absent has none.
+    pub fn cached_node(&self, path: ObjectPath) -> Result<Option<LeafObservation>, StorageError> {
+        Ok(self.nodes.peek(path)?.filter(Observation::exists))
+    }
 }
 
 impl From<NodeStore> for NodeReads {
@@ -314,23 +274,6 @@ impl NodeStore {
         self.nodes
             .check_many_current(observations, requirement, self.parallelism)
             .await
-    }
-
-    /// Starts a cut search on the timeline of the node cache (ADR-097).
-    pub fn cut_search(&self) -> CutSearch {
-        self.nodes.cut_search()
-    }
-
-    /// Starts to collect the leaf states of a cut search, for the stale view
-    /// of `floor` if there is one.
-    pub fn cut<'a>(&'a self, floor: Option<&'a MonotonicFloor>) -> NodeCut<'a> {
-        NodeCut::new(self, floor)
-    }
-
-    /// Returns the latest cached state of the node at `path`, without backend
-    /// I/O. A node that the cache knows as absent has none.
-    pub fn cached_node(&self, path: ObjectPath) -> Result<Option<Observation<Node>>, StorageError> {
-        Ok(self.nodes.peek(path)?.filter(Observation::exists))
     }
 
     /// Names the state of `observed` for a snapshot (ADR-133). Returns `None`
@@ -526,29 +469,6 @@ impl NodeStore {
         Ok(false)
     }
 
-    /// Lists observed standalone nodes under one collection-ID prefix
-    /// prefix, including temporarily unreachable structural nodes.
-    ///
-    /// Uses the same body requirements and absence rules as [`Self::scan_nodes`].
-    pub async fn list_nodes(
-        &self,
-        collection: &CollectionAddress,
-        requirement: Requirement,
-    ) -> Result<Vec<(NodeId, Observation<Node>)>, StorageError> {
-        let mut cursor = None;
-        let mut nodes = Vec::new();
-        loop {
-            let page = self
-                .scan_nodes(collection, cursor.as_ref(), requirement)
-                .await?;
-            nodes.extend(page.nodes);
-            match page.next {
-                Some(next) => cursor = Some(next),
-                None => return Ok(nodes),
-            }
-        }
-    }
-
     /// Lists the identities of the standalone nodes under one collection,
     /// including unreachable structural nodes. It reads no node body. The
     /// listing is not a snapshot, and a listed node can be gone.
@@ -632,23 +552,21 @@ impl NodeStore {
         })
     }
 
-    /// Loads the leaf node at `_r` or `_n/<node-id>`.
+    /// Loads the leaf node at `_r` or `_n/<node-id>` for a mutation.
     pub async fn load_leaf(
         &self,
         path: &ObjectPath,
         requirement: Requirement,
-    ) -> Result<LoadedLeaf, StorageError> {
+    ) -> Result<LeafEdit, StorageError> {
         validate_node_path(path)?;
         let observed = self.nodes.read(path, requirement).await?;
         match observed.value() {
             Some(node) => {
                 let node = node.as_ref().clone();
                 node.as_leaf().ok_or(StorageError::Precondition)?;
-                Ok(LoadedLeaf {
-                    edit: LeafEdit {
-                        observation: observed,
-                        node,
-                    },
+                Ok(LeafEdit {
+                    observation: observed,
+                    node,
                 })
             }
             None => Err(StorageError::NotFound),
@@ -681,25 +599,6 @@ impl NodeStore {
             requirement,
         )
         .await
-    }
-
-    /// Compare-and-swaps the fixed tree root.
-    pub async fn store_root(
-        &self,
-        collection: &CollectionAddress,
-        root: &Node,
-        expected: &LeafObservation,
-    ) -> Result<bool, StorageError> {
-        Ok(self
-            .store_node_at(
-                &ObjectPath::TreeRoot {
-                    collection: collection.clone(),
-                },
-                root,
-                expected,
-            )
-            .await?
-            .is_some())
     }
 
     /// Creates the fixed tree root if absent.

@@ -1,6 +1,7 @@
 use super::*;
 use crate::cached_store::Converged;
 use crate::node::IndexNode;
+use crate::stale_view::MonotonicFloor;
 use crate::timeline::StalenessCutoff;
 use crate::{LeafEntry, Timeline};
 
@@ -147,7 +148,13 @@ async fn a_root_created_again_does_not_repeat_its_first_state() {
     );
 
     let index = Node::index(IndexNode::from_children([(b"".to_vec(), node_id(1))]));
-    assert!(!store.store_root(&c, &index, &first).await.unwrap());
+    assert!(
+        !store
+            .store_node_at(first.path(), &index, &first)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 // ADR-109: the open creates the permanent root directly on the backend.
@@ -294,35 +301,6 @@ async fn batch_currentness_combines_exact_present_states_and_advances_all_eviden
     assert!(log.lock().unwrap().len() < 2, "{:?}", log.lock().unwrap());
 }
 
-// ADR-097: one state needs no interval, also when a call reads it twice.
-#[tokio::test]
-async fn a_cut_of_one_leaf_state_read_twice_needs_no_check() {
-    let recorder = RecordingBackend::new(Arc::new(MemoryBackend::new()));
-    let log = recorder.log();
-    let backend: Arc<dyn Backend> = Arc::new(recorder);
-    seed_empty_leaf(&backend, &node_id(7)).await;
-    let store = NodeStore::new(
-        CachedStore::new(backend, 1 << 20, Timeline::new(), None),
-        NonZeroUsize::MIN,
-    );
-    let observed = store
-        .reads()
-        .load_node_state(&collection(), &node_id(7), Requirement::ANY)
-        .await
-        .unwrap();
-    log.lock().unwrap().clear();
-
-    let mut search = store.cut_search();
-    let mut cut = store.cut(None);
-    cut.add_leaves(&mut search, &[observed.clone(), observed])
-        .unwrap();
-    let target = search
-        .plan(crate::timeline::StalenessCutoff::ANY, None)
-        .unwrap();
-    assert!(cut.refresh(&target).await.unwrap());
-    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
-}
-
 #[tokio::test]
 async fn batch_currentness_does_not_advance_a_changed_revision() {
     let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
@@ -338,8 +316,7 @@ async fn batch_currentness_does_not_advance_a_changed_revision() {
     let mut edit = peer
         .load_leaf(&node_path(7), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     edit.set_entries(LeafBody::from_entries([LeafEntry::new(b"new".as_slice())]));
     assert!(peer.commit_leaf(edit).await.unwrap().is_applied());
 
@@ -430,9 +407,8 @@ async fn committed_edit_is_visible_to_the_next_cached_load() {
             .unwrap()
     );
 
-    let loaded = store.load_leaf(&path, Requirement::ANY).await.unwrap();
-    let previous_revision = loaded.observation().revision().cloned();
-    let mut edit = loaded.into_edit();
+    let mut edit = store.load_leaf(&path, Requirement::ANY).await.unwrap();
+    let previous_revision = edit.observation().revision().cloned();
     edit.set_entries(LeafBody::from_entries([LeafEntry::new(b"new".as_slice())]));
     let installed = store
         .commit_leaf(edit)
@@ -474,13 +450,11 @@ async fn leaf_edit_commits_bounded_changes_without_changing_topology() {
             .unwrap()
     );
 
-    let loaded = store.load_leaf(&path, Requirement::ANY).await.unwrap();
+    let mut edit = store.load_leaf(&path, Requirement::ANY).await.unwrap();
     let entries = LeafBody::from_entries([LeafEntry::new(b"key".as_slice())]);
     let mut locks = NodeLocks::default();
     let holder = TxId::with_priority(0, b"holder");
     locks.add_membership_writer(holder);
-
-    let mut edit = loaded.into_edit();
     assert_eq!(edit.path(), &path);
     edit.set_entries(entries.clone());
     edit.set_locks(locks.clone());
@@ -508,11 +482,7 @@ async fn leaf_edit_is_bound_to_its_observed_path() {
         );
     }
 
-    let mut edit = store
-        .load_leaf(&left_path, Requirement::ANY)
-        .await
-        .unwrap()
-        .into_edit();
+    let mut edit = store.load_leaf(&left_path, Requirement::ANY).await.unwrap();
     edit.set_entries(LeafBody::from_entries([LeafEntry::new(
         b"left-key".as_slice(),
     )]));
@@ -544,16 +514,8 @@ async fn stale_leaf_edit_conflicts() {
             .unwrap()
     );
 
-    let mut winner = store
-        .load_leaf(&path, Requirement::ANY)
-        .await
-        .unwrap()
-        .into_edit();
-    let mut stale = store
-        .load_leaf(&path, Requirement::ANY)
-        .await
-        .unwrap()
-        .into_edit();
+    let mut winner = store.load_leaf(&path, Requirement::ANY).await.unwrap();
+    let mut stale = store.load_leaf(&path, Requirement::ANY).await.unwrap();
     winner.set_entries(LeafBody::from_entries([LeafEntry::new(
         b"winner".as_slice(),
     )]));
@@ -584,10 +546,17 @@ async fn node_listing_drains_backend_pages() {
         );
     }
 
-    let listed = store
-        .list_nodes(&collection(), Requirement::ANY)
-        .await
-        .unwrap();
+    let mut listed = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = store
+            .scan_nodes(&collection(), cursor.as_ref(), Requirement::ANY)
+            .await
+            .unwrap();
+        listed.extend(page.nodes);
+        let Some(next) = page.next else { break };
+        cursor = Some(next);
+    }
 
     assert_eq!(listed.len(), expected.len());
     for id in expected {
@@ -623,8 +592,7 @@ async fn a_membership_writer_cannot_leave_without_its_key_locks() {
     let mut edit = store
         .load_leaf(&node_path(1), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     let mut locks = edit.locks().clone();
     locks.remove_membership_holder(&writer);
     edit.set_locks(locks);
@@ -640,8 +608,7 @@ async fn a_membership_writer_leaves_with_its_key_locks() {
     let mut edit = store
         .load_leaf(&node_path(1), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     let mut locks = edit.locks().clone();
     locks.remove_membership_holder(&writer);
     released.release_lock(&writer);
@@ -675,8 +642,7 @@ async fn one_membership_writer_leaves_while_another_stays() {
     let mut edit = store
         .load_leaf(&node_path(1), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     let mut locks = edit.locks().clone();
     locks.remove_membership_holder(&leaving);
     left.release_lock(&leaving);

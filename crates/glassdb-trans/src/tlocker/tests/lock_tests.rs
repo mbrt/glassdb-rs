@@ -146,8 +146,7 @@ async fn bounded_acquisition_retries_a_stale_cached_leaf() {
     let mut edit = peer
         .load_leaf(&root_path(), Requirement::ANY)
         .await
-        .unwrap()
-        .into_edit();
+        .unwrap();
     edit.set_entries(LeafBody::from_entries([
         LeafEntry::new(b"apple").with_current(current.clone())
     ]));
