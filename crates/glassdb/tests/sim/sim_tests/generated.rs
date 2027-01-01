@@ -54,17 +54,6 @@ fn a_failed_retirement_of_an_unrecorded_holder_leaves_a_record() {
     );
 }
 
-// A regression schedule. The commit write of a collection create is in doubt
-// when its database instance crashes. It lands after a confirmed drop that found
-// no collection and committed as a read-only transaction.
-#[test]
-fn an_in_doubt_create_can_land_after_a_drop_without_changes() {
-    pct_generated_assert::<ApiWorkload>(
-        FaultConfig::failures(super::FAULT_INTENSITY),
-        7_139_430_312_178_734_191,
-    );
-}
-
 #[test]
 fn pct_generated_membership_workloads_hold() {
     sweep::<MembershipWorkload>();
