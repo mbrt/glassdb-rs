@@ -2,8 +2,7 @@
 
 ## Status
 
-Accepted. [ADR-133](133-stale-views-fall-back-to-a-snapshot.md) also keeps earlier states
-in the persistent cache.
+Accepted.
 
 Changes [ADR-103](103-a-stale-view-keeps-its-cut-point.md): the decoded cache keeps
 each replaced state of each object, not only the states that the floors of the live
