@@ -1,11 +1,12 @@
 //! The archive: Parquet files in a lake, the archiver that writes them, and the
 //! compactor that merges small files into larger ones.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
@@ -23,7 +24,7 @@ use crate::{BoxError, Pipeline, archived, epochs, producers, progress, read_valu
 /// A file is only part of the archive when the manifest in GlassDB names it.
 /// A file that the manifest does not name is an orphan, and queries ignore it.
 /// An orphan is the file of an interrupted archive or compaction step, or a
-/// small file that a compaction replaced but did not delete.
+/// small file that a compaction replaced and has not deleted.
 #[derive(Debug, Clone)]
 pub struct Lake {
     dir: PathBuf,
@@ -80,6 +81,17 @@ impl Lake {
             }
         }
         Ok(Some(clicks))
+    }
+
+    /// Writes the clicks of `files` to a new file, and returns its name and
+    /// its number of clicks.
+    pub fn merge(&self, files: &[String]) -> Result<(String, u64), BoxError> {
+        let mut rows = Vec::new();
+        for file in files {
+            rows.extend(self.read(file)?.ok_or("a file to merge is missing")?);
+        }
+        let refs: Vec<(ClickId, &Click)> = rows.iter().map(|(id, c)| (*id, c)).collect();
+        Ok((self.write_rows(&refs)?, rows.len() as u64))
     }
 
     /// Writes the clicks of `batches` to a new file and returns its name.
@@ -366,33 +378,53 @@ pub const SMALL_ROWS: u64 = COMPACT_ROWS / COMPACT_FILES as u64;
 pub struct Compactor {
     pipeline: Pipeline,
     lake: Lake,
+    keep_replaced: Duration,
+    /// The files that a compaction replaced, with the time, oldest first.
+    replaced: VecDeque<(Instant, String)>,
 }
 
 impl Compactor {
-    pub fn new(pipeline: Pipeline, lake: Lake) -> Self {
-        Self { pipeline, lake }
+    /// Returns a compactor that deletes each file `keep_replaced` after a
+    /// merged file replaced it. A query whose view is older than the compaction
+    /// still reads the small files, so make this longer than the staleness bound
+    /// of the queries and the time that they take.
+    pub fn new(pipeline: Pipeline, lake: Lake, keep_replaced: Duration) -> Self {
+        Self {
+            pipeline,
+            lake,
+            keep_replaced,
+            replaced: VecDeque::new(),
+        }
     }
 
-    /// Runs one compaction step. Returns `false` when there are fewer than
-    /// [`COMPACT_FILES`] small files.
-    pub async fn run_once(&self) -> Result<bool, BoxError> {
+    /// Runs one compaction step, and deletes the replaced files that are old
+    /// enough. Returns `false` when it merged no files, for example because
+    /// there are fewer than [`COMPACT_FILES`] small files.
+    pub async fn run_once(&mut self) -> Result<bool, BoxError> {
+        let merged = self.merge_small_files().await?;
+        while let Some((_, file)) = self
+            .replaced
+            .pop_front_if(|(at, _)| at.elapsed() >= self.keep_replaced)
+        {
+            // A file left behind is an orphan, which queries ignore.
+            let _ = self.lake.remove(&file);
+        }
+        Ok(merged)
+    }
+
+    async fn merge_small_files(&mut self) -> Result<bool, BoxError> {
         let Some(files) = self.plan().await? else {
             return Ok(false);
         };
         // The merge blocks, as the upload of the archiver does.
-        let (compactor, picked) = (
-            Compactor::new(self.pipeline.clone(), self.lake.clone()),
-            files.clone(),
-        );
-        let (merged, rows) =
-            tokio::task::spawn_blocking(move || compactor.merge(&picked)).await??;
+        let (lake, picked) = (self.lake.clone(), files.clone());
+        let (merged, rows) = tokio::task::spawn_blocking(move || lake.merge(&picked)).await??;
         if !self.commit(&files, &merged, rows).await? {
             return Ok(false);
         }
-        for file in &files {
-            // A file left behind is an orphan, which queries ignore.
-            let _ = self.lake.remove(file);
-        }
+        let now = Instant::now();
+        self.replaced
+            .extend(files.into_iter().map(|file| (now, file)));
         Ok(true)
     }
 
@@ -418,17 +450,6 @@ impl Compactor {
             Ok((picked.len() >= COMPACT_FILES).then_some(picked))
         })
         .await
-    }
-
-    /// Writes the clicks of `files` to a new file, and returns its name and
-    /// its number of clicks.
-    pub fn merge(&self, files: &[String]) -> Result<(String, u64), BoxError> {
-        let mut rows = Vec::new();
-        for file in files {
-            rows.extend(self.lake.read(file)?.ok_or("a file to merge is missing")?);
-        }
-        let refs: Vec<(ClickId, &Click)> = rows.iter().map(|(id, c)| (*id, c)).collect();
-        Ok((self.lake.write_rows(&refs)?, rows.len() as u64))
     }
 
     /// The transaction of the compactor: replaces `files` with `merged` in

@@ -34,6 +34,37 @@ until its prefix had a token, which delays every request when the limit binds.
 The read limit of a prefix is 11,000 requests per second since 2026-11-28,
 and was 5,500 before.
 
+## ADR-133: stale views fall back to a snapshot
+
+A stale read-only transaction with a bound above zero takes a snapshot after three
+failed validations, in place of read locks
+([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). The worst read of a
+busy view falls from 8 to 10 s to about 1 s.
+
+### Setup
+
+- base: `bd280be9e`, before the snapshots; target: `b1cd81cbd`.
+- [`stale-reads-hot-keys`](../../hack/perf/experiments/stale-reads-hot-keys.toml): one
+  stale view with a bound of 5 s reads 10 keys in 10 leaves, while another database
+  instance writes the same keys.
+- `--runs=8 --time=virtual --latency-jitter=true`. Each cell takes 20 s of model time.
+
+### Results
+
+The median of the 8 runs, and the range for the worst read:
+
+| Writers | Worst read, base | Worst read, target | Writes/s, base | Writes/s, target |
+| --: | --: | --: | --: | --: |
+| 4 | 0.35 s (0.29 to 0.64) | 0.44 s (0.37 to 0.51) | 73 | 72 |
+| 16 | 8.0 s (1.5 to 9.2) | 0.60 s (0.50 to 0.81) | 99 | 97 |
+| 64 | 9.6 s (8.9 to 11.3) | 0.98 s (0.63 to 1.2) | 105 | 96 |
+
+- Most reads use cached states in both versions, and take 0.04 ms.
+- A read with a bound of zero still uses read locks. In the same experiment, its worst
+  read takes 8.7 s with 16 writers and 10 s with 64, also on the target.
+- The [investigation log](../../hack/perf/investigations.md) has a large query of the
+  click-stream example, and queries that are larger than the cache.
+
 ## ADR-130: writers of a hot leaf wait in their first pass
 
 A transaction takes a lock admission for each hot leaf that it writes, already in

@@ -23,9 +23,16 @@ Each stage reads, then writes in one small transaction:
   remain to a smaller file, and drops the collection of that minute.
 - The compactor merges small files of the manifest into one larger file. Then
   one transaction replaces the small files with the larger one in the
-  manifest.
+  manifest. It deletes a small file 30 s later, because a query on a stale view
+  can still read it.
 - A click that a producer sends again after a crash keeps its ID. The consumer
   and the archiver skip copies of an ID that they took already.
+
+A query of the whole pipeline is one read-only transaction on a stale view. It
+reads the manifest, the micro-batches that wait, and the rollups at one point in
+time. The producers write faster than such a query can read, so the view falls
+back to a snapshot. The query does not need to avoid the data that changes, or to
+split its reads.
 
 ## Run it
 
@@ -35,7 +42,9 @@ cargo run --release -p glassdb-example-clickstream -- --seconds 90
 
 The demo runs on an in-memory backend with the S3 latency model. It has 4
 producer instances and 4 consumers, and sends clicks for 90 s. Each stream
-sends a micro-batch every 10 s on average.
+sends a micro-batch every 10 s on average. Every second, a query reads the whole
+pipeline on a view with a bound of 5 s, and checks that the rollups count each
+click once.
 
 ## Compare with the basic example
 
@@ -63,6 +72,5 @@ example changes these things:
   collections.
 - The basic example has one consumer. `clickstream` consumers share the
   producers, and take over the segments of a consumer that falls behind.
-- A large read in `clickstream` is a read-only transaction that reads only
-  data that does not change. A key that other transactions write is read in a
-  small transaction.
+- A large read of a stage in `clickstream` reads only data that does not change.
+  A key that other transactions write is read in a small transaction.

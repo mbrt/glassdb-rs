@@ -5,6 +5,7 @@
 //! cargo run --release -p glassdb-example-clickstream -- --streams 10000
 //! ```
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use glassdb::memory::MemoryBackend;
 use glassdb::middleware::{DelayBackend, s3_delays};
-use glassdb::{Backend, BackendStats, Database};
+use glassdb::{Backend, BackendStats, Database, TransactionLimits};
 use glassdb_example_clickstream::{
     Archiver, BoxError, Click, Compactor, Consumer, Lake, Pipeline, Producer, Rollups, Snapshot,
     Stream, minute,
@@ -69,6 +70,13 @@ const PAGES: [&str; 8] = [
     "/search",
 ];
 
+/// The staleness bound of the queries over the whole pipeline.
+const QUERY_STALENESS: Duration = Duration::from_secs(5);
+
+/// How long the compactor keeps a file that a merged file replaced, so that
+/// the queries still find it.
+const KEEP_REPLACED: Duration = Duration::from_secs(30);
+
 /// What the producers and the consumers measure while they run.
 #[derive(Default)]
 struct Counters {
@@ -88,6 +96,7 @@ struct Instances {
     archiver: Pipeline,
     compactor: Pipeline,
     dashboard: Pipeline,
+    queries: Pipeline,
 }
 
 impl Instances {
@@ -102,6 +111,7 @@ impl Instances {
             archiver: open(backend).await?,
             compactor: open(backend).await?,
             dashboard: open(backend).await?,
+            queries: open_for_queries(backend).await?,
         })
     }
 
@@ -111,6 +121,7 @@ impl Instances {
             &self.archiver,
             &self.compactor,
             &self.dashboard,
+            &self.queries,
         ]) {
             p.db().shutdown().await;
         }
@@ -156,9 +167,15 @@ async fn main() -> Result<(), BoxError> {
         .collect();
     let archiver = Archiver::new(dbs.archiver.clone(), lake.clone());
     workers.push(tokio::spawn(run_archiver(archiver, stop.clone())));
-    let compactor = Compactor::new(dbs.compactor.clone(), lake.clone());
+    let compactor = Compactor::new(dbs.compactor.clone(), lake.clone(), KEEP_REPLACED);
     workers.push(tokio::spawn(run_compactor(compactor, stop.clone())));
     let dashboard = tokio::spawn(run_dashboard(dbs.dashboard.clone(), stop.clone()));
+
+    let queries = tokio::spawn(run_queries(
+        dbs.queries.clone(),
+        lake.clone(),
+        streams_done.clone(),
+    ));
 
     for task in streams {
         task.await?;
@@ -175,12 +192,14 @@ async fn main() -> Result<(), BoxError> {
     while !dbs.archiver.is_drained().await? {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let snapshot = dbs.archiver.snapshot(&lake).await?;
+    let latest = dbs.archiver.db().stale(Duration::ZERO);
+    let snapshot = dbs.archiver.snapshot(&latest, &lake).await?;
     stop.store(true, Ordering::Relaxed);
     for task in workers {
         task.await?;
     }
     let (refreshes, dashboard_requests) = dashboard.await?;
+    let queries = queries.await?;
 
     let report = Report {
         args: &args,
@@ -191,6 +210,7 @@ async fn main() -> Result<(), BoxError> {
         consumer_stats_live,
         refreshes,
         dashboard_requests,
+        queries,
         lake_dir: &lake_dir,
     };
     let ok = report.print(&snapshot);
@@ -312,7 +332,7 @@ async fn run_consumer(
 }
 
 /// Merges small archive files into larger ones, every few seconds.
-async fn run_compactor(compactor: Compactor, stop: Arc<AtomicBool>) {
+async fn run_compactor(mut compactor: Compactor, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         match compactor.run_once().await {
             Ok(true) => {}
@@ -370,6 +390,59 @@ async fn run_dashboard(pipeline: Pipeline, stop: Arc<AtomicBool>) -> (u64, u64) 
     (refreshes, requests)
 }
 
+/// The queries over the whole pipeline that ran while the producers sent.
+#[derive(Default)]
+struct Queries {
+    /// The latency of each query, in the order of the queries.
+    latencies: Vec<Duration>,
+    /// The queries whose rollups did not count each click of the query once.
+    mismatches: u64,
+}
+
+/// Reads the whole pipeline every second, and checks each answer, until the
+/// streams are done. All the queries use one stale view.
+async fn run_queries(pipeline: Pipeline, lake: Lake, streams_done: Arc<AtomicBool>) -> Queries {
+    let mut queries = Queries::default();
+    let view = pipeline.db().stale(QUERY_STALENESS);
+    let begun = Instant::now();
+    while !streams_done.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let start = Instant::now();
+        match pipeline.snapshot(&view, &lake).await {
+            Ok(snapshot) => {
+                let latency = start.elapsed();
+                println!(
+                    "[{:>3}s] whole pipeline: {} waiting micro-batches and {} files in {latency:.2?}",
+                    begun.elapsed().as_secs(),
+                    snapshot.consumed.len() + snapshot.pending.len(),
+                    snapshot.files.len(),
+                );
+                queries.latencies.push(latency);
+                queries.mismatches += u64::from(!counts_match(&snapshot));
+            }
+            Err(e) => eprintln!("query: {e}"),
+        }
+    }
+    queries
+}
+
+/// Returns `true` when the rollups of `snapshot` count each click that the
+/// consumers took exactly once.
+fn counts_match(snapshot: &Snapshot) -> bool {
+    let taken: HashSet<_> = snapshot
+        .clicks()
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| id.seq <= snapshot.counted.get(id.stream))
+        .collect();
+    taken.len() as u64 == rolled_up(snapshot)
+}
+
+/// Returns the clicks that the rollups count.
+fn rolled_up(snapshot: &Snapshot) -> u64 {
+    snapshot.rollups.values().flat_map(|r| r.values()).sum()
+}
+
 /// The results of a run.
 struct Report<'a> {
     args: &'a Args,
@@ -380,6 +453,7 @@ struct Report<'a> {
     consumer_stats_live: BackendStats,
     refreshes: u64,
     dashboard_requests: u64,
+    queries: Queries,
     lake_dir: &'a std::path::Path,
 }
 
@@ -394,9 +468,9 @@ impl Report<'_> {
         let unique = archive
             .iter()
             .map(|(id, _)| id)
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<HashSet<_>>()
             .len() as u64;
-        let rolled_up: u64 = snapshot.rollups.values().flat_map(|r| r.values()).sum();
+        let rolled_up = rolled_up(snapshot);
         let mut lags = self.counters.lags.lock().unwrap().clone();
         lags.sort_unstable();
         let pct = |p: f64| {
@@ -438,6 +512,7 @@ impl Report<'_> {
             self.dashboard_requests as f64 / self.refreshes.max(1) as f64,
             self.refreshes
         );
+        self.print_queries();
         println!(
             "replays:                producers {}, consumers {}, archiver {}",
             replays(&self.dbs.producers),
@@ -455,9 +530,29 @@ impl Report<'_> {
         }
         // A click that is archived twice has two copies of one ID, so a loss
         // and a duplicate cannot cancel out in the counts.
-        let ok = clicks == rolled_up && clicks == archived && archived == unique;
+        let ok = clicks == rolled_up
+            && clicks == archived
+            && archived == unique
+            && self.queries.mismatches == 0;
         println!("exactly once:           {}", if ok { "yes" } else { "NO" });
         ok
+    }
+
+    fn print_queries(&self) {
+        let Some((first, later)) = self.queries.latencies.split_first() else {
+            println!("whole-pipeline queries: none finished while producing");
+            return;
+        };
+        let mut later = later.to_vec();
+        later.sort_unstable();
+        println!(
+            "whole-pipeline queries: {} (first {first:.2?}, later median {:.2?} and worst {:.2?}), \
+             {} with wrong counts",
+            self.queries.latencies.len(),
+            later.get(later.len() / 2).copied().unwrap_or_default(),
+            later.last().copied().unwrap_or_default(),
+            self.queries.mismatches,
+        );
     }
 }
 
@@ -470,6 +565,19 @@ fn now_ms() -> u64 {
 
 async fn open(backend: &Arc<dyn Backend>) -> Result<Pipeline, BoxError> {
     let db = Database::open("clickstream", backend.clone()).await?;
+    Ok(Pipeline::open(db).await?)
+}
+
+/// Opens the instance of the queries, with an operation limit that covers the
+/// micro-batches that wait for the archiver.
+async fn open_for_queries(backend: &Arc<dyn Backend>) -> Result<Pipeline, BoxError> {
+    let db = Database::builder("clickstream", backend.clone())
+        .transaction_limits(TransactionLimits {
+            max_operations: 100_000,
+            ..TransactionLimits::default()
+        })
+        .open()
+        .await?;
     Ok(Pipeline::open(db).await?)
 }
 
