@@ -2,6 +2,7 @@
 //! its earlier states (ADR-103).
 
 use std::any::Any;
+use std::cmp::Ordering;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -165,15 +166,15 @@ impl DecodedCache {
         self.0.find_earlier(path, f)
     }
 
-    /// Adds an earlier state of `path`, before the first one for which
-    /// `is_older` holds.
+    /// Adds an earlier state of `path`. `compare` orders another state against
+    /// it, and an equal one means that the cache has it already.
     pub(super) fn add_earlier(
         &self,
         path: &ObjectKey,
         state: CachedState,
-        is_older: impl Fn(&CachedState) -> bool,
+        compare: impl Fn(&CachedState) -> Ordering,
     ) {
-        self.0.add_earlier(path.clone(), state, is_older);
+        self.0.add_earlier(path.clone(), state, compare);
     }
 
     /// Updates the latest state of `path` in one step. The closure returns the

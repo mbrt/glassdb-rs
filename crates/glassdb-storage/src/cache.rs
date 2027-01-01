@@ -15,11 +15,12 @@
 //! after its replacement gets no second chance.
 
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use foldhash::fast::FixedState;
 use glassdb_concurr::shard::{self, Sharded};
@@ -138,8 +139,8 @@ impl<V> Entry<V> {
     /// Sets the access bit. It writes only a clear bit, so that the hits of a
     /// hot entry do not write to its memory.
     fn mark(&self) {
-        if !self.accessed.load(Ordering::Relaxed) {
-            self.accessed.store(true, Ordering::Relaxed);
+        if !self.accessed.load(Relaxed) {
+            self.accessed.store(true, Relaxed);
         }
     }
 }
@@ -273,25 +274,37 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
         replacement.overflowed
     }
 
-    /// Adds `value` as an earlier version of `path`, before the first version
-    /// for which `is_older` holds. Returns whether the total weight overflowed.
-    fn add_earlier(&mut self, path: K, value: V, is_older: impl Fn(&V) -> bool) -> bool {
+    /// Adds `value` as an earlier version of `path`. `compare` orders another
+    /// version against it, and an equal one means that the cache has it already.
+    /// Returns whether the total weight overflowed.
+    fn add_earlier(&mut self, path: K, value: V, compare: impl Fn(&V) -> Ordering) -> bool {
         if value.size() > self.max_size {
             return false;
         }
-        let versions = self.earlier.get(&path).into_iter().flatten().copied();
         let mut index = 0;
-        for version in versions {
-            let other = self.peek(Slot::Earlier(version), &path);
-            if other.is_none_or(&is_older) {
-                break;
+        for version in self.earlier.get(&path).into_iter().flatten() {
+            match self.peek(Slot::Earlier(*version), &path).map(&compare) {
+                Some(Ordering::Greater) => index += 1,
+                Some(Ordering::Equal) => return false,
+                Some(Ordering::Less) | None => break,
             }
-            index += 1;
         }
+        self.insert_earlier(path, value, index)
+    }
+
+    /// Adds `value`, which was the latest state of `path` until now, to its
+    /// earlier versions. Returns whether the total weight overflowed.
+    fn supersede(&mut self, path: K, value: V) -> bool {
+        self.insert_earlier(path, value, 0)
+    }
+
+    fn insert_earlier(&mut self, path: K, value: V, index: usize) -> bool {
         let version = self.next_version;
         self.next_version += 1;
-        let versions = self.earlier.entry(path.clone()).or_default();
-        versions.insert(index, version);
+        self.earlier
+            .entry(path.clone())
+            .or_default()
+            .insert(index, version);
         let replacement = replace_weight(self.curr_size, 0, value.size());
         self.curr_size = replacement.size;
         let key = Key {
@@ -300,12 +313,6 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
         };
         self.map.insert(key, Entry::earlier(value));
         replacement.overflowed
-    }
-
-    /// Adds `value`, which was the latest state of `path` until now, to its
-    /// earlier versions.
-    fn supersede(&mut self, path: K, value: V) -> bool {
-        self.add_earlier(path, value, |_| true)
     }
 
     fn forget_version(&mut self, path: &K, version: u64) {
@@ -448,10 +455,15 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
         (result, evicted)
     }
 
-    fn add_earlier(&self, path: K, value: V, is_older: impl Fn(&V) -> bool) -> Vec<Evicted<K, V>> {
+    fn add_earlier(
+        &self,
+        path: K,
+        value: V,
+        compare: impl Fn(&V) -> Ordering,
+    ) -> Vec<Evicted<K, V>> {
         let mut inner = self.inner.write().unwrap();
         let mut evicted = Vec::new();
-        let overflowed = inner.add_earlier(path, value, is_older);
+        let overflowed = inner.add_earlier(path, value, compare);
         inner.remove_oldest(overflowed, &mut evicted);
         evicted
     }
@@ -499,7 +511,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         Self::build(max_size, None)
     }
 
-    /// Creates a cache like [`Self::new`] that passes each latest state it evicts for
+    /// Creates a cache like [`Self::new`] that passes each entry it evicts for
     /// capacity to `on_evict`. A new value that does not fit its shard's
     /// budget counts as evicted. Explicit removals and replacements do not.
     pub fn with_eviction(max_size: usize, on_evict: EvictionHook<K, V>) -> Self {
@@ -546,10 +558,10 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         self.shard(path).find_earlier(path, f)
     }
 
-    /// Adds an earlier version of `path`, before the first one for which
-    /// `is_older` holds.
-    pub(crate) fn add_earlier(&self, path: K, value: V, is_older: impl Fn(&V) -> bool) {
-        let evicted = self.shard(&path).add_earlier(path, value, is_older);
+    /// Adds an earlier version of `path`. `compare` orders another version
+    /// against it, and an equal one means that the cache has it already.
+    pub(crate) fn add_earlier(&self, path: K, value: V, compare: impl Fn(&V) -> Ordering) {
+        let evicted = self.shard(&path).add_earlier(path, value, compare);
         self.evicted(evicted);
     }
 
@@ -846,7 +858,13 @@ mod tests {
         assert_eq!(c.size(), 12);
         c.delete(&p);
         assert_eq!(earlier(&c, &p), [e("bbbb"), e("aaa")]);
-        c.add_earlier(p.clone(), e("new"), |other| *other == e("aaa"));
+        let compare = |other: &TestEntry| match other.0.as_str() {
+            "new" => Ordering::Equal,
+            "aaa" => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        c.add_earlier(p.clone(), e("new"), compare);
+        c.add_earlier(p.clone(), e("new"), compare);
         assert_eq!(earlier(&c, &p), [e("bbbb"), e("new"), e("aaa")]);
     }
 

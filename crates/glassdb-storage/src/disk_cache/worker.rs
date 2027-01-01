@@ -570,8 +570,7 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
             // Queue pressure excludes work once its handler starts running.
             drop(optional);
             drop(payload);
-            let result =
-                store_if_unchanged(writer, &path, owner.path_changes(), latest, &encoded).await;
+            let result = store(writer, &path, owner.path_changes(), latest, &encoded).await;
             shared.mark_dirty_after_write_error(&path, result);
             ControlFlow::Continue(())
         }
@@ -772,9 +771,9 @@ async fn advance(
     writer.advance(path, location, current_after).await
 }
 
-/// Writes `encoded` as the record of `path`, when no change of the path
-/// started since the work was queued.
-async fn store_if_unchanged(
+/// Writes `encoded` as the record of `path`, or as a superseded one when a
+/// change of the path started since the work was queued.
+async fn store(
     writer: &mut WriterState,
     path: &str,
     path_changes: &PathChanges,

@@ -388,9 +388,9 @@ impl PersistentCache {
                 .was_hit(inner.shared.disk.path_fingerprint(path))
     }
 
-    /// Queues `encoded` as the record of `path`, when no change of the path is
-    /// pending. The worker writes it only when no change of the path started
-    /// since this call. Returns whether the work was queued.
+    /// Queues `encoded` as the record of `path`. It becomes a superseded record
+    /// if a change of the path is pending, or starts before the worker writes it.
+    /// Returns whether the work was queued.
     ///
     /// The caller makes sure that `encoded` is the latest knowledge of `path`
     /// at this call, and that the persistent cache has no copy of it. This

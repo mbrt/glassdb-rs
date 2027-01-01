@@ -273,3 +273,28 @@ async fn reopen_maximum_covers_a_start_after_the_watermark() {
     assert_eq!(opened.last_sequence_point, Some(point(40)));
     opened.cache.shutdown().await;
 }
+
+// E1: a lookup of a revision can return a superseded record after a reopen, so
+// the new timeline must follow it too.
+#[tokio::test]
+async fn reopen_maximum_covers_a_superseded_record() {
+    let dir = TempDir::new().unwrap();
+    let database_id = id(1);
+    let cache = open(&dir, database_id).await;
+    publish_at(&cache, "db/low", b"r1", b"a", point(10));
+    publish_with_start(&cache, "db/object", b"r1", b"b", point(50), Some(point(40)));
+    let change = cache
+        .begin_change("db/object", Arc::new(PathChanges::default()))
+        .unwrap();
+    cache.invalidate(Arc::from("db/object"), change);
+    cache.shutdown().await;
+    drop(cache);
+
+    let opened = open_result(&dir, database_id).await;
+    assert_eq!(opened.last_sequence_point, Some(point(50)));
+    let path: Arc<str> = Arc::from("db/object");
+    assert!(opened.cache.lookup(path.clone()).await.is_none());
+    let state = opened.cache.lookup_state(path, b"r1".to_vec()).await;
+    assert_eq!(state.unwrap().evidence.current_after, point(50));
+    opened.cache.shutdown().await;
+}

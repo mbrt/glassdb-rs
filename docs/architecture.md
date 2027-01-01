@@ -1162,7 +1162,7 @@ The optional L2 stores encoded bodies, revisions, and currentness points on
 disk. It admits a body that a backend read returned, and a state that L1
 evicts when reads used it and L2 has no copy of it
 ([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
-A replaced record stays until its index bucket needs the place. Only a
+A replaced record stays until its index bucket or its segment is used again. Only a
 [snapshot](#fast-paths) reads it, by its revision (ADR-133).
 One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB

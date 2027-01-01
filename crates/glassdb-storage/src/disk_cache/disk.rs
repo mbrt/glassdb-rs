@@ -42,7 +42,7 @@ pub(super) struct Slot {
     /// Tells the versions of one path apart without a read of their records.
     pub(super) revision_hash: u64,
     /// The truncated keyed digest that binds the fields above to the path and
-    /// to the record digest.
+    /// to the record digest. It does not cover the [`SUPERSEDED`] bit.
     pub(super) check: u64,
 }
 
@@ -307,7 +307,8 @@ impl Disk {
             self.read_exact_at(&mut bytes[..read_bytes], offset).await?;
             for bucket in bytes[..read_bytes].chunks_exact(block_bytes) {
                 for raw in bucket.as_chunks::<{ CacheFormat::SLOT_BYTES as usize }>().0 {
-                    let slot = self.format.decode_slot(raw);
+                    // A lookup of a revision can recover a superseded record.
+                    let slot = self.format.decode_slot(raw).current();
                     if slot.generation != 0 && self.slot_range(slot).is_some() {
                         // A state observed only once has its start after its
                         // watermark, so the maximum covers both points.

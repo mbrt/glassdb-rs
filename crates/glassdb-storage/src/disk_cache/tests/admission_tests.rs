@@ -102,6 +102,32 @@ async fn full_index_bucket_evicts_its_oldest_pointer() {
 }
 
 #[tokio::test]
+async fn a_full_index_bucket_evicts_its_oldest_superseded_pointer_first() {
+    let dir = TempDir::new().unwrap();
+    let cache = open(&dir, id(1)).await;
+    let disk = &cache.inner.as_ref().unwrap().shared.disk;
+    let bucket = |path: &str| disk.path_fingerprint(path) % disk.format.bucket_count();
+    let hot = "db/hot";
+    let older = (0..)
+        .map(|index| format!("db/older-{index}"))
+        .find(|path| bucket(path) == bucket(hot))
+        .unwrap();
+    publish(&cache, &older, b"r1", b"body");
+    for version in 0..100_u32 {
+        publish(&cache, hot, &version.to_le_bytes(), b"body");
+    }
+
+    let state = async |version: u32| {
+        let revision = version.to_le_bytes().to_vec();
+        cache.lookup_state(Arc::from(hot), revision).await.is_some()
+    };
+    assert!(cache.lookup(Arc::from(older.as_str())).await.is_some());
+    assert!(!state(0).await);
+    assert!(state(98).await && state(99).await);
+    cache.shutdown().await;
+}
+
+#[tokio::test]
 async fn record_larger_than_a_segment_is_not_admitted() {
     let dir = TempDir::new().unwrap();
     let cache = open(&dir, id(1)).await;

@@ -65,6 +65,7 @@ enum CommandKind {
     Reattach = 7,
     Corrupt = 8,
     MakePermanentlyUnavailable = 9,
+    LookupState = 10,
 }
 
 impl CommandKind {
@@ -124,7 +125,16 @@ impl HarnessState {
         match command.kind {
             CommandKind::Open => self.handle_open(command).await,
             CommandKind::Replace => self.handle_replace(command),
-            CommandKind::Lookup => self.handle_lookup(command).await,
+            CommandKind::Lookup => self.handle_lookup(command, None).await,
+            CommandKind::LookupState => {
+                let records = self.known_records.get(&(self.identity, command.path));
+                let count = records.map_or(0, Vec::len);
+                let index = usize::from(command.argument).checked_rem(count);
+                let known = records.zip(index).map(|(records, index)| &records[index]);
+                if let Some(revision) = known.map(|known| known.revision.clone()) {
+                    self.handle_lookup(command, Some(revision)).await;
+                }
+            }
             CommandKind::Invalidate => self.handle_invalidate(command),
             CommandKind::Close => self.handle_close(command).await,
             CommandKind::Crash => self.handle_crash(command).await,
@@ -220,9 +230,17 @@ impl HarnessState {
         self.push_state(command.kind);
     }
 
-    async fn handle_lookup(&mut self, command: Command) {
+    /// Looks up the current record of the path, or the one with `revision`.
+    async fn handle_lookup(&mut self, command: Command, revision: Option<Vec<u8>>) {
         let record = if let Some(current) = self.cache.as_ref() {
-            match rt::timeout(Duration::from_secs(6), current.lookup(path(command.path))).await {
+            let (path, revision) = (path(command.path), revision.clone());
+            let lookup = async {
+                match revision {
+                    Some(revision) => current.lookup_state(path, revision).await,
+                    None => current.lookup(path).await,
+                }
+            };
+            match rt::timeout(Duration::from_secs(6), lookup).await {
                 Ok(record) => record,
                 Err(_) => {
                     current.note_slow_lookup();
@@ -246,7 +264,9 @@ impl HarnessState {
                     })
                 });
             assert!(valid, "cache returned a fabricated or mixed record");
-            if let Some(newest) = self.changed_in_open.get(&command.path) {
+            if let Some(revision) = &revision {
+                assert_eq!(&record.revision, revision, "cache returned another state");
+            } else if let Some(newest) = self.changed_in_open.get(&command.path) {
                 assert!(
                     newest.as_ref() == Some(&record.revision),
                     "cache returned a record that a change in this open superseded"
@@ -423,7 +443,7 @@ async fn run(seed: u64, commands: Vec<Command>, media_tape: Vec<u8>) -> Vec<Disk
 /// kinds would make a third of the commands destroy the cache (crash, detach,
 /// or permanent failure), and few programs would reach a lookup of a
 /// recovered record.
-const COMMAND_WEIGHTS: [(CommandKind, u64); 10] = [
+const COMMAND_WEIGHTS: [(CommandKind, u64); 11] = [
     (CommandKind::Open, 3),
     (CommandKind::Replace, 6),
     (CommandKind::Lookup, 6),
@@ -434,6 +454,7 @@ const COMMAND_WEIGHTS: [(CommandKind, u64); 10] = [
     (CommandKind::Reattach, 1),
     (CommandKind::Corrupt, 2),
     (CommandKind::MakePermanentlyUnavailable, 1),
+    (CommandKind::LookupState, 4),
 ];
 
 /// Database identities of a generated program. Few identities make a reopen

@@ -4,6 +4,7 @@
 //! Changes to this module require the review in
 //! `docs/guides/storage-consistency.md` (E5).
 
+use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use crate::error::StorageError;
@@ -51,9 +52,17 @@ impl EarlierStates {
         // same watermark.
         let age = |evidence: &Evidence| (evidence.get(), evidence.start());
         let restored = age(&observed.evidence);
-        self.0.add_earlier(&observed.key, state, |other| {
-            matches!(other, CachedState::Present { evidence, .. } if age(evidence) <= restored)
-        });
+        self.0
+            .add_earlier(&observed.key, state, |other| match other {
+                // Another load of the same state can end first.
+                CachedState::Present {
+                    revision: other, ..
+                } if other == revision => Ordering::Equal,
+                CachedState::Present { evidence, .. } if age(evidence) > restored => {
+                    Ordering::Greater
+                }
+                _ => Ordering::Less,
+            });
     }
 
     /// Returns the earlier state of `key` with `revision`.
