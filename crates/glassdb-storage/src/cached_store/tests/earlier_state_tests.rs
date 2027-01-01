@@ -98,29 +98,25 @@ async fn confirm_kept(kept: &KeptStore, path: &str) -> Observation<Vec<u8>> {
 }
 
 fn start_of(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> SequencePoint {
-    state_start(&kept.store, &kept.typed, observed)
+    state_start(&kept.typed, observed)
 }
 
 /// Returns the start of the interval of the part of `observed` that
 /// `part` selects, and whether the cached state shows the part changed.
 fn part_start_of(
-    store: &CachedStore,
     typed: &TypedCachedStore<Kept>,
     observed: &Observation<Vec<u8>>,
     part: impl Fn(&Vec<u8>) -> Option<(u8, usize)>,
 ) -> (SequencePoint, bool) {
     let mut search = typed.cut_search();
     let part = typed.add_part_to_cut(&mut search, observed, part).unwrap();
-    (latest_start(store, &search), part.cached_changed())
+    (latest_start(&search), part.cached_changed())
 }
 
-/// Returns a live floor at the start of `observed`, as a cut of one stale
+/// Returns a floor at the start of `observed`, as a cut of one stale
 /// view raises it.
 fn floor_at(kept: &KeptStore, observed: &Observation<Vec<u8>>) -> MonotonicFloor {
-    let floor = kept
-        .store
-        .view_floors()
-        .new_floor(std::num::NonZeroUsize::MIN);
+    let floor = MonotonicFloor::new(std::num::NonZeroUsize::MIN);
     floor.raise(start_of(kept, observed));
     floor
 }
@@ -143,80 +139,23 @@ async fn value_at(kept: &KeptStore, path: &str, floor: &MonotonicFloor) -> Vec<u
 }
 
 #[tokio::test]
-async fn a_replaced_state_stays_while_a_live_view_can_use_it() {
+async fn each_replaced_state_stays_for_the_floors_that_it_covers() {
     let kept = kept_store();
-    kept.typed.keep_earlier_states("p");
-    let first = fetch_kept(&kept, "p", b"a").await;
-    confirm_kept(&kept, "p").await;
-    let floor = floor_at(&kept, &first);
-
-    fetch_kept(&kept, "p", b"b").await;
-    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
-    // A newer replacement keeps the state that covers the floor.
-    fetch_kept(&kept, "p", b"c").await;
-    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
-
-    // With no live view, the next replacement keeps no earlier state.
-    let point = floor.view_read(StalenessCutoff::ANY).point().unwrap();
-    drop(floor);
-    fetch_kept(&kept, "p", b"d").await;
-    assert_eq!(value_at_point(&kept, "p", point).await, b"d");
-}
-
-#[tokio::test]
-async fn the_end_of_a_snapshot_leaves_the_states_and_the_mark_of_a_view() {
-    let kept = kept_store();
-    kept.typed.keep_earlier_states("p");
-    let first = fetch_kept(&kept, "p", b"a").await;
-    let floor = floor_at(&kept, &first);
-    drop(kept.typed.keep(&first).unwrap());
-    // The CAS gives both states the same watermark.
-    let second = kept.typed.replace(&first, Arc::new(b"b".to_vec())).await;
-    let second = second.unwrap().into_receipt().unwrap().into_installed();
-    assert_eq!(value_at(&kept, "p", &floor).await, b"a");
-
-    floor.raise(start_of(&kept, &second));
-    fetch_kept(&kept, "p", b"c").await;
-    drop(kept.typed.keep(&first).unwrap());
-    let earlier = &kept.store.inner.earlier;
-    let second = earlier.state_with::<Kept>(&ObjectKey::from("p"), second.revision().unwrap());
-    assert!(second.unwrap().is_some());
-}
-
-#[tokio::test]
-async fn each_live_floor_keeps_the_newest_state_at_or_before_it_and_the_next_one() {
-    let kept = kept_store();
-    kept.typed.keep_earlier_states("p");
-    let first = fetch_kept(&kept, "p", b"a").await;
-    confirm_kept(&kept, "p").await;
-    let low = floor_at(&kept, &first);
-    let second = fetch_kept(&kept, "p", b"b").await;
-    confirm_kept(&kept, "p").await;
-    let high = floor_at(&kept, &second);
-    let third = fetch_kept(&kept, "p", b"c").await;
-    confirm_kept(&kept, "p").await;
-    let fourth = fetch_kept(&kept, "p", b"d").await;
-    confirm_kept(&kept, "p").await;
-    let fifth = fetch_kept(&kept, "p", b"e").await;
-    confirm_kept(&kept, "p").await;
-
-    fetch_kept(&kept, "p", b"f").await;
-    assert_eq!(value_at(&kept, "p", &low).await, b"a");
-    assert_eq!(value_at(&kept, "p", &high).await, b"b");
-    // The third state is the next one after the higher floor.
-    assert_eq!(value_at(&kept, "p", &floor_at(&kept, &third)).await, b"c");
-    // No live floor used the fourth state when the path changed, so a
-    // later floor at it reads the latest state.
-    assert_eq!(value_at(&kept, "p", &floor_at(&kept, &fourth)).await, b"f");
-    // The newest earlier state stays while a floor is raised, for a call
-    // that read it and has not raised its floor yet.
-    assert_eq!(value_at(&kept, "p", &floor_at(&kept, &fifth)).await, b"e");
+    let mut floors = Vec::new();
+    for value in [b"a", b"b", b"c", b"d"] {
+        let observed = fetch_kept(&kept, "p", value).await;
+        confirm_kept(&kept, "p").await;
+        floors.push((floor_at(&kept, &observed), value));
+    }
+    fetch_kept(&kept, "p", b"e").await;
+    for (floor, value) in &floors {
+        assert_eq!(value_at(&kept, "p", floor).await, *value);
+    }
 }
 
 #[tokio::test]
 async fn an_earlier_state_stays_when_the_latest_state_of_its_path_goes() {
     let kept = kept_store();
-    kept.typed.keep_earlier_states("p");
     let first = fetch_kept(&kept, "p", b"a").await;
     confirm_kept(&kept, "p").await;
     let floor = floor_at(&kept, &first);
@@ -243,7 +182,6 @@ async fn an_earlier_state_stays_when_the_latest_state_of_its_path_goes() {
 #[tokio::test]
 async fn a_state_with_no_confirmation_after_the_floor_does_not_cover_it() {
     let kept = kept_store();
-    kept.typed.keep_earlier_states("p");
     // One fetch gives an empty interval, so the state never covers its
     // own start.
     let first = fetch_kept(&kept, "p", b"a").await;
@@ -255,11 +193,9 @@ async fn a_state_with_no_confirmation_after_the_floor_does_not_cover_it() {
 #[tokio::test]
 async fn a_part_interval_spans_the_states_with_the_same_part() {
     let kept = kept_store();
-    kept.typed.keep_earlier_states("p");
     let first = fetch_kept(&kept, "p", b"a1").await;
-    let _floor = floor_at(&kept, &first);
     let second = fetch_kept(&kept, "p", b"a2").await;
-    let part_start = |observed, part| part_start_of(&kept.store, &kept.typed, observed, part);
+    let part_start = |observed, part| part_start_of(&kept.typed, observed, part);
 
     let (start, cached_changed) = part_start(&second, byte_at(0));
     assert_eq!(start, start_of(&kept, &first));
@@ -271,14 +207,57 @@ async fn a_part_interval_spans_the_states_with_the_same_part() {
     assert!(part_start(&first, byte_at(1)).1);
 }
 
+// A state that hides the part, such as a leaf with a holder on the key, ends its
+// carried start (ADR-115), but not its interval.
+#[tokio::test]
+async fn a_part_interval_spans_a_state_that_hides_the_part() {
+    let kept = kept_store();
+    let first = fetch_kept(&kept, "p", b"1x").await;
+    fetch_kept(&kept, "p", b"2").await;
+    fetch_kept(&kept, "p", b"3x").await;
+    fetch_kept(&kept, "p", b"4x").await;
+    let last = fetch_kept(&kept, "p", b"5x").await;
+    let (start, _) = part_start_of(&kept.typed, &last, byte_at(1));
+    assert_eq!(start, start_of(&kept, &first));
+}
+
+#[tokio::test]
+async fn a_state_that_comes_back_does_not_replace_its_earlier_copy() {
+    let kept = kept_store();
+    let first = fetch_kept(&kept, "p", b"ax").await;
+    let first_start = start_of(&kept, &first);
+    confirm_kept(&kept, "p").await;
+    let floor = floor_at(&kept, &first);
+
+    // The write does not land, but the client cannot know this, so the cache drops
+    // the latest state of the path. A later read finds the same revision.
+    kept.hook.set_before(|op| {
+        ready(if matches!(op, BackendOp::WriteIf { .. }) {
+            Err(BackendError::Unavailable("lost".into()))
+        } else {
+            Ok(())
+        })
+    });
+    assert!(kept.typed.replace(&first, v(b"lost")).await.is_err());
+    kept.hook.clear_before();
+    let again = confirm_kept(&kept, "p").await;
+    assert_eq!(again.revision(), first.revision());
+    assert!(start_of(&kept, &again) > first_start);
+
+    fetch_kept(&kept, "p", b"bx").await;
+    let last = fetch_kept(&kept, "p", b"cx").await;
+    assert_eq!(value_at(&kept, "p", &floor).await, b"ax");
+    let (start, _) = part_start_of(&kept.typed, &last, byte_at(1));
+    assert_eq!(start, first_start);
+}
+
 #[tokio::test]
 async fn a_replacement_carries_the_start_of_each_unchanged_part() {
     let kept = kept_store();
-    // No stale view read the path, so the cache keeps no earlier state.
     let first = fetch_kept(&kept, "p", b"a1").await;
     let second = fetch_kept(&kept, "p", b"a2").await;
     let third = fetch_kept(&kept, "p", b"a3").await;
-    let part_start = |part| part_start_of(&kept.store, &kept.typed, &third, part).0;
+    let part_start = |part| part_start_of(&kept.typed, &third, part).0;
 
     assert_eq!(part_start(byte_at(0)), start_of(&kept, &first));
     // The part that changed starts with the state that changed it.
@@ -308,7 +287,7 @@ async fn the_persistent_cache_restores_the_carried_starts() {
     let loaded = typed.read("p", Requirement::ANY).await.unwrap();
     assert_eq!(loaded.value().unwrap().as_slice(), b"a2");
     assert_eq!(store.cache_stats_and_reset().l2_hits, 1);
-    let (start, _) = part_start_of(&store, &typed, &loaded, byte_at(0));
+    let (start, _) = part_start_of(&typed, &loaded, byte_at(0));
     assert_eq!(start, first_start);
     drop(typed);
     store.shutdown().await;

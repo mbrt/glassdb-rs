@@ -7,7 +7,6 @@ use glassdb_backend as backend;
 use glassdb_concurr::rt;
 
 use super::entry::{EvictedState, EvictionSink};
-use super::kept::KeptRevisions;
 use super::latest::{LatestStates, PresentSeed};
 use super::path_lane::{PathCoordinator, PathState};
 use super::{Codec, Evidence, ObjectKey, Observation, Revision};
@@ -31,20 +30,11 @@ pub(super) struct PersistentBridge {
     /// The path lane of the cached store, for the changes that eviction and
     /// shutdown queue.
     coordinator: PathCoordinator,
-    kept: KeptRevisions,
 }
 
 impl PersistentBridge {
-    pub(super) fn new(
-        cache: Option<PersistentCache>,
-        coordinator: PathCoordinator,
-        kept: KeptRevisions,
-    ) -> Self {
-        Self {
-            cache,
-            coordinator,
-            kept,
-        }
+    pub(super) fn new(cache: Option<PersistentCache>, coordinator: PathCoordinator) -> Self {
+        Self { cache, coordinator }
     }
 
     pub(super) fn metrics(&self) -> Option<Arc<CacheMetrics>> {
@@ -116,58 +106,35 @@ impl PersistentBridge {
         if owner.path_changes().is_pending() {
             return None;
         }
-        let encoded = look_up(cache, key.encoded().clone()).await?;
+        let encoded = look_up(cache, cache.lookup(key.encoded().clone())).await?;
         self.decode_candidate::<C>(latest, key, cache, owner, encoded)
     }
 
-    /// Queues an evicted state that a snapshot uses as a record of its own,
-    /// unless L2 got one. A newer state of the path does not replace this
-    /// record.
-    fn store_kept(&self, cache: &PersistentCache, state: &EvictedState<'_>) {
-        let (key, revision, evidence) = (state.key(), state.revision(), state.evidence());
-        if self.kept.has_record(key, revision) != Some(false) {
-            return;
-        }
-        let Some(body) = state.body() else {
-            return;
-        };
-        let path = kept_path(key, revision);
-        let owner = PathOwner::shared(&self.coordinator.state(&path));
-        let encoded = EncodedBody {
-            revision: revision.serialize().as_bytes().to_vec(),
-            body,
-            evidence: evidence.to_persisted(evidence.get()),
-        };
-        if cache.store(path, owner, encoded) {
-            self.kept.set_has_record(key, revision, true);
-        }
-    }
-
-    /// Returns the state of `key` with `revision`, if L2 has a record of its own
-    /// for it.
-    pub(super) async fn load_kept<C: Codec>(
+    /// Returns the state of `key` with `revision`, if L2 has a record of it, also
+    /// after a newer state replaced it.
+    pub(super) async fn load_state<C: Codec>(
         &self,
         key: &ObjectKey,
         revision: &Revision,
     ) -> Option<Observation<C::Value>> {
         let cache = self.cache.as_ref()?;
-        let path = kept_path(key, revision);
-        let Some(encoded) = look_up(cache, path.clone()).await else {
-            // L2 can evict it, and the state can come back from the backend.
-            self.kept.set_has_record(key, revision, false);
-            return None;
-        };
-        // The record stays while reads use it.
-        self.record_present_hit(&path, &self.coordinator.state(&path));
+        let path = key.encoded().clone();
+        let lookup = cache.lookup_state(path, revision.serialize().as_bytes().to_vec());
+        let encoded = look_up(cache, lookup).await?;
         match C::decode(key.object_path(), &encoded.body) {
-            Ok(value) => Some(Observation {
-                key: key.clone(),
-                value: Some(Arc::new(value)),
-                revision: Some(revision.clone()),
-                evidence: Evidence::from_persisted(encoded.evidence),
-            }),
+            Ok(value) => {
+                let watermark = encoded.evidence.current_after;
+                let evidence = Evidence::from_persisted(encoded.evidence);
+                evidence.persisted_at(watermark);
+                Some(Observation {
+                    key: key.clone(),
+                    value: Some(Arc::new(value)),
+                    revision: Some(revision.clone()),
+                    evidence,
+                })
+            }
             Err(error) => {
-                tracing::warn!(%path, %error, "undecodable persistent-cache body");
+                tracing::warn!(path = %key.as_str(), %error, "undecodable persistent-cache body");
                 None
             }
         }
@@ -221,7 +188,7 @@ impl PersistentBridge {
 
 /// A state that leaves L1 keeps its newest watermark in L2 (ADR-097), and a
 /// state that L2 has no copy of goes there when reads use its path. A state
-/// that a snapshot uses also gets a record of its own (ADR-133).
+/// that was read after its replacement goes there too (ADR-133).
 impl EvictionSink for PersistentBridge {
     /// Queues the watermark of an evicted state for its persistent copy, when
     /// the watermark is newer than the one that the copy has. The persistent
@@ -231,7 +198,6 @@ impl EvictionSink for PersistentBridge {
         let Some(cache) = &self.cache else {
             return;
         };
-        self.store_kept(cache, state);
         let (revision, evidence) = (state.revision(), state.evidence());
         let path = state.key().encoded().clone();
         if !evidence.is_persisted() {
@@ -268,20 +234,32 @@ impl EvictionSink for PersistentBridge {
     }
 
     fn evicted_earlier(&self, state: &EvictedState<'_>) {
-        if let Some(cache) = &self.cache {
-            self.store_kept(cache, state);
+        let (Some(cache), evidence) = (&self.cache, state.evidence()) else {
+            return;
+        };
+        if evidence.is_persisted() {
+            return;
+        }
+        let Some(body) = state.body() else {
+            return;
+        };
+        let watermark = evidence.get();
+        let encoded = EncodedBody {
+            revision: state.revision().serialize().as_bytes().to_vec(),
+            body,
+            evidence: evidence.to_persisted(watermark),
+        };
+        if cache.store_earlier(state.key().encoded().clone(), encoded) {
+            evidence.persisted_at(watermark);
         }
     }
 }
 
-/// Returns the name of the persistent record of one state of `key`. The record of
-/// the path itself holds the latest state.
-fn kept_path(key: &ObjectKey, revision: &Revision) -> Arc<str> {
-    Arc::from(format!("{}@{}", key.as_str(), revision.serialize()))
-}
-
-async fn look_up(cache: &PersistentCache, path: Arc<str>) -> Option<EncodedBody> {
-    match rt::timeout(LOOKUP_TIMEOUT, cache.lookup(path)).await {
+async fn look_up(
+    cache: &PersistentCache,
+    lookup: impl Future<Output = Option<EncodedBody>>,
+) -> Option<EncodedBody> {
+    match rt::timeout(LOOKUP_TIMEOUT, lookup).await {
         Ok(encoded) => encoded,
         Err(_) => {
             cache.note_slow_lookup();

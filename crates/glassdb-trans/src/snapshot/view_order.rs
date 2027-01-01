@@ -80,7 +80,7 @@ mod tests {
     use glassdb_backend::memory::MemoryBackend;
     use glassdb_data::DbPrefix;
     use glassdb_storage::transaction::TxRecordStore;
-    use glassdb_storage::{CachedStore, Timeline, ViewFloors};
+    use glassdb_storage::{CachedStore, MonotonicFloor, Timeline};
 
     use super::super::state::SnapshotState;
     use super::super::writers::CommittedWriters;
@@ -95,7 +95,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 timeline: Timeline::new(),
-                view: ViewOrder::new(ViewFloors::default().new_floor(std::num::NonZeroUsize::MIN)),
+                view: ViewOrder::new(MonotonicFloor::new(std::num::NonZeroUsize::MIN)),
             }
         }
 

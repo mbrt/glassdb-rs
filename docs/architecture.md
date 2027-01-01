@@ -620,15 +620,10 @@ not ([ADR-102](adr/102-a-stale-view-orders-its-stale-read-only-transactions.md))
 
 A view keeps its cut point
 ([ADR-103](adr/103-a-stale-view-keeps-its-cut-point.md)). While the floor is
-within the bound, the first body execution of a call reads each leaf at the
-floor. A view marks each leaf that it reads. When a marked leaf changes, the
-decoded cache keeps, for each floor of the live views, the newest replaced state
-that started at or before it, and the next newer one. While a floor is raised,
-it also keeps the newest replaced state. The other earlier states of the path go
-at that change. The mark and the earlier states of a path are a
-cache entry of their own, next to the entry of the latest state, in the same
-size limit and eviction order. A point read of a view uses the
-interval of its key, not of its leaf state: the leaf states that show the key
+within the bound, the first body execution of a call reads each node at the
+floor, if the decoded cache still has the state of that point. A point read of a
+view uses the interval of its key, not of its leaf state: the leaf states that
+show the key
 with the same writer, or an absent key with the same membership generation,
 never have the key changed between them. So a write of another key of the leaf
 does not end the interval. When a leaf state replaces another one, each key
@@ -675,9 +670,9 @@ waits for the instant, or wounds it. A snapshot has the priority of a
 transaction that started one pending timeout earlier. The body then runs on the
 snapshot with no validation. The views of an instance share its snapshots, and a
 background task renews each one while calls use it, so only the first read of a view
-waits. A renewal puts no marks if nothing changed. The decoded cache keeps the leaves
-and the records of a snapshot as earlier states after newer ones replace them. If it loses one, the next
-call that needs it takes a new snapshot.
+waits. A renewal puts no marks if nothing changed. A snapshot names each of its states by
+revision, and reads it from the cache also after a newer one replaced it. If the cache
+loses a replaced state, the next call that needs it takes a new snapshot.
 
 **Direct commit** applies when all point reads and point writes of a transaction
 route to one leaf. One leaf CAS validates every read and publishes every output,
@@ -1154,7 +1149,10 @@ flowchart TD
 All typed objects share one byte-weighted cache with one budget. It evicts in
 an order near least-recently-used, with second chances (CLOCK): a hit only sets
 an access bit under the shared lock of its shard, so that the readers of a hot
-path, such as the root of a tree, do not wait for each other. Each physical
+path, such as the root of a tree, do not wait for each other. A state that a
+newer one replaces stays as an entry of its own. It does not count as used, so
+it gets no second chance unless a read uses it
+([ADR-136](adr/136-a-replaced-state-stays-until-the-cache-evicts-it.md)). Each physical
 path has one decoded type. Values are not cached separately: the reader gets
 them from the inline bytes of the leaf or from the decoded transaction record
 of the writer. Eviction does not revoke observations that readers or
@@ -1164,8 +1162,8 @@ The optional L2 stores encoded bodies, revisions, and currentness points on
 disk. It admits a body that a backend read returned, and a state that L1
 evicts when reads used it and L2 has no copy of it
 ([ADR-116](adr/116-an-evicted-state-that-reads-use-goes-to-the-persistent-cache.md)).
-An evicted leaf or collection record that a [snapshot](#fast-paths) uses gets a record of its
-own, which no newer state of the path replaces (ADR-133).
+A replaced record stays until its index bucket needs the place. Only a
+[snapshot](#fast-paths) reads it, by its revision (ADR-133).
 One bounded worker task owns all its file I/O. It runs each file call on
 Tokio's blocking pool and has one call in flight, so under overload GlassDB
 skips L2 instead of queuing blocking tasks without limit. A periodic sync is

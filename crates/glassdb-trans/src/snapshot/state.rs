@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use glassdb_data::{CollectionAddress, CollectionId, CollectionName, LogicalKey, ObjectPath, TxId};
 use glassdb_storage::{
-    CollectionRecord, InstantBodyStore, KeptState, LeafEntry, LockType, Node, Observation,
-    Requirement, StorageError,
+    CollectionRecord, InstantBodyStore, LeafEntry, LockType, Node, Observation, Requirement,
+    StateRef, StorageError,
 };
 
 use super::objects::{LeafRange, SnapshotObjects};
@@ -47,14 +47,14 @@ pub(super) struct SnapshotLeaf {
 
 /// One object of a snapshot, of type `V`.
 pub(super) struct SnapshotObject<V> {
-    state: KeptObject<V>,
+    state: ObjectRef<V>,
     is_lost: AtomicBool,
 }
 
 /// The state that holds the values of an object at the instant, as
 /// [`InstantState`].
-pub(super) enum KeptObject<V> {
-    Current(KeptState<V>),
+pub(super) enum ObjectRef<V> {
+    Current(StateRef<V>),
     Body {
         bodies: InstantBodyStore,
         path: ObjectPath,
@@ -243,7 +243,7 @@ impl SnapshotState {
         if entries.entries().any(has_writer) {
             return Ok(false);
         }
-        let KeptObject::Current(state) = &leaf.object.state else {
+        let ObjectRef::Current(state) = &leaf.object.state else {
             return Ok(false);
         };
         if state.is_state_of(after) {
@@ -275,7 +275,7 @@ impl SnapshotState {
         directory: &SnapshotObject<CollectionRecord>,
         after: &Observation<CollectionRecord>,
     ) -> Result<bool, StorageError> {
-        let (Some(record), KeptObject::Current(state)) = (after.value(), &directory.state) else {
+        let (Some(record), ObjectRef::Current(state)) = (after.value(), &directory.state) else {
             return Ok(false);
         };
         if record.directory_lock().lock_type() == LockType::Write
@@ -416,7 +416,7 @@ impl SnapshotLeaf {
 }
 
 impl<V: Send + Sync + 'static> SnapshotObject<V> {
-    pub(super) fn new(state: KeptObject<V>) -> Self {
+    pub(super) fn new(state: ObjectRef<V>) -> Self {
         Self {
             state,
             is_lost: AtomicBool::new(false),
@@ -436,10 +436,10 @@ impl<V: Send + Sync + 'static> SnapshotObject<V> {
     /// Returns the state at the instant, or `None` if it is lost.
     async fn load(&self) -> Result<Option<InstantState<V>>, StorageError> {
         Ok(match &self.state {
-            KeptObject::Current(state) => lost(state.load().await)?
+            ObjectRef::Current(state) => lost(state.load().await)?
                 .flatten()
                 .map(InstantState::Current),
-            KeptObject::Body { bodies, path } => {
+            ObjectRef::Body { bodies, path } => {
                 // Proof: stable fact (a body never changes after its create). A
                 // stale absence only makes the call take a new snapshot.
                 let body = bodies.read(path.clone(), Requirement::ANY).await;
@@ -513,7 +513,7 @@ mod tests {
             let leaf = SnapshotLeaf {
                 path: ObjectPath::tree_node(&collection(), Some(&id)),
                 high: Some(high.into()),
-                object: SnapshotObject::new(KeptObject::Body {
+                object: SnapshotObject::new(ObjectRef::Body {
                     path: create(InstantObject::Node(Some(id)), body).await,
                     bodies: bodies.clone(),
                 }),
@@ -524,7 +524,7 @@ mod tests {
             children: BTreeMap::new(),
             directory_lock: SharedExclusiveLock::default(),
         });
-        let directory = KeptObject::Body {
+        let directory = ObjectRef::Body {
             path: create(InstantObject::Record, directory).await,
             bodies: bodies.clone(),
         };

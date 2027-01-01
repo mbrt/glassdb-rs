@@ -12,14 +12,14 @@ use glassdb_data::{CollectionAddress, ObjectPath, TxId};
 use glassdb_storage::transaction::{TxCommitStatus, TxRecordStore};
 use glassdb_storage::{
     CasRetries, CollectionRecord, CollectionStore, Converged, Decision, Fenced, InstantBodyStore,
-    InstantMark, KeptState, LockType, MarkIds, MarkKind, NodeStore, Observation, Requirement,
+    InstantMark, LockType, MarkIds, MarkKind, NodeStore, Observation, Requirement, StateRef,
     StorageError, Timeline, TreeRouter,
 };
 use tokio::sync::oneshot;
 
 use super::Snapshot;
 use super::objects::{LeafRange, SnapshotObjects};
-use super::state::{InstantCollection, KeptObject, SnapshotLeaf, SnapshotObject, SnapshotState};
+use super::state::{InstantCollection, ObjectRef, SnapshotLeaf, SnapshotObject, SnapshotState};
 use super::writers::CommittedWriters;
 use crate::error::TransError;
 use crate::instant::{InstantBodyCleanup, InstantReader, InstantState, MarkRules};
@@ -161,7 +161,7 @@ impl SnapshotTaker {
                 let reads = self.nodes.reads();
                 let after = reads.load_node_at_state(&leaf.2.path, fresh).await?;
                 Ok::<_, StorageError>(match state.is_same_leaf(leaf, &after).await? {
-                    true => self.nodes.keep(&after),
+                    true => self.nodes.state_ref(&after),
                     false => None,
                 })
             }
@@ -172,7 +172,7 @@ impl SnapshotTaker {
                 let after = self.records.load_record_state(collection, fresh).await?;
                 let same = state.is_same_directory(collection, directory, &after);
                 Ok::<_, StorageError>(match same.await? {
-                    true => self.records.keep(&after),
+                    true => self.records.state_ref(&after),
                     false => None,
                 })
             }
@@ -193,7 +193,7 @@ impl SnapshotTaker {
             let leaf = SnapshotLeaf {
                 path: leaf.path.clone(),
                 high: leaf.high.clone(),
-                object: SnapshotObject::new(KeptObject::Current(same)),
+                object: SnapshotObject::new(ObjectRef::Current(same)),
             };
             leaves.insert(low.to_vec(), leaf);
         }
@@ -204,7 +204,7 @@ impl SnapshotTaker {
                 return Ok(None);
             };
             let same = InstantCollection {
-                directory: SnapshotObject::new(KeptObject::Current(same)),
+                directory: SnapshotObject::new(ObjectRef::Current(same)),
                 leaves: same_leaves.remove(collection).unwrap_or_default(),
             };
             collections.insert(collection.clone(), Some(same));
@@ -480,7 +480,7 @@ impl SnapshotTaker {
         }
     }
 
-    /// Reads the `marked` objects at the instant, and makes the cache keep their
+    /// Reads the `marked` objects at the instant, and returns their
     /// states. It also loads the records that the values need, so that the calls
     /// on the snapshot do not wait for them.
     async fn read(&self, marked: Marked, ids: &MarkIds) -> Result<SnapshotState, TransError> {
@@ -503,24 +503,24 @@ impl SnapshotTaker {
                 Ok::<_, TransError>(Some(directory))
             },
         );
-        let kept = &Mutex::new(Leaves::new());
+        let found = &Mutex::new(Leaves::new());
         let leaves = map_all_bounded(
             marked.leaves,
             self.parallelism,
             |(first, range)| async move {
-                self.read_range(&first, &range, &ids.instant, held, kept)
+                self.read_range(&first, &range, &ids.instant, held, found)
                     .await
             },
         );
         let (directories, leaves) = futures::join!(directories, leaves);
         leaves.into_iter().collect::<Result<(), _>>()?;
 
-        let mut kept = std::mem::take(&mut *kept.lock().unwrap());
+        let mut found = std::mem::take(&mut *found.lock().unwrap());
         let mut collections = BTreeMap::new();
         for (address, directory) in marked.collections.into_keys().zip(directories) {
             let collection = directory?.map(|directory| InstantCollection {
                 directory,
-                leaves: kept.remove(&address).unwrap_or_default(),
+                leaves: found.remove(&address).unwrap_or_default(),
             });
             collections.insert(address, collection);
         }
@@ -541,18 +541,18 @@ impl SnapshotTaker {
             let children = writers.children(collection, directory).await?;
             children.ok_or(TransError::Retry)?;
         }
-        self.keep(&state, |record| self.records.keep(record))
+        self.object_ref(&state, |record| self.records.state_ref(record))
     }
 
     /// Reads the leaves of `range` at the instant of `instant`, from its first
-    /// marked leaf `first`, and adds them to `kept`.
+    /// marked leaf `first`, and adds them to `found`.
     async fn read_range(
         &self,
         first: &ObjectPath,
         range: &LeafRange,
         instant: &TxId,
         writers: &CommittedWriters,
-        kept: &Mutex<Leaves>,
+        found: &Mutex<Leaves>,
     ) -> Result<(), TransError> {
         let mut path = first.clone();
         let mut next = range.low.clone();
@@ -576,7 +576,7 @@ impl SnapshotTaker {
                 if node.is_below_range(&next) {
                     return Err(TransError::Retry);
                 }
-                let object = self.keep(state, |node| self.nodes.keep(node))?;
+                let object = self.object_ref(state, |node| self.nodes.state_ref(node))?;
                 if !writers.load(view.leaf).await? {
                     return Err(TransError::Retry);
                 }
@@ -587,8 +587,8 @@ impl SnapshotTaker {
                 };
                 // Two ranges can end in the same leaf, for example after a split
                 // of a leaf that the body read before and after it.
-                let mut kept = kept.lock().unwrap();
-                let leaves = kept.entry(range.collection.clone()).or_default();
+                let mut found = found.lock().unwrap();
+                let leaves = found.entry(range.collection.clone()).or_default();
                 leaves.entry(node.low_key().to_vec()).or_insert(leaf);
             }
             match (high, right) {
@@ -603,22 +603,22 @@ impl SnapshotTaker {
         }
     }
 
-    /// Returns the object with `state`. `keep` makes the cache keep a state of the
+    /// Returns the object with `state`. `state_ref` names a state of the
     /// object itself, which a writer can replace. Nothing replaces an instant
     /// body.
-    fn keep<V: Send + Sync + 'static>(
+    fn object_ref<V: Send + Sync + 'static>(
         &self,
         state: &InstantState<V>,
-        keep: impl FnOnce(&Observation<V>) -> Option<KeptState<V>>,
+        state_ref: impl FnOnce(&Observation<V>) -> Option<StateRef<V>>,
     ) -> Result<SnapshotObject<V>, TransError> {
-        let kept = match state {
-            InstantState::Current(observed) => keep(observed).map(KeptObject::Current),
-            InstantState::Body { path, .. } => Some(KeptObject::Body {
+        let object = match state {
+            InstantState::Current(observed) => state_ref(observed).map(ObjectRef::Current),
+            InstantState::Body { path, .. } => Some(ObjectRef::Body {
                 bodies: self.bodies.clone(),
                 path: path.clone(),
             }),
         };
-        kept.map(SnapshotObject::new).ok_or(TransError::Retry)
+        object.map(SnapshotObject::new).ok_or(TransError::Retry)
     }
 
     fn fresh(&self) -> Requirement {

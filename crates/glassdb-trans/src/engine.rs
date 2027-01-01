@@ -293,13 +293,11 @@ impl Engine {
         reader.on_snapshot(tx.0.snapshot_reads())
     }
 
-    /// Creates a stale view with the staleness bound `max_staleness`. While
-    /// the view lives, the decoded cache keeps the earlier states that its
-    /// floor can use (ADR-103).
+    /// Creates a stale view with the staleness bound `max_staleness`.
     pub fn new_stale_view(&self, max_staleness: Duration) -> StaleView {
         StaleView {
             max_staleness,
-            order: ViewOrder::new(self.objects.view_floors().new_floor(self.recent_leaves)),
+            order: ViewOrder::new(glassdb_storage::MonotonicFloor::new(self.recent_leaves)),
         }
     }
 

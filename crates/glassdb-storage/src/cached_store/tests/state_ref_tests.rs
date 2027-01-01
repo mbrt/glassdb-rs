@@ -1,4 +1,4 @@
-//! The states that the cache keeps for snapshots (ADR-133). In the stores with
+//! The states that snapshots read by revision (ADR-133). In the stores with
 //! [`one_state_cache_size`], another path of the shard evicts a state.
 
 use super::*;
@@ -16,17 +16,9 @@ async fn write_as_peer(backend: &dyn Backend, value: &[u8]) {
     written.unwrap();
 }
 
-async fn load(kept: &KeptState<Vec<u8>>) -> Option<Vec<u8>> {
-    let observed = kept.load().await.unwrap();
+async fn load(state: &StateRef<Vec<u8>>) -> Option<Vec<u8>> {
+    let observed = state.load().await.unwrap();
     observed.map(|observed| observed.value().unwrap().to_vec())
-}
-
-/// Reports whether the decoded cache has `observed` as an earlier state.
-fn has_earlier(store: &TypedCachedStore<Bytes>, observed: &Observation<Vec<u8>>) -> bool {
-    let revision = observed.revision().unwrap();
-    let states = &store.store.inner.earlier;
-    let state = states.state_with::<Bytes>(&ObjectKey::from(PATH), revision);
-    state.unwrap().is_some()
 }
 
 /// Puts a state in the shard of [`PATH`], which has no room for another one.
@@ -39,7 +31,7 @@ async fn evict(store: &TypedCachedStore<Bytes>, backend: &dyn Backend) {
 }
 
 #[tokio::test]
-async fn a_kept_state_stays_after_each_change_that_removes_the_latest_state() {
+async fn a_named_state_stays_after_each_change_that_removes_the_latest_state() {
     #[derive(Debug)]
     enum Change {
         PeerWrite,
@@ -53,7 +45,7 @@ async fn a_kept_state_stays_after_each_change_that_removes_the_latest_state() {
         let protocol = ProtocolBackend::new();
         let store = protocol.store();
         let old = create_value(&store, PATH, v(OLD_VALUE)).await;
-        let kept = store.keep(&old).unwrap();
+        let state = store.state_ref(&old).unwrap();
         match change {
             PeerWrite => {
                 write_as_peer(&*protocol.memory, WINNER_VALUE).await;
@@ -79,10 +71,8 @@ async fn a_kept_state_stays_after_each_change_that_removes_the_latest_state() {
             }
         }
         protocol.clear_operations();
-        assert_eq!(load(&kept).await.unwrap(), OLD_VALUE, "{change:?}");
+        assert_eq!(load(&state).await.unwrap(), OLD_VALUE, "{change:?}");
         protocol.assert_operations(&[], &format!("{change:?}"));
-        drop(kept);
-        assert!(!has_earlier(&store, &old), "{change:?}");
     }
 }
 
@@ -92,22 +82,9 @@ async fn a_state_that_was_replaced_before_the_call_is_kept() {
     let store = protocol.store();
     let old = create_value(&store, PATH, v(OLD_VALUE)).await;
     let new = replace_value(&store, &old, v(PROPOSED_VALUE)).await;
-    let kept = store.keep(&old).unwrap();
-    assert_eq!(load(&kept).await.unwrap(), OLD_VALUE);
-    assert!(kept.is_state_of(&old) && !kept.is_state_of(&new));
-}
-
-#[tokio::test]
-async fn a_state_stays_until_the_last_snapshot_drops_it() {
-    let protocol = ProtocolBackend::new();
-    let store = protocol.store();
-    let old = create_value(&store, PATH, v(OLD_VALUE)).await;
-    let (first, last) = (store.keep(&old).unwrap(), store.keep(&old).unwrap());
-    replace_value(&store, &old, v(PROPOSED_VALUE)).await;
-    drop(first);
-    assert_eq!(load(&last).await.unwrap(), OLD_VALUE);
-    drop(last);
-    assert!(!has_earlier(&store, &old));
+    let state = store.state_ref(&old).unwrap();
+    assert_eq!(load(&state).await.unwrap(), OLD_VALUE);
+    assert!(state.is_state_of(&old) && !state.is_state_of(&new));
 }
 
 /// Without a persistent cache, only the backend can supply an evicted state.
@@ -121,14 +98,14 @@ async fn an_evicted_state_is_lost_only_after_a_change() {
         None,
     );
     let store: TypedCachedStore<Bytes> = store.typed();
-    let kept = create_value(&store, PATH, large(b'p')).await;
-    let kept = store.keep(&kept).unwrap();
+    let state = create_value(&store, PATH, large(b'p')).await;
+    let state = store.state_ref(&state).unwrap();
     evict(&store, &*backend).await;
-    assert_eq!(load(&kept).await.unwrap(), *large(b'p'));
+    assert_eq!(load(&state).await.unwrap(), *large(b'p'));
 
     evict(&store, &*backend).await;
     write_as_peer(&*backend, b"new").await;
-    assert!(load(&kept).await.is_none());
+    assert!(load(&state).await.is_none());
 }
 
 #[tokio::test]
@@ -140,15 +117,13 @@ async fn the_persistent_cache_keeps_an_evicted_state_that_a_snapshot_uses() {
         persistent_store_sized(&directory, recording.clone(), one_state_cache_size()).await;
     let typed: TypedCachedStore<Bytes> = store.typed();
     let old = create_value(&typed, PATH, large(b'p')).await;
-    let kept = typed.keep(&old).unwrap();
-
-    // The state goes there without an earlier hit, because the backend can stop
-    // to have it.
-    assert!(!cache.wants(PATH));
+    // The worker finishes the change of the create.
+    assert!(cache.lookup(Arc::from(PATH)).await.is_none());
+    let state = typed.state_ref(&old).unwrap();
     evict(&typed, &*recording).await;
     write_as_peer(&*recording, &large(b'q')).await;
     clear(&log);
-    assert_eq!(load(&kept).await.unwrap(), *large(b'p'));
+    assert_eq!(load(&state).await.unwrap(), *large(b'p'));
 
     // The new state takes the record of the path, but not the one of the state.
     // Later evictions need no new copy.
@@ -156,10 +131,10 @@ async fn the_persistent_cache_keeps_an_evicted_state_that_a_snapshot_uses() {
     for _ in 0..2 {
         evict(&typed, &*recording).await;
         clear(&log);
-        assert_eq!(load(&kept).await.unwrap(), *large(b'p'));
+        assert_eq!(load(&state).await.unwrap(), *large(b'p'));
         assert!(log.lock().unwrap().is_empty());
     }
-    drop((kept, typed));
+    drop((state, typed));
     store.shutdown().await;
 }
 
@@ -175,12 +150,13 @@ async fn a_state_that_is_evicted_during_its_replacement_is_kept() {
             .memory
             .write_if_not_exists(&neighbor, large(b'n').to_vec());
         written.await.unwrap();
-        let (store, _, _) =
+        let (store, _, cache) =
             persistent_store_sized(&directory, protocol.backend.clone(), one_state_cache_size())
                 .await;
         let typed: TypedCachedStore<Bytes> = store.typed();
         let old = create_value(&typed, PATH, large(b'p')).await;
-        let kept = typed.keep(&old).unwrap();
+        assert!(cache.lookup(Arc::from(PATH)).await.is_none());
+        let state = typed.state_ref(&old).unwrap();
         protocol.hook.set_before({
             let typed = typed.clone();
             move |op| {
@@ -204,9 +180,13 @@ async fn a_state_that_is_evicted_during_its_replacement_is_kept() {
             write_as_peer(&*protocol.memory, &large(b'q')).await;
             read(&typed, PATH).await;
         }
-        assert_eq!(load(&kept).await.unwrap(), *large(b'p'), "own: {own_write}");
+        assert_eq!(
+            load(&state).await.unwrap(),
+            *large(b'p'),
+            "own: {own_write}"
+        );
         protocol.hook.set_before(|_| ready(Ok(())));
-        drop((kept, typed));
+        drop((state, typed));
         store.shutdown().await;
     }
 }

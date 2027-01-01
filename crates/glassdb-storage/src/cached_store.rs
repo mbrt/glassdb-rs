@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use crate::cache_stats::{CacheMetrics, CacheStats};
 use crate::disk_cache::PersistentCache;
 use crate::error::StorageError;
-use crate::stale_view::{FloorPoint, ViewFloors};
+use crate::stale_view::FloorPoint;
 pub use crate::timeline::Requirement;
 use crate::timeline::{SequencePoint, Timeline};
 use glassdb_backend::{self as backend, Backend, BackendError};
@@ -47,11 +47,11 @@ mod cut;
 mod earlier;
 mod entry;
 mod evidence;
-mod kept;
 mod latest;
 mod mutation;
 mod path_lane;
 mod persistent_bridge;
+mod state_ref;
 
 pub(crate) use converge::Sequenced;
 pub use converge::{CasRetries, Converged, Decision, Fenced};
@@ -61,12 +61,11 @@ pub use evidence::{CasReceipt, CasResult, Observation, ObservationCheck, Revisio
 
 use earlier::EarlierStates;
 use entry::{DecodedCache, EvictionSink};
-use kept::KeptRevisions;
-pub use kept::KeptState;
 use latest::{FetchResult, LatestStates, PresentSeed};
 use mutation::{MutationOutcome, MutationRound};
 use path_lane::{FlightOutcome, PathCoordinator, PathState, ReadAdmission};
 use persistent_bridge::PersistentBridge;
+pub use state_ref::StateRef;
 
 /// A physical object address carried in both its semantic and backend forms.
 ///
@@ -237,8 +236,6 @@ struct Inner {
     backend: Arc<dyn Backend>,
     latest: LatestStates,
     earlier: EarlierStates,
-    /// The states that snapshots use.
-    kept: KeptRevisions,
     timeline: Timeline,
     coordinator: PathCoordinator,
     metrics: Arc<CacheMetrics>,
@@ -258,8 +255,7 @@ impl CachedStore {
         persistent: Option<PersistentCache>,
     ) -> Self {
         let coordinator = PathCoordinator::new();
-        let kept = KeptRevisions::default();
-        let persistent = PersistentBridge::new(persistent, coordinator.clone(), kept.clone());
+        let persistent = PersistentBridge::new(persistent, coordinator.clone());
         let metrics = persistent
             .metrics()
             .unwrap_or_else(|| Arc::new(CacheMetrics::new()));
@@ -267,25 +263,17 @@ impl CachedStore {
             .is_configured()
             .then(|| Arc::new(persistent.clone()) as Arc<dyn EvictionSink>);
         let cache = DecodedCache::new(max_size, sink);
-        let earlier = EarlierStates::new(cache.clone(), ViewFloors::default(), kept.clone());
         CachedStore {
             inner: Arc::new(Inner {
                 backend,
-                latest: LatestStates::new(cache, earlier.clone(), timeline.clone()),
-                earlier,
-                kept,
+                earlier: EarlierStates::new(cache.clone()),
+                latest: LatestStates::new(cache, timeline.clone()),
                 timeline,
                 coordinator,
                 metrics,
                 persistent,
             }),
         }
-    }
-
-    /// The floors of the live stale views over this cache. The cache keeps
-    /// earlier states while one of them can use them (ADR-103).
-    pub fn view_floors(&self) -> ViewFloors {
-        self.inner.earlier.view_floors()
     }
 
     /// Starts a cut search on the timeline of this cache (ADR-097).
@@ -813,23 +801,10 @@ impl<C: Codec> TypedCachedStore<C> {
         self.store.read::<C>(key, requirement).await
     }
 
-    /// Keeps the state of `observed` in the cache tiers until the result drops,
-    /// also after a newer state replaces it (ADR-133). Returns `None` for an
-    /// absence.
-    pub(crate) fn keep(&self, observed: &Observation<C::Value>) -> Option<KeptState<C::Value>> {
-        KeptState::new::<C>(&self.store, observed)
-    }
-
-    /// Makes the decoded cache keep the states of `key` that newer states
-    /// replace, while the floors of the live views can use them (ADR-103).
-    pub(crate) fn keep_earlier_states(&self, key: impl Into<ObjectKey>) {
-        self.store.inner.earlier.keep(&key.into());
-    }
-
-    /// Makes the decoded cache drop the earlier states of `key`, and keep no
-    /// more of them until a view marks it again (ADR-103).
-    pub(crate) fn drop_earlier_states(&self, key: impl Into<ObjectKey>) {
-        self.store.inner.earlier.drop(&key.into());
+    /// Names the state of `observed`, for a read of it also after a newer state
+    /// replaces it (ADR-133). Returns `None` for an absence.
+    pub(crate) fn state_ref(&self, observed: &Observation<C::Value>) -> Option<StateRef<C::Value>> {
+        StateRef::new::<C>(&self.store, observed)
     }
 
     /// Reads the state whose currentness interval covers `point`, for a call

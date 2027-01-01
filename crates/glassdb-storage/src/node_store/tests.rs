@@ -1,5 +1,5 @@
 use super::*;
-use crate::cached_store::{Converged, Revision};
+use crate::cached_store::Converged;
 use crate::node::IndexNode;
 use crate::timeline::StalenessCutoff;
 use crate::{LeafEntry, Timeline};
@@ -63,14 +63,9 @@ async fn seed_empty_leaf(backend: &Arc<dyn Backend>, id: &NodeId) {
     );
 }
 
-/// Writes a leaf, observes it twice, raises a view floor between the two
-/// observations, and replaces the leaf. When `view_read` is set, the first
-/// observation is a read through the view. Returns the first revision, the
-/// reads of the view at the floor, the store, and the floor, which must
-/// stay live while the test reads.
-async fn replaced_after_a_floor(
-    view_read: bool,
-) -> (Option<Revision>, NodeReads, NodeStore, MonotonicFloor) {
+/// Writes `first` and then `second` at one node, and checks that a view reads
+/// `first` there if its floor is a point at which `first` was current.
+async fn check_view_reads_replaced_node(first: Node, second: Node) {
     let timeline = Timeline::new();
     let objects = CachedStore::new(
         Arc::new(MemoryBackend::new()),
@@ -78,115 +73,55 @@ async fn replaced_after_a_floor(
         timeline.clone(),
         None,
     );
-    let floor = objects.view_floors().new_floor(std::num::NonZeroUsize::MIN);
+    let floor = MonotonicFloor::new(std::num::NonZeroUsize::MIN);
     let store = NodeStore::new(objects, std::num::NonZeroUsize::MIN);
-    let id = node_id(1);
-    let empty = Node::leaf(LeafBody::new());
-    assert!(
-        store
-            .store_node(&collection(), &id, &empty, None)
-            .await
-            .unwrap()
-    );
-    let fresh = Requirement::after(timeline.currentness_barrier());
-    if view_read {
-        NodeReads::for_view(&store, floor.view_read(StalenessCutoff::ANY))
-            .load_node_state(&collection(), &id, fresh)
-            .await
-            .unwrap();
-    } else {
-        store
-            .reads()
-            .load_node_state(&collection(), &id, fresh)
-            .await
-            .unwrap();
-    }
+    let (c, id) = (collection(), node_id(1));
+    assert!(store.store_node(&c, &id, &first, None).await.unwrap());
+    let observe = || {
+        let fresh = Requirement::after(timeline.currentness_barrier());
+        store.reads().load_node_state(&c, &id, fresh)
+    };
     // A point between two observations is in the interval of the state.
-    let mid = timeline.now();
-    let observed = store
-        .reads()
-        .load_node_state(
-            &collection(),
-            &id,
-            Requirement::after(timeline.currentness_barrier()),
-        )
-        .await
-        .unwrap();
-    floor.raise(mid);
-    let written = Node::leaf(LeafBody::from_entries(vec![LeafEntry::new(b"a".to_vec())]));
+    observe().await.unwrap();
+    floor.raise(timeline.now());
+    let expected = observe().await.unwrap();
     assert!(
         store
-            .store_node(&collection(), &id, &written, Some(&observed))
+            .store_node(&c, &id, &second, Some(&expected))
             .await
             .unwrap()
     );
-    let reads = NodeReads::for_view(&store, floor.view_read(StalenessCutoff::ANY));
-    (observed.revision().cloned(), reads, store, floor)
-}
 
-#[tokio::test]
-async fn a_view_reads_a_leaf_that_it_read_before_at_its_floor() {
-    let (first, reads, store, _floor) = replaced_after_a_floor(true).await;
-    let by_id = reads
-        .load_node_state(&collection(), &node_id(1), Requirement::ANY)
+    let view = NodeReads::for_view(&store, floor.view_read(StalenessCutoff::ANY));
+    let at_floor = view
+        .load_node_state(&c, &id, Requirement::ANY)
         .await
         .unwrap();
-    let by_path = reads
+    let by_path = view
         .load_node_at_state(&node_path(1), Requirement::ANY)
         .await
         .unwrap();
-    assert_eq!(by_id.revision(), first.as_ref());
-    assert_eq!(by_path.revision(), first.as_ref());
+    assert_eq!(at_floor.revision(), expected.revision());
+    assert_eq!(by_path.revision(), expected.revision());
     let latest = store
         .reads()
-        .load_node_state(&collection(), &node_id(1), Requirement::ANY)
+        .load_node_state(&c, &id, Requirement::ANY)
         .await
         .unwrap();
-    assert_ne!(latest.revision(), first.as_ref());
+    assert_ne!(latest.revision(), expected.revision());
 }
 
 #[tokio::test]
-async fn the_cache_keeps_no_earlier_state_of_a_leaf_that_no_view_read() {
-    let (first, reads, _store, _floor) = replaced_after_a_floor(false).await;
-    let read = reads
-        .load_node_state(&collection(), &node_id(1), Requirement::ANY)
-        .await
-        .unwrap();
-    assert_ne!(read.revision(), first.as_ref());
+async fn a_view_reads_a_replaced_leaf_at_its_floor() {
+    let leaf = |key: &[u8]| Node::leaf(LeafBody::from_entries(vec![LeafEntry::new(key.to_vec())]));
+    check_view_reads_replaced_node(leaf(b"a"), leaf(b"b")).await;
 }
 
+// ADR-136: a view also routes through an index node as it was at the floor.
 #[tokio::test]
-async fn a_tree_root_that_became_an_index_keeps_no_earlier_states() {
-    let timeline = Timeline::new();
-    let objects = CachedStore::new(
-        Arc::new(MemoryBackend::new()),
-        1 << 20,
-        timeline.clone(),
-        None,
-    );
-    let floor = objects.view_floors().new_floor(std::num::NonZeroUsize::MIN);
-    let store = NodeStore::new(objects, std::num::NonZeroUsize::MIN);
-    let c = collection();
-    let fresh = || Requirement::after(timeline.currentness_barrier());
-    let view = || NodeReads::for_view(&store, floor.view_read(StalenessCutoff::ANY));
-    assert!(
-        store
-            .create_root(&c, &Node::leaf(LeafBody::new()))
-            .await
-            .unwrap()
-    );
-    let leaf = view().load_root_state(&c, fresh()).await.unwrap();
-    // A split turns the root into an index node in place.
-    let index = |byte| Node::index(IndexNode::from_children([(b"".to_vec(), node_id(byte))]));
-    assert!(store.store_root(&c, &index(1), &leaf).await.unwrap());
-    view().load_root_state(&c, fresh()).await.unwrap();
-    let mid = timeline.now();
-    let first = store.reads().load_root_state(&c, fresh()).await.unwrap();
-    floor.raise(mid);
-    assert!(store.store_root(&c, &index(2), &first).await.unwrap());
-
-    let read = view().load_root_state(&c, Requirement::ANY).await.unwrap();
-    assert_ne!(read.revision(), first.revision());
+async fn a_view_reads_a_replaced_index_node_at_its_floor() {
+    let index = |child| Node::index(IndexNode::from_children([(b"".to_vec(), node_id(child))]));
+    check_view_reads_replaced_node(index(2), index(3)).await;
 }
 
 // ADR-109: a root that is created again by another create request does not

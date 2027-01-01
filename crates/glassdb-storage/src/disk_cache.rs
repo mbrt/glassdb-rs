@@ -190,6 +190,20 @@ impl PersistentCache {
     }
 
     pub(crate) async fn lookup(&self, path: Arc<str>) -> Option<EncodedBody> {
+        self.look_up(path, None).await
+    }
+
+    /// Returns the record of `path` with `revision`, also after a newer record
+    /// superseded it.
+    pub(crate) async fn lookup_state(
+        &self,
+        path: Arc<str>,
+        revision: Vec<u8>,
+    ) -> Option<EncodedBody> {
+        self.look_up(path, Some(revision)).await
+    }
+
+    async fn look_up(&self, path: Arc<str>, revision: Option<Vec<u8>>) -> Option<EncodedBody> {
         let inner = self.inner.as_ref()?;
         if u32::try_from(path.len()).is_err() || inner.shared.stalled.load(Ordering::Acquire) {
             self.metrics.l2_miss();
@@ -199,6 +213,7 @@ impl PersistentCache {
         inner
             .enqueue_optional(move |optional| Work::Lookup {
                 path,
+                revision,
                 completion,
                 optional,
             })
@@ -394,7 +409,7 @@ impl PersistentCache {
         }
         let (latest, pending) = owner.path_changes().snapshot();
         if pending {
-            return false;
+            return self.store_earlier(path, encoded);
         }
         let Some(size) = encoded.record_bytes(&inner.shared.disk.format) else {
             return false;
@@ -406,6 +421,29 @@ impl PersistentCache {
             path,
             owner,
             latest,
+            encoded,
+            optional,
+            payload,
+        })
+    }
+
+    /// Queues `encoded` as a superseded record of `path`. Only a lookup of its
+    /// revision finds it. Returns whether the work was queued.
+    pub(crate) fn store_earlier(&self, path: Arc<str>, encoded: EncodedBody) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        if u32::try_from(path.len()).is_err() {
+            return false;
+        }
+        let Some(size) = encoded.record_bytes(&inner.shared.disk.format) else {
+            return false;
+        };
+        let Some(payload) = inner.shared.admission.reserve_payload(size) else {
+            return false;
+        };
+        inner.enqueue_optional(move |optional| Work::StoreEarlier {
+            path,
             encoded,
             optional,
             payload,

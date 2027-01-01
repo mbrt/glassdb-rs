@@ -158,12 +158,13 @@ time
 
 A stale view reads at its floor after a transaction of the view raised the
 floor, while the floor is within the staleness bound. The floor is not a
-requirement. It selects an earlier state that the cache keeps for the view,
+requirement. It selects an earlier state that the cache still has,
 when that state's currentness interval contains the floor point and the state
 satisfies the requirement of the read. Otherwise the read is an ordinary read
 with its requirement
 ([ADR-102](../adr/102-a-stale-view-orders-its-stale-read-only-transactions.md),
-[ADR-103](../adr/103-a-stale-view-keeps-its-cut-point.md)).
+[ADR-103](../adr/103-a-stale-view-keeps-its-cut-point.md),
+[ADR-136](../adr/136-a-replaced-state-stays-until-the-cache-evicts-it.md)).
 
 When the cached evidence is too old for `after`, `CachedStore`
 checks the backend. For a present state, it does a revision-conditional read,
@@ -470,12 +471,12 @@ L2 adds no coordination and no freshness guarantee of its own.
 ## A snapshot names its states by revision
 
 A snapshot of a stale view uses the exact states that its objects had at the instant
-([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). `KeptState::load` gives
+([ADR-133](../adr/133-stale-views-fall-back-to-a-snapshot.md)). `StateRef::load` gives
 such a state from the latest state, an earlier state, a persistent record, or the
 backend, and accepts it only if its revision is the same. A revision names one state, so
 the load needs no currentness evidence and uses `Requirement::ANY`. The evidence that a
-snapshot is recent enough is its own: its two points, and its copy identity. A kept state is
-not a latest state after its replacement, so an ordinary read cannot get it.
+snapshot is recent enough is its own: its two points, and its copy identity. An ordinary
+read never gets an earlier state or a superseded record, so it cannot get a replaced state.
 
 An instant body never changes, so a snapshot reads it with an ordinary `ANY` read of its
 path. `InstantBodyStore::delete` leaves the body in the cache.

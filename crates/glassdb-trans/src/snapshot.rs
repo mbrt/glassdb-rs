@@ -1,7 +1,7 @@
 //! The snapshots of a database instance for its stale views (ADR-133).
 //!
 //! A snapshot is the state of some leaves and collection records at one
-//! instant, which the cache keeps. [`taker`] takes one, [`shared`] keeps the snapshots in
+//! instant, which the cache can lose. [`taker`] takes one, [`shared`] keeps the snapshots in
 //! use for all views of the instance and renews them, and [`view_order`] says
 //! which views can use one.
 

@@ -369,6 +369,8 @@ impl Drop for CompletionGuard {
 pub(super) enum Work {
     Lookup {
         path: Arc<str>,
+        /// The exact state to look up, or the current one.
+        revision: Option<Vec<u8>>,
         completion: oneshot::Sender<Option<EncodedBody>>,
         optional: OptionalReservation,
     },
@@ -407,6 +409,13 @@ pub(super) enum Work {
         optional: OptionalReservation,
         payload: PayloadReservation,
     },
+    /// A superseded record.
+    StoreEarlier {
+        path: Arc<str>,
+        encoded: EncodedBody,
+        optional: OptionalReservation,
+        payload: PayloadReservation,
+    },
     /// The advances of a clean shutdown, as one item so that they do not
     /// compete for optional reservations.
     AdvanceBatch(Vec<WatermarkAdvance>),
@@ -432,8 +441,12 @@ pub(crate) struct WatermarkAdvance {
     pub(crate) current_after: SequencePoint,
 }
 
-async fn lookup(shared: &Shared, path: &str) -> Option<EncodedBody> {
-    match shared.disk.lookup(path).await {
+async fn lookup(shared: &Shared, path: &str, revision: Option<&[u8]>) -> Option<EncodedBody> {
+    let found = match revision {
+        Some(revision) => shared.disk.lookup_state(path, revision).await,
+        None => shared.disk.lookup(path).await,
+    };
+    match found {
         Ok(Some(record)) => {
             shared.metrics.l2_hit();
             Some(record.encoded)
@@ -494,9 +507,22 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
     match work {
         Work::Lookup {
             path,
+            revision,
             completion,
             optional,
-        } => handle_lookup(shared, path, completion, optional).await,
+        } => handle_lookup(shared, path, revision, completion, optional).await,
+        Work::StoreEarlier {
+            path,
+            encoded,
+            optional,
+            payload,
+        } => {
+            drop(optional);
+            drop(payload);
+            let result = writer.append_earlier(&path, &encoded).await;
+            shared.mark_dirty_after_write_error(&path, result);
+            ControlFlow::Continue(())
+        }
         Work::Replace {
             path,
             encoded,
@@ -572,12 +598,13 @@ async fn handle_work(shared: &Shared, writer: &mut WriterState, work: Work) -> C
 async fn handle_lookup(
     shared: &Shared,
     path: Arc<str>,
+    revision: Option<Vec<u8>>,
     completion: oneshot::Sender<Option<EncodedBody>>,
     optional: OptionalReservation,
 ) -> ControlFlow<()> {
     // Queue pressure excludes work once its handler starts running.
     drop(optional);
-    let result = lookup(shared, &path).await;
+    let result = lookup(shared, &path, revision.as_deref()).await;
     // The caller can look up again as soon as it has the result.
     shared.stalled.store(false, Ordering::Release);
     let _ = completion.send(result);
@@ -755,7 +782,7 @@ async fn store_if_unchanged(
     encoded: &EncodedBody,
 ) -> io::Result<()> {
     if path_changes.snapshot() != (latest, false) {
-        return Ok(());
+        return writer.append_earlier(path, encoded).await;
     }
     writer.append(path, encoded).await.map(|_| ())
 }
@@ -1012,6 +1039,7 @@ mod tests {
             &mut lookup,
             Work::Lookup {
                 path: Arc::from("db/lookup"),
+                revision: None,
                 completion,
                 optional,
             },

@@ -10,12 +10,14 @@
 //! eviction gives a second chance to each entry with its access bit set: it
 //! clears the bit and moves the entry to the back (the CLOCK algorithm).
 //!
-//! Each path has two slots: its latest state and its earlier states (ADR-103).
-//! The two slots of a path are separate entries in one eviction order, and they
-//! are always in the same shard.
+//! A path has its latest state and any number of earlier versions. Each is an
+//! entry of its own in one eviction order. A replaced state that nothing read
+//! after its replacement gets no second chance.
 
 use std::borrow::Borrow;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::ops::ControlFlow;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,18 +31,28 @@ pub trait Weighable {
     fn size(&self) -> usize;
 }
 
-/// The slot of a path that an entry fills.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Slot {
+/// The entry of a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Slot {
     /// The latest known state of the path.
     Latest,
-    /// The earlier states of the path that the stale views can use.
-    Earlier,
+    /// An earlier version, with a number that is unique in its shard.
+    Earlier(u64),
+}
+
+/// How a version of a path left the cache for capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictedVersion {
+    Latest,
+    /// An earlier version, and whether it was read after its replacement.
+    Earlier {
+        was_read: bool,
+    },
 }
 
 /// Hashes the paths to their shards. The seed is fixed, so that the shard of
 /// a path, and so the entries that a shard evicts, do not change between
-/// runs. It differs from the seed of the entry maps, which hash `(slot, path)`.
+/// runs. It differs from the seed of the entry maps, which hash the same paths.
 const SHARD_HASHER: FixedState = FixedState::with_seed(0x5eed_5ba2_d000_0001);
 
 /// Hashes the keys of the entry map of each shard. The eviction order does not
@@ -58,7 +70,7 @@ pub fn shard_index<Q: Hash + ?Sized>(path: &Q, shards: usize) -> usize {
     shard::index_for_hash(shard_hash(path), shards)
 }
 
-/// The key of one entry. It hashes as `(slot, path)`, so a lookup can hash a
+/// The key of one entry. A lookup can hash a
 /// borrowed path and compare it without an allocation.
 #[derive(PartialEq, Eq)]
 struct Key<K> {
@@ -68,7 +80,17 @@ struct Key<K> {
 
 impl<K: Hash> Hash for Key<K> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.slot, &self.path).hash(state);
+        hash_key(self.slot, &self.path, state);
+    }
+}
+
+/// Hashes the key of an entry. The number of an earlier version is enough to find
+/// it, and a search over the versions of a path then does not hash the path for
+/// each one.
+fn hash_key<Q: Hash + ?Sized, H: Hasher>(slot: Slot, path: &Q, state: &mut H) {
+    match slot {
+        Slot::Latest => path.hash(state),
+        Slot::Earlier(version) => version.hash(state),
     }
 }
 
@@ -83,12 +105,14 @@ impl<K> Key<K> {
 }
 
 /// An entry that the cache evicted for capacity.
-type Evicted<K, V> = (Slot, K, V);
+type Evicted<K, V> = (EvictedVersion, K, V);
 
 /// A value and whether it was used after the eviction last passed it.
 struct Entry<V> {
     value: V,
     accessed: AtomicBool,
+    /// Whether the eviction ever found the access bit set.
+    was_read: bool,
 }
 
 impl<V> Entry<V> {
@@ -98,6 +122,16 @@ impl<V> Entry<V> {
         Self {
             value,
             accessed: AtomicBool::new(true),
+            was_read: false,
+        }
+    }
+
+    /// An earlier version, which counts as used only after a read.
+    fn earlier(value: V) -> Self {
+        Self {
+            value,
+            accessed: AtomicBool::new(false),
+            was_read: false,
         }
     }
 
@@ -118,6 +152,9 @@ struct Inner<K, V> {
     /// O(1) second chances and evictions, and eviction follows that list order
     /// (not the hash buckets), so behavior is independent of the hasher.
     map: LinkedHashMap<Key<K>, Entry<V>, FixedState>,
+    /// The numbers of the earlier versions of each path, the newest first.
+    earlier: HashMap<K, VecDeque<u64>, FixedState>,
+    next_version: u64,
 }
 
 struct WeightReplacement {
@@ -141,13 +178,15 @@ fn replace_weight(curr_size: usize, old_size: usize, new_size: usize) -> WeightR
     }
 }
 
-impl<K: Hash + Eq, V: Weighable + Clone> Inner<K, V> {
+impl<K: Hash + Eq + Clone, V: Weighable + Clone> Inner<K, V> {
     fn hash<Q>(&self, slot: Slot, path: &Q) -> u64
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.map.hasher().hash_one((slot, path))
+        let mut state = self.map.hasher().build_hasher();
+        hash_key(slot, path, &mut state);
+        state.finish()
     }
 
     fn peek<Q>(&self, slot: Slot, path: &Q) -> Option<&V>
@@ -217,7 +256,7 @@ impl<K: Hash + Eq, V: Weighable + Clone> Inner<K, V> {
         if self.max_size == 0 || new_size > self.max_size {
             // Keeping an old value here could hide a completed mutation.
             self.delete_entry(slot, path);
-            evicted.push((slot, path.to_owned(), new));
+            evicted.push((EvictedVersion::Latest, path.to_owned(), new));
             return false;
         }
         let replacement = replace_weight(self.curr_size, old_size, new_size);
@@ -232,6 +271,54 @@ impl<K: Hash + Eq, V: Weighable + Clone> Inner<K, V> {
             Entry::new(new),
         );
         replacement.overflowed
+    }
+
+    /// Adds `value` as an earlier version of `path`, before the first version
+    /// for which `is_older` holds. Returns whether the total weight overflowed.
+    fn add_earlier(&mut self, path: K, value: V, is_older: impl Fn(&V) -> bool) -> bool {
+        if value.size() > self.max_size {
+            return false;
+        }
+        let versions = self.earlier.get(&path).into_iter().flatten().copied();
+        let mut index = 0;
+        for version in versions {
+            let other = self.peek(Slot::Earlier(version), &path);
+            if other.is_none_or(&is_older) {
+                break;
+            }
+            index += 1;
+        }
+        let version = self.next_version;
+        self.next_version += 1;
+        let versions = self.earlier.entry(path.clone()).or_default();
+        versions.insert(index, version);
+        let replacement = replace_weight(self.curr_size, 0, value.size());
+        self.curr_size = replacement.size;
+        let key = Key {
+            slot: Slot::Earlier(version),
+            path,
+        };
+        self.map.insert(key, Entry::earlier(value));
+        replacement.overflowed
+    }
+
+    /// Adds `value`, which was the latest state of `path` until now, to its
+    /// earlier versions.
+    fn supersede(&mut self, path: K, value: V) -> bool {
+        self.add_earlier(path, value, |_| true)
+    }
+
+    fn forget_version(&mut self, path: &K, version: u64) {
+        let Some(versions) = self.earlier.get_mut(path) else {
+            return;
+        };
+        // The oldest version usually goes first.
+        if let Some(index) = versions.iter().rposition(|other| *other == version) {
+            versions.remove(index);
+        }
+        if versions.is_empty() {
+            self.earlier.remove(path);
+        }
     }
 
     fn recompute_weight(&mut self) -> bool {
@@ -258,6 +345,7 @@ impl<K: Hash + Eq, V: Weighable + Clone> Inner<K, V> {
                 // A second chance. The bit is clear when the eviction comes
                 // back to the entry, so the loop ends.
                 *entry.accessed.get_mut() = false;
+                entry.was_read = true;
                 self.map.insert(key, entry);
                 continue;
             }
@@ -271,7 +359,16 @@ impl<K: Hash + Eq, V: Weighable + Clone> Inner<K, V> {
                 self.curr_size = replacement.size;
                 overflowed = replacement.overflowed;
             }
-            evicted.push((key.slot, key.path, v));
+            let version = match key.slot {
+                Slot::Latest => EvictedVersion::Latest,
+                Slot::Earlier(version) => {
+                    self.forget_version(&key.path, version);
+                    EvictedVersion::Earlier {
+                        was_read: entry.was_read,
+                    }
+                }
+            };
+            evicted.push((version, key.path, v));
         }
     }
 }
@@ -291,56 +388,59 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
                 max_size,
                 curr_size: 0,
                 map: LinkedHashMap::with_hasher(MAP_HASHER),
+                earlier: HashMap::with_hasher(MAP_HASHER),
+                next_version: 0,
             }),
         }
     }
 
-    fn get<Q>(&self, slot: Slot, path: &Q) -> Option<V>
+    fn get<Q>(&self, path: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.inner.read().unwrap().hit(slot, path).cloned()
+        self.inner.read().unwrap().hit(Slot::Latest, path).cloned()
     }
 
-    /// Updates one slot and returns the entries that the update evicted for
-    /// capacity, including a new value that does not fit.
-    fn update_evicting<Q, F, R>(&self, slot: Slot, path: &Q, f: F) -> (R, Vec<Evicted<K, V>>)
+    fn find_earlier<Q, R>(
+        &self,
+        path: &Q,
+        mut f: impl FnMut(&V) -> ControlFlow<Option<R>>,
+    ) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let inner = self.inner.read().unwrap();
+        for version in inner.earlier.get(path)? {
+            let slot = Slot::Earlier(*version);
+            if let ControlFlow::Break(found) = f(inner.peek(slot, path)?) {
+                if found.is_some() {
+                    inner.hit(slot, path);
+                }
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Updates the latest state of `path` and returns the entries that the
+    /// update evicted for capacity, including a new value that does not fit.
+    fn update_evicting<Q, F, R>(&self, path: &Q, f: F) -> (R, Vec<Evicted<K, V>>)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
-        F: FnOnce(Option<V>) -> (Option<V>, R),
+        F: FnOnce(Option<V>) -> (Option<V>, Option<V>, R),
     {
         let mut inner = self.inner.write().unwrap();
         let mut evicted = Vec::new();
-        let old = inner.peek(slot, path).cloned();
+        let old = inner.peek(Slot::Latest, path).cloned();
         let old_size = old.as_ref().map_or(0, Weighable::size);
-        let (new, result) = f(old);
-        let overflowed = inner.put(slot, path, old_size, new, &mut evicted);
-        inner.remove_oldest(overflowed, &mut evicted);
-        (result, evicted)
-    }
-
-    /// Updates both slots of `path` under one lock, and returns the entries
-    /// that the update evicted for capacity.
-    fn update_both_evicting<Q, F, R>(&self, path: &Q, f: F) -> (R, Vec<Evicted<K, V>>)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
-        F: FnOnce(Option<V>, Option<V>) -> (Option<V>, Option<V>, R),
-    {
-        let mut inner = self.inner.write().unwrap();
-        let mut evicted = Vec::new();
-        let latest = inner.peek(Slot::Latest, path).cloned();
-        let earlier = inner.peek(Slot::Earlier, path).cloned();
-        let latest_size = latest.as_ref().map_or(0, Weighable::size);
-        let earlier_size = earlier.as_ref().map_or(0, Weighable::size);
-        let (latest, earlier, result) = f(latest, earlier);
-        // The earlier slot goes first, so that the latest state is the most
-        // recently used of the two.
-        let mut overflowed = earlier.is_some()
-            && inner.put(Slot::Earlier, path, earlier_size, earlier, &mut evicted);
-        overflowed |= inner.put(Slot::Latest, path, latest_size, latest, &mut evicted);
+        let (new, superseded, result) = f(old);
+        let mut overflowed = inner.put(Slot::Latest, path, old_size, new, &mut evicted);
+        if let Some(superseded) = superseded {
+            overflowed |= inner.supersede(path.to_owned(), superseded);
+        }
         if overflowed {
             overflowed = inner.recompute_weight();
         }
@@ -348,31 +448,40 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> CacheShard<K, V> {
         (result, evicted)
     }
 
-    fn delete<Q>(&self, slot: Slot, path: &Q)
+    fn add_earlier(&self, path: K, value: V, is_older: impl Fn(&V) -> bool) -> Vec<Evicted<K, V>> {
+        let mut inner = self.inner.write().unwrap();
+        let mut evicted = Vec::new();
+        let overflowed = inner.add_earlier(path, value, is_older);
+        inner.remove_oldest(overflowed, &mut evicted);
+        evicted
+    }
+
+    fn delete<Q>(&self, path: &Q)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.inner.write().unwrap().delete_entry(slot, path);
+        self.inner.write().unwrap().delete_entry(Slot::Latest, path);
     }
 
     fn size(&self) -> usize {
         self.inner.read().unwrap().curr_size
     }
 
-    fn entries(&self) -> Vec<(Slot, K, V)> {
+    fn entries(&self) -> Vec<(K, V)> {
         let inner = self.inner.read().unwrap();
         inner
             .map
             .iter()
-            .map(|(key, entry)| (key.slot, key.path.clone(), entry.value.clone()))
+            .filter(|(key, _)| key.slot == Slot::Latest)
+            .map(|(key, entry)| (key.path.clone(), entry.value.clone()))
             .collect()
     }
 }
 
 /// Receives each entry that the cache evicts for capacity. The cache calls it
 /// after it releases the shard lock.
-pub type EvictionHook<K, V> = Box<dyn Fn(Slot, &K, V) + Send + Sync>;
+pub type EvictionHook<K, V> = Box<dyn Fn(EvictedVersion, &K, V) + Send + Sync>;
 
 /// A thread-safe cache that evicts entries in an order near least-recently-used
 /// (see the module) once the total size exceeds the configured maximum. It is partitioned into
@@ -390,7 +499,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         Self::build(max_size, None)
     }
 
-    /// Creates a cache like [`Self::new`] that passes each entry it evicts for
+    /// Creates a cache like [`Self::new`] that passes each latest state it evicts for
     /// capacity to `on_evict`. A new value that does not fit its shard's
     /// budget counts as evicted. Explicit removals and replacements do not.
     pub fn with_eviction(max_size: usize, on_evict: EvictionHook<K, V>) -> Self {
@@ -405,7 +514,7 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         }
     }
 
-    /// The shard of both slots of `path`.
+    /// The shard of all versions of `path`.
     fn shard<Q>(&self, path: &Q) -> &CacheShard<K, V>
     where
         K: Borrow<Q>,
@@ -414,35 +523,56 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         self.sh.for_hash(shard_hash(path))
     }
 
-    /// Returns the value in a slot of `path`, and marks it as used.
-    pub fn get<Q>(&self, slot: Slot, path: &Q) -> Option<V>
+    /// Returns the latest state of `path`, and marks it as used.
+    pub fn get<Q>(&self, path: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.shard(path).get(slot, path)
+        self.shard(path).get(path)
     }
 
-    /// Updates a slot of `path` while holding the lock. The closure receives
-    /// the old value (or `None`) and returns the new value, or `None` to remove
-    /// the entry. A new value that exceeds its shard's budget also removes the
-    /// entry.
-    pub fn update<Q, F>(&self, slot: Slot, path: &Q, f: F)
+    /// Calls `f` for each earlier version of `path`, the newest first, until it
+    /// breaks. Marks the version as used if `f` breaks with a result.
+    pub(crate) fn find_earlier<Q, R>(
+        &self,
+        path: &Q,
+        f: impl FnMut(&V) -> ControlFlow<Option<R>>,
+    ) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.shard(path).find_earlier(path, f)
+    }
+
+    /// Adds an earlier version of `path`, before the first one for which
+    /// `is_older` holds.
+    pub(crate) fn add_earlier(&self, path: K, value: V, is_older: impl Fn(&V) -> bool) {
+        let evicted = self.shard(&path).add_earlier(path, value, is_older);
+        self.evicted(evicted);
+    }
+
+    /// Updates the latest state of `path` while holding the lock. The closure
+    /// receives the old value (or `None`) and returns the new value, or `None`
+    /// to remove the entry. A new value that exceeds its shard's budget also
+    /// removes the entry.
+    pub fn update<Q, F>(&self, path: &Q, f: F)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
         F: FnOnce(Option<V>) -> Option<V>,
     {
-        self.update_with_result(slot, path, |old| (f(old), ()));
+        self.update_with_result(path, |old| (f(old), None, ()));
     }
 
-    /// Removes a slot of `path`.
-    pub fn delete<Q>(&self, slot: Slot, path: &Q)
+    /// Removes the latest state of `path`.
+    pub fn delete<Q>(&self, path: &Q)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.shard(path).delete(slot, path);
+        self.shard(path).delete(path);
     }
 
     /// Returns the current total size of the cache in bytes across all shards.
@@ -452,46 +582,32 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
         total
     }
 
-    /// Returns a copy of every entry. Each shard is copied under its own lock,
+    /// Returns a copy of every latest state. Each shard is copied under its own lock,
     /// so the result is not one atomic snapshot of the whole cache.
-    pub fn entries(&self) -> Vec<(Slot, K, V)> {
+    pub fn entries(&self) -> Vec<(K, V)> {
         let mut entries = Vec::new();
         self.sh.each(|s| entries.extend(s.entries()));
         entries
     }
 
-    /// Atomically updates a slot of `path` and returns an auxiliary result
-    /// produced by the update closure.
-    pub(crate) fn update_with_result<Q, F, R>(&self, slot: Slot, path: &Q, f: F) -> R
+    /// Atomically updates the latest state of `path`. The closure receives the
+    /// old value. It returns the new one, the old one if it becomes an earlier
+    /// version, and an auxiliary result.
+    pub(crate) fn update_with_result<Q, F, R>(&self, path: &Q, f: F) -> R
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
-        F: FnOnce(Option<V>) -> (Option<V>, R),
+        F: FnOnce(Option<V>) -> (Option<V>, Option<V>, R),
     {
-        let (result, evicted) = self.shard(path).update_evicting(slot, path, f);
-        self.evicted(evicted);
-        result
-    }
-
-    /// Atomically updates both slots of `path`. The closure receives the old
-    /// latest and earlier values. It returns the new latest value, the new
-    /// earlier value or `None` to leave the earlier slot as it is, and an
-    /// auxiliary result.
-    pub(crate) fn update_both<Q, F, R>(&self, path: &Q, f: F) -> R
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
-        F: FnOnce(Option<V>, Option<V>) -> (Option<V>, Option<V>, R),
-    {
-        let (result, evicted) = self.shard(path).update_both_evicting(path, f);
+        let (result, evicted) = self.shard(path).update_evicting(path, f);
         self.evicted(evicted);
         result
     }
 
     fn evicted(&self, evicted: Vec<Evicted<K, V>>) {
         if let Some(on_evict) = &self.on_evict {
-            for (slot, path, value) in evicted {
-                on_evict(slot, &path, value);
+            for (version, path, value) in evicted {
+                on_evict(version, &path, value);
             }
         }
     }
@@ -501,45 +617,47 @@ impl<K: Hash + Eq + Clone, V: Weighable + Clone> Cache<K, V> {
 mod tests {
     use super::*;
 
-    const L: Slot = Slot::Latest;
-
     /// Shorthands for one-slot updates in the tests.
     trait TestUpdates<V> {
         fn update_with_result<R>(
             &self,
-            slot: Slot,
             path: &str,
             f: impl FnOnce(Option<V>) -> (Option<V>, R),
         ) -> R;
 
-        fn update(&self, slot: Slot, path: &str, f: impl FnOnce(Option<V>) -> Option<V>) {
-            self.update_with_result(slot, path, |old| (f(old), ()));
+        fn update(&self, path: &str, f: impl FnOnce(Option<V>) -> Option<V>) {
+            self.update_with_result(path, |old| (f(old), ()));
         }
 
-        fn set(&self, slot: Slot, path: &str, val: V) {
-            self.update(slot, path, |_| Some(val));
+        fn set(&self, path: &str, val: V) {
+            self.update(path, |_| Some(val));
         }
     }
 
     impl<V: Weighable + Clone> TestUpdates<V> for CacheShard<String, V> {
         fn update_with_result<R>(
             &self,
-            slot: Slot,
             path: &str,
             f: impl FnOnce(Option<V>) -> (Option<V>, R),
         ) -> R {
-            self.update_evicting(slot, path, f).0
+            self.update_evicting(path, |old| {
+                let (new, r) = f(old);
+                (new, None, r)
+            })
+            .0
         }
     }
 
     impl<V: Weighable + Clone> TestUpdates<V> for Cache<String, V> {
         fn update_with_result<R>(
             &self,
-            slot: Slot,
             path: &str,
             f: impl FnOnce(Option<V>) -> (Option<V>, R),
         ) -> R {
-            Cache::update_with_result(self, slot, path, f)
+            Cache::update_with_result(self, path, |old| {
+                let (new, r) = f(old);
+                (new, None, r)
+            })
         }
     }
 
@@ -585,11 +703,11 @@ mod tests {
         let c = one_shard(100);
         let a = k("a");
         assert_eq!(c.size(), 0);
-        c.set(L, &a, e("foo"));
-        assert_eq!(c.get(L, &a), Some(e("foo")));
+        c.set(&a, e("foo"));
+        assert_eq!(c.get(&a), Some(e("foo")));
         assert_eq!(c.size(), 3);
-        c.set(L, &a, e("barbaz"));
-        assert_eq!(c.get(L, &a), Some(e("barbaz")));
+        c.set(&a, e("barbaz"));
+        assert_eq!(c.get(&a), Some(e("barbaz")));
         assert_eq!(c.size(), 6);
     }
 
@@ -597,12 +715,12 @@ mod tests {
     fn delete() {
         let c = one_shard(100);
         let (k1, k2) = (k("k1_"), k("k2_"));
-        c.set(L, &k1, e("k1"));
-        c.set(L, &k2, e("k2"));
+        c.set(&k1, e("k1"));
+        c.set(&k2, e("k2"));
         assert_eq!(c.size(), 4);
-        c.delete(L, &k1);
-        assert_eq!(c.get(L, &k1), None);
-        assert!(c.get(L, &k2).is_some());
+        c.delete(&k1);
+        assert_eq!(c.get(&k1), None);
+        assert!(c.get(&k2).is_some());
         assert_eq!(c.size(), 2);
     }
 
@@ -610,13 +728,13 @@ mod tests {
     fn update_existing() {
         let c = one_shard(100);
         let a = k("a");
-        c.set(L, &a, e("foo"));
+        c.set(&a, e("foo"));
         assert_eq!(c.size(), 3);
-        c.update(L, &a, |_| Some(e("barbaz")));
-        assert_eq!(c.get(L, &a), Some(e("barbaz")));
+        c.update(&a, |_| Some(e("barbaz")));
+        assert_eq!(c.get(&a), Some(e("barbaz")));
         assert_eq!(c.size(), 6);
-        c.update(L, &a, |_| Some(e("x")));
-        assert_eq!(c.get(L, &a), Some(e("x")));
+        c.update(&a, |_| Some(e("x")));
+        assert_eq!(c.get(&a), Some(e("x")));
         assert_eq!(c.size(), 1);
     }
 
@@ -624,11 +742,11 @@ mod tests {
     fn update_new() {
         let c = one_shard(100);
         let a = k("a");
-        c.update(L, &a, |old| {
+        c.update(&a, |old| {
             assert!(old.is_none());
             Some(e("bar"))
         });
-        assert_eq!(c.get(L, &a), Some(e("bar")));
+        assert_eq!(c.get(&a), Some(e("bar")));
         assert_eq!(c.size(), 3);
     }
 
@@ -636,9 +754,9 @@ mod tests {
     fn update_delete() {
         let c = one_shard(100);
         let a = k("a");
-        c.set(L, &a, e("foo"));
-        c.update(L, &a, |_| None);
-        assert_eq!(c.get(L, &a), None);
+        c.set(&a, e("foo"));
+        c.update(&a, |_| None);
+        assert_eq!(c.get(&a), None);
         assert_eq!(c.size(), 0);
     }
 
@@ -646,11 +764,11 @@ mod tests {
     fn update_nope() {
         let c: Cache<String, TestEntry> = one_shard(100);
         let a = k("a");
-        c.update(L, &a, |old| {
+        c.update(&a, |old| {
             assert!(old.is_none());
             None
         });
-        assert_eq!(c.get(L, &a), None);
+        assert_eq!(c.get(&a), None);
         assert_eq!(c.size(), 0);
     }
 
@@ -658,12 +776,12 @@ mod tests {
     fn update_with_result_updates_and_returns() {
         let c = one_shard(100);
         let a = k("a");
-        c.set(L, &a, e("before"));
+        c.set(&a, e("before"));
 
-        let previous = c.update_with_result(L, &a, |old| (Some(e("after")), old));
+        let previous = c.update_with_result(&a, |old| (Some(e("after")), None, old));
 
         assert_eq!(previous, Some(e("before")));
-        assert_eq!(c.get(L, &a), Some(e("after")));
+        assert_eq!(c.get(&a), Some(e("after")));
     }
 
     #[test]
@@ -671,15 +789,15 @@ mod tests {
         // Budget for two 3-byte entries.
         let c = one_shard(6);
         let (a, b, cc) = (k("a"), k("b"), k("c"));
-        c.set(L, &a, e("aaa"));
-        c.set(L, &b, e("bbb"));
+        c.set(&a, e("aaa"));
+        c.set(&b, e("bbb"));
         assert_eq!(c.size(), 6);
         // A new entry counts as used, so the eviction for "c" clears every
         // bit, and then removes the oldest ("a").
-        c.set(L, &cc, e("ccc"));
-        assert_eq!(c.get(L, &a), None);
-        assert!(c.get(L, &b).is_some());
-        assert!(c.get(L, &cc).is_some());
+        c.set(&cc, e("ccc"));
+        assert_eq!(c.get(&a), None);
+        assert!(c.get(&b).is_some());
+        assert!(c.get(&cc).is_some());
         assert_eq!(c.size(), 6);
     }
 
@@ -688,78 +806,73 @@ mod tests {
         // Budget for two 3-byte entries.
         let c = one_shard(6);
         let (a, b, cc, d) = (k("a"), k("b"), k("c"), k("d"));
-        c.set(L, &a, e("aaa"));
-        c.set(L, &b, e("bbb"));
+        c.set(&a, e("aaa"));
+        c.set(&b, e("bbb"));
         // The eviction for "c" clears the bits of "b" and "c", and removes
         // "a", the oldest.
-        c.set(L, &cc, e("ccc"));
+        c.set(&cc, e("ccc"));
         assert_eq!(c.size(), 6);
-        c.get(L, &b);
+        c.get(&b);
         // "b" is now the oldest, but a hit read it, so "c" goes first.
-        c.set(L, &d, e("ddd"));
-        assert_eq!(c.get(L, &cc), None);
-        assert_eq!(c.get(L, &b), Some(e("bbb")));
-        assert_eq!(c.get(L, &d), Some(e("ddd")));
+        c.set(&d, e("ddd"));
+        assert_eq!(c.get(&cc), None);
+        assert_eq!(c.get(&b), Some(e("bbb")));
+        assert_eq!(c.get(&d), Some(e("ddd")));
         assert_eq!(c.size(), 6);
     }
 
-    #[test]
-    fn the_two_slots_of_a_path_are_separate_entries() {
-        let c = one_shard(100);
-        let p = k("p");
-        c.set(Slot::Latest, &p, e("new"));
-        c.set(Slot::Earlier, &p, e("older"));
-        assert_eq!(c.get(Slot::Latest, &p), Some(e("new")));
-        assert_eq!(c.get(Slot::Earlier, &p), Some(e("older")));
-        assert_eq!(c.size(), 8);
-        c.delete(Slot::Latest, &p);
-        assert_eq!(c.get(Slot::Latest, &p), None);
-        assert_eq!(c.get(Slot::Earlier, &p), Some(e("older")));
-        assert_eq!(c.size(), 5);
+    /// Replaces the latest state of `path`, which becomes an earlier version.
+    fn supersede(c: &Cache<String, TestEntry>, path: &str, new: &str) {
+        Cache::update_with_result(c, path, |old| (Some(e(new)), old, ()));
     }
 
-    #[test]
-    fn update_both_moves_a_value_between_the_slots_in_one_step() {
-        let c = one_shard(100);
-        let p = k("p");
-        c.set(Slot::Latest, &p, e("aaa"));
-        let result = c.update_both(p.as_str(), |latest, earlier| {
-            assert_eq!(earlier, None);
-            (Some(e("bbbb")), latest, 7)
+    fn earlier(c: &Cache<String, TestEntry>, path: &str) -> Vec<TestEntry> {
+        let mut versions = Vec::new();
+        c.find_earlier::<_, ()>(path, |v| {
+            versions.push(v.clone());
+            ControlFlow::Continue(())
         });
-        assert_eq!(result, 7);
-        assert_eq!(c.get(Slot::Latest, &p), Some(e("bbbb")));
-        assert_eq!(c.get(Slot::Earlier, &p), Some(e("aaa")));
-        assert_eq!(c.size(), 7);
-        c.get(Slot::Earlier, &p);
-        c.update_both(p.as_str(), |_, _| (Some(e("cccc")), None, ()));
-        assert_eq!(c.get(Slot::Earlier, &p), Some(e("aaa")));
+        versions
     }
 
     #[test]
-    fn the_slots_of_a_path_leave_separately() {
-        let c = one_shard(6);
-        let (p, q) = (k("p"), k("q"));
-        c.set(Slot::Earlier, &p, e("aaa"));
-        c.set(Slot::Latest, &p, e("bbb"));
-        // The earlier slot is the oldest entry, so it leaves alone.
-        c.set(Slot::Latest, &q, e("ccc"));
-        assert_eq!(c.get(Slot::Earlier, &p), None);
-        assert_eq!(c.get(Slot::Latest, &p), Some(e("bbb")));
-        // The latest slot of "p" is now the oldest, and a hit read it, so
-        // "q" leaves first.
-        c.set(Slot::Earlier, &p, e("ddd"));
-        assert_eq!(c.get(Slot::Latest, &q), None);
-        assert_eq!(c.get(Slot::Latest, &p), Some(e("bbb")));
-        assert_eq!(c.get(Slot::Earlier, &p), Some(e("ddd")));
+    fn a_replaced_state_stays_as_an_earlier_version() {
+        let c = one_shard(100);
+        let p = k("p");
+        c.set(&p, e("aaa"));
+        supersede(&c, &p, "bbbb");
+        supersede(&c, &p, "ccccc");
+        assert_eq!(earlier(&c, &p), [e("bbbb"), e("aaa")]);
+        assert_eq!(c.size(), 12);
+        c.delete(&p);
+        assert_eq!(earlier(&c, &p), [e("bbbb"), e("aaa")]);
+        c.add_earlier(p.clone(), e("new"), |other| *other == e("aaa"));
+        assert_eq!(earlier(&c, &p), [e("bbbb"), e("new"), e("aaa")]);
+    }
+
+    #[test]
+    fn an_earlier_version_leaves_before_older_entries_unless_it_is_read() {
+        for is_read in [false, true] {
+            let c = one_shard(9);
+            let (p, q, r) = (k("p"), k("q"), k("r"));
+            c.set(&p, e("aaa"));
+            c.set(&q, e("qqq"));
+            supersede(&c, &p, "bbb");
+            if is_read {
+                c.find_earlier(p.as_str(), |_| ControlFlow::Break(Some(())));
+            }
+            c.set(&r, e("rrr"));
+            assert_eq!(earlier(&c, &p).is_empty(), !is_read);
+            assert_eq!(c.get(&q).is_none(), is_read);
+        }
     }
 
     #[test]
     fn rejects_an_entry_larger_than_the_budget() {
         let c = one_shard(2);
         let a = k("a");
-        c.set(L, &a, e("aaaa"));
-        assert_eq!(c.get(L, &a), None);
+        c.set(&a, e("aaaa"));
+        assert_eq!(c.get(&a), None);
         assert_eq!(c.size(), 0);
     }
 
@@ -767,10 +880,10 @@ mod tests {
     fn oversized_entry_does_not_evict_other_keys() {
         let c = one_shard(3);
         let (kept, large) = (k("kept"), k("large"));
-        c.set(L, &kept, e("fit"));
-        c.set(L, &large, e("large"));
-        assert_eq!(c.get(L, &kept), Some(e("fit")));
-        assert_eq!(c.get(L, &large), None);
+        c.set(&kept, e("fit"));
+        c.set(&large, e("large"));
+        assert_eq!(c.get(&kept), Some(e("fit")));
+        assert_eq!(c.get(&large), None);
         assert_eq!(c.size(), 3);
     }
 
@@ -778,23 +891,23 @@ mod tests {
     fn oversized_update_removes_old_value_and_returns_its_result() {
         let c = one_shard(3);
         let a = k("a");
-        c.set(L, &a, e("old"));
-        let result = c.update_with_result(L, &a, |_| (Some(e("large")), 42));
+        c.set(&a, e("old"));
+        let result = c.update_with_result(&a, |_| (Some(e("large")), None, 42));
         assert_eq!(result, 42);
-        assert_eq!(c.get(L, &a), None);
+        assert_eq!(c.get(&a), None);
         assert_eq!(c.size(), 0);
-        c.set(L, &a, e("new"));
-        assert_eq!(c.get(L, &a), Some(e("new")));
+        c.set(&a, e("new"));
+        assert_eq!(c.get(&a), Some(e("new")));
         assert_eq!(c.size(), 3);
     }
 
     #[test]
     fn zero_budget_retains_no_entries_even_with_zero_weight() {
         let c = Cache::new(0);
-        c.set(L, "a", e(""));
-        c.update(L, "b", |_| Some(e("value")));
-        assert_eq!(c.get(L, "a"), None);
-        assert_eq!(c.get(L, "b"), None);
+        c.set("a", e(""));
+        c.update("b", |_| Some(e("value")));
+        assert_eq!(c.get("a"), None);
+        assert_eq!(c.get("b"), None);
         assert_eq!(c.size(), 0);
     }
 
@@ -805,41 +918,41 @@ mod tests {
     fn accounts_for_usize_max_weight() {
         let c = CacheShard::new(usize::MAX);
 
-        c.set(L, "a", WeightedEntry(usize::MAX));
-        assert_eq!(c.get(L, "a"), Some(WeightedEntry(usize::MAX)));
+        c.set("a", WeightedEntry(usize::MAX));
+        assert_eq!(c.get("a"), Some(WeightedEntry(usize::MAX)));
         assert_eq!(c.size(), usize::MAX);
 
-        c.set(L, "a", WeightedEntry(1));
+        c.set("a", WeightedEntry(1));
         assert_eq!(c.size(), 1);
-        c.delete(L, "a");
+        c.delete("a");
         assert_eq!(c.size(), 0);
     }
 
     #[test]
     fn multi_entry_overflow_recomputes_remaining_weight() {
         let c = CacheShard::new(usize::MAX);
-        c.set(L, "oldest", WeightedEntry(usize::MAX - 2));
-        c.set(L, "middle", WeightedEntry(1));
+        c.set("oldest", WeightedEntry(usize::MAX - 2));
+        c.set("middle", WeightedEntry(1));
 
-        c.set(L, "newest", WeightedEntry(2));
+        c.set("newest", WeightedEntry(2));
 
-        assert_eq!(c.get(L, "oldest"), None);
-        assert_eq!(c.get(L, "middle"), Some(WeightedEntry(1)));
-        assert_eq!(c.get(L, "newest"), Some(WeightedEntry(2)));
+        assert_eq!(c.get("oldest"), None);
+        assert_eq!(c.get("middle"), Some(WeightedEntry(1)));
+        assert_eq!(c.get("newest"), Some(WeightedEntry(2)));
         assert_eq!(c.size(), 3);
     }
 
     #[test]
     fn overflow_keeps_evicting_until_remaining_weight_fits() {
         let c = CacheShard::new(usize::MAX);
-        c.set(L, "oldest", WeightedEntry(1));
-        c.set(L, "middle", WeightedEntry(usize::MAX - 1));
+        c.set("oldest", WeightedEntry(1));
+        c.set("middle", WeightedEntry(usize::MAX - 1));
 
-        c.set(L, "newest", WeightedEntry(2));
+        c.set("newest", WeightedEntry(2));
 
-        assert_eq!(c.get(L, "oldest"), None);
-        assert_eq!(c.get(L, "middle"), None);
-        assert_eq!(c.get(L, "newest"), Some(WeightedEntry(2)));
+        assert_eq!(c.get("oldest"), None);
+        assert_eq!(c.get("middle"), None);
+        assert_eq!(c.get("newest"), Some(WeightedEntry(2)));
         assert_eq!(c.size(), 2);
     }
 
@@ -875,20 +988,20 @@ mod tests {
         let s1 = keys_for_shard(1, n, 1);
 
         // Routing across shards and size summation.
-        c.set(L, &s0[0], e("aaa")); // 3 bytes in shard 0
-        c.set(L, &s1[0], e("bbb")); // 3 bytes in shard 1
+        c.set(&s0[0], e("aaa")); // 3 bytes in shard 0
+        c.set(&s1[0], e("bbb")); // 3 bytes in shard 1
         assert_eq!(c.size(), 6);
 
         // Overflowing shard 0 only evicts within shard 0; shard 1 is untouched.
-        c.set(L, &s0[1], e("cccc")); // 4 bytes pushes shard 0 to 7 > 6
+        c.set(&s0[1], e("cccc")); // 4 bytes pushes shard 0 to 7 > 6
         assert_eq!(
-            c.get(L, &s0[0]),
+            c.get(&s0[0]),
             None,
             "least recently used entry in shard 0 should be evicted"
         );
-        assert!(c.get(L, &s0[1]).is_some());
+        assert!(c.get(&s0[1]).is_some());
         assert!(
-            c.get(L, &s1[0]).is_some(),
+            c.get(&s1[0]).is_some(),
             "entry in shard 1 must be unaffected by shard 0 eviction"
         );
     }
@@ -900,20 +1013,20 @@ mod tests {
         let sink = evicted.clone();
         let c = Cache::with_eviction(
             6 * n,
-            Box::new(move |_: Slot, key: &String, value: TestEntry| {
+            Box::new(move |_: EvictedVersion, key: &String, value: TestEntry| {
                 sink.lock().unwrap().push((key.to_owned(), value));
             }),
         );
         let keys = keys_for_shard(0, n, 4);
-        c.set(L, &keys[0], e("aaa"));
-        c.set(L, &keys[1], e("bbb"));
-        c.delete(L, &keys[1]);
-        c.set(L, &keys[1], e("bbb"));
-        c.update(L, &keys[1], |_| Some(e("ccc")));
+        c.set(&keys[0], e("aaa"));
+        c.set(&keys[1], e("bbb"));
+        c.delete(&keys[1]);
+        c.set(&keys[1], e("bbb"));
+        c.update(&keys[1], |_| Some(e("ccc")));
         assert!(evicted.lock().unwrap().is_empty());
 
-        c.set(L, &keys[2], e("ddd"));
-        c.set(L, &keys[3], e("too large"));
+        c.set(&keys[2], e("ddd"));
+        c.set(&keys[3], e("too large"));
         assert_eq!(
             *evicted.lock().unwrap(),
             vec![
@@ -921,11 +1034,7 @@ mod tests {
                 (keys[3].clone(), e("too large"))
             ]
         );
-        let mut entries: Vec<_> = c
-            .entries()
-            .into_iter()
-            .map(|(_, path, value)| (path, value))
-            .collect();
+        let mut entries = c.entries();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut expected = vec![(keys[1].clone(), e("ccc")), (keys[2].clone(), e("ddd"))];
         expected.sort_by(|a, b| a.0.cmp(&b.0));

@@ -29,19 +29,25 @@ async fn a_stored_record_goes_in_only_while_its_path_does_not_change() {
     hit("db/changed", &changed);
     assert!(store("db/changed", &changed));
     drop(cache.begin_change("db/changed", changed.clone()).unwrap());
-    // So can a change that is pending at the call.
+    // So can a change that is pending at the call. Then only a lookup of the
+    // revision finds the record.
     let pending = Arc::new(PathChanges::default());
     hit("db/pending", &pending);
     let change = cache.begin_change("db/pending", pending.clone()).unwrap();
-    assert!(!store("db/pending", &pending));
+    assert!(store("db/pending", &pending));
     drop(change);
 
     let record = cache.lookup(Arc::from("db/kept")).await.unwrap();
     assert_eq!(record.body, b"body");
     assert_eq!(record.evidence.start, Some(point(10)));
     assert_eq!(record.evidence.parts, parts());
-    assert!(cache.lookup(Arc::from("db/changed")).await.is_none());
-    assert!(cache.lookup(Arc::from("db/pending")).await.is_none());
+    for path in ["db/changed", "db/pending"] {
+        assert!(cache.lookup(Arc::from(path)).await.is_none());
+        let state = cache.lookup_state(Arc::from(path), b"r1".to_vec()).await;
+        assert_eq!(state.unwrap().body, b"body");
+        let other = cache.lookup_state(Arc::from(path), b"r2".to_vec()).await;
+        assert!(other.is_none());
+    }
 
     // A path with no hit stays out.
     assert!(!cache.wants("db/unused"));

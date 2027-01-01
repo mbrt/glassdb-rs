@@ -18,13 +18,13 @@ mod conditional_mutation_tests;
 mod currentness_tests;
 mod earlier_state_tests;
 mod internal_error_tests;
-mod kept_state_tests;
 mod mutation_protocol_tests;
 mod path_lane_tests;
 mod persistent_cache_tests;
 mod read_protocol_tests;
 #[cfg(sim)]
 mod sim_tests;
+mod state_ref_tests;
 
 // A trivial identity codec so the concurrency layer can be exercised in
 // isolation from any real object type.
@@ -240,8 +240,8 @@ fn assert_observation(observed: &Observation<Vec<u8>>, expected: ExpectedValue, 
 }
 
 /// Returns the latest start of the states and parts of `search`.
-fn latest_start(store: &CachedStore, search: &CutSearch) -> SequencePoint {
-    let floor = store.view_floors().new_floor(std::num::NonZeroUsize::MIN);
+fn latest_start(search: &CutSearch) -> SequencePoint {
+    let floor = crate::MonotonicFloor::new(std::num::NonZeroUsize::MIN);
     search
         .plan(StalenessCutoff::ANY, None)
         .unwrap()
@@ -251,7 +251,6 @@ fn latest_start(store: &CachedStore, search: &CutSearch) -> SequencePoint {
 
 /// Returns the start of the currentness interval of `observed`.
 fn state_start<C: Codec>(
-    store: &CachedStore,
     typed: &TypedCachedStore<C>,
     observed: &Observation<C::Value>,
 ) -> SequencePoint {
@@ -259,7 +258,7 @@ fn state_start<C: Codec>(
     typed
         .add_to_cut(&mut search, std::slice::from_ref(observed))
         .unwrap();
-    latest_start(store, &search)
+    latest_start(&search)
 }
 
 /// Returns a path that the decoded cache puts in the shard of `path`.

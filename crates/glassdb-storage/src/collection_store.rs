@@ -14,8 +14,8 @@ use glassdb_proto as pb;
 use prost::Message;
 
 use crate::cached_store::{
-    CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, KeptState,
-    NoParts, Observation, Requirement, Sequenced,
+    CachedStore, CasResult, CasRetries, Codec, CutSearch, CutTarget, Decision, Fenced, NoParts,
+    Observation, Requirement, Sequenced, StateRef,
 };
 use crate::error::StorageError;
 use crate::instant_mark::{InstantDirectory, InstantMarks, decode_children, encode_children};
@@ -389,13 +389,13 @@ impl CollectionStore {
         Ok((record, observed))
     }
 
-    /// Keeps the state of `observed` for a snapshot (ADR-133). Returns `None`
+    /// Names the state of `observed` for a snapshot (ADR-133). Returns `None`
     /// for an absence.
-    pub fn keep(
+    pub fn state_ref(
         &self,
         observed: &Observation<CollectionRecord>,
-    ) -> Option<KeptState<CollectionRecord>> {
-        self.records.keep(observed)
+    ) -> Option<StateRef<CollectionRecord>> {
+        self.records.state_ref(observed)
     }
 
     /// Loads the exact record observation, including observed absence.

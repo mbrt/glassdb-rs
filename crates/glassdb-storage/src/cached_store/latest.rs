@@ -6,8 +6,7 @@ use crate::disk_cache::PersistedEvidence;
 use crate::error::StorageError;
 use crate::timeline::{SequencePoint, Timeline};
 
-use super::earlier::EarlierStates;
-use super::entry::{DecodedCache, ErasedValue, LatestState, downcast, encoder};
+use super::entry::{CachedState, DecodedCache, ErasedValue, downcast, encoder};
 use super::{Codec, Evidence, ObjectKey, Observation, Requirement, Revision, ValueParts};
 
 /// The type-erased result shared by compatible readers of one flight.
@@ -115,12 +114,12 @@ impl Expected {
         }
     }
 
-    fn capture_cached(&mut self, state: Option<LatestState>) {
+    fn capture_cached(&mut self, state: Option<CachedState>) {
         let cached = match (&self.predicate, state) {
-            (ExpectedPredicate::Absent, Some(LatestState::Absent { evidence })) => Some(evidence),
+            (ExpectedPredicate::Absent, Some(CachedState::Absent { evidence })) => Some(evidence),
             (
                 ExpectedPredicate::Present(revision),
-                Some(LatestState::Present {
+                Some(CachedState::Present {
                     revision: cached_revision,
                     evidence,
                     ..
@@ -137,12 +136,12 @@ impl Expected {
         self.evidence.advance(invoked);
     }
 
-    fn matches(&self, state: &LatestState) -> bool {
+    fn matches(&self, state: &CachedState) -> bool {
         match (&self.predicate, state) {
-            (ExpectedPredicate::Absent, LatestState::Absent { .. }) => true,
+            (ExpectedPredicate::Absent, CachedState::Absent { .. }) => true,
             (
                 ExpectedPredicate::Present(revision),
-                LatestState::Present {
+                CachedState::Present {
                     revision: current, ..
                 },
             ) => revision == current,
@@ -151,24 +150,19 @@ impl Expected {
     }
 }
 
-/// Owns the latest known state of each physical object path. A replaced leaf
+/// Owns the latest known state of each physical object path. A replaced
 /// state goes to the earlier states of its path in the same cache update.
 #[derive(Clone)]
 pub(super) struct LatestStates {
     cache: DecodedCache,
-    earlier: EarlierStates,
     /// Marks the completion of the operations that observe a state, for the
     /// start of its currentness interval (ADR-097).
     timeline: Timeline,
 }
 
 impl LatestStates {
-    pub(super) fn new(cache: DecodedCache, earlier: EarlierStates, timeline: Timeline) -> Self {
-        Self {
-            cache,
-            earlier,
-            timeline,
-        }
+    pub(super) fn new(cache: DecodedCache, timeline: Timeline) -> Self {
+        Self { cache, timeline }
     }
 
     /// Lists the cached present states with their paths, revisions, and
@@ -178,10 +172,10 @@ impl LatestStates {
             .latest_states()
             .into_iter()
             .filter_map(|(path, state)| match state {
-                LatestState::Present {
+                CachedState::Present {
                     revision, evidence, ..
                 } => Some((path, revision, evidence)),
-                LatestState::Absent { .. } => None,
+                CachedState::Absent { .. } => None,
             })
             .collect()
     }
@@ -196,7 +190,7 @@ impl LatestStates {
             return Ok(None);
         };
         match state {
-            LatestState::Present {
+            CachedState::Present {
                 value,
                 revision,
                 evidence,
@@ -213,7 +207,7 @@ impl LatestStates {
                     evidence,
                 }))
             }
-            LatestState::Absent { evidence } => {
+            CachedState::Absent { evidence } => {
                 if !req.is_satisfied_by(evidence.get()) {
                     return Ok(None);
                 }
@@ -232,7 +226,7 @@ impl LatestStates {
         key: &ObjectKey,
         fallback: Option<&Observation<C::Value>>,
     ) -> Result<Option<PresentSeed>, StorageError> {
-        if let Some(LatestState::Present {
+        if let Some(CachedState::Present {
             value,
             size,
             revision,
@@ -447,11 +441,9 @@ impl LatestStates {
         self.remove_if(path, |_| true);
     }
 
-    fn remove_if(&self, path: &ObjectKey, is_removed: impl FnOnce(&LatestState) -> bool) {
-        self.cache.update_both(path, |old, earlier| match old {
-            Some(state) if is_removed(&state) => {
-                (None, self.earlier.after_remove(path, state, earlier), ())
-            }
+    fn remove_if(&self, path: &ObjectKey, is_removed: impl FnOnce(&CachedState) -> bool) {
+        self.cache.update(path, |old| match old {
+            Some(state) if is_removed(&state) => (None, Some(state), ()),
             other => (other, None, ()),
         });
     }
@@ -475,9 +467,8 @@ impl LatestStates {
     /// Installs a present state, merging evidence when the latest state has
     /// the same revision. A different revision replaces the latest state, and
     /// the new state carries the starts of the parts that it shares with the
-    /// replaced state (ADR-115). When a stale view read the path, or a snapshot
-    /// uses the replaced state, that state goes to the earlier states of the path in the same
-    /// cache update (ADR-103).
+    /// replaced state (ADR-115). The replaced state goes to the earlier states of
+    /// the path in the same cache update (ADR-103).
     fn install_present<C: Codec>(
         &self,
         path: &ObjectKey,
@@ -486,8 +477,8 @@ impl LatestStates {
         revision: Revision,
         incoming: Evidence,
     ) -> Evidence {
-        self.cache.update_both(path, |old, earlier| match old {
-            Some(LatestState::Present {
+        self.cache.update(path, |old| match old {
+            Some(CachedState::Present {
                 value: old_value,
                 size: old_size,
                 revision: old_revision,
@@ -496,7 +487,7 @@ impl LatestStates {
             }) if old_revision == revision => {
                 evidence.advance(incoming.get());
                 let installed = evidence.clone();
-                let state = LatestState::Present {
+                let state = CachedState::Present {
                     value: old_value,
                     size: old_size,
                     revision: old_revision,
@@ -506,7 +497,7 @@ impl LatestStates {
                 (Some(state), None, installed)
             }
             old => {
-                if let Some(LatestState::Present {
+                if let Some(CachedState::Present {
                     value: old_value,
                     evidence: old_evidence,
                     ..
@@ -518,17 +509,15 @@ impl LatestStates {
                 {
                     incoming.carry_parts(old_evidence, &C::Parts::same_parts(old_value, new_value));
                 }
-                let earlier =
-                    old.and_then(|replaced| self.earlier.after_replace(path, replaced, earlier));
                 let installed = incoming.clone();
-                let state = LatestState::Present {
+                let state = CachedState::Present {
                     value,
                     size,
                     revision,
                     evidence: incoming,
                     encode: encoder::<C>(),
                 };
-                (Some(state), earlier, installed)
+                (Some(state), old, installed)
             }
         })
     }
@@ -536,18 +525,16 @@ impl LatestStates {
     /// Installs confirmed absence, merging evidence with an existing absence.
     fn install_absent(&self, path: &ObjectKey, current_after: SequencePoint) -> Evidence {
         let incoming = Evidence::new(current_after);
-        let installed = self.cache.update_both(path, |old, earlier| match old {
-            Some(LatestState::Absent { evidence }) => {
+        let installed = self.cache.update(path, |old| match old {
+            Some(CachedState::Absent { evidence }) => {
                 evidence.advance(current_after);
                 let installed = evidence.clone();
-                (Some(LatestState::Absent { evidence }), None, installed)
+                (Some(CachedState::Absent { evidence }), None, installed)
             }
             old => {
                 let installed = incoming.clone();
-                let earlier =
-                    old.and_then(|removed| self.earlier.after_remove(path, removed, earlier));
-                let absent = LatestState::Absent { evidence: incoming };
-                (Some(absent), earlier, installed)
+                let absent = CachedState::Absent { evidence: incoming };
+                (Some(absent), old, installed)
             }
         });
         installed.observed_by_completion(self.timeline.now());

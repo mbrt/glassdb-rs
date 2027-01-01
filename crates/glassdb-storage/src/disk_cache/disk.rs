@@ -39,9 +39,32 @@ pub(super) struct Slot {
     pub(super) record_bytes: u64,
     pub(super) current_after: SequencePoint,
     pub(super) start: Option<SequencePoint>,
+    /// Tells the versions of one path apart without a read of their records.
+    pub(super) revision_hash: u64,
     /// The truncated keyed digest that binds the fields above to the path and
     /// to the record digest.
     pub(super) check: u64,
+}
+
+/// The length of a record is a multiple of the alignment, so this bit is free. A
+/// slot that has it is not the current one of its path: only a lookup of an exact
+/// revision uses it, and it is the first to go from its bucket.
+const SUPERSEDED: u64 = 1;
+
+impl Slot {
+    fn superseded(self) -> Self {
+        Self {
+            record_bytes: self.record_bytes | SUPERSEDED,
+            ..self
+        }
+    }
+
+    fn current(self) -> Self {
+        Self {
+            record_bytes: self.record_bytes & !SUPERSEDED,
+            ..self
+        }
+    }
 }
 
 pub(super) struct Record {
@@ -82,6 +105,40 @@ impl Disk {
                     tracing::warn!(path, %error, "discarding corrupt persistent-cache record");
                 }
                 Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the record of `path` with `revision`, also if a newer record
+    /// superseded it.
+    pub(super) async fn lookup_state(
+        &self,
+        path: &str,
+        revision: &[u8],
+    ) -> io::Result<Option<Record>> {
+        let fingerprint = self.path_fingerprint(path);
+        let revision_hash = self.format.revision_hash(revision);
+        let bucket = self.bucket_of(fingerprint);
+        if self.dirty_buckets.is_dirty(bucket) {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; self.format.block_bytes() as usize];
+        self.read_exact_at(&mut bytes, self.bucket_offset(bucket))
+            .await?;
+        for raw in bytes.as_chunks::<{ CacheFormat::SLOT_BYTES as usize }>().0 {
+            let slot = self.format.decode_slot(raw).current();
+            if (slot.fingerprint, slot.revision_hash) != (fingerprint, revision_hash)
+                || self.slot_range(slot).is_none()
+            {
+                continue;
+            }
+            match self.read_record(path, slot).await {
+                Ok(Some(record)) if record.encoded.revision == revision => {
+                    return Ok(Some(record));
+                }
+                Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+                _ => {}
             }
         }
         Ok(None)
@@ -338,7 +395,25 @@ impl WriterState {
         self.dirty_seen = self.disk.dirty_buckets.epoch();
     }
 
+    /// Appends `encoded` as a superseded record of `path`.
+    pub(super) async fn append_earlier(
+        &mut self,
+        path: &str,
+        encoded: &EncodedBody,
+    ) -> io::Result<()> {
+        self.append_as(path, encoded, false).await.map(|_| ())
+    }
+
     pub(super) async fn append(&mut self, path: &str, encoded: &EncodedBody) -> io::Result<Slot> {
+        self.append_as(path, encoded, true).await
+    }
+
+    async fn append_as(
+        &mut self,
+        path: &str,
+        encoded: &EncodedBody,
+        is_current: bool,
+    ) -> io::Result<Slot> {
         let record_bytes = encoded
             .record_bytes(&self.disk.format)
             .ok_or_else(CacheFormat::invalid_record)?;
@@ -354,13 +429,14 @@ impl WriterState {
             record_bytes,
             current_after: encoded.evidence.current_after,
             start: encoded.evidence.start,
+            revision_hash: self.disk.format.revision_hash(&encoded.revision),
             check: 0,
         };
         let digest =
             CacheFormat::stored_record_digest(&record).ok_or_else(CacheFormat::invalid_record)?;
         let slot = self.disk.format.seal_slot(path, slot, digest);
         self.disk.write_all_at(&record, self.append_offset).await?;
-        self.publish(slot).await?;
+        self.publish(slot, is_current).await?;
         self.append_offset += record_bytes;
         self.unsynced_bytes = self
             .unsynced_bytes
@@ -403,7 +479,6 @@ impl WriterState {
             return Ok(());
         };
         let bucket_offset = self.disk.bucket_offset(bucket);
-        let zero = [0u8; CacheFormat::SLOT_BYTES as usize];
         for (index, raw) in bytes
             .as_chunks::<{ CacheFormat::SLOT_BYTES as usize }>()
             .0
@@ -411,10 +486,10 @@ impl WriterState {
             .enumerate()
         {
             let slot = self.disk.format.decode_slot(raw);
-            if slot.generation != 0 && slot.fingerprint == fingerprint {
+            if self.disk.slot_range(slot).is_some() && slot.fingerprint == fingerprint {
                 self.disk
                     .write_all_at(
-                        &zero,
+                        &self.disk.format.encode_slot(slot.superseded()),
                         bucket_offset + index as u64 * CacheFormat::SLOT_BYTES,
                     )
                     .await?;
@@ -534,14 +609,13 @@ impl WriterState {
         Ok(Some(bytes))
     }
 
-    async fn publish(&mut self, slot: Slot) -> io::Result<()> {
+    async fn publish(&mut self, slot: Slot, is_current: bool) -> io::Result<()> {
         let bucket = self.disk.bucket_of(slot.fingerprint);
         let bucket_offset = self.disk.bucket_offset(bucket);
         let (mut bytes, cleared) = match self.read_bucket(bucket).await? {
             Some(bytes) => (bytes, false),
             None => (vec![0; self.disk.format.block_bytes() as usize], true),
         };
-        let zero = [0u8; CacheFormat::SLOT_BYTES as usize];
         for (index, raw) in bytes
             .as_chunks_mut::<{ CacheFormat::SLOT_BYTES as usize }>()
             .0
@@ -549,19 +623,23 @@ impl WriterState {
             .enumerate()
         {
             let previous = self.disk.format.decode_slot(raw);
-            if previous.generation != 0 && previous.fingerprint == slot.fingerprint {
+            if is_current
+                && self.disk.slot_range(previous).is_some()
+                && previous.fingerprint == slot.fingerprint
+            {
+                let previous = self.disk.format.encode_slot(previous.superseded());
                 self.disk
                     .write_all_at(
-                        &zero,
+                        &previous,
                         bucket_offset + index as u64 * CacheFormat::SLOT_BYTES,
                     )
                     .await?;
-                raw.fill(0);
+                raw.copy_from_slice(&previous);
                 self.unsynced_bytes = self.unsynced_bytes.saturating_add(CacheFormat::SLOT_BYTES);
             }
         }
         let mut empty = None;
-        let mut stale = None;
+        let mut stale: Option<(usize, (u64, u64))> = None;
         let mut oldest = None;
         for (index, raw) in bytes
             .as_chunks::<{ CacheFormat::SLOT_BYTES as usize }>()
@@ -575,7 +653,13 @@ impl WriterState {
                 continue;
             }
             if self.disk.slot_range(candidate).is_none() {
-                stale.get_or_insert(index);
+                let age = match self.disk.slot_range(candidate.current()) {
+                    Some(_) => (candidate.generation, candidate.record_offset),
+                    None => (0, 0),
+                };
+                if stale.is_none_or(|(_, oldest)| age < oldest) {
+                    stale = Some((index, age));
+                }
                 continue;
             }
             if oldest
@@ -585,11 +669,14 @@ impl WriterState {
             }
         }
         let index = empty
-            .or(stale)
+            .or(stale.map(|(index, _)| index))
             .unwrap_or_else(|| oldest.expect("a non-empty bucket has a replacement").0);
         self.disk
             .write_all_at(
-                &self.disk.format.encode_slot(slot),
+                &self
+                    .disk
+                    .format
+                    .encode_slot(if is_current { slot } else { slot.superseded() }),
                 bucket_offset + index as u64 * CacheFormat::SLOT_BYTES,
             )
             .await?;
