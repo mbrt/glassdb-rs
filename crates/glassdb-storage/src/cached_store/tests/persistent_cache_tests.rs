@@ -228,8 +228,8 @@ async fn an_evicted_state_that_reads_use_goes_to_the_persistent_cache() {
     assert!(restored.same_state(&written));
     // The persistent copy keeps the start of the interval of the state.
     assert_eq!(
-        state_start(&store, &typed, &restored),
-        state_start(&store, &typed, &written)
+        state_start(&typed, &restored),
+        state_start(&typed, &written)
     );
     assert!(log.lock().unwrap().is_empty());
     drop(typed);

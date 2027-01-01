@@ -613,15 +613,10 @@ not ([ADR-102](adr/102-a-stale-view-orders-its-stale-read-only-transactions.md))
 
 A view keeps its cut point
 ([ADR-103](adr/103-a-stale-view-keeps-its-cut-point.md)). While the floor is
-within the bound, the first body execution of a call reads each leaf at the
-floor. A view marks each leaf that it reads. When a marked leaf changes, the
-decoded cache keeps, for each floor of the live views, the newest replaced state
-that started at or before it, and the next newer one. While a floor is raised,
-it also keeps the newest replaced state. The other earlier states of the path go
-at that change. The mark and the earlier states of a path are a
-cache entry of their own, next to the entry of the latest state, in the same
-size limit and eviction order. A point read of a view uses the
-interval of its key, not of its leaf state: the leaf states that show the key
+within the bound, the first body execution of a call reads each node at the
+floor, if the decoded cache still has the state of that point. A point read of a
+view uses the interval of its key, not of its leaf state: the leaf states that
+show the key
 with the same writer, or an absent key with the same membership generation,
 never have the key changed between them. So a write of another key of the leaf
 does not end the interval. When a leaf state replaces another one, each key
@@ -1125,7 +1120,10 @@ flowchart TD
 All typed objects share one byte-weighted cache with one budget. It evicts in
 an order near least-recently-used, with second chances (CLOCK): a hit only sets
 an access bit under the shared lock of its shard, so that the readers of a hot
-path, such as the root of a tree, do not wait for each other. Each physical
+path, such as the root of a tree, do not wait for each other. A state that a
+newer one replaces stays as an entry of its own. It does not count as used, so
+it gets no second chance unless a read uses it
+([ADR-136](adr/136-a-replaced-state-stays-until-the-cache-evicts-it.md)). Each physical
 path has one decoded type. Values are not cached separately: the reader gets
 them from the inline bytes of the leaf or from the decoded transaction record
 of the writer. Eviction does not revoke observations that readers or

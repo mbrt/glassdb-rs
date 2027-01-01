@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use crate::cache_stats::{CacheMetrics, CacheStats};
 use crate::disk_cache::PersistentCache;
 use crate::error::StorageError;
-use crate::stale_view::{FloorPoint, ViewFloors};
+use crate::stale_view::FloorPoint;
 pub use crate::timeline::Requirement;
 use crate::timeline::{SequencePoint, Timeline};
 use glassdb_backend::{self as backend, Backend, BackendError};
@@ -261,24 +261,17 @@ impl CachedStore {
             .is_configured()
             .then(|| Arc::new(persistent.clone()) as Arc<dyn EvictionSink>);
         let cache = DecodedCache::new(max_size, sink);
-        let earlier = EarlierStates::new(cache.clone(), ViewFloors::default());
         CachedStore {
             inner: Arc::new(Inner {
                 backend,
-                latest: LatestStates::new(cache, earlier.clone(), timeline.clone()),
-                earlier,
+                earlier: EarlierStates::new(cache.clone()),
+                latest: LatestStates::new(cache, timeline.clone()),
                 timeline,
                 coordinator,
                 metrics,
                 persistent,
             }),
         }
-    }
-
-    /// The floors of the live stale views over this cache. The cache keeps
-    /// earlier states while one of them can use them (ADR-103).
-    pub fn view_floors(&self) -> ViewFloors {
-        self.inner.earlier.view_floors()
     }
 
     /// Starts a cut search on the timeline of this cache (ADR-097).
@@ -780,18 +773,6 @@ impl<C: Codec> TypedCachedStore<C> {
         let key = key.into();
         Self::check_path(&key)?;
         self.store.read::<C>(key, requirement).await
-    }
-
-    /// Makes the decoded cache keep the states of `key` that newer states
-    /// replace, while the floors of the live views can use them (ADR-103).
-    pub(crate) fn keep_earlier_states(&self, key: impl Into<ObjectKey>) {
-        self.store.inner.earlier.keep(&key.into());
-    }
-
-    /// Makes the decoded cache drop the earlier states of `key`, and keep no
-    /// more of them until a view marks it again (ADR-103).
-    pub(crate) fn drop_earlier_states(&self, key: impl Into<ObjectKey>) {
-        self.store.inner.earlier.drop(&key.into());
     }
 
     /// Reads the state whose currentness interval covers `point`, for a call

@@ -3,15 +3,13 @@
 //! Changes to this module require the review in
 //! `docs/guides/storage-consistency.md` (E5).
 
-use std::sync::Arc;
+use std::ops::ControlFlow;
 
 use crate::error::StorageError;
-use crate::stale_view::{FloorPoint, ViewFloors};
+use crate::stale_view::FloorPoint;
 use crate::timeline::SequencePoint;
 
-use super::entry::{
-    DecodedCache, EarlierState, ErasedValue, LatestState, PathEarlierStates, downcast,
-};
+use super::entry::{CachedState, DecodedCache, ErasedValue, downcast};
 use super::{Codec, Evidence, ObjectKey, Observation, Requirement};
 
 /// The interval over which one part of a state kept the value that it has in
@@ -24,99 +22,14 @@ pub(super) struct PartInterval {
     pub(super) cached_changed: bool,
 }
 
-/// Keeps, in the decoded cache, the replaced states that the floors of the
-/// live stale views can use.
+/// Finds the earlier states of the paths in the decoded cache. They stay there
+/// until the cache evicts them.
 #[derive(Clone)]
-pub(super) struct EarlierStates {
-    cache: DecodedCache,
-    /// The floors of the live stale views, which decide the earlier states to
-    /// keep.
-    views: ViewFloors,
-}
+pub(super) struct EarlierStates(DecodedCache);
 
 impl EarlierStates {
-    pub(super) fn new(cache: DecodedCache, views: ViewFloors) -> Self {
-        Self { cache, views }
-    }
-
-    pub(super) fn view_floors(&self) -> ViewFloors {
-        self.views.clone()
-    }
-
-    /// Makes the cache keep the replaced states of `key`, by giving the path
-    /// an entry of earlier states, empty at first. The cache captures a
-    /// replaced state only for a path with that entry, so only for an object
-    /// that a stale view read.
-    pub(super) fn keep(&self, key: &ObjectKey) {
-        if self.earlier(key).is_some() {
-            return;
-        }
-        self.cache.update_earlier(key, |old| {
-            old.or_else(|| Some(PathEarlierStates(Arc::from([]))))
-        });
-    }
-
-    /// Removes the earlier states of `key` and its mark.
-    pub(super) fn drop(&self, key: &ObjectKey) {
-        self.cache.delete_earlier(key.object_path());
-    }
-
-    /// Returns the earlier states of a path after `replaced` stops being its
-    /// latest state, from `kept`, the earlier states that the path had. For
-    /// each floor of the live views, a path keeps the newest state that
-    /// started at or before it, and the next newer state. The first covers the
-    /// floor when the cache has a state that covers it, and gives the key
-    /// intervals of the floor their earliest start. The second ends the
-    /// interval of a key that the write after the floor did not change, also
-    /// when the first has no confirmation after the floor. While a floor is
-    /// raised, the path also keeps its newest earlier state: a call that read
-    /// it can still raise its floor to a point that only that state covers.
-    /// The result can be empty: the path then still keeps its next replaced
-    /// state.
-    pub(super) fn after_replace(
-        &self,
-        replaced: LatestState,
-        kept: &PathEarlierStates,
-    ) -> PathEarlierStates {
-        let mut states = Vec::with_capacity(kept.0.len() + 1);
-        if let LatestState::Present {
-            value,
-            size,
-            revision,
-            evidence,
-            ..
-        } = replaced
-        {
-            states.push(EarlierState {
-                value,
-                size,
-                revision,
-                evidence,
-            });
-        }
-        states.extend(kept.0.iter().cloned());
-        if states.is_empty() {
-            return kept.clone();
-        }
-        let floors = self.views.raised();
-        let mut keep = vec![false; states.len()];
-        keep[0] = !floors.is_empty();
-        for floor in floors {
-            if let Some(newest) = states
-                .iter()
-                .position(|state| state.evidence.start().is_some_and(|start| start <= floor))
-            {
-                keep[newest] = true;
-                // States are newest first, so the next newer state comes
-                // before it.
-                if let Some(next) = newest.checked_sub(1) {
-                    keep[next] = true;
-                }
-            }
-        }
-        let mut keep = keep.into_iter();
-        states.retain(|_| keep.next().unwrap_or(false));
-        PathEarlierStates(states.into())
+    pub(super) fn new(cache: DecodedCache) -> Self {
+        Self(cache)
     }
 
     /// Returns the earlier state of `key` whose currentness interval covers
@@ -130,27 +43,23 @@ impl EarlierStates {
         point: FloorPoint,
     ) -> Result<Option<Observation<C::Value>>, StorageError> {
         let point = point.point();
-        if let Some(LatestState::Present { evidence, .. }) = self.latest(key)
+        if let Some(CachedState::Present { evidence, .. }) = self.0.latest(key.object_path())
             && evidence.start().is_some_and(|start| start <= point)
         {
             return Ok(None);
         }
-        let Some(states) = self.earlier(key) else {
-            return Ok(None);
-        };
-        let Some(state) = states.0.iter().find(|state| {
-            state.evidence.start().is_some_and(|start| start <= point)
-                && state.evidence.get() >= point
-                && req.is_satisfied_by(state.evidence.get())
-        }) else {
-            return Ok(None);
-        };
-        Ok(Some(Observation {
-            key: key.clone(),
-            value: Some(downcast::<C>(key.object_path(), state.value.clone())?),
-            revision: Some(state.revision.clone()),
-            evidence: state.evidence.clone(),
-        }))
+        let found = self.0.find_earlier(key.object_path(), |state| {
+            let CachedState::Present { evidence, .. } = state else {
+                return ControlFlow::Continue(());
+            };
+            if evidence.start().is_none_or(|start| start > point) {
+                return ControlFlow::Continue(());
+            }
+            // An older state was replaced before this one started.
+            let covers = evidence.get() >= point && req.is_satisfied_by(evidence.get());
+            ControlFlow::Break(covers.then(|| state.clone()))
+        });
+        found.map(|state| observe::<C>(key, state)).transpose()
     }
 
     /// Returns the interval over which the part of the state that `part`
@@ -178,41 +87,85 @@ impl EarlierStates {
             return Ok(None);
         };
         let mut watermark = observed.evidence.get();
-        let mut extend = |value: &ErasedValue, evidence: &Evidence| -> Result<bool, StorageError> {
+        // Returns whether the state shows the part with the same value, or
+        // `None` if it does not show the part.
+        let mut extend = |value: &ErasedValue, evidence: &Evidence, start: &mut SequencePoint| {
             let value = downcast::<C>(observed.key.object_path(), value.clone())?;
-            let Some((_, slot)) = part(&value).filter(|(theirs, _)| *theirs == mine) else {
-                return Ok(false);
+            let Some((theirs, slot)) = part(&value) else {
+                return Ok::<_, StorageError>(None);
             };
+            if theirs != mine {
+                return Ok(Some(false));
+            }
             if let Some(earlier) = evidence.part_start(slot) {
-                start = start.min(earlier);
+                *start = earlier.min(*start);
             }
             watermark = watermark.max(evidence.get());
-            Ok(true)
+            Ok(Some(true))
         };
-        let cached_changed = match self.latest(&observed.key) {
-            Some(LatestState::Present {
+        let cached_changed = match self.0.latest(observed.key.object_path()) {
+            Some(CachedState::Present {
                 value, evidence, ..
-            }) => !extend(&value, &evidence)?,
-            Some(LatestState::Absent { .. }) => true,
+            }) => extend(&value, &evidence, &mut start)? != Some(true),
+            Some(CachedState::Absent { .. }) => true,
             None => false,
         };
-        if let Some(states) = self.earlier(&observed.key) {
-            for state in states.0.iter() {
-                extend(&state.value, &state.evidence)?;
+        // The newest state with the same value has the latest watermark. After
+        // it, a state that started at or after `start` extends nothing.
+        let mut has_end = !cached_changed;
+        let failed = self.0.find_earlier(observed.key.object_path(), |state| {
+            let CachedState::Present {
+                value, evidence, ..
+            } = state
+            else {
+                return ControlFlow::Continue(());
+            };
+            let is_older = evidence.start().is_none_or(|other| other < start);
+            if has_end && !is_older {
+                return ControlFlow::Continue(());
             }
+            match extend(value, evidence, &mut start) {
+                // The value never comes back, so no older state shows it.
+                Ok(Some(false)) if is_older => ControlFlow::Break(None),
+                Ok(same) => {
+                    has_end |= same == Some(true);
+                    ControlFlow::Continue(())
+                }
+                Err(error) => ControlFlow::Break(Some(error)),
+            }
+        });
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(Some(PartInterval {
+                start,
+                watermark,
+                cached_changed,
+            })),
         }
-        Ok(Some(PartInterval {
-            start,
-            watermark,
-            cached_changed,
-        }))
     }
+}
 
-    fn latest(&self, key: &ObjectKey) -> Option<LatestState> {
-        self.cache.latest(key.object_path())
-    }
-
-    fn earlier(&self, key: &ObjectKey) -> Option<PathEarlierStates> {
-        self.cache.earlier(key.object_path())
-    }
+fn observe<C: Codec>(
+    key: &ObjectKey,
+    state: CachedState,
+) -> Result<Observation<C::Value>, StorageError> {
+    let (value, revision, evidence) = match state {
+        CachedState::Present {
+            value,
+            revision,
+            evidence,
+            ..
+        } => (
+            Some(downcast::<C>(key.object_path(), value)?),
+            Some(revision),
+            evidence,
+        ),
+        CachedState::Absent { evidence } => (None, None, evidence),
+    };
+    Ok(Observation {
+        key: key.clone(),
+        value,
+        revision,
+        evidence,
+    })
 }
