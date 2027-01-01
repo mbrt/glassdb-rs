@@ -672,7 +672,7 @@ snapshot with no validation. The views of an instance share its snapshots, and a
 background task renews each one while calls use it, so only the first read of a view
 waits. A renewal puts no marks if nothing changed. A snapshot names each of its states by
 revision, and reads it from the cache also after a newer one replaced it. If the cache
-loses a replaced state, the next call that needs it takes a new snapshot.
+loses a replaced state, the next call that needs it runs without the snapshot first.
 
 **Direct commit** applies when all point reads and point writes of a transaction
 route to one leaf. One leaf CAS validates every read and publishes every output,

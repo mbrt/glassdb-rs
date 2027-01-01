@@ -222,6 +222,24 @@ impl Fixture {
         x
     }
 
+    /// As [`Self::contended_read`], with a read of `k` of `extra`. The call
+    /// starts on a shared snapshot that does not have `extra`.
+    async fn contended_read_with(&self, view: &StaleDatabaseView, extra: &Collection) -> Vec<u8> {
+        let runs = &AtomicUsize::new(0);
+        let read = view.read_tx(|tx| async move {
+            // Nothing disturbs the first run, which reads the shared snapshot.
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let disturbed = &AtomicUsize::new(run.checked_sub(1).unwrap_or(LOCKED_READS_AFTER));
+            let pair = self.read_both(&tx, disturbed).await?;
+            Ok((pair, tx.read(extra, b"k").await?))
+        });
+        let ((x, z), value) = read.await.unwrap();
+        assert_eq!(x, z);
+        assert_eq!(value.as_deref(), Some(b"v".as_slice()));
+        assert_eq!(runs.load(Ordering::SeqCst), LOCKED_READS_AFTER + 2);
+        x
+    }
+
     /// Reads both keys through `view` in a call that nothing disturbs.
     async fn read(&self, view: &StaleDatabaseView) -> Vec<u8> {
         let runs = &AtomicUsize::new(LOCKED_READS_AFTER);
@@ -493,9 +511,9 @@ fn three_snapshots_that_miss_an_object_lead_to_read_locks() {
 }
 
 /// A call that starts on a snapshot of the instance and needs one more object
-/// takes a new snapshot, without the failures of the first call.
+/// runs again without a snapshot. It does not make writers wait for a new one.
 #[test]
-fn a_call_that_misses_an_object_of_a_shared_snapshot_takes_a_new_one() {
+fn a_call_that_misses_an_object_of_a_shared_snapshot_runs_without_one() {
     block_on(async {
         let f = &Fixture::new().await;
         let extra = &create_top(&f.reader, b"extra").await;
@@ -512,6 +530,23 @@ fn a_call_that_misses_an_object_of_a_shared_snapshot_takes_a_new_one() {
         });
         assert_eq!(value.await.unwrap().as_deref(), Some(b"v".as_slice()));
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(f.take_writes(), (0, 0), "no snapshot and no locks");
+    });
+}
+
+/// If the validations of such a call fail too, it takes a snapshot that has all
+/// its objects.
+#[test]
+fn a_contended_call_that_missed_a_shared_snapshot_takes_a_new_one() {
+    block_on(async {
+        let f = &Fixture::new().await;
+        let extra = &create_top(&f.reader, b"extra").await;
+        extra.write(b"k", b"v").await.unwrap();
+        assert_eq!(f.contended_read(&f.reader.stale(BOUND)).await, b"3");
+        f.take_writes();
+
+        let view = &f.reader.stale(BOUND);
+        assert_eq!(f.contended_read_with(view, extra).await, b"6");
         assert_ne!(f.take_writes(), (0, 0), "the marks of a new snapshot");
     });
 }
@@ -1018,9 +1053,9 @@ fn a_snapshot_of_unchanged_objects_needs_no_room_in_the_cache() {
 }
 
 /// Without the state of an object, a snapshot has no use for a call that needs
-/// it. The call takes a new one, and does not read at its last cut point.
+/// it. The call runs without one, and does not read at its last cut point.
 #[test]
-fn a_call_that_finds_an_evicted_object_takes_a_new_snapshot() {
+fn a_call_that_finds_an_evicted_object_runs_without_a_snapshot() {
     block_on(async {
         let f = &Fixture::with_reader_cache(1 << 20).await;
         let view = &f.reader.stale(BOUND);
@@ -1042,7 +1077,7 @@ fn a_call_that_finds_an_evicted_object_takes_a_new_snapshot() {
         }
         f.take_writes();
         assert_eq!(f.read(view).await, newest);
-        assert_eq!(f.take_writes(), (4, 2));
+        assert_eq!(f.take_writes(), (0, 0), "no snapshot and no locks");
     });
 }
 
@@ -1218,13 +1253,7 @@ fn an_instance_does_not_renew_a_replaced_snapshot() {
         rt::sleep(Duration::from_millis(1)).await;
 
         // This call takes a snapshot that has more objects.
-        let (x, z, extra) = (&f.x, &f.z, &extra);
-        let more = view.read_tx(|tx| async move {
-            tx.read(x, b"k").await?;
-            tx.read(z, b"k").await?;
-            tx.read(extra, b"k").await
-        });
-        assert_eq!(more.await.unwrap().unwrap(), b"v");
+        assert_eq!(f.contended_read_with(&view, &extra).await, b"6");
         f.write_both().await;
         f.take_writes();
         // The new snapshot has one renewal: 4 records, and a mark on 3 leaves.

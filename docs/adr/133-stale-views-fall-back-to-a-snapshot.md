@@ -68,9 +68,9 @@ by the key ranges of the leaves at the instant. If it needs an object that the
 snapshot does not have, the transaction takes a new snapshot that also has this
 object. The recent leaves are in each snapshot so that two different queries of a
 view do not replace the snapshot of each other all the time. After three
-snapshots that it could not use, the transaction uses read locks. A snapshot counts if it
-does not have all the objects, or if it failed after more than one pending timeout. So
-each expired identity counts, because a peer lets an identity expire only after one
+snapshots that it could not use, the transaction uses read locks. A snapshot that the
+transaction needed counts if it does not have all the objects, or if it failed after
+more than one pending timeout. So each expired identity counts, because a peer lets an identity expire only after one
 pending timeout. A snapshot that a writer wounds earlier does not count, because its
 priority makes sure that it succeeds later. It also uses them if an object has no
 room for its mark.
@@ -82,10 +82,11 @@ transaction finds the leaves of the range again from the root. After the mark, a
 split gives it to the new leaf, as for a backup.
 
 A call that starts on a shared snapshot can also need an object that the snapshot does
-not have, for example a new child collection. It takes a new snapshot in the same way,
-without three more failures. But if the body read nothing from the shared snapshot, that
-snapshot is of another query, and the call goes on with ordinary validation. An object
-that the cache lost is not such a case.
+not have, for example a new child collection, or an object that the cache lost. It then
+runs again without a snapshot, and takes one only after three failed validations, as a
+call that starts without one. If the body read nothing from the shared snapshot, that
+snapshot is of another query, and the call validates these reads without another run. So
+a call never makes writers wait only because it found a shared snapshot.
 
 A validation can also find that a collection was dropped. It counts as one failed
 validation, for each read-only transaction that holds no locks. Before, such a
@@ -369,6 +370,10 @@ does not check.
 - **A rule that keeps the states of a snapshot while a view can use it.** The cache then
   needs a registry of these states and a record of their own on disk. The use of a state
   already decides how long it stays.
+- **Take a new snapshot immediately after a miss on a shared one.** The call saves up to
+  three failed validations. But each snapshot makes the writers of its objects wait, also
+  if an ordinary run would succeed. When views with different reads shared busy leaves, this
+  decreased the throughput to a tenth in some runs.
 - **Keep the copy identity pending until the bound expires.** The backend then keeps the
   states at the instant, and an evicted one can load again. But leaves of a view in use then always have a mark, so merges can
   wait forever, and GC must keep more records.

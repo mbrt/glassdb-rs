@@ -384,6 +384,7 @@ impl Algo {
         match self.snapshots.end_execution(&mut tx.snapshot) {
             Execution::OnSnapshot => return Ok(()),
             Execution::Missed => {}
+            Execution::Replay => return Err(TransError::Retry),
             Execution::Ordinary => {
                 if self
                     .validator

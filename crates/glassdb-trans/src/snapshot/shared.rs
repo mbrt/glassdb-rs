@@ -36,6 +36,9 @@ struct StaleCall {
     current: Option<Current>,
     /// The snapshots that count against [`COUNTED_SNAPSHOTS`].
     counted: u32,
+    /// Whether the validations of the call failed, so that it needs a snapshot.
+    /// A call that only started on a shared one does not.
+    needs_snapshot: bool,
 }
 
 /// The snapshot of the current body execution.
@@ -53,6 +56,9 @@ pub(crate) enum Execution {
     /// The snapshot has only some of the objects that the execution read, or one
     /// of them is lost. The call needs a snapshot that has all of them.
     Missed,
+    /// As `Missed`, for a call that did not need a snapshot yet. It runs again
+    /// without one.
+    Replay,
 }
 
 impl SnapshotUse {
@@ -261,6 +267,7 @@ impl Snapshots {
             cutoff,
             current: None,
             counted: 0,
+            needs_snapshot: false,
         };
         if self.inner.has_shared() && call.order.prefers_snapshot(cutoff) {
             let mut objects = SnapshotObjects::default();
@@ -297,13 +304,21 @@ impl Snapshots {
         } else {
             probe::count!("snapshot.missed");
         }
-        call.counted += 1;
-        if seen.found || seen.lost {
-            return Execution::Missed;
+        // If nothing was found or lost, the snapshot is of another query, and
+        // each read has its evidence.
+        let has_some = seen.found || seen.lost;
+        if call.needs_snapshot {
+            call.counted += 1;
+            if has_some {
+                return Execution::Missed;
+            }
         }
-        // The snapshot is of another query. Each read has its evidence.
         call.current = None;
-        Execution::Ordinary
+        if has_some {
+            Execution::Replay
+        } else {
+            Execution::Ordinary
+        }
     }
 
     /// Makes the next body execution of the transaction `id` read a snapshot
@@ -321,6 +336,7 @@ impl Snapshots {
         let Some(call) = &mut snapshot.0 else {
             return Ok(false);
         };
+        call.needs_snapshot = true;
         let mut objects = SnapshotObjects::of(accesses, catalog);
         inner.add_recent(&call.order, &mut objects)?;
         if let Some(last) = call.current.take() {
