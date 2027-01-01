@@ -119,21 +119,89 @@ impl ApiModel {
     }
 }
 
+/// One state that a client can have reached.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Branch {
+    model: ApiModel,
+    /// The unconfirmed programs that did not land in this state and still can,
+    /// as indexes into [`ClientAcct::programs`].
+    pending: BTreeSet<usize>,
+}
+
+impl Branch {
+    /// Returns the branch after the program `id` landed, which settles the
+    /// earlier pending programs that conflict with its writes.
+    fn land(&self, id: usize, programs: &[ApiTransaction]) -> Self {
+        let program = &programs[id];
+        let model = ApiAcct::apply(&self.model, program);
+        let changed = model != self.model;
+        let pending = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|other| {
+                *other > id || (*other < id && !program.settles(&programs[*other], changed))
+            })
+            .collect();
+        Self { model, pending }
+    }
+}
+
+/// The programs that one client began, and the states that they can reach.
+#[derive(Debug, Clone)]
+struct ClientAcct {
+    programs: Vec<ApiTransaction>,
+    branches: BTreeSet<Branch>,
+}
+
+impl ClientAcct {
+    fn new() -> Self {
+        Self {
+            programs: Vec::new(),
+            branches: BTreeSet::from([Branch {
+                model: ApiModel::new(),
+                pending: BTreeSet::new(),
+            }]),
+        }
+    }
+
+    /// Returns the branches after any number of their pending programs landed.
+    fn landed(&self) -> BTreeSet<Branch> {
+        let mut found = BTreeSet::new();
+        let mut open: Vec<Branch> = self.branches.iter().cloned().collect();
+        while let Some(branch) = open.pop() {
+            if !found.insert(branch.clone()) {
+                continue;
+            }
+            open.extend(
+                branch
+                    .pending
+                    .iter()
+                    .map(|id| branch.land(*id, &self.programs)),
+            );
+        }
+        found
+    }
+}
+
 /// Exact reachable states for each client's disjoint key slice.
 pub struct ApiAcct {
-    possible: Vec<BTreeSet<ApiModel>>,
+    clients: Vec<ClientAcct>,
 }
 
 impl ApiAcct {
     pub(super) fn new(nclients: usize) -> Self {
-        let initial = BTreeSet::from([ApiModel::new()]);
         ApiAcct {
-            possible: vec![initial; nclients],
+            clients: vec![ClientAcct::new(); nclients],
         }
     }
 
-    pub(super) fn possible(&self, client: usize) -> &BTreeSet<ApiModel> {
-        &self.possible[client]
+    pub(super) fn possible(&self, client: usize) -> BTreeSet<ApiModel> {
+        self.clients[client]
+            .landed()
+            .into_iter()
+            .map(|branch| branch.model)
+            .collect()
     }
 
     pub(super) fn project(
@@ -150,18 +218,35 @@ impl ApiAcct {
         &mut self,
         program: &ApiTransaction,
     ) -> (BTreeSet<ApiModel>, BTreeSet<ApiModel>) {
-        let before = self.possible[program.client].clone();
+        let before = self.possible(program.client);
         let after = Self::project(&before, program);
-        self.possible[program.client].extend(after.iter().cloned());
+        let client = &mut self.clients[program.client];
+        let id = client.programs.len();
+        client.programs.push(program.clone());
+        client.branches = std::mem::take(&mut client.branches)
+            .into_iter()
+            .map(|mut branch| {
+                branch.pending.insert(id);
+                branch
+            })
+            .collect();
         (before, after)
     }
 
-    pub(super) fn confirm(&mut self, client: usize, after: BTreeSet<ApiModel>) {
-        self.possible[client] = after;
+    /// Confirms the last program that `client` began.
+    pub(super) fn confirm(&mut self, client: usize) {
+        let client = &mut self.clients[client];
+        let id = client.programs.len() - 1;
+        client.branches = client
+            .landed()
+            .iter()
+            .filter(|branch| branch.pending.contains(&id))
+            .map(|branch| branch.land(id, &client.programs))
+            .collect();
     }
 
     pub(super) fn contains(&self, client: usize, model: &ApiModel) -> bool {
-        self.possible[client].contains(model)
+        self.possible(client).contains(model)
     }
 
     fn apply(model: &ApiModel, program: &ApiTransaction) -> ApiModel {
@@ -172,6 +257,65 @@ impl ApiAcct {
             let _ = next.apply(action);
         }
         next
+    }
+}
+
+impl ApiTransaction {
+    /// Reports whether `earlier` can no longer land after this program
+    /// committed. `changed` tells whether this program changed the state.
+    ///
+    /// A program settles the earlier ones that conflict with its writes. A
+    /// collection program that finds nothing to change can commit as a
+    /// read-only transaction, which serializes before a pending holder
+    /// (ADR-120), so it settles nothing.
+    fn settles(&self, earlier: &Self, changed: bool) -> bool {
+        self.actions
+            .iter()
+            .filter(|action| changed || action.always_writes())
+            .filter_map(ApiAction::write_target)
+            .any(|target| {
+                earlier
+                    .actions
+                    .iter()
+                    .any(|action| action.write_target() == Some(target))
+            })
+    }
+}
+
+/// What an action can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteTarget {
+    Key(usize),
+    CollectionSlot(usize),
+}
+
+impl ApiAction {
+    /// Returns what the action can change, or `None` for a read.
+    fn write_target(&self) -> Option<WriteTarget> {
+        match self {
+            ApiAction::Read(_) | ApiAction::ReadCollection(_) | ApiAction::InspectCollections => {
+                None
+            }
+            ApiAction::Write(key, _) | ApiAction::Delete(key) => Some(WriteTarget::Key(*key)),
+            ApiAction::CreateCollection(slot)
+            | ApiAction::CreateCollectionIfAbsent(slot)
+            | ApiAction::WriteCollection(slot, _)
+            | ApiAction::CreateNestedCollection(slot)
+            | ApiAction::WriteNestedCollection(slot, _)
+            | ApiAction::DropNestedCollection(slot)
+            | ApiAction::DropCollection(slot) => Some(WriteTarget::CollectionSlot(*slot)),
+        }
+    }
+
+    /// Reports whether the action writes a key also when the state stays equal.
+    fn always_writes(&self) -> bool {
+        matches!(
+            self,
+            ApiAction::Write(..)
+                | ApiAction::Delete(_)
+                | ApiAction::WriteCollection(..)
+                | ApiAction::WriteNestedCollection(..)
+        )
     }
 }
 
@@ -368,24 +512,122 @@ mod sim_tests {
         assert_eq!(after_write, written);
         assert_eq!(
             account.possible(0),
-            &BTreeSet::from([model(&[], &[]), model(&[(0, 7)], &[])])
+            BTreeSet::from([model(&[], &[]), model(&[(0, 7)], &[])])
         );
-        assert_eq!(account.possible(1), &initial);
+        assert_eq!(account.possible(1), initial);
 
-        account.confirm(0, after_write);
-        assert_eq!(account.possible(0), &written);
+        account.confirm(0);
+        assert_eq!(account.possible(0), written);
 
         let (_, after_delete) = account.begin(&delete);
         assert_eq!(after_delete, initial);
         assert_eq!(
             account.possible(0),
-            &BTreeSet::from([model(&[], &[]), model(&[(0, 7)], &[])])
+            BTreeSet::from([model(&[], &[]), model(&[(0, 7)], &[])])
         );
-        account.confirm(0, after_delete);
-        assert_eq!(account.possible(0), &initial);
+        account.confirm(0);
+        assert_eq!(account.possible(0), initial);
 
-        let aborted_projection = ApiAcct::project(account.possible(0), &aborting_write);
+        let aborted_projection = ApiAcct::project(&account.possible(0), &aborting_write);
         assert_eq!(aborted_projection, written);
-        assert_eq!(account.possible(0), &initial);
+        assert_eq!(account.possible(0), initial);
+    }
+
+    fn program(action: ApiAction) -> ApiTransaction {
+        ApiTransaction {
+            client: 0,
+            actions: vec![action],
+            abort: false,
+        }
+    }
+
+    /// Returns the states that client 0 can reach after it ran `programs` in
+    /// order, each with whether its commit was confirmed.
+    fn reachable_after(programs: &[(ApiTransaction, bool)]) -> BTreeSet<ApiModel> {
+        let mut account = ApiAcct::new(1);
+        for (program, confirmed) in programs {
+            account.begin(program);
+            if *confirmed {
+                account.confirm(0);
+            }
+        }
+        account.possible(0)
+    }
+
+    fn in_doubt(action: ApiAction) -> (ApiTransaction, bool) {
+        (program(action), false)
+    }
+
+    fn confirmed(action: ApiAction) -> (ApiTransaction, bool) {
+        (program(action), true)
+    }
+
+    #[test]
+    fn an_in_doubt_program_can_land_after_a_confirmed_program_without_changes() {
+        assert_eq!(
+            reachable_after(&[
+                in_doubt(ApiAction::CreateCollectionIfAbsent(0)),
+                confirmed(ApiAction::DropCollection(0)),
+            ]),
+            BTreeSet::from([model(&[], &[]), model(&[], &[(0, None, None)])])
+        );
+    }
+
+    #[test]
+    fn a_confirmed_write_settles_an_earlier_in_doubt_program() {
+        assert_eq!(
+            reachable_after(&[
+                in_doubt(ApiAction::Write(0, 7)),
+                confirmed(ApiAction::Write(0, 8)),
+            ]),
+            BTreeSet::from([model(&[(0, 8)], &[])])
+        );
+        // The delete of an absent key and the write of an equal value change
+        // no state, but they are writes.
+        assert_eq!(
+            reachable_after(&[
+                in_doubt(ApiAction::Write(0, 7)),
+                confirmed(ApiAction::Delete(0)),
+            ]),
+            BTreeSet::from([model(&[], &[])])
+        );
+        assert_eq!(
+            reachable_after(&[
+                confirmed(ApiAction::WriteCollection(0, 7)),
+                in_doubt(ApiAction::WriteCollection(0, 8)),
+                confirmed(ApiAction::WriteCollection(0, 7)),
+            ]),
+            BTreeSet::from([model(&[], &[(0, Some(7), None)])])
+        );
+    }
+
+    #[test]
+    fn a_confirmed_write_elsewhere_does_not_settle_an_in_doubt_program() {
+        let other = (1, None, None);
+        assert_eq!(
+            reachable_after(&[
+                in_doubt(ApiAction::CreateCollection(0)),
+                confirmed(ApiAction::CreateCollection(1)),
+                confirmed(ApiAction::DropCollection(0)),
+            ]),
+            BTreeSet::from([model(&[], &[other]), model(&[], &[(0, None, None), other]),])
+        );
+    }
+
+    #[test]
+    fn an_in_doubt_write_that_lands_settles_an_earlier_in_doubt_program() {
+        let both_keys = ApiTransaction {
+            client: 0,
+            actions: vec![ApiAction::Write(0, 2), ApiAction::Write(4, 2)],
+            abort: false,
+        };
+        assert_eq!(
+            reachable_after(&[in_doubt(ApiAction::Write(0, 1)), (both_keys, false)]),
+            BTreeSet::from([
+                model(&[], &[]),
+                model(&[(0, 1)], &[]),
+                model(&[(0, 2), (4, 2)], &[]),
+            ])
+        );
     }
 }
