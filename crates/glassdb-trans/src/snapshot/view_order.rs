@@ -39,6 +39,11 @@ impl ViewOrder {
         self.last.lock().unwrap().is_some() || !self.floor.is_within(cutoff)
     }
 
+    /// Reports whether the last call of the view used a snapshot.
+    pub(super) fn last_used_snapshot(&self) -> bool {
+        self.last.lock().unwrap().is_some()
+    }
+
     /// Reports whether a call that starts now, with the staleness cutoff
     /// `cutoff`, can use `snapshot`.
     pub(super) fn can_use(&self, snapshot: &Snapshot, cutoff: StalenessCutoff) -> bool {

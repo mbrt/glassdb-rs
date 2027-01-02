@@ -9,6 +9,45 @@ This file is evidence, not a record of accepted behavior:
   performance-affecting changes.
 - ADRs record significant decisions once accepted.
 
+## 2027-01-01: a new snapshot directly after a miss
+
+Status: complete. The base is `ee8f5807f`. The target takes a new snapshot directly after a
+miss, if the last call of the view used a snapshot
+([ADR-137](../../docs/adr/137-a-view-that-uses-snapshots-takes-a-new-one-after-a-miss.md)).
+The milder variant takes one after the first failed validation that follows a miss.
+
+**The click-stream query after a new collection**, `glassdb-example-clickstream --seconds 90`,
+with one or two such queries in each run:
+
+| Version | Runs | Query after a new collection |
+| --- | --: | --: |
+| Base | 4 | 4.8 to 7.2 s |
+| One failed validation | 3 | 2.3 to 4.3 s |
+| Target | 7 | 1.6 to 2.6 s, and 4.3 s one time |
+
+One more run of the milder variant shared the processor with a benchmark. Its slow query
+took 5.5 s, and the table does not include it.
+
+A trace of three runs of the target shows one miss and one new snapshot for each such
+query. The snapshot took 0.6 to 0.7 s. These runs did not repeat the query of 4.3 s, so its
+cause is not known.
+
+**Views that read random keys**, `stale-reads-random-keys --runs=8 --time=virtual
+--latency-jitter=true`, as the median and the range:
+
+| Bound | Version | Reads/s | Worst read | Writes/s |
+| --: | --- | --: | --: | --: |
+| 1 s | Base | 6.3 (5.1 to 9.1) | 2.9 s | 225 |
+| 1 s | Target | 3.0 (2.9 to 4.0) | 3.0 s | 225 |
+| 5 s | Base | 7.2 (5.4 to 9.3) | 3.5 s | 224 |
+| 5 s | Target | 3.5 (2.5 to 4.3) | 3.7 s | 222 |
+
+- The milder variant lost the same share of the reads in four runs of an earlier version
+  of this experiment.
+- `stale-reads-view`, `stale-reads-view-foreign`, and `stale-reads-shared-leaves` show no
+  clear change in six runs.
+- A query larger than the cache still takes 5.0 s, with read locks at the end.
+
 ## 2027-01-01: large queries on the merged snapshots
 
 Status: complete. The engine is `b1cd81cbd`, with ADR-133 and ADR-136. All runs use the S3

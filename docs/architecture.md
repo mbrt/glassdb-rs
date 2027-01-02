@@ -671,8 +671,10 @@ transaction that started one pending timeout earlier. The body then runs on the
 snapshot with no validation. The views of an instance share its snapshots, and a
 background task renews each one while calls use it, so only the first read of a view
 waits. A renewal puts no marks if nothing changed. A snapshot names each of its states by
-revision, and reads it from the cache also after a newer one replaced it. If the cache
-loses a replaced state, the next call that needs it runs without the snapshot first.
+revision, and reads it from the cache also after a newer one replaced it. A
+call that needs more than its shared snapshot has takes a new one immediately if the last
+call of its view used a snapshot. If not, it runs without one first
+([ADR-137](adr/137-a-view-that-uses-snapshots-takes-a-new-one-after-a-miss.md)).
 
 **Direct commit** applies when all point reads and point writes of a transaction
 route to one leaf. One leaf CAS validates every read and publishes every output,
